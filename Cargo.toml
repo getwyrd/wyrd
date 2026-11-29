@@ -161,7 +161,7 @@ etcd-client = "0.14"
 protox = "0.10"
 rand = "0.10"
 rand_chacha = "0.10"
-redb = "4"
+redb = "5"
 reed-solomon-simd = "3"
 # Well-formed-XML DOM parser for the S3 gateway's DeleteObjects request body (issue #509).
 # The whole XML-1.0 grammar — single root, matched/nested tags, unique attribute names, valid
