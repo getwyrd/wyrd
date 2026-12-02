@@ -200,7 +200,10 @@ impl MetadataStore for RedbMetadataStore {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(TABLE)?;
-        Ok(table.get(key)?.map(|v| Bytes::copy_from_slice(v.value())))
+        // Bound to a local so the guard redb 5 returns, which borrows `table`, is
+        // dropped before `table` is (redb 5 ties `AccessGuard` to its table).
+        let value = table.get(key)?.map(|v| Bytes::copy_from_slice(v.value()));
+        Ok(value)
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -269,7 +272,7 @@ impl MetadataStore for RedbMetadataStore {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(TABLE)?;
         let mut items: Vec<(Vec<u8>, Bytes)> = Vec::new();
-        for entry in table.range::<&[u8]>((lower, Bound::Unbounded))? {
+        for entry in table.range((lower, Bound::Unbounded))? {
             let (k, v) = entry?;
             let key = k.value();
             // The range is ordered, so the first key outside the prefix ends it.

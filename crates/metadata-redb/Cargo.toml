@@ -26,6 +26,9 @@ pollster.workspace = true
 # `open_existing` is a statement about a file on disk — missing, empty, or a real
 # store — so its tests need real files; the in-memory backend cannot be absent.
 tempfile.workspace = true
+# The previous redb major, to write the files `tests/redb_v4_compat.rs` opens with
+# redb 5 (ADR-0050 decision 5).
+redb-v4.workspace = true
 
 # Inherit the workspace lint policy (single source of truth in the root
 # Cargo.toml [workspace.lints.*]).
