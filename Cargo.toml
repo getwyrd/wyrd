@@ -162,6 +162,9 @@ protox = "0.10"
 rand = "0.10"
 rand_chacha = "0.10"
 redb = "5"
+# Test-only: the previous redb major, so `metadata-redb` can prove redb 5 reads files
+# redb 4 wrote (ADR-0050 decision 5). Never a runtime dependency.
+redb-v4 = { package = "redb", version = "=4.6.0" }
 reed-solomon-simd = "3"
 # Well-formed-XML DOM parser for the S3 gateway's DeleteObjects request body (issue #509).
 # The whole XML-1.0 grammar — single root, matched/nested tags, unique attribute names, valid
