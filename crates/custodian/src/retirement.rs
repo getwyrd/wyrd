@@ -388,8 +388,9 @@ impl Hold {
 /// turn an identical Complete retry from `AlreadyCompleted` into `NoSuchUpload`
 /// (`wyrd_core::multipart::complete_answer`). Who measures the window is #625's (`W_tombstone`);
 /// until it lands the deployed loop passes [`Self::Retain`], and a `Completed` session keeps its
-/// record and its `mpuctl` slot once its obligations and residue drain. An `Aborting` session
-/// reads no tombstone input.
+/// record and its `mpuctl` slot once its obligations and residue drain — unless an operator
+/// authorized its expiry and its clock is foreign to the step's reaper, which this input does not
+/// decide ([`sessions`], *The terminal delete*). An `Aborting` session reads no tombstone input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tombstone {
     /// The window has not passed, or nothing measures it: keep every `Completed` session record.
@@ -544,12 +545,17 @@ struct Pass {
 /// step, else [`Reconciled::Satisfied`] only if it read the whole of its input and found nothing
 /// owed, else [`Reconciled::Partial`] (module doc, *What a pass certifies*); the pass answers the
 /// least certified of the two. Every marking step reads its stamp from `ctx.clock`
-/// ([`ReconstructionContext::clock`]), the loop's one time source.
-pub(crate) async fn reconcile(ctx: &ReconstructionContext<'_>) -> Result<Reconciled> {
+/// ([`ReconstructionContext::clock`]), the loop's one time source. `clock_source` is the
+/// `clock_source` of the reaper this step ran, `None` for a step with none ([`Drain`]).
+pub(crate) async fn reconcile(
+    ctx: &ReconstructionContext<'_>,
+    clock_source: Option<&str>,
+) -> Result<Reconciled> {
     let drain = Drain {
         meta: ctx.meta,
         clock: ctx.clock,
         tombstone: ctx.tombstone,
+        clock_source,
     };
     run(&drain, &ByChunk::of(ctx)).await
 }
@@ -560,26 +566,37 @@ pub(crate) async fn reconcile(ctx: &ReconstructionContext<'_>) -> Result<Reconci
 /// chunk id** needs the fleet's listings, so every such record is held as
 /// [`Hold::PartialFleet`] and waits, unchanged, for a pass that sees the whole fleet. `clock` is
 /// the one source every marking step stamps from (ADR-0009); `tombstone` is the input the
-/// terminal delete reads for a `Completed` session.
+/// terminal delete reads for a `Completed` session; `clock_source` is the `clock_source` of the
+/// reaper that ran before it ([`Drain`]).
 pub(crate) async fn reconcile_record_only(
     meta: &dyn MetadataStore,
     clock: &(dyn Clock + Sync),
     tombstone: Tombstone,
+    clock_source: &str,
 ) -> Result<Reconciled> {
     let drain = Drain {
         meta,
         clock,
         tombstone,
+        clock_source: Some(clock_source),
     };
     run(&drain, &ByChunk::none()).await
 }
 
 /// What the leg reads through, whichever context built it: the store, the loop's one clock and
-/// the tombstone input ([`ReconstructionContext`]'s fields of those names).
+/// the tombstone input ([`ReconstructionContext`]'s fields of those names), and the clock
+/// identity the step judges sessions under.
 pub(crate) struct Drain<'c> {
     pub(crate) meta: &'c dyn MetadataStore,
     pub(crate) clock: &'c (dyn Clock + Sync),
     pub(crate) tombstone: Tombstone,
+    /// The `clock_source` of the reaper this step ran ([`crate::ReaperContext::clock_source`]):
+    /// the clock whose windows this custodian judges. A `Completed` session stamped under any
+    /// other is **foreign** to it, and only such a session's operator expiry authorization is
+    /// honoured by the terminal delete (`0016:2211-2213`; [`sessions`], *The terminal delete*).
+    /// `None` for a step that ran no reaper: foreignness is then not established, and no
+    /// authorization is honoured.
+    pub(crate) clock_source: Option<&'c str>,
 }
 
 /// The session leg, then the ledger walk.

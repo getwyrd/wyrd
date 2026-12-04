@@ -27,6 +27,7 @@ use wyrd_chunkstore_grpc::{FanoutChunkStore, GrpcChunkStore};
 use wyrd_coordination_mem::MemCoordination;
 use wyrd_core::metadata::EcScheme;
 use wyrd_core::multipart::abort::{operator_abort, OperatorAbortOutcome};
+use wyrd_core::multipart::expire::{operator_expire, OperatorExpireOutcome};
 use wyrd_core::multipart::{FenceGeneration, UploadId};
 use wyrd_core::{read, write};
 use wyrd_custodian::{Custodian, ExpiredPendingPolicy, FencedZone, Reconciled};
@@ -520,6 +521,19 @@ fn usage() {
     eprintln!("      Each flag at most once and with a value: exactly one --upload-id, no wildcard; --data-dir only on redb.");
     eprintln!("      A Completed (terminal) or absent session is refused, exit 1; an Aborting one is left as it is,");
     eprintln!("      exit 0. Authority is host access to the store; it moves onto the management API when that lands.");
+    eprintln!(
+        "  wyrd mpu expire --upload-id ID [--data-dir DIR] [--metadata-backend redb|tikv|fdb]"
+    );
+    eprintln!("      Authorizes the custodian to end ONE Completed multipart upload session stamped under a clock");
+    eprintln!("      its reaper does not own, whose tombstone window no clock will judge (FU-6): it records the");
+    eprintln!("      authorization on the session record and deletes nothing. The custodian's terminal delete then");
+    eprintln!("      ends the session once its retire: obligations and staging residue are gone, so run the one-shot");
+    eprintln!("      it prints until the expiry it also prints answers the upload absent. A retried Complete of that");
+    eprintln!("      upload then answers NoSuchUpload. Same flags as abort, and no clock-source flag; a session not");
+    eprintln!("      Completed, one under the reaper's own clock, or an absent one is refused, exit 1; one already");
+    eprintln!("      authorized is left as it is, exit 0.");
+    eprintln!("      When a reaper-foreign-clock alarm names a session: `wyrd mpu abort` for Open or Completing,");
+    eprintln!("      `wyrd mpu expire` for Completed; an Aborting one needs neither.");
     eprintln!("  wyrd demo");
     eprintln!();
     eprintln!("  every command also accepts:");
@@ -3222,17 +3236,18 @@ fn cluster_get(
     })
 }
 
-/// `wyrd mpu`: the operator's multipart session verbs (FU-6, proposal 0016 `:255-262`). One verb
-/// today, `abort`.
+/// `wyrd mpu`: the operator's multipart session verbs (FU-6, proposal 0016 `:255-262`): `abort`
+/// for an `Open` or `Completing` session, `expire` for a `Completed` one (`0016:1905-1908`).
 ///
 /// This is an **interim surface**, under the exception granted on 2026-07-25 because proposal
 /// 0008's management plane is not there yet, and it keeps that grant's three terms: its authority
-/// is host access to the store (no listener, no network surface, no auth path of its own); it
-/// takes exactly one `--upload-id` and no bulk or wildcard form; and it moves onto the management
-/// API when that lands, its semantics and the records it writes unchanged.
+/// is host access to the store (no listener, no network surface, no auth path of its own); each
+/// verb takes exactly one `--upload-id` and no bulk or wildcard form; and it moves onto the
+/// management API when that lands, its semantics and the records it writes unchanged.
 fn cmd_mpu(args: &[String]) -> Result<ExitCode, BoxError> {
     match args.first().map(String::as_str) {
         Some("abort") => cmd_mpu_abort(&args[1..]),
+        Some("expire") => cmd_mpu_expire(&args[1..]),
         Some(other) => {
             eprintln!("wyrd: unknown mpu verb `{other}`");
             usage();
@@ -3326,17 +3341,17 @@ fn cmd_mpu_abort(args: &[String]) -> Result<ExitCode, BoxError> {
 
 /// `path`, given as `what` (a flag or an environment variable), made absolute against this
 /// process's working directory, as an open of it would resolve it ([`std::path::absolute`]: no
-/// symlink followed, nothing on disk read). The abort opens, names or prints that one path, so the
-/// commands it prints act on the store it acted on from whatever directory they are run in; a path
-/// that resolves to no UTF-8 spelling is refused, before the store is opened, since those commands
-/// could not name it.
+/// symlink followed, nothing on disk read). A `wyrd mpu` verb opens, names or prints that one
+/// path, so the commands it prints act on the store it acted on from whatever directory they are
+/// run in; a path that resolves to no UTF-8 spelling is refused, before the store is opened, since
+/// those commands could not name it.
 fn absolute_path(what: &str, path: &str) -> Result<String, BoxError> {
     let absolute = std::path::absolute(path)
-        .map_err(|fault| format!("wyrd mpu abort: cannot resolve {what} {path}: {fault}"))?;
+        .map_err(|fault| format!("wyrd mpu: cannot resolve {what} {path}: {fault}"))?;
     absolute.into_os_string().into_string().map_err(|path| {
         format!(
-            "wyrd mpu abort: {what} resolves to {}, which is not UTF-8, so the commands this \
-             abort prints could not name it",
+            "wyrd mpu: {what} resolves to {}, which is not UTF-8, so the commands this verb \
+             prints could not name it",
             Path::new(&path).display()
         )
         .into()
@@ -3595,7 +3610,10 @@ fn operator_abort_answer(
             false,
             format!(
                 "upload {upload} is Completed@{epoch}, a terminal session: abort does not apply \
-                 to a terminal session; nothing written [store: {store}]"
+                 to a terminal session; nothing written [store: {store}]. If the custodian's \
+                 reaper does not own its clock, so that no window will ever end it, authorize \
+                 its expiry instead: `{}`",
+                spelling.command(&format!("mpu expire --upload-id {upload}"))
             ),
         ),
         OperatorAbortOutcome::NoSuchUpload => (
@@ -3611,6 +3629,259 @@ fn operator_abort_answer(
                 "upload {upload} is absent, read after a fence commit of this abort whose outcome \
                  the store could not report: possibly fenced and already torn down, and nothing \
                  is left to abort [store: {store}]"
+            ),
+        ),
+    }
+}
+
+/// The flags `wyrd mpu expire` takes: exactly [`MPU_ABORT_FLAGS`], each at most once and with a
+/// value ([`ParsedArgs::parse_exact`]). No clock-source flag: the clock the expiry judges
+/// against is the one the deployed reaper is built with
+/// ([`wyrd_core::multipart::WALL_CLOCK_SOURCE`], read inside [`operator_expire`]), and a flag
+/// would be a second source of it.
+const MPU_EXPIRE_FLAGS: &[&str] = MPU_ABORT_FLAGS;
+
+/// `wyrd mpu expire --upload-id <ID> --data-dir <DIR>`: authorize the terminal delete of one
+/// `Completed` session whose clock the custodian's reaper does not own, through
+/// [`wyrd_core::multipart::expire::operator_expire`], over the store the cluster wrote
+/// ([`resolve_backend`]; a redb store must already exist). FU-6's second verb (`0016:1905-1908`):
+/// such a session's tombstone window is measured on a clock no custodian judges, and abort does
+/// not apply to a terminal session.
+///
+/// It exits 0 when the session carries the authorization once it returns — written by this run,
+/// found so after a commit of it whose outcome is unknown, or already — and 1, naming what it
+/// found, when expiry does not apply (a session that is not `Completed`, one under the reaper's
+/// own clock, or no record) or the expiry could not settle. It deletes nothing: the delete is the
+/// retirement drain's, on its own schedule and with all its preconditions, and it prints the
+/// one-shot that runs it over the same store and the command that says when this upload is gone
+/// ([`StoreSpelling`]).
+///
+/// Its command line is read as strictly as `wyrd mpu abort`'s ([`cmd_mpu_abort`]), every refusal
+/// before the store is opened: flags only, each of [`MPU_EXPIRE_FLAGS`] at most once and with a
+/// value, so a second `--upload-id` is refused; a stray positional; `--data-dir` on a networked
+/// backend; and a path the printed commands would carry that resolves to no UTF-8 spelling.
+fn cmd_mpu_expire(args: &[String]) -> Result<ExitCode, BoxError> {
+    let parsed = ParsedArgs::parse_exact(args, MPU_EXPIRE_FLAGS).map_err(|refused| {
+        format!(
+            "wyrd mpu expire: {refused}. It takes --upload-id, --data-dir, --metadata-backend, \
+             --log-level and --log-format, each at most once and with a value, and no clock \
+             source (it judges against the clock the custodian's reaper owns); it authorizes \
+             exactly one session per invocation."
+        )
+    })?;
+    if let Some(stray) = parsed.positional(0) {
+        return Err(format!(
+            "wyrd mpu expire: unexpected positional argument `{stray}`. This command takes flags \
+             only: name the session with --upload-id."
+        )
+        .into());
+    }
+    let raw = parsed.flag("upload-id").ok_or(
+        "wyrd mpu expire: --upload-id ID is required; it names the one session to authorize",
+    )?;
+    let upload = UploadId::new(raw).map_err(|refused| {
+        format!(
+            "wyrd mpu expire: `{raw}` is not an upload id ({refused}); it names exactly one \
+             session, so no pattern or wildcard is accepted"
+        )
+    })?;
+    let backend = resolve_backend(&parsed)?;
+    if backend != MetadataBackend::Redb && parsed.flag("data-dir").is_some() {
+        return Err(format!(
+            "wyrd mpu expire: --data-dir names a local redb store, but the metadata backend is \
+             {}, whose address comes from the environment, so the directory would be ignored. \
+             Drop --data-dir, or pass --metadata-backend redb.",
+            backend.flag_value()
+        )
+        .into());
+    }
+    let data_dir = parsed.flag("data-dir").unwrap_or(DEFAULT_DATA_DIR);
+    let data_dir = if backend == MetadataBackend::Redb {
+        absolute_path("--data-dir", data_dir)?
+    } else {
+        data_dir.to_owned()
+    };
+    let store = reaper_store_name(backend, &data_dir);
+    let spelling = store_spelling(backend, &data_dir)?;
+    let runtime = tokio_runtime()?;
+    let outcome = runtime.block_on(operator_expire_over_backend(backend, &data_dir, &upload))?;
+    report_operator_expire(&upload, &store, &spelling, &outcome)
+}
+
+/// Open the store the cluster wrote for `backend` and run [`operator_expire`] once over it, as
+/// [`operator_abort_over_backend`] opens it: a redb store must already exist.
+async fn operator_expire_over_backend(
+    backend: MetadataBackend,
+    data_dir: &str,
+    upload: &UploadId,
+) -> Result<OperatorExpireOutcome, BoxError> {
+    let outcome = match backend {
+        MetadataBackend::Redb => {
+            let meta = open_existing_local_meta_redb_for(
+                data_dir,
+                "wyrd mpu expire",
+                "The expiry acts on the store a cluster already wrote and creates none.",
+            )?;
+            operator_expire(&meta, upload).await?
+        }
+        #[cfg(feature = "tikv")]
+        MetadataBackend::Tikv => {
+            let meta = open_tikv_meta().await?;
+            operator_expire(&meta, upload).await?
+        }
+        #[cfg(feature = "fdb")]
+        MetadataBackend::Fdb => {
+            let meta = open_fdb_meta().await?;
+            operator_expire(&meta, upload).await?
+        }
+    };
+    Ok(outcome)
+}
+
+/// Say what an operator expiry did, on stderr and on the audit seam, and the exit it ends with:
+/// [`operator_expire_answer`], and the audit line [`operator_expire_audit`] names, if any.
+fn report_operator_expire(
+    upload: &UploadId,
+    store: &str,
+    spelling: &StoreSpelling,
+    outcome: &OperatorExpireOutcome,
+) -> Result<ExitCode, BoxError> {
+    if let Some(audit) = operator_expire_audit(outcome) {
+        tracing::warn!(
+            target: "wyrd.mpu",
+            action = audit.action,
+            upload = upload.as_str(),
+            epoch = audit.epoch,
+            "{}",
+            audit.message
+        );
+    }
+    let (succeeds, said) = operator_expire_answer(upload, store, spelling, outcome);
+    if succeeds {
+        eprintln!("wyrd mpu expire: {said}");
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Err(format!("mpu expire: {said}").into())
+    }
+}
+
+/// The audit line for `outcome`: one wherever a commit of this expiry may be what put the
+/// authorization on the session — `operator-expire-authorized` for one the store acknowledged,
+/// `operator-expire-authorized-unattributed` for one found landed after an unknown outcome,
+/// which a rival expiry of the same bytes would leave the same — and none where nothing of it
+/// landed. The line's shape is the abort's ([`AbortAudit`]).
+fn operator_expire_audit(outcome: &OperatorExpireOutcome) -> Option<AbortAudit> {
+    match *outcome {
+        OperatorExpireOutcome::Authorized { epoch } => Some(AbortAudit {
+            action: "operator-expire-authorized",
+            epoch,
+            message: "an operator authorized the expiry of a Completed upload session",
+        }),
+        OperatorExpireOutcome::AuthorizedUnattributed { epoch } => Some(AbortAudit {
+            action: "operator-expire-authorized-unattributed",
+            epoch,
+            message: "a Completed upload session carries an expiry authorization after an \
+                      operator's commit of it whose outcome was unknown: that commit or a rival \
+                      one of the same bytes landed",
+        }),
+        OperatorExpireOutcome::AlreadyAuthorized { .. }
+        | OperatorExpireOutcome::NotCompleted { .. }
+        | OperatorExpireOutcome::LocalClock { .. }
+        | OperatorExpireOutcome::NoSuchUpload
+        | OperatorExpireOutcome::AbsentAfterDoubt => None,
+    }
+}
+
+/// What `wyrd mpu expire` says for `outcome` over `store`, and whether it exits 0. It does while
+/// the session carries the authorization, and then names what to run next, both spelled for the
+/// store ([`StoreSpelling::command`]): the one-shot whose terminal delete ends the session, and
+/// when to stop running it — this same expiry, run again, answering the upload absent. It says
+/// the expiry authorized only for a commit the store acknowledged, and "nothing written" only
+/// where no commit of it can have landed.
+fn operator_expire_answer(
+    upload: &UploadId,
+    store: &str,
+    spelling: &StoreSpelling,
+    outcome: &OperatorExpireOutcome,
+) -> (bool, String) {
+    let delete = spelling.command("custodian --reap-abandoned-uploads");
+    let probe = spelling.command(&format!("mpu expire --upload-id {upload}"));
+    let then = format!(
+        "the custodian ends it: run `{delete}`, pass after pass, until `{probe}` answers that \
+         upload {upload} is absent (its record mpu:{upload} deleted and its admission slot \
+         released). The delete waits until no retire: obligation names the session and its \
+         owned staging entries are gone; once it lands, a retried Complete of this upload \
+         answers NoSuchUpload rather than the recorded publication. A pass reports on the whole \
+         store: one that is BLOCKED by held lines naming only other uploads has not stalled \
+         this one, but held lines naming upload {upload} will not clear by repeating the \
+         one-shot, and say what needs repair"
+    );
+    match outcome {
+        OperatorExpireOutcome::Authorized { epoch } => (
+            true,
+            format!(
+                "upload {upload} is Completed@{epoch}, and its expiry is authorized \
+                 [store: {store}]; {then}"
+            ),
+        ),
+        OperatorExpireOutcome::AuthorizedUnattributed { epoch } => (
+            true,
+            format!(
+                "upload {upload} is Completed@{epoch} with its expiry authorized, as a commit of \
+                 this expiry leaves it, but the store could not report that commit's outcome: \
+                 this expiry or a rival one of the same bytes put it [store: {store}]; {then}"
+            ),
+        ),
+        OperatorExpireOutcome::AlreadyAuthorized { epoch } => (
+            true,
+            format!(
+                "upload {upload} is Completed@{epoch}, and its expiry was already authorized; \
+                 nothing written [store: {store}]; {then}"
+            ),
+        ),
+        OperatorExpireOutcome::NotCompleted { state, epoch } => {
+            let exit = if *state == "Aborting" {
+                "an Aborting session's teardown is the custodian's, and reads no clock, so there \
+                 is nothing to authorize"
+                    .to_owned()
+            } else {
+                format!(
+                    "a session that has not completed is ended by `{}`",
+                    spelling.command(&format!("mpu abort --upload-id {upload}"))
+                )
+            };
+            (
+                false,
+                format!(
+                    "upload {upload} is {state}@{epoch}: expire applies only to a Completed \
+                     session; nothing written [store: {store}]; {exit}"
+                ),
+            )
+        }
+        OperatorExpireOutcome::LocalClock {
+            clock_source,
+            epoch,
+        } => (
+            false,
+            format!(
+                "upload {upload} is Completed@{epoch} under clock_source {clock_source:?}, the \
+                 clock the custodian's reaper owns: its tombstone window is the custodian's to \
+                 judge, so expire does not apply; nothing written [store: {store}]"
+            ),
+        ),
+        OperatorExpireOutcome::NoSuchUpload => (
+            false,
+            format!(
+                "upload {upload} is absent: no session record mpu:{upload}, so there is nothing \
+                 to expire; nothing written [store: {store}]"
+            ),
+        ),
+        OperatorExpireOutcome::AbsentAfterDoubt => (
+            false,
+            format!(
+                "upload {upload} is absent, read after an authorization commit of this expiry \
+                 whose outcome the store could not report: possibly authorized and already \
+                 ended, and nothing is left to expire [store: {store}]"
             ),
         ),
     }
@@ -5021,6 +5292,12 @@ mod tests {
 
         let (succeeds, said) = answer(OperatorAbortOutcome::Completed { epoch: 4 });
         assert!(!succeeds && said.contains("abort does not apply to a terminal session"));
+        assert!(
+            said.contains(&format!(
+                "`wyrd mpu expire --upload-id {upload} --metadata-backend redb --data-dir '/x'`"
+            )),
+            "a Completed session's exit is named, spelled for the store: {said}"
+        );
 
         let (succeeds, said) = answer(OperatorAbortOutcome::NoSuchUpload);
         assert!(!succeeds && said.contains("nothing written"), "{said}");
@@ -5065,6 +5342,124 @@ mod tests {
         ] {
             assert_eq!(
                 operator_abort_audit(&nothing_landed),
+                None,
+                "{nothing_landed:?}"
+            );
+        }
+    }
+
+    /// Every answer of the operator expiry, and its exit: 0 while the session carries the
+    /// authorization, with the one-shot and this upload's own stop condition named then, both
+    /// spelled for the store; authorization claimed only for an acknowledged commit; "nothing
+    /// written" never said after a commit whose outcome is unknown; and each refusal naming the
+    /// state or the clock it found.
+    #[test]
+    fn the_operator_expiry_answers_claim_only_what_the_store_showed() {
+        let upload = UploadId::new("ab".repeat(16)).unwrap();
+        let spelling = store_spelling(MetadataBackend::Redb, "/x").unwrap();
+        let answer = |outcome| operator_expire_answer(&upload, "redb at x", &spelling, &outcome);
+        let delete =
+            "run `wyrd custodian --reap-abandoned-uploads --metadata-backend redb --data-dir '/x'`";
+        let stop = format!(
+            "until `wyrd mpu expire --upload-id {upload} --metadata-backend redb --data-dir '/x'` \
+             answers that upload {upload} is absent"
+        );
+        let next = |said: &str| {
+            assert!(said.contains(delete), "{said}");
+            assert!(said.contains(&stop), "{said}");
+            assert!(said.contains("BLOCKED"), "{said}");
+            assert!(said.contains("answers NoSuchUpload"), "{said}");
+        };
+
+        let (succeeds, said) = answer(OperatorExpireOutcome::Authorized { epoch: 4 });
+        assert!(
+            succeeds && said.contains("its expiry is authorized"),
+            "{said}"
+        );
+        next(&said);
+
+        let (succeeds, said) = answer(OperatorExpireOutcome::AuthorizedUnattributed { epoch: 4 });
+        assert!(
+            succeeds && said.contains("rival one of the same bytes"),
+            "{said}"
+        );
+        assert!(!said.contains("nothing written"), "{said}");
+        next(&said);
+
+        let (succeeds, said) = answer(OperatorExpireOutcome::AlreadyAuthorized { epoch: 4 });
+        assert!(succeeds && said.contains("already authorized"), "{said}");
+        assert!(said.contains("nothing written"), "{said}");
+        next(&said);
+
+        for state in ["Open", "Completing", "Aborting"] {
+            let (succeeds, said) = answer(OperatorExpireOutcome::NotCompleted { state, epoch: 2 });
+            assert!(!succeeds, "{said}");
+            assert!(said.contains(&format!("is {state}@2")), "{said}");
+            assert!(said.contains("nothing written"), "{said}");
+            assert_eq!(
+                said.contains("wyrd mpu abort --upload-id"),
+                state != "Aborting",
+                "an Open or Completing session is sent to abort: {said}"
+            );
+        }
+
+        let (succeeds, said) = answer(OperatorExpireOutcome::LocalClock {
+            clock_source: "wall".to_owned(),
+            epoch: 4,
+        });
+        assert!(!succeeds && said.contains("\"wall\""), "{said}");
+        assert!(said.contains("nothing written"), "{said}");
+
+        let (succeeds, said) = answer(OperatorExpireOutcome::NoSuchUpload);
+        assert!(!succeeds && said.contains("nothing written"), "{said}");
+        assert!(
+            said.contains(&format!("upload {upload} is absent")),
+            "the answer the stop condition waits for: {said}"
+        );
+
+        let (succeeds, said) = answer(OperatorExpireOutcome::AbsentAfterDoubt);
+        assert!(!succeeds, "{said}");
+        assert!(
+            said.contains("possibly authorized and already ended"),
+            "{said}"
+        );
+        assert!(!said.contains("nothing written"), "{said}");
+    }
+
+    /// The audit line of each expiry answer: `operator-expire-authorized` only for a commit the
+    /// store acknowledged, `operator-expire-authorized-unattributed` for one found landed after
+    /// an unknown outcome, and none where nothing of the expiry landed.
+    #[test]
+    fn the_operator_expiry_audits_only_a_commit_of_its_own_that_landed() {
+        let authorized =
+            operator_expire_audit(&OperatorExpireOutcome::Authorized { epoch: 4 }).unwrap();
+        assert_eq!(
+            (authorized.action, authorized.epoch),
+            ("operator-expire-authorized", 4)
+        );
+        let unattributed =
+            operator_expire_audit(&OperatorExpireOutcome::AuthorizedUnattributed { epoch: 5 })
+                .unwrap();
+        assert_eq!(
+            (unattributed.action, unattributed.epoch),
+            ("operator-expire-authorized-unattributed", 5)
+        );
+        assert!(unattributed.message.contains("rival"));
+        for nothing_landed in [
+            OperatorExpireOutcome::AlreadyAuthorized { epoch: 4 },
+            OperatorExpireOutcome::NotCompleted {
+                state: "Open",
+                epoch: 0,
+            },
+            OperatorExpireOutcome::LocalClock {
+                clock_source: "wall".to_owned(),
+                epoch: 4,
+            },
+            OperatorExpireOutcome::NoSuchUpload,
+            OperatorExpireOutcome::AbsentAfterDoubt,
+        ] {
+            assert_eq!(
+                operator_expire_audit(&nothing_landed),
                 None,
                 "{nothing_landed:?}"
             );

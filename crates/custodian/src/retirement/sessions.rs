@@ -123,7 +123,11 @@
 //!
 //! Once a step **observes the session's `sidx:` range empty in this pass**, no session-scoped
 //! obligation is left (one-row reads of `retire:bytes:s:<id>:` and `retire:records:s:<id>:`), and
-//! — for a `Completed` session — the context's [`Tombstone`] says its window has passed: one batch
+//! — for a `Completed` session — the context's [`Tombstone`] says its window has passed **or** an
+//! operator authorized its expiry (`wyrd mpu expire`) and its `clock_source` is foreign to the
+//! reaper this step ran ([`Drain::clock_source`]; `0016:2211-2213`, a window no clock of this
+//! custodian can judge). The authorization stands in for the window only; every other condition
+//! here, and the drain's order — this leg before the ledger walk — are the same for it: one batch
 //! that requires the session record's exact bytes and the `mpuctl` ledger's, deletes the session
 //! record, its surviving `slot:` records and the walk's bookmark and scan position if one is
 //! left, deletes its `seggrp:<nonce>` marker when no `seg:`
@@ -921,7 +925,7 @@ async fn terminal(
     aborting: bool,
 ) -> Result<Ended> {
     let meta = ctx.meta;
-    if !aborting && ctx.tombstone == Tombstone::Retain {
+    if !aborting && ctx.tombstone == Tombstone::Retain && !expiry_authorized(ctx, session) {
         // A `Completed` session inside its tombstone window: its record answers an identical
         // Complete retry, and nothing is owed until the window passes.
         return Ok(Ended::Stop);
@@ -984,6 +988,22 @@ async fn terminal(
     }
     batch = batch.put(MPUCTL_KEY.to_vec(), metadata::encode(&released));
     settle(meta, pass, key, batch, Some(slot_count)).await
+}
+
+// deferred: #1099 — the tombstone term's `¬foreign` conjunct (`0016:2211`). Nothing measures
+// `W_tombstone` yet, so the deployed loop always passes `Tombstone::Retain` and the term never
+// fires; #1099, which measures it, carries the conjunct.
+/// Whether `session` is `Completed` with an operator's expiry authorization that this step
+/// honours: the `Completed ∧ foreign ∧ authorized` term of the terminal predicate
+/// (`0016:2211-2213`; module doc, *The terminal delete*). Foreign is judged here, against the
+/// `clock_source` of the reaper this step ran ([`Drain::clock_source`]) — never by decode, which
+/// has no consuming context, and never by the verb's check when it wrote the authorization. A step
+/// with no reaper establishes no foreignness, so it honours none.
+fn expiry_authorized(ctx: &Drain<'_>, session: &SessionRecord) -> bool {
+    session.is_expiry_authorized()
+        && ctx
+            .clock_source
+            .is_some_and(|ours| session.clock_source() != ours)
 }
 
 /// The ledger read beside the session at `key` cannot be released from (`fault`). If the session

@@ -307,7 +307,7 @@ fn session_completed_round_trips() {
         ),
     );
     let record = decode_both(&bytes, decode_session_record).expect("a Completed session decodes");
-    let SessionState::Completed { completion } = record.state() else {
+    let SessionState::Completed { completion, .. } = record.state() else {
         panic!("expected Completed, got {:?}", record.state());
     };
     assert_eq!(completion.inode, 9);
