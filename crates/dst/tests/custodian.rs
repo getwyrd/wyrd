@@ -8915,6 +8915,9 @@ mod operator_abort_rows {
     };
     use wyrd_core::multipart::complete::{CompleteError, NamedParts};
     use wyrd_core::multipart::create::{create_session, CreateRequest};
+    use wyrd_core::multipart::expire::{
+        operator_expire, ExpireError, ExpireStop, OperatorExpireOutcome, EXPIRE_ROUNDS,
+    };
     use wyrd_core::multipart::{
         decode_admission_record, psum_key, retire_key, retire_session_range, Budget,
         CompleteOutcome, CreateOutcome, Digest, PartSummary, Refusal, SessionRecord, SessionState,
@@ -9838,6 +9841,303 @@ mod operator_abort_rows {
             race.end == RaceEnd::Completed && race.lost == 0
         });
     }
+
+    // ---- the operator expiry of a foreign-clocked Completed session ----
+
+    /// A `Completed@4` state, `extra` spelled after its `completion`.
+    fn completed_state(extra: &str) -> String {
+        format!(
+            "{{\"kind\":\"Completed\",\"completion\":{{\"inode\":7,\"version\":1,\"etag\":\
+             \"{}-1\",\"completed_at_millis\":100,\"complete_fingerprint\":\"{}\"}}{extra}}}",
+            "ab".repeat(32),
+            "cd".repeat(32)
+        )
+    }
+
+    /// The session the operator expiry exists for: published, `Completed@4`, under a clock the
+    /// deployed reaper ([`reap`], `wall`) does not own, so no tombstone window will ever end it.
+    fn foreign_completed() -> Bytes {
+        session(4, 1, &completed_state(""))
+    }
+
+    /// [`foreign_completed`] as an expiry leaves it: the authorization in its one spelling, every
+    /// other byte as it was — checked against both the codec's spelling and the record's own
+    /// transition.
+    fn expiry_authorized() -> Bytes {
+        let spelled = session(
+            4,
+            1,
+            &completed_state(",\"operator_expiry_authorized\":true"),
+        );
+        let record = decode_session_record(&foreign_completed()).expect("a legal session");
+        let transitioned = record.expiry_authorized().expect("a Completed session");
+        assert_eq!(metadata::encode(&transitioned), spelled);
+        spelled
+    }
+
+    /// A second upload, published under the same foreign clock and never authorized: the counted
+    /// peer the expiry rows seed beside theirs, which nothing may end.
+    fn peer() -> UploadId {
+        UploadId::new("0d".repeat(16)).expect("32 lowercase-hex characters")
+    }
+
+    fn peer_session() -> Bytes {
+        let json = format!(
+            "{{\"parent\":42,\"object\":\"p\",\"created_at_millis\":100,\
+             \"clock_source\":\"logical\",\"segment_nonce\":\"{}\",\"epoch\":4,\
+             \"attempts\":1,\"state\":{}}}",
+            "d0".repeat(16),
+            completed_state("")
+        );
+        let record = decode_session_record(json.as_bytes()).expect("a legal session");
+        let bytes = metadata::encode(&record);
+        assert_eq!(bytes, json.as_bytes(), "fixture: the codec's own spelling");
+        bytes
+    }
+
+    /// A store holding [`foreign_completed`] and the admission record counting it — and, with
+    /// `peer`, [`peer_session`] counted beside it, so a second release of the expiry's slot shows
+    /// as a count one lower than it should be, where a ledger at one would refuse it unseen.
+    async fn expiry_store(peer: bool) -> Arc<SimTikvMetadataStore> {
+        let meta = Arc::new(SimTikvMetadataStore::new());
+        let (ledger_key, ledger_value) = ledger(1 + u64::from(peer));
+        let mut seed = WriteBatch::new()
+            .put(ledger_key, ledger_value)
+            .put(mpu_key(&upload()), foreign_completed());
+        if peer {
+            seed = seed.put(mpu_key(&self::peer()), peer_session());
+        }
+        assert_eq!(
+            meta.commit(seed).await.expect("seeded"),
+            CommitOutcome::Committed
+        );
+        meta
+    }
+
+    /// The admission count.
+    async fn admitted(meta: &dyn MetadataStore) -> u64 {
+        let ledger = meta.get(MPUCTL_KEY).await.unwrap().expect("the ledger");
+        decode_admission_record(&ledger).unwrap().count()
+    }
+
+    /// Which of its two states an expiry's store is in: the session as seeded, unauthorized, or
+    /// authorized with every other byte unchanged. Panics on any other — and on any `retire:`
+    /// key, since the expiry installs no obligation.
+    async fn judge_expiry(meta: &dyn MetadataStore, context: &str) -> Landing {
+        let state = meta
+            .get(&mpu_key(&upload()))
+            .await
+            .expect("read the session");
+        assert!(
+            meta.scan(b"retire:").await.unwrap().is_empty(),
+            "the expiry installs no obligation — {context}"
+        );
+        if state.as_ref() == Some(&foreign_completed()) {
+            return Landing::Before;
+        }
+        assert_eq!(
+            state.as_ref(),
+            Some(&expiry_authorized()),
+            "the session is either as seeded or authorized — {context}"
+        );
+        Landing::After
+    }
+
+    /// The record-only drain's passes over an expiry's store — the operator one-shot's
+    /// `--reap-abandoned-uploads`, under the `wall` clock the session is foreign to — and its
+    /// judgment: an authorized session is deleted with exactly one slot released; an unauthorized
+    /// one, and the peer, are kept byte for byte. A further pass changes nothing: no record comes
+    /// back, and no slot is released twice.
+    async fn assert_drained(
+        meta: &dyn MetadataStore,
+        landing: Landing,
+        counted: u64,
+        context: &str,
+    ) {
+        let clock = ManualClock::new(1_000_000);
+        for _ in 0..4 {
+            reap(meta, &clock).await;
+        }
+        let expected = match landing {
+            Landing::Before => (Some(foreign_completed()), counted),
+            Landing::After => (None, counted - 1),
+        };
+        for pass in ["drained", "drained again"] {
+            assert_eq!(
+                (
+                    meta.get(&mpu_key(&upload())).await.unwrap(),
+                    admitted(meta).await
+                ),
+                expected,
+                "{landing:?}, {pass}: an unauthorized session is kept and counted, an authorized \
+                 one deleted with one slot released — {context}"
+            );
+            if counted > 1 {
+                assert_eq!(
+                    meta.get(&mpu_key(&peer())).await.unwrap(),
+                    Some(peer_session()),
+                    "the peer is never ended — {context}"
+                );
+            }
+            reap(meta, &clock).await;
+        }
+    }
+
+    /// Seed [`foreign_completed`] beside its peer, cut an operator expiry at `cut_micros`, let
+    /// what it sent land, judge the store, then drain it and judge the end state. Returns the
+    /// landing, and whether an authorization the expiry sent was never answered and landed after
+    /// the cut — the operator gave up, and its authorization went on, so the drain ended the
+    /// session though no answer ever said it was authorized.
+    pub(super) async fn expire_cut_at(cut_micros: u64) -> (Landing, bool) {
+        let meta = expiry_store(true).await;
+        let sent = Sent {
+            inner: Arc::clone(&meta),
+            sent: AtomicU32::new(0),
+            answered: AtomicU32::new(0),
+        };
+        let id = upload();
+        let cut = madsim::time::timeout(
+            Duration::from_micros(cut_micros),
+            operator_expire(&sent, &id),
+        )
+        .await;
+        madsim::time::sleep(Duration::from_millis(LAND_MILLIS)).await;
+        let context = format!("expiry cut at {cut_micros}us: {cut:?}");
+        if let Ok(finished) = &cut {
+            assert_eq!(
+                finished.as_ref().ok(),
+                Some(&OperatorExpireOutcome::Authorized { epoch: 4 }),
+                "an expiry that ran to its end authorized — {context}"
+            );
+        }
+        let landing = judge_expiry(&*meta, &context).await;
+        if landing == Landing::Before {
+            assert!(
+                cut.is_err(),
+                "a finished expiry left the session unauthorized — {context}"
+            );
+        }
+        assert_eq!(
+            admitted(&*meta).await,
+            2,
+            "the expiry moves no count — {context}"
+        );
+        let late = landing == Landing::After
+            && sent.sent.load(Ordering::SeqCst) > sent.answered.load(Ordering::SeqCst);
+        assert_drained(&*meta, landing, 2, &context).await;
+        (landing, late)
+    }
+
+    /// **The campaign row:** an expiry cut at an instant drawn from the seed, anywhere in the span.
+    pub(super) async fn prop_operator_expire_cut_never_strands(rng: &mut ChaCha8Rng) {
+        let steps = CUT_SPAN_MICROS / CUT_STEP_MICROS;
+        let cut = u64::from(rng.next_u32()) % (steps + 1) * CUT_STEP_MICROS + CUT_STEP_MICROS / 2;
+        expire_cut_at(cut).await;
+    }
+
+    /// **Both sides of the expiry's commit are reached:** every cut across the span is judged, and
+    /// the sweep must see the session left unauthorized by an early cut and authorized — then
+    /// ended by the drain — by a late one, with one flip and never back; and at least one cut must
+    /// fall after the authorization was sent and before it was answered, so an authorization that
+    /// lands after the operator gave up, and the delete it licenses, are tried too.
+    pub(super) async fn prop_operator_expire_cut_reaches_both_sides() {
+        let mut seen = Vec::new();
+        let mut late = 0;
+        let mut cut = CUT_STEP_MICROS / 2;
+        while cut <= CUT_SPAN_MICROS {
+            let (landing, landed_late) = expire_cut_at(cut).await;
+            seen.push((cut, landing));
+            late += usize::from(landed_late);
+            cut += CUT_STEP_MICROS;
+        }
+        for landing in [Landing::Before, Landing::After] {
+            assert!(
+                seen.iter().any(|(_, at)| *at == landing),
+                "no expiry cut left the store {landing:?}: {seen:?}"
+            );
+        }
+        let flips = seen.windows(2).filter(|w| w[0].1 != w[1].1).count();
+        assert_eq!(flips, 1, "{seen:?}");
+        assert!(
+            late >= 1,
+            "no expiry cut fell between the authorization's send and its answer: {seen:?}"
+        );
+    }
+
+    /// **An expiry whose commit outcomes the store could not report claims no more than it saw,
+    /// and a late landing never resurrects the session.** [`foreign_completed`] as seeded, and
+    /// every authorization commit answered with an unknown outcome after `fate`:
+    ///
+    /// * `InFlight` — every authorization stays in flight: the expiry spends all
+    ///   [`EXPIRE_ROUNDS`] and returns in doubt, saying one may still land, the store as seeded.
+    ///   The operator gives up there. The first then lands late and whole, and the drain ends the
+    ///   session; every later one, landing after that delete, is refused — each required the
+    ///   seeded bytes — so no `mpu:` record comes back and no slot is released again.
+    /// * `Landed` — the authorization landed: the expiry finds the session authorized, but may not
+    ///   claim it, since a rival expiry of the same bytes leaves the same record, so it answers
+    ///   `AuthorizedUnattributed`, never `Authorized`; the drain then ends the session.
+    /// * `LandedAndTornDown` — the authorization landed and the drain ended the session before the
+    ///   expiry read again: the expiry finds no record, and answers `AbsentAfterDoubt`, never the
+    ///   `NoSuchUpload` that says nothing was written.
+    pub(super) async fn prop_operator_expire_outcome_unknown(fate: Fate) {
+        let meta = expiry_store(false).await;
+        let unknown = Unknown {
+            inner: Arc::clone(&meta),
+            fate,
+            in_flight: Mutex::new(Vec::new()),
+        };
+        let outcome = operator_expire(&unknown, &upload()).await;
+        let context = format!("expiry, {fate:?}: {outcome:?}");
+        match fate {
+            Fate::InFlight => {
+                assert!(
+                    matches!(
+                        &outcome,
+                        Err(ExpireError::InDoubt(doubt)) if doubt.may_still_commit
+                            && matches!(doubt.cause, ExpireStop::RoundsSpent { rounds } if rounds == EXPIRE_ROUNDS)
+                    ),
+                    "the expiry spends its rounds and says an authorization may still land — \
+                     {context}"
+                );
+                assert_eq!(judge_expiry(&*meta, &context).await, Landing::Before);
+                let mut batches = std::mem::take(&mut *unknown.in_flight.lock().unwrap());
+                assert_eq!(batches.len(), EXPIRE_ROUNDS as usize, "{context}");
+                let first = batches.remove(0);
+                assert_eq!(
+                    meta.commit(first).await.unwrap(),
+                    CommitOutcome::Committed,
+                    "the first authorization lands late, whole — {context}"
+                );
+                assert_eq!(judge_expiry(&*meta, &context).await, Landing::After);
+                assert_drained(&*meta, Landing::After, 1, &context).await;
+                for batch in batches {
+                    assert_eq!(
+                        meta.commit(batch).await.unwrap(),
+                        CommitOutcome::Conflict,
+                        "a later authorization, landing after the delete, is refused — {context}"
+                    );
+                }
+                assert_drained(&*meta, Landing::After, 1, &context).await;
+            }
+            Fate::Landed => {
+                assert_eq!(
+                    outcome.as_ref().ok(),
+                    Some(&OperatorExpireOutcome::AuthorizedUnattributed { epoch: 4 }),
+                    "{context}"
+                );
+                assert_eq!(judge_expiry(&*meta, &context).await, Landing::After);
+                assert_drained(&*meta, Landing::After, 1, &context).await;
+            }
+            Fate::LandedAndTornDown => {
+                assert_eq!(
+                    outcome.as_ref().ok(),
+                    Some(&OperatorExpireOutcome::AbsentAfterDoubt),
+                    "{context}"
+                );
+                assert_drained(&*meta, Landing::After, 1, &context).await;
+            }
+        }
+    }
 }
 
 // ---- the seed sweep: each property over the run seed (madsim sweeps MADSIM_TEST_NUM) ----
@@ -10152,6 +10452,27 @@ dst_campaign_test! {
 }
 
 dst_campaign_test! {
+    async fn operator_expire_cut_never_strands() {
+        operator_abort_rows::prop_operator_expire_cut_never_strands(&mut rand_seed()).await;
+    }
+}
+
+dst_campaign_test! {
+    async fn operator_expire_cut_reaches_both_sides() {
+        operator_abort_rows::prop_operator_expire_cut_reaches_both_sides().await;
+    }
+}
+
+dst_campaign_test! {
+    async fn operator_expire_outcome_unknown_claims_no_more_than_it_saw() {
+        use operator_abort_rows::Fate;
+        for fate in [Fate::InFlight, Fate::Landed, Fate::LandedAndTornDown] {
+            operator_abort_rows::prop_operator_expire_outcome_unknown(fate).await;
+        }
+    }
+}
+
+dst_campaign_test! {
     #[ignore = "known gap, accepted at #1015's sign-off: a slot reserved and released between \
                 the reaper's reads and its idle fence is not seen (crates/custodian/src/reaper.rs, \
                 Known gap). Follow-up: the reaper's slot reserve->commit->release race, which \
@@ -10208,6 +10529,7 @@ dst_replay_test! {
             prop_drain_ceiling_refusal_is_confirmed_on_the_segment(&mut rng).await;
             prop_retirement_restamp_races_gc_swap(&mut rng).await;
             operator_abort_rows::prop_operator_abort_every_door(&mut rng).await;
+            operator_abort_rows::prop_operator_expire_cut_never_strands(&mut rng).await;
         }
     }
 }

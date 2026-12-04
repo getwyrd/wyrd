@@ -1488,10 +1488,12 @@ fn widest_states(request: &CreateRequest<'_>, nonce: &SegmentNonce) -> Vec<Vec<u
             MAX_SEGMENT_INDEX + 1,
             request.parent,
         ),
+        // `Completed` at its widest carries the operator's expiry authorization (spelled only
+        // when present), which `wyrd mpu expire` can add to any `Completed` session.
         format!(
             "{{\"kind\":\"Completed\",\"completion\":{{\"inode\":{max},\"version\":{max},\
              \"etag\":\"{digest}-{MAX_PART_NUMBER}\",\"completed_at_millis\":{max},\
-             \"complete_fingerprint\":\"{digest}\"}}}}"
+             \"complete_fingerprint\":\"{digest}\"}},\"operator_expiry_authorized\":true}}"
         ),
     ];
     states
@@ -1640,8 +1642,9 @@ async fn b_the_size_headroom_is_measured_on_encoded_bytes_completing_widest() {
 }
 
 /// **(B) Size headroom, `Completed` widest.** A short object name, padded to the boundary with
-/// `content_type`: `Completed`'s fixed payload (two digests, an ETag and three `u64`s) is then
-/// wider than `Completing`'s, so a measure that left `Completed` out would admit one byte over.
+/// `content_type`: `Completed`'s fixed payload (two digests, an ETag, three `u64`s and the
+/// operator's expiry authorization) is then wider than `Completing`'s, so a measure that left
+/// `Completed` out — or its authorization — would admit a session whose expiry no backend stores.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn b_the_size_headroom_is_measured_on_encoded_bytes_completed_widest() {
     within(async {

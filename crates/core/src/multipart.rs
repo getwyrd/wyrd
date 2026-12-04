@@ -175,6 +175,7 @@ pub mod abort;
 pub mod commit;
 pub mod complete;
 pub mod create;
+pub mod expire;
 pub mod stage;
 
 // ===========================================================================
@@ -2383,7 +2384,55 @@ pub enum SessionState {
     Completed {
         /// What the fence actually published.
         completion: Completion,
+        /// An operator's authorization to end this tombstone without its window
+        /// (`wyrd mpu expire`, FU-6's second verb, [`expire::operator_expire`]; `0016:1905-1908`,
+        /// the `operator_expiry_authorized` term of `0016:2211-2213`). The retirement drain's
+        /// terminal delete honours it only for a session whose `clock_source` is not the
+        /// consuming reaper's — a window it cannot judge — and judges that itself; decode
+        /// judges nothing about the clock (`crates/custodian/src/retirement/sessions.rs`,
+        /// `terminal`).
+        ///
+        /// **One spelling each way**, so a whole-record CAS can match the stored bytes (the
+        /// record's *Serialization identity*): unauthorized is the field **omitted** — never
+        /// `false` — and authorized is `true`, the last key of the state object, after
+        /// `completion`. `false` and `null` are refused at decode (`de_expiry_authorized`), and
+        /// so is the field under any other state, by this enum's `deny_unknown_fields`.
+        #[serde(
+            default,
+            skip_serializing_if = "expiry_unauthorized",
+            deserialize_with = "de_expiry_authorized"
+        )]
+        operator_expiry_authorized: bool,
     },
+}
+
+/// Whether a `Completed` session's [`SessionState::Completed::operator_expiry_authorized`] is
+/// the absent value, which is spelled by omitting the field. A `fn` of `&bool` because that is
+/// the signature `skip_serializing_if` calls.
+fn expiry_unauthorized(authorized: &bool) -> bool {
+    !*authorized
+}
+
+/// The **one** spelling of a present [`SessionState::Completed::operator_expiry_authorized`]:
+/// `true`. The absent value is the field omitted (`#[serde(default)]`), so `false` would be a
+/// second spelling of it that the encoder never writes back — the hole [`de_content_type`]
+/// closes for `content_type` — and `null` is refused by `bool`'s own `Deserialize`. Called only
+/// for a present key.
+fn de_expiry_authorized<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    let authorized = bool::deserialize(deserializer).map_err(|err| {
+        DeError::custom(format!(
+            "operator_expiry_authorized: {err} (an unauthorized session is spelled by omitting \
+             the field)"
+        ))
+    })?;
+    if authorized {
+        Ok(true)
+    } else {
+        Err(DeError::custom(
+            "operator_expiry_authorized: false is not a spelling this record accepts (an \
+             unauthorized session is spelled by omitting the field)",
+        ))
+    }
 }
 
 /// The **one** spelling of an absent `content_type` this record accepts: the field omitted
@@ -2490,8 +2539,12 @@ struct SessionRecordWire {
 ///
 /// Eight of the nine fields are required, so their spelling is forced — `segment_nonce`
 /// entirely so, since [`SegmentNonce`] admits exactly one spelling of each nonce (32
-/// lowercase hex characters). `content_type` is genuinely optional (`0016:350`) and is the
-/// whole of the argument:
+/// lowercase hex characters). The `Completed` state's
+/// [`operator_expiry_authorized`](SessionState::Completed::operator_expiry_authorized) is held
+/// to one spelling each way by the same two halves as below: omitted when absent, `true` when
+/// present (its one accepted position is the last key of the state object, after
+/// `completion`), `false` and `null` refused at decode. `content_type` is genuinely optional
+/// (`0016:350`) and is the whole of the argument:
 ///
 /// * absent is spelled by **omitting** the field — `skip_serializing_if` below, the
 ///   convention [`crate::metadata::InodeRecord`] states at length for its own optional trio
@@ -2524,8 +2577,10 @@ struct SessionRecordWire {
 /// and its release (`SessionRecord::complete_fence` and `SessionRecord::fence_released`,
 /// crate-private, #1007), which also move `attempts`, the segment cursor's move
 /// (`SessionRecord::with_segments_written`, crate-private, #1009), which changes only
-/// `segments_written`, and the root flip's move to `Completed` (`SessionRecord::completed`,
-/// crate-private, #1008), which changes only `epoch` and `state`.
+/// `segments_written`, the root flip's move to `Completed` (`SessionRecord::completed`,
+/// crate-private, #1008), which changes only `epoch` and `state`, and the operator's expiry
+/// authorization of a `Completed` session ([`Self::expiry_authorized`], FU-6), which changes
+/// only `operator_expiry_authorized`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "SessionRecordWire")]
 pub struct SessionRecord {
@@ -2583,8 +2638,10 @@ impl SessionRecord {
     /// every number the decoder accepts at its widest: `epoch` and every timestamp at
     /// `u64::MAX`, `attempts` at `u32::MAX`, the segment cursor at its format bound, the
     /// published inode and version at `u64::MAX`, and an ETag naming [`MAX_PART_NUMBER`] parts.
-    /// Measured with the real encoder, so the JSON escapes of the object name count, and
-    /// `Completing` carries that name twice (as `object` and as `publish_target.name`).
+    /// `Completed` is measured carrying the operator's expiry authorization, its widest form,
+    /// which [`Self::expiry_authorized`] can add to any `Completed` session. Measured with the
+    /// real encoder, so the JSON escapes of the object name count, and `Completing` carries that
+    /// name twice (as `object` and as `publish_target.name`).
     ///
     /// Create refuses a session whose widest state would cross [`MAX_VALUE_BYTES`]: admitted at
     /// `Open`, it could reach a state the tightest backend refuses to store, so every fence of it
@@ -2622,6 +2679,7 @@ impl SessionRecord {
                 completed_at_millis: u64::MAX,
                 complete_fingerprint: digest,
             },
+            operator_expiry_authorized: true,
         };
         [
             SessionState::Open {},
@@ -2878,9 +2936,47 @@ impl SessionRecord {
         }
         Some(Self {
             epoch: self.epoch.checked_add(1)?,
-            state: SessionState::Completed { completion },
+            state: SessionState::Completed {
+                completion,
+                operator_expiry_authorized: false,
+            },
             ..self.clone()
         })
+    }
+
+    /// The **operator's expiry authorization of a `Completed` session** (FU-6's second verb,
+    /// `0016:1905-1908`): this session with
+    /// [`operator_expiry_authorized`](SessionState::Completed::operator_expiry_authorized) set,
+    /// every other field as it is. The epoch does not move: it numbers the session's fences, and
+    /// the obligations a fence installed and the owned walk's marks are keyed by it, so an
+    /// annotation that fences nothing leaves it alone; the CAS on the session's exact bytes is
+    /// what serializes the authorization against the terminal delete
+    /// ([`expire::operator_expire`]).
+    ///
+    /// `None` unless the session is `Completed`. One already authorized is returned as it is.
+    pub fn expiry_authorized(&self) -> Option<Self> {
+        let SessionState::Completed { completion, .. } = &self.state else {
+            return None;
+        };
+        Some(Self {
+            state: SessionState::Completed {
+                completion: completion.clone(),
+                operator_expiry_authorized: true,
+            },
+            ..self.clone()
+        })
+    }
+
+    /// Whether this session is `Completed` with the operator's expiry authorization
+    /// ([`SessionState::Completed::operator_expiry_authorized`]).
+    pub const fn is_expiry_authorized(&self) -> bool {
+        matches!(
+            self.state,
+            SessionState::Completed {
+                operator_expiry_authorized: true,
+                ..
+            }
+        )
     }
 }
 
@@ -5627,7 +5723,7 @@ pub fn complete_answer(
     match state {
         Some(SessionState::Open {}) => CompleteAnswer::Fences,
         Some(SessionState::Completing { .. }) => CompleteAnswer::Refused(Refusal::OperationAborted),
-        Some(SessionState::Completed { completion })
+        Some(SessionState::Completed { completion, .. })
             if request_fingerprint == Some(&completion.complete_fingerprint) =>
         {
             CompleteAnswer::AlreadyCompleted(Publication::of(completion))
@@ -6508,7 +6604,8 @@ mod flip_records {
         assert_eq!(
             flipped.state(),
             &SessionState::Completed {
-                completion: completion()
+                completion: completion(),
+                operator_expiry_authorized: false,
             }
         );
         let encoded = metadata::encode(&flipped);
