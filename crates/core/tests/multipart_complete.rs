@@ -3649,7 +3649,7 @@ async fn a_parts_staged_out_of_order_publish_one_flat_object_that_reads_back() {
         );
 
         let (_, after) = rig.up.session().await;
-        let SessionState::Completed { completion } = after.state() else {
+        let SessionState::Completed { completion, .. } = after.state() else {
             panic!("expected Completed, got {:?}", after.state());
         };
         assert_eq!(completion.etag, etag, "the session's ETag");
@@ -3872,7 +3872,7 @@ async fn f_a_flip_that_loses_to_an_overwrite_publishes_the_next_version_and_reti
             Some(multipart_etag(list.as_slice()).unwrap().to_string())
         );
         let (_, after) = rig.up.session().await;
-        let SessionState::Completed { completion } = after.state() else {
+        let SessionState::Completed { completion, .. } = after.state() else {
             panic!("expected Completed, got {:?}", after.state());
         };
         assert_eq!((completion.inode, completion.version), (PUT_INODE, 3));
@@ -5395,7 +5395,7 @@ async fn assert_published_once(
     assert_eq!(inode.version, 1, "the version advanced once");
     assert_eq!(rig.read(FRESH_INODE).await, object, "byte for byte");
     let (_, after) = rig.up.session().await;
-    let SessionState::Completed { completion } = after.state() else {
+    let SessionState::Completed { completion, .. } = after.state() else {
         panic!("expected Completed, got {:?}", after.state());
     };
     assert_eq!(

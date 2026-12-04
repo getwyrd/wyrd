@@ -27,6 +27,11 @@
 //! * **(J)** the shared builder puts restore's preconditions and records in restore's order.
 //! * **(O)** the operator abort (`operator_abort`, FU-6) claims a fence it cannot attribute, or an
 //!   absence after a fence in doubt, as no more than its read showed.
+//! * **(X)** the operator expiry (`operator_expire`, FU-6's second verb) of a foreign-clocked
+//!   `Completed` session under a rival writer and unknown outcomes: a terminal delete between its
+//!   read and its commit is never undone, a rival authorization is answered as already there, and
+//!   an unknown outcome is answered as no more than the next read showed; a commit a read showed
+//!   never landed is not kept as this expiry's, and one still in flight is.
 //!
 //! The wrappers keep their state in struct fields, never in a `static` (ADR-0035).
 
@@ -46,6 +51,9 @@ use wyrd_core::multipart::abort::{
     ABORT_ROUNDS,
 };
 use wyrd_core::multipart::create::{create_session, CreateRequest, CreateRuntime};
+use wyrd_core::multipart::expire::{
+    operator_expire, ExpireError, ExpireStop, OperatorExpireOutcome, EXPIRE_ROUNDS,
+};
 use wyrd_core::multipart::{
     decode_admission_record, decode_retire_obligation, decode_session_record, mpu_key, retire_key,
     AbortOutcome, Budget, CreateOutcome, PartScope, Refusal, RetireMode, RetireToken, SessionState,
@@ -409,6 +417,13 @@ enum OnCommit {
     MoveFirst(Bytes),
     /// A real rival Abort of the same session runs on the inner store first; then delegate.
     RivalFirst,
+    /// The terminal delete of the session lands first — its record deleted and one `mpuctl` slot
+    /// released, in one batch, as the retirement drain's delete of an authorized session does;
+    /// then delegate, so the batch meets a session that is gone.
+    DeletedFirst,
+    /// A real rival operator expiry of the same session runs on the inner store first; then
+    /// delegate.
+    RivalExpireFirst,
 }
 
 #[derive(Default)]
@@ -574,6 +589,31 @@ impl MetadataStore for Scripted {
             }
             OnCommit::RivalFirst => {
                 self.rival(&upload_of(&batch)).await;
+                self.inner.commit(batch).await
+            }
+            OnCommit::DeletedFirst => {
+                let id = upload_of(&batch);
+                let ledger = self.inner.get(MPUCTL_KEY).await?.expect("a ledger");
+                let released = decode_admission_record(&ledger)
+                    .expect("a ledger")
+                    .release_one()
+                    .expect("the session is counted");
+                let delete = WriteBatch::new()
+                    .require(mpu_key(&id), self.inner.get(&mpu_key(&id)).await?.unwrap())
+                    .require(MPUCTL_KEY.to_vec(), ledger)
+                    .delete(mpu_key(&id))
+                    .put(MPUCTL_KEY.to_vec(), metadata::encode(&released));
+                assert_eq!(self.inner.commit(delete).await?, CommitOutcome::Committed);
+                self.inner.commit(batch).await
+            }
+            OnCommit::RivalExpireFirst => {
+                let id = upload_of(&batch);
+                let rival = operator_expire(&self.inner, &id).await;
+                assert!(
+                    matches!(rival, Ok(OperatorExpireOutcome::Authorized { .. })),
+                    "the rival authorizes: {rival:?}"
+                );
+                self.state().rival = Some(format!("{rival:?}"));
                 self.inner.commit(batch).await
             }
         }
@@ -1421,6 +1461,427 @@ async fn o_an_operator_abort_after_an_unknown_outcome_claims_only_what_it_read()
             Some(OperatorAbortOutcome::NoSuchUpload),
             "a later abort has nothing in doubt"
         );
+    })
+    .await;
+}
+
+// ──────────── (X) the operator expiry under a rival writer and unknown outcomes ────────────
+
+/// The clock the expiry rows' sessions are stamped under: one the deployed reaper does not own.
+const FOREIGN_CLOCK: &str = "logical";
+
+/// `open`'s session published under [`FOREIGN_CLOCK`]: the `Completed@2` tombstone of
+/// [`completed`] with its clock swapped, in the codec's canonical spelling — the session the
+/// operator expiry exists for.
+fn foreign_completed(open: &Bytes) -> Bytes {
+    let clock = |source: &str| format!("\"clock_source\":{}", json_string(source));
+    let wall = completed(open);
+    let text =
+        std::str::from_utf8(&wall)
+            .unwrap()
+            .replacen(&clock(CLOCK), &clock(FOREIGN_CLOCK), 1);
+    let decoded = decode_session_record(text.as_bytes()).expect("a canonical session");
+    assert_eq!(decoded.clock_source(), FOREIGN_CLOCK);
+    assert_eq!(metadata::encode(&decoded), text.as_bytes());
+    Bytes::from(text)
+}
+
+/// `completed`'s session as an expiry of it leaves it: authorized, every other byte unchanged.
+fn authorized(completed: &Bytes) -> Bytes {
+    let record = decode_session_record(completed).unwrap();
+    let authorized = record.expiry_authorized().expect("a Completed session");
+    assert!(authorized.is_expiry_authorized());
+    assert_eq!(
+        authorized.epoch(),
+        record.epoch(),
+        "the epoch does not move"
+    );
+    metadata::encode(&authorized)
+}
+
+/// A scripted store holding one foreign-clocked `Completed@2` session, counted by `mpuctl`: the
+/// store, its id, its bytes, and the ledger count.
+async fn scripted_foreign_completed() -> (Scripted, UploadId, Bytes, u64) {
+    let (store, id, open, before) = scripted_open().await;
+    let completed = foreign_completed(&open);
+    plant(&store.inner, &id, completed.clone()).await;
+    (store, id, completed, before)
+}
+
+/// The one batch every round of an expiry of `completed` commits: `require(mpu:<id> ==
+/// completed)` and the put of [`authorized`] — no delete, no other key.
+fn assert_expire_batch(batch: &WriteBatch, id: &UploadId, completed: &Bytes) {
+    assert_eq!(
+        batch.preconditions,
+        vec![Precondition {
+            key: mpu_key(id),
+            expected: Some(completed.clone()),
+        }],
+        "the commit requires the session's exact bytes"
+    );
+    assert_eq!(batch.puts, vec![(mpu_key(id), authorized(completed))]);
+    assert!(batch.deletes.is_empty(), "the expiry deletes nothing");
+}
+
+/// **(X) rival deletion: the expiry never resurrects a session the terminal delete ended.**
+/// Between the expiry's read and its commit, the session's terminal delete lands: its record
+/// deleted, one admission slot released. The expiry's commit requires the bytes it read, so it
+/// loses, and its re-read finds no record with nothing in doubt: `NoSuchUpload`. No `mpu:<id>`
+/// record exists afterwards, and `mpuctl` is one lower — the delete's release, not the expiry's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn x_an_expiry_overtaken_by_the_terminal_delete_resurrects_nothing() {
+    within(async {
+        let (store, id, completed, before) = scripted_foreign_completed().await;
+        store.script(vec![OnCommit::DeletedFirst], None);
+        let outcome = operator_expire(&store, &id).await;
+        // The store first: what must never happen is the record coming back.
+        assert_eq!(
+            store.inner.get(&mpu_key(&id)).await.unwrap(),
+            None,
+            "the deleted session is not resurrected — {outcome:?}"
+        );
+        assert_eq!(
+            count(&store.inner).await,
+            before - 1,
+            "one release, the terminal delete's; the expiry moves no count"
+        );
+        assert_eq!(
+            outcome.as_ref().ok(),
+            Some(&OperatorExpireOutcome::NoSuchUpload),
+            "{outcome:?}"
+        );
+        let commits = store.commits();
+        assert_eq!(commits.len(), 1, "one commit, lost");
+        assert_expire_batch(&commits[0], &id, &completed);
+    })
+    .await;
+}
+
+/// **(X) rival authorization.** A rival expiry of the same session lands between this one's
+/// read and its commit. This expiry's commit loses, its re-read finds the session authorized, and
+/// it answers `AlreadyAuthorized` — the authorization is the rival's, and nothing of this expiry
+/// was written. The record is exactly as an expiry leaves it, and `mpuctl` is unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn x_an_expiry_that_loses_to_a_rival_expiry_answers_already_authorized() {
+    within(async {
+        let (store, id, completed, before) = scripted_foreign_completed().await;
+        store.script(vec![OnCommit::RivalExpireFirst], None);
+        let outcome = operator_expire(&store, &id).await;
+        assert_eq!(
+            outcome.as_ref().ok(),
+            Some(&OperatorExpireOutcome::AlreadyAuthorized { epoch: 2 }),
+            "{outcome:?}"
+        );
+        assert!(store.state().rival.is_some(), "the rival ran");
+        let commits = store.commits();
+        assert_eq!(commits.len(), 1, "one commit, lost to the rival");
+        assert_expire_batch(&commits[0], &id, &completed);
+        assert_eq!(
+            store.inner.get(&mpu_key(&id)).await.unwrap(),
+            Some(authorized(&completed))
+        );
+        assert_eq!(count(&store.inner).await, before, "mpuctl unchanged");
+    })
+    .await;
+}
+
+/// **(X) unknown outcome, applied.** The expiry's commit lands and the store answers
+/// `CommitUnknownResult`: the re-read finds the session exactly as that commit leaves it, and a
+/// rival expiry of the same bytes leaves it the same, so the answer is `AuthorizedUnattributed`,
+/// never the acknowledged `Authorized`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn x_an_expiry_after_an_applied_unknown_outcome_claims_no_attribution() {
+    within(async {
+        let (store, id, completed, before) = scripted_foreign_completed().await;
+        store.script(
+            vec![OnCommit::Unknown {
+                applied: true,
+                may_still_commit: false,
+            }],
+            None,
+        );
+        let outcome = operator_expire(&store, &id).await;
+        assert_eq!(
+            outcome.as_ref().ok(),
+            Some(&OperatorExpireOutcome::AuthorizedUnattributed { epoch: 2 }),
+            "{outcome:?}"
+        );
+        assert_eq!(store.commits().len(), 1);
+        assert_eq!(
+            store.inner.get(&mpu_key(&id)).await.unwrap(),
+            Some(authorized(&completed))
+        );
+        assert_eq!(count(&store.inner).await, before, "mpuctl unchanged");
+    })
+    .await;
+}
+
+/// **(X) unknown outcome, applied and then ended before the re-read.** The commit lands, the
+/// session is deleted before the expiry reads again, and the store answers
+/// `CommitUnknownResult`: the expiry finds no record while its commit is unsettled, so it answers
+/// `AbsentAfterDoubt` — possibly authorized and already ended — never the `NoSuchUpload` that
+/// says nothing was written. A later expiry, with nothing in doubt, answers `NoSuchUpload`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn x_an_expiry_that_finds_its_session_gone_after_doubt_says_so() {
+    within(async {
+        let (store, id, completed, _) = scripted_foreign_completed().await;
+        store.script(vec![OnCommit::UnknownTornDown], None);
+        let outcome = operator_expire(&store, &id).await;
+        assert_eq!(
+            outcome.as_ref().ok(),
+            Some(&OperatorExpireOutcome::AbsentAfterDoubt),
+            "{outcome:?}"
+        );
+        let commits = store.commits();
+        assert_eq!(commits.len(), 1);
+        assert_expire_batch(&commits[0], &id, &completed);
+        assert_eq!(
+            operator_expire(&store, &id).await.ok(),
+            Some(OperatorExpireOutcome::NoSuchUpload),
+            "a later expiry has nothing in doubt"
+        );
+    })
+    .await;
+}
+
+/// **(X) unknown outcome, unapplied: the expiry settles by re-reading and retries within its
+/// round bound, and never reports an authorization it did not see.** Round 1 is answered
+/// `CommitUnknownResult { may_still_commit: false }`, unapplied: the re-read finds the session
+/// unchanged, which settles it, and round 2 — the same batch — is acknowledged, so the answer is
+/// `Authorized`. When every round is instead kept in flight unapplied
+/// (`may_still_commit: true`), the expiry spends its [`EXPIRE_ROUNDS`] and returns in doubt,
+/// classified indeterminate, saying a commit may still land, with the store as planted — never
+/// an answer at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn x_an_expiry_after_an_unapplied_unknown_outcome_retries_within_its_rounds() {
+    within(async {
+        let (store, id, completed, before) = scripted_foreign_completed().await;
+        store.script(
+            vec![OnCommit::Unknown {
+                applied: false,
+                may_still_commit: false,
+            }],
+            None,
+        );
+        let outcome = operator_expire(&store, &id).await;
+        assert_eq!(
+            outcome.as_ref().ok(),
+            Some(&OperatorExpireOutcome::Authorized { epoch: 2 }),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            store.inner.get(&mpu_key(&id)).await.unwrap(),
+            Some(authorized(&completed)),
+            "the store holds the authorization the expiry reports"
+        );
+        let commits = store.commits();
+        assert_eq!(
+            commits.len(),
+            2,
+            "the unknown round, then the acknowledged one"
+        );
+        for commit in &commits {
+            assert_expire_batch(commit, &id, &completed);
+        }
+        assert_eq!(count(&store.inner).await, before, "mpuctl unchanged");
+
+        let (store, id, completed, before) = scripted_foreign_completed().await;
+        let in_flight = OnCommit::Unknown {
+            applied: false,
+            may_still_commit: true,
+        };
+        store.script(Vec::new(), Some(in_flight));
+        let outcome = operator_expire(&store, &id).await;
+        let err = match outcome {
+            Err(err @ ExpireError::InDoubt(_)) => err,
+            other => panic!("expected InDoubt, never an answer: {other:?}"),
+        };
+        assert_eq!(classify(&err), ErrorClass::Indeterminate, "{err}");
+        assert!(err.to_string().contains(id.as_str()), "{err}");
+        let ExpireError::InDoubt(doubt) = err else {
+            unreachable!()
+        };
+        assert!(doubt.may_still_commit);
+        assert!(
+            matches!(doubt.cause, ExpireStop::RoundsSpent { rounds } if rounds == EXPIRE_ROUNDS),
+            "{:?}",
+            doubt.cause
+        );
+        assert_eq!(store.commits().len(), EXPIRE_ROUNDS as usize);
+        assert_eq!(
+            store.inner.get(&mpu_key(&id)).await.unwrap(),
+            Some(completed),
+            "nothing landed"
+        );
+        assert_eq!(count(&store.inner).await, before, "mpuctl unchanged");
+    })
+    .await;
+}
+
+/// The scripted first round of the settled-doubt rows below: answered
+/// `CommitUnknownResult { may_still_commit: false }`, unapplied. The read after it finds the
+/// session unchanged, which shows that commit never landed and never can.
+const UNAPPLIED_OUT_OF_FLIGHT: OnCommit = OnCommit::Unknown {
+    applied: false,
+    may_still_commit: false,
+};
+
+/// **(X) a settled doubt, then a rival authorization: `AlreadyAuthorized`.** Round 1 is
+/// [`UNAPPLIED_OUT_OF_FLIGHT`], and the read after it settles it. Round 2 loses to a rival expiry
+/// that lands between that read and its commit. The authorization the next read finds is the
+/// rival's: no commit of this expiry landed, so the answer is `AlreadyAuthorized`, never the
+/// `AuthorizedUnattributed` that says one of this expiry's may have put it — the answer the CLI
+/// audits as written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn x_a_settled_doubt_then_a_rival_expiry_answers_already_authorized() {
+    within(async {
+        let (store, id, completed, before) = scripted_foreign_completed().await;
+        store.script(
+            vec![UNAPPLIED_OUT_OF_FLIGHT, OnCommit::RivalExpireFirst],
+            None,
+        );
+        let outcome = operator_expire(&store, &id).await;
+        assert_eq!(
+            store.inner.get(&mpu_key(&id)).await.unwrap(),
+            Some(authorized(&completed)),
+            "the rival's authorization stands — {outcome:?}"
+        );
+        assert!(store.state().rival.is_some(), "the rival ran");
+        let commits = store.commits();
+        assert_eq!(
+            commits.len(),
+            2,
+            "the settled round, then the one lost to the rival"
+        );
+        for commit in &commits {
+            assert_expire_batch(commit, &id, &completed);
+        }
+        assert_eq!(count(&store.inner).await, before, "mpuctl unchanged");
+        assert_eq!(
+            outcome.as_ref().ok(),
+            Some(&OperatorExpireOutcome::AlreadyAuthorized { epoch: 2 }),
+            "no commit of this expiry landed: {outcome:?}"
+        );
+    })
+    .await;
+}
+
+/// **(X) a settled doubt, then a plain fault: `Stopped`, not in doubt.** Round 1 is
+/// [`UNAPPLIED_OUT_OF_FLIGHT`], settled by the read after it; round 2's commit fails with a plain
+/// transient fault. Nothing of this expiry can have landed, so it ends `Stopped` by that fault and
+/// classifies transient — never `InDoubt`, indeterminate, saying a commit may have been applied.
+/// The session is as planted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn x_a_settled_doubt_then_a_plain_fault_ends_stopped_not_in_doubt() {
+    within(async {
+        let (store, id, completed, before) = scripted_foreign_completed().await;
+        store.script(
+            vec![UNAPPLIED_OUT_OF_FLIGHT, OnCommit::Fail { transient: true }],
+            None,
+        );
+        let outcome = operator_expire(&store, &id).await;
+        let err = match outcome {
+            Err(err @ ExpireError::Stopped { .. }) => err,
+            other => panic!("expected Stopped with nothing in doubt, got {other:?}"),
+        };
+        assert_eq!(
+            classify(&err),
+            ErrorClass::Transient,
+            "nothing is in doubt, so the fault keeps its class: {err}"
+        );
+        let ExpireError::Stopped { upload_id, cause } = err else {
+            unreachable!()
+        };
+        assert_eq!(upload_id, id);
+        assert!(
+            matches!(&cause, ExpireStop::Store(fault) if fault.is::<TransientFault>()),
+            "{cause:?}"
+        );
+        let commits = store.commits();
+        assert_eq!(commits.len(), 2, "the settled round, then the failed one");
+        for commit in &commits {
+            assert_expire_batch(commit, &id, &completed);
+        }
+        assert_eq!(
+            store.inner.get(&mpu_key(&id)).await.unwrap(),
+            Some(completed),
+            "nothing landed"
+        );
+        assert_eq!(count(&store.inner).await, before, "mpuctl unchanged");
+    })
+    .await;
+}
+
+/// **(X) a settled doubt, then the terminal delete: `NoSuchUpload`.** Round 1 is
+/// [`UNAPPLIED_OUT_OF_FLIGHT`], settled by the read after it; the session's terminal delete then
+/// lands before round 2's commit, which loses. The read after it finds no record with nothing of
+/// this expiry in doubt — the settled round never landed — so the answer is `NoSuchUpload`, not
+/// the `AbsentAfterDoubt` that says this expiry may have authorized what was ended. Nothing is
+/// resurrected, and the count is one lower: the delete's release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn x_a_settled_doubt_then_the_terminal_delete_answers_no_such_upload() {
+    within(async {
+        let (store, id, completed, before) = scripted_foreign_completed().await;
+        store.script(vec![UNAPPLIED_OUT_OF_FLIGHT, OnCommit::DeletedFirst], None);
+        let outcome = operator_expire(&store, &id).await;
+        assert_eq!(
+            store.inner.get(&mpu_key(&id)).await.unwrap(),
+            None,
+            "the deleted session is not resurrected — {outcome:?}"
+        );
+        assert_eq!(
+            count(&store.inner).await,
+            before - 1,
+            "one release, the terminal delete's"
+        );
+        let commits = store.commits();
+        assert_eq!(commits.len(), 2, "the settled round, then the one lost");
+        for commit in &commits {
+            assert_expire_batch(commit, &id, &completed);
+        }
+        assert_eq!(
+            outcome.as_ref().ok(),
+            Some(&OperatorExpireOutcome::NoSuchUpload),
+            "nothing of this expiry was in doubt: {outcome:?}"
+        );
+    })
+    .await;
+}
+
+/// **(X) a commit still in flight is not forgotten.** Round 1 is held unapplied and answered
+/// `CommitUnknownResult { may_still_commit: true }`; the read after it finds the session still
+/// the bytes that commit requires, so it may yet land. Round 2 loses to a rival expiry. The
+/// authorization the next read finds is this expiry's held commit or the rival's, and no read can
+/// tell which, so the answer is `AuthorizedUnattributed` — not the `AlreadyAuthorized` that says
+/// nothing of this expiry was written. Released afterwards, the held commit meets the authorized
+/// session and loses: nothing lands twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn x_a_commit_still_in_flight_then_a_rival_expiry_claims_no_attribution() {
+    within(async {
+        let (store, id, completed, before) = scripted_foreign_completed().await;
+        store.script(vec![OnCommit::Hold, OnCommit::RivalExpireFirst], None);
+        let outcome = operator_expire(&store, &id).await;
+        assert_eq!(
+            outcome.as_ref().ok(),
+            Some(&OperatorExpireOutcome::AuthorizedUnattributed { epoch: 2 }),
+            "the held commit may be what landed: {outcome:?}"
+        );
+        assert!(store.state().rival.is_some(), "the rival ran");
+        let commits = store.commits();
+        assert_eq!(commits.len(), 2, "the held round, then the one lost");
+        for commit in &commits {
+            assert_expire_batch(commit, &id, &completed);
+        }
+        assert_eq!(
+            store.release_held().await,
+            CommitOutcome::Conflict,
+            "the held commit required the unauthorized bytes"
+        );
+        assert_eq!(
+            store.inner.get(&mpu_key(&id)).await.unwrap(),
+            Some(authorized(&completed))
+        );
+        assert_eq!(count(&store.inner).await, before, "mpuctl unchanged");
     })
     .await;
 }

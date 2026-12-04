@@ -33,6 +33,11 @@
 //! * **(D, race)** A wrapper runs a second drainer to completion between the first's read of the
 //!   session and its read of `mpuctl`: the first's terminal batch is refused, and the count goes
 //!   down by exactly one.
+//! * **(D, the operator's expiry)** A `Completed` session stamped under a clock the reaper does not
+//!   read and carrying the operator's expiry authorization (`wyrd mpu expire`) is kept, with its
+//!   slot, by every deployed pass with no reaper — which establishes no clock to judge it foreign
+//!   by — and deleted, once, by the same pass with the reaper in the step; an unauthorized
+//!   session under the same clock is kept by both.
 //! * **(E1, E2, E3)** For an `Aborting` session, on a whole-fleet pass: a `part:` record whose
 //!   RS(4,2) chunk is placed on five servers, an owned entry with that placement, and an owned value
 //!   that will not decode (an unsupported scheme), its chunk taken from its key. For each, every
@@ -113,14 +118,14 @@ use wyrd_core::multipart::{
     decode_part_summary, decode_session_record, decode_slot_record, mpu_key, parse_sidx_key,
     part_key, psum_key, retire_key, sidx_key, AbortOutcome, Budget, CompleteOutcome, CreateOutcome,
     Digest, OwnedEntry, PartNumber, PartSummary, RetireMode, RetireToken, StagedPlacement,
-    UploadId, MPUCTL_KEY,
+    UploadId, MPUCTL_KEY, WALL_CLOCK_SOURCE,
 };
 use wyrd_core::placement::Topology;
 use wyrd_custodian::gc::W_WRITE_MILLIS;
 use wyrd_custodian::retirement::{LEDGER_CURSOR_KEY, LISTED_PER_CHUNK, MARKS_PER_STEP};
 use wyrd_custodian::{
-    reconcile_step, Custodian, ExpiredPendingPolicy, FencedZone, GcContext, ReconcileError,
-    Reconciled, ReconstructionContext, Tombstone,
+    reconcile_step, Custodian, ExpiredPendingPolicy, FencedZone, GcContext, ReaperContext,
+    ReaperPolicy, ReconcileError, Reconciled, ReconstructionContext, Tombstone,
 };
 use wyrd_metadata_redb::RedbMetadataStore;
 use wyrd_testkit::{Clock, ManualClock};
@@ -422,7 +427,8 @@ impl MetadataStore for Store {
             let rival = self.rival.lock().unwrap().take();
             if let Some(rival) = rival {
                 let view = View::deployed();
-                let outcome = pass(&self.inner, &rival.fleet, &rival.clock, &view, None).await;
+                let outcome =
+                    pass(&self.inner, &rival.fleet, &rival.clock, &view, None, None).await;
                 assert!(outcome.is_ok(), "the rival's pass: {outcome:?}");
                 rival.ran.store(true, Ordering::SeqCst);
             }
@@ -467,7 +473,8 @@ impl MetadataStore for Store {
                 if self.inner.get(&session).await?.is_none() {
                     break;
                 }
-                let outcome = pass(&self.inner, &rival.fleet, &rival.clock, &view, None).await;
+                let outcome =
+                    pass(&self.inner, &rival.fleet, &rival.clock, &view, None, None).await;
                 assert!(outcome.is_ok(), "the rival's pass: {outcome:?}");
             }
             assert_eq!(self.inner.get(&session).await?, None, "the rival ended it");
@@ -735,13 +742,15 @@ impl View {
 
 /// One fenced reconstruction pass as the deployed loop runs it, over `meta`: a fresh leadership
 /// term and context, its fleet the configured servers `view` presents, `operator_fleet_size` the
-/// configured count, `now_millis` and the context's clock read from the one clock.
+/// configured count, `now_millis` and the context's clock read from the one clock — and, with
+/// `reaper`, the multipart reaper the deployed fleet role runs in the same step.
 async fn pass(
     meta: &dyn MetadataStore,
     fleet: &Fleet,
     clock: &ManualClock,
     view: &View,
     audit: Option<&Audit>,
+    reaper: Option<&ReaperContext<'_>>,
 ) -> Result<Reconciled, ReconcileError> {
     let (zone, custodian) = elect().await;
     let configured = fleet.ids();
@@ -770,7 +779,7 @@ async fn pass(
         tombstone: view.tombstone,
     };
     let now = clock.now_millis();
-    let step = reconcile_step(&zone, &custodian, None, None, Some(&ctx), None, None, now);
+    let step = reconcile_step(&zone, &custodian, None, None, Some(&ctx), None, reaper, now);
     match audit {
         Some(audit) => step.with_subscriber(audit.dispatch()).await,
         None => step.await,
@@ -872,6 +881,29 @@ impl Rig {
             &self.clock,
             view,
             Some(&self.audit),
+            None,
+        )
+        .await
+    }
+
+    /// One deployed pass with the multipart reaper in the step, as the fleet role runs it: its
+    /// `clock_source` the wall clock the gateway stamps under, its profile the rig's.
+    async fn drain_reaping(&self) -> Result<Reconciled, ReconcileError> {
+        let mut policy = ReaperPolicy::default();
+        policy.profile = profile();
+        let reaper = ReaperContext {
+            meta: &self.store,
+            clock: &self.clock,
+            clock_source: WALL_CLOCK_SOURCE,
+            policy: &policy,
+        };
+        pass(
+            &self.store,
+            &self.fleet,
+            &self.clock,
+            &View::deployed(),
+            Some(&self.audit),
+            Some(&reaper),
         )
         .await
     }
@@ -1279,6 +1311,111 @@ async fn d_a_completed_session_keeps_its_tombstone_until_the_window_passes() {
     for (_, chunks) in &parts {
         rig.assert_kept(&positions(chunks));
     }
+}
+
+/// **(D, the operator's expiry)** Two sessions are completed by the production Complete and their
+/// obligations drained; each published record is then restamped under the `logical` clock — the
+/// shape a restore or another gateway's clock leaves, which no reaper judges — and the first one
+/// authorized as `wyrd mpu expire` authorizes it (`SessionRecord::expiry_authorized`). Deployed
+/// passes with **no reaper** keep both, slots counted: a step with no reaper has no clock of its
+/// own to find the session's foreign, so it honours no authorization. One pass with the reaper in
+/// the step — `clock_source` `wall` — deletes the authorized session, once, and keeps the other;
+/// more such passes release nothing more.
+#[tokio::test]
+async fn d_an_authorized_foreign_session_ends_only_on_a_pass_that_reaps() {
+    let rig = Rig::new(3).await;
+    let mut ids = Vec::new();
+    for (n, inode) in [(71_u64, 171), (72, 172)] {
+        let object = format!("{BUCKET}/d-expiry-{n}");
+        let id = rig.session(n, &object).await;
+        let chunks = vec![chunk(ChunkId::from(n) * 100, RS21, vec![0, 1, 2])];
+        rig.plant_parts(&id, &[(1, chunks)]).await;
+        let outcome = rig.complete(&id, &object, &[1], inode).await;
+        assert!(
+            matches!(outcome, CompleteOutcome::Published(_)),
+            "{outcome:?}"
+        );
+        ids.push(id);
+    }
+    for round in 0..4 {
+        let outcome = rig.drain().await.expect("no pass fails");
+        assert_ne!(outcome, Reconciled::Blocked, "round {round}");
+    }
+    for id in &ids {
+        for mode in [RetireMode::Bytes, RetireMode::Records] {
+            assert!(rig
+                .store
+                .under(&mp::retire_session_range(mode, id))
+                .await
+                .is_empty());
+        }
+    }
+
+    // Restamp both under a clock the reaper does not read; authorize the first.
+    let mut restamped = Vec::new();
+    for (index, id) in ids.iter().enumerate() {
+        let stored = rig.store.value(&mpu_key(id)).await.expect("the tombstone");
+        let text = std::str::from_utf8(&stored).unwrap().replacen(
+            "\"clock_source\":\"wall\"",
+            "\"clock_source\":\"logical\"",
+            1,
+        );
+        let record = decode_session_record(text.as_bytes()).expect("a legal session");
+        assert_eq!(record.clock_source(), "logical");
+        let record = if index == 0 {
+            record.expiry_authorized().expect("a Completed session")
+        } else {
+            record
+        };
+        restamped.push((mpu_key(id), md::encode(&record)));
+    }
+    rig.store.plant(restamped.clone()).await;
+    let (authorized, unauthorized) = (&ids[0], &ids[1]);
+    let counted = rig.sessions_counted().await;
+    rig.store.take_sent();
+
+    for round in 0..3 {
+        let outcome = rig.drain().await.expect("no pass fails");
+        assert_ne!(outcome, Reconciled::Blocked, "round {round}");
+        for (key, value) in &restamped {
+            assert_eq!(
+                rig.store.value(key).await.as_ref(),
+                Some(value),
+                "round {round}: a pass with no reaper keeps {}",
+                name(key)
+            );
+        }
+        assert_eq!(rig.sessions_counted().await, counted, "round {round}");
+    }
+    assert_eq!(
+        committed_deletes(&rig.store.take_sent(), &mpu_key(authorized)),
+        0
+    );
+
+    rig.drain_reaping()
+        .await
+        .expect("the reaping pass never fails");
+    assert_eq!(
+        rig.store.value(&mpu_key(authorized)).await,
+        None,
+        "the reaping pass ends the authorized session"
+    );
+    assert_eq!(rig.sessions_counted().await, counted - 1);
+    for _ in 0..2 {
+        rig.drain_reaping()
+            .await
+            .expect("the reaping pass never fails");
+    }
+    assert_eq!(
+        rig.store.value(&mpu_key(unauthorized)).await.as_ref(),
+        Some(&restamped[1].1),
+        "the unauthorized session is kept"
+    );
+    assert_eq!(rig.sessions_counted().await, counted - 1, "released once");
+    assert_eq!(
+        committed_deletes(&rig.store.take_sent(), &mpu_key(authorized)),
+        1
+    );
 }
 
 /// **(D, the gate)** A `Completed` session past its tombstone window, every obligation of it

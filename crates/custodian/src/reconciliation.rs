@@ -181,10 +181,14 @@ pub async fn reconcile_step(
         // they read neither the repair queue nor anything reconstruction writes, so a fault there
         // — one that recurs every interval — must not keep every abandoned upload holding its
         // admission slot, and every fenced one its staged bytes.
+        //
+        // The leg judges a `Completed` session's clock against the reaper's own `clock_source`
+        // (an operator's expiry authorization ends only a session foreign to it); a step with no
+        // reaper establishes no foreignness, so it honours no authorization.
         let retired = async {
             if reap(reaper, &mut outcome).await? {
                 outcome = outcome.least_certified(
-                    retirement::reconcile(ctx)
+                    retirement::reconcile(ctx, reaper.map(|reaper| reaper.clock_source))
                         .await
                         .map_err(ReconcileError::Store)?,
                 );
@@ -195,13 +199,14 @@ pub async fn reconcile_step(
         outcome = outcome.least_certified(reconstruction_first(repaired, retired)?);
     } else if let Some(reaper) = reaper {
         // No fleet: the reaper, then the retirement leg record-only, from the reaper's own store,
-        // clock and tombstone input (the operator one-shot).
+        // clock, tombstone input and clock identity (the operator one-shot).
         if reap(Some(reaper), &mut outcome).await? {
             outcome = outcome.least_certified(
                 retirement::reconcile_record_only(
                     reaper.meta,
                     reaper.clock,
                     reaper.policy.tombstone(),
+                    reaper.clock_source,
                 )
                 .await
                 .map_err(ReconcileError::Store)?,

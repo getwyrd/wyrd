@@ -203,6 +203,7 @@ impl Column {
                     completed_at_millis: COMPLETED_AT,
                     complete_fingerprint: recorded_fingerprint(),
                 },
+                operator_expiry_authorized: false,
             }),
             Self::Absent => None,
         }
