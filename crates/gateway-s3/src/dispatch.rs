@@ -1,0 +1,421 @@
+use std::time::SystemTime;
+
+use axum::extract::Request;
+use axum::http::{Method, StatusCode};
+use axum::response::Response;
+use futures_util::StreamExt;
+use wyrd_gateway_core::{ContainerGateway, ContentHash, MultipartGateway, ObjectGateway};
+use wyrd_traits::BoxError;
+
+use crate::bulk_delete::delete_objects;
+use crate::error::{error_response, gateway_error_response};
+use crate::listing::list_objects;
+use crate::multipart::multipart_response;
+use crate::object::{empty_response, put_object_response, serve_get, serve_head};
+use crate::request_id::RequestId;
+use crate::routing::{
+    bucket_scoped_path, classify_query, foreign_subresource_on_delete, is_delete_subresource,
+    percent_decode_utf8, split_bucket_key, DecodedQuery, QueryRoute, QueryTarget,
+};
+use crate::sigv4;
+use crate::streaming;
+use crate::AppState;
+
+/// The longest object key S3 allows, in bytes of the key's UTF-8 encoding (AWS S3 User Guide,
+/// "Naming Amazon S3 objects"; issue #620). Measured on the DECODED key alone: never on its
+/// percent-encoded wire form, never in characters, never on the flat `bucket/key` name.
+///
+/// Enforced ONLY where an object is CREATED (object PUT), as `400 KeyTooLongError`. No read or
+/// delete path checks it — not single-object GET, HEAD or DELETE, and not an entry of a bulk
+/// **DeleteObjects** body — so an over-limit object that exists anyway (stored before this limit,
+/// or written outside the S3 surface by `wyrd put --key` or `Gateway::put_object`) stays exactly
+/// as readable and removable as it was, bounded only by the request limits that already apply
+/// ([`MAX_DELETE_BODY_BYTES`](crate::bulk_delete::MAX_DELETE_BODY_BYTES); hyper's `414` for a request target over 65,534 bytes). A key past
+/// that `414` ceiling has bulk delete as its ONLY S3 exit, which is why bulk delete must never
+/// refuse a key for its length (#620 iteration-4 sign-off).
+pub(crate) const MAX_KEY_BYTES: usize = 1024;
+
+pub(crate) async fn dispatch<G>(state: AppState<G>, req: Request, request_id: RequestId) -> Response
+where
+    G: ObjectGateway + ContainerGateway + MultipartGateway,
+{
+    let (parts, body) = req.into_parts();
+    let method = parts.method.clone();
+    let path = parts.uri.path().to_string();
+    let query = parts.uri.query().unwrap_or("").to_string();
+
+    // Fail-closed auth FIRST — before the body is touched (§14:86, carry-forward item 6):
+    // an unsigned/bad-sig request is refused without materialising its body.
+    let payload = match sigv4::verify(
+        method.as_str(),
+        &path,
+        &query,
+        &parts.headers,
+        &state.config.credentials,
+        &state.config.region,
+        &state.config.service,
+        // wall-clock exempt: SigV4's clock-skew window is defined against real
+        // wall time (#619).
+        #[allow(clippy::disallowed_methods)]
+        SystemTime::now(),
+    ) {
+        Ok(payload) => payload,
+        Err(err) => {
+            // A rejected signature is worth a line of its own: in a field experiment a
+            // misconfigured client (wrong region, skewed clock, stale key) presents as a wall
+            // of 403s, and "which check failed" is the whole diagnosis. `warn`, not `error` —
+            // the gateway is behaving correctly; the caller is not.
+            tracing::warn!(
+                target: "wyrd.gateway.s3.auth",
+                // On the event, not inherited from the `info_span!` — a `warn`-only or
+                // `error`-only filter drops the span and would strip the join key off the
+                // very line the operator is grepping for (the same reason as the 500 path).
+                request_id = %request_id,
+                s3_code = err.s3_code(),
+                reason = %err,
+                "refused an unauthenticated request",
+            );
+            return error_response(
+                request_id,
+                StatusCode::FORBIDDEN,
+                err.s3_code(),
+                &err.to_string(),
+            );
+        }
+    };
+
+    // The query, percent-decoded ONCE, as SigV4 just canonicalised it. Route CHOICE reads it: bulk
+    // delete, the bucket listing and the object verbs all classify these keys, so every spelling
+    // of the bulk-delete marker, a denylisted key or a multipart key routes as its plain spelling
+    // does (issue #667). A listing's own parameters do not read it: `list_objects` still matches
+    // them raw ([`query_param`]), so `?list%2Dtype=3` is ignored where `?list-type=3` is refused.
+    let decoded = DecodedQuery::decode(&query);
+
+    // Bucket-scoped dispatch, split off BEFORE the object-path guard (issue #507, ADR-0046
+    // routing decision). A path naming a bucket but no object (`/{bucket}` or `/{bucket}/`)
+    // is a bucket-level request, not the malformed object path the guard below rejects —
+    // `split_bucket_key` returns `None` for both, so without this split every bucket GET
+    // would answer 400. `split_bucket_key` stays UNTOUCHED (it is load-bearing for object
+    // verbs); the split routes bucket-scoped GET to the listing handler and leaves every
+    // other bucket-scoped method on today's 400 (#511 / 509 extend the split later).
+    if let Some(bucket) = bucket_scoped_path(&path) {
+        let bucket_name = percent_decode_utf8(bucket);
+        // Bulk DeleteObjects (issue #509): `POST /bucket?delete` carries an XML `<Delete>` body
+        // of keys and answers a `<DeleteResult>`. It is intercepted HERE, BEFORE the query
+        // classifier below — whose denylist lists `"delete"` and would otherwise `501` it — so
+        // the bulk handler runs. `"delete"` stays on the denylist, so `DELETE /b/k?delete` is
+        // still `501`. `?delete` is detected with a bare-key match on the decoded query
+        // ([`is_delete_subresource`]); `query_param` would miss a valueless `?delete`.
+        if method == Method::POST && is_delete_subresource(&decoded) {
+            // This interception runs BEFORE the classifier below, so the denylisted and the
+            // multipart keys have to be refused for every OTHER key here — otherwise the
+            // bulk-delete marker is a skeleton key that walks any of them past the fence and into
+            // a destructive handler (`?delete&versionId=v` deleting the CURRENT object). Refuse
+            // exactly as the denylist would have.
+            if let Some(sub) = foreign_subresource_on_delete(&decoded) {
+                return error_response(
+                    request_id,
+                    StatusCode::NOT_IMPLEMENTED,
+                    "NotImplemented",
+                    &format!("the `{sub}` S3 subresource/operation is not supported"),
+                );
+            }
+            return delete_objects(&state, request_id, &bucket_name, payload, body).await;
+        }
+        // The bucket path MUST still classify its query first: only a listing form
+        // (`?list-type=2`, the v1 bare / `marker` / `prefix` / `delimiter` / `max-keys` forms,
+        // and benign params) routes to listing. `GET /bucket?acl` / `?policy` / `?versions` /
+        // `?location` etc. stay `501 NotImplemented` so a bucket subresource op is never
+        // silently answered with a listing document (which would let `aws s3api
+        // get-bucket-acl` read a listing). `?uploads` is ListMultipartUploads, and
+        // `?uploadId` / `?partNumber` are refused `400`: no multipart key reaches the listing.
+        // The keys are DECODED before matching so a percent-encoded subresource (`?%61cl`,
+        // `?upload%73`) cannot dodge the fence (issue #507 adversary).
+        if let Some(route) = classify_query(&method, QueryTarget::Bucket, &decoded) {
+            return query_route_response(request_id, &bucket_name, route);
+        }
+        return match method {
+            Method::GET => list_objects(&state, request_id, &bucket_name, &query).await,
+            // Other bucket-scoped methods keep today's behaviour (bucket ops are #511/509).
+            _ => error_response(
+                request_id,
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "expected a bucket-scoped object path /{bucket}/{key}",
+            ),
+        };
+    }
+
+    let Some((bucket, key)) = split_bucket_key(&path) else {
+        return error_response(
+            request_id,
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "expected a bucket-scoped object path /{bucket}/{key}",
+        );
+    };
+    // The wire path is percent-encoded (the form the client signs, so SigV4 uses it
+    // verbatim above). The stored object identity is the **decoded** key, so a real SDK
+    // key like `my file.txt` — sent as `/bucket/my%20file.txt` — is stored under
+    // `bucket/my file.txt`, not the literal `bucket/my%20file.txt` (issue #364
+    // carry-forward, real-SDK break 1). Bucket + key compose onto the M0 flat namespace.
+    let bucket_name = percent_decode_utf8(bucket);
+    let key_name = percent_decode_utf8(key);
+    let object_key = format!("{bucket_name}/{key_name}");
+
+    // Subresource and multipart query forms (?tagging, ?acl, ?uploadId, ?partNumber, …) never
+    // reach the method table below, which dispatches by method alone: without this a
+    // `PUT /b/k?partNumber=1&uploadId=…` (UploadPart) would silently OVERWRITE the whole object
+    // and a `DELETE /b/k?uploadId=…` (AbortMultipartUpload) or `DELETE /b/k?tagging` would
+    // DELETE the object itself, all answering 2xx. The classifier reads the DECODED query, so
+    // an encoded spelling (`?part%4Eumber=1`) is refused like the plain one (issue #667).
+    if let Some(route) = classify_query(&method, QueryTarget::Object, &decoded) {
+        return query_route_response(request_id, &bucket_name, route);
+    }
+
+    match method {
+        Method::PUT => {
+            // `x-amz-copy-source` marks this PUT as a CopyObject request (issue #504), not an
+            // ordinary object PUT. Dispatch below streams the request BODY into the
+            // destination key — but a copy request's payload IS the copy-source reference,
+            // so its body is empty; falling through here would silently overwrite the
+            // destination with zero bytes and answer 200 (data loss). Refuse it before any
+            // body byte is read, mirroring the query classifier above and its
+            // rationale — a form this floor does not implement is refused, never silently
+            // mishandled. The header need not be part of the client's SigV4 signed-header
+            // set for this guard to apply, so it is read directly off the request headers.
+            // Server-side copy (resolving the source dirent/inode and aliasing its chunk
+            // map, returning the source's ETag) is issue #504 step 2 — gated on #503's
+            // metadata model — and out of scope here.
+            if parts.headers.contains_key("x-amz-copy-source") {
+                return error_response(
+                    request_id,
+                    StatusCode::NOT_IMPLEMENTED,
+                    "NotImplemented",
+                    "CopyObject (x-amz-copy-source) is not supported",
+                );
+            }
+            // Refuse an object this PUT would store under a name S3 cannot express (issue
+            // #620), before any body byte is read — the same placement as the CopyObject
+            // guard above, and BEFORE the payload-form dispatch below, so the refusal holds
+            // alike for a single-shot signed body, an `aws-chunked` stream (the stock-SDK
+            // form) and an `UNSIGNED-PAYLOAD` body. Only the CREATING path refuses: GET,
+            // HEAD, single-object DELETE and bulk DeleteObjects stay open on any key, so an
+            // over-limit object stored before this check (or written outside the S3 surface)
+            // is still removable and never stranded (see [`MAX_KEY_BYTES`]).
+            //
+            // The path is split on its first LITERAL `/` and only then decoded, and bucket +
+            // key are joined into one flat key. So `/b%2Fa/k` would store the same object as
+            // `/b/a/k` while the key measured below is only `k` — a way round the length
+            // limit. S3 bucket names cannot contain `/`, so a decoded bucket that does is
+            // refused outright (every multipart route refuses it the same way).
+            if bucket_name.contains('/') {
+                return invalid_bucket_name(request_id);
+            }
+            // `str::len` is the UTF-8 byte length of the DECODED key — not its characters, not
+            // its percent-encoded wire form — and it counts the key alone, not `bucket/key`.
+            // `KeyTooLongError` is S3's own code for it.
+            if key_name.len() > MAX_KEY_BYTES {
+                return error_response(
+                    request_id,
+                    StatusCode::BAD_REQUEST,
+                    "KeyTooLongError",
+                    "your key is too long: an object key is at most 1024 bytes of UTF-8",
+                );
+            }
+            // The client's declared `Content-Type`, round-tripped verbatim on GET (ADR-0047).
+            // Read from the request head BEFORE the body stream is consumed. `None` if the
+            // client sent none (or a non-ASCII value) — GET then falls back to
+            // `application/octet-stream`.
+            let content_type = parts
+                .headers
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .map(|value| value.to_string());
+            // The object length the PUT declares, read from the head before any body byte
+            // (#671): `x-amz-decoded-content-length` for an `aws-chunked` upload (its
+            // `Content-Length` counts the framing), `Content-Length` for a single-shot body.
+            // S3 requires one; a PUT that declares none is refused `411`, since a length the
+            // gateway cannot see up front is one it cannot hold to its ceiling. The declared
+            // length then reaches the gateway, which refuses one past its single-PUT ceiling
+            // (`400 EntityTooLarge`) before polling the body, and holds the body to it.
+            let declared_len = match &payload {
+                sigv4::PayloadHash::Streaming(ctx) => Ok(ctx.decoded_content_length),
+                sigv4::PayloadHash::Signed(_) | sigv4::PayloadHash::Unsigned => {
+                    declared_content_length(&parts.headers)
+                }
+            };
+            let declared_len = match declared_len {
+                Ok(Some(len)) => len,
+                Ok(None) => {
+                    let what = match &payload {
+                        sigv4::PayloadHash::Streaming(_) => {
+                            "an aws-chunked PUT must declare x-amz-decoded-content-length"
+                        }
+                        _ => "a PUT must declare its length in Content-Length",
+                    };
+                    return error_response(
+                        request_id,
+                        StatusCode::LENGTH_REQUIRED,
+                        "MissingContentLength",
+                        what,
+                    );
+                }
+                Err(()) => {
+                    return error_response(
+                        request_id,
+                        StatusCode::BAD_REQUEST,
+                        "InvalidArgument",
+                        "Content-Length is not a valid integer",
+                    );
+                }
+            };
+            // The raw request-body byte stream (never buffered whole).
+            let raw = Box::pin(
+                body.into_data_stream()
+                    .map(|item| item.map_err(|e| Box::new(e) as BoxError)),
+            );
+            let result = match payload {
+                // An `aws-chunked` streaming-signature upload — the form a stock SDK sends.
+                // De-frame + verify each chunk as it streams (fail-closed) and feed the raw
+                // object bytes to the write path. The per-chunk signatures already
+                // authenticated the body, so there is no separate content-hash to re-check
+                // post-stream — hence `Unverified` to the writer (issue #364 carry-forward,
+                // real-SDK streaming interop).
+                sigv4::PayloadHash::Streaming(ctx) => {
+                    let decoded = streaming::decode(raw, ctx);
+                    state
+                        .gateway
+                        .put_object_streaming(
+                            &object_key,
+                            decoded,
+                            declared_len,
+                            ContentHash::Unverified,
+                            content_type,
+                        )
+                        .await
+                }
+                // A single-shot **signed** body: stream it straight in; the running hash is
+                // checked against the signed digest before the commit.
+                sigv4::PayloadHash::Signed(hex) => {
+                    state
+                        .gateway
+                        .put_object_streaming(
+                            &object_key,
+                            raw,
+                            declared_len,
+                            ContentHash::Expected(hex),
+                            content_type,
+                        )
+                        .await
+                }
+                // A deliberately-unsigned body: stream it in with no post-stream hash check.
+                sigv4::PayloadHash::Unsigned => {
+                    state
+                        .gateway
+                        .put_object_streaming(
+                            &object_key,
+                            raw,
+                            declared_len,
+                            ContentHash::Unverified,
+                            content_type,
+                        )
+                        .await
+                }
+            };
+            match result {
+                // Answer with the committed object's ETag (ADR-0047): S3 quotes the value.
+                Ok(etag) => put_object_response(&etag),
+                Err(err) => gateway_error_response(request_id, &err),
+            }
+        }
+        // GET honours a `Range` header (206 partial content / 416) and the conditional
+        // preconditions (`If-Match`/`If-None-Match`/`If-Modified-Since`/`If-Unmodified-Since`
+        // → 304/412), both evaluated BEFORE any body work, and advertises
+        // `Accept-Ranges: bytes` (issue #510). Extracted so the dispatch stays a thin verb
+        // table (peer `list_objects`).
+        Method::GET => serve_get(&state, &parts.headers, &object_key, request_id).await,
+        // HEAD answers exactly GET's metadata headers with no body (issue #506), now also
+        // honouring the conditional preconditions and advertising `Accept-Ranges: bytes`
+        // (issue #510). Resolved via the metadata-only `head_object` seam — not
+        // `get_object_streaming` — so a HEAD of a large object costs a metadata round-trip,
+        // never opens the fragment stream, and never spawns the chunk-reader task GET does.
+        // `finish_response` classifies every HEAD response as body-less, so hyper suppresses
+        // whatever body a builder sets and no access-log change is needed here.
+        Method::HEAD => serve_head(&state, &parts.headers, &object_key, request_id).await,
+        Method::DELETE => match state.gateway.delete_object(&object_key).await {
+            // DELETE is idempotent: removing a present or an absent key both succeed.
+            Ok(_) => empty_response(StatusCode::NO_CONTENT),
+            Err(err) => gateway_error_response(request_id, &err),
+        },
+        _ => error_response(
+            request_id,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "MethodNotAllowed",
+            "only object PUT, GET, HEAD, and DELETE are supported",
+        ),
+    }
+}
+
+/// Answer a request whose query [`classify_query`] routed away from its target's plain verb —
+/// the one place each such answer lives, on the bucket route and the object route alike.
+///
+/// Every multipart shape, well-formed or not, first refuses a bucket name that decoded to
+/// contain `/`. The path is split on its first LITERAL `/` and only then decoded, so `/b%2Fa/k`
+/// names the same flat object as `/b/a/k`; S3 bucket names cannot contain `/`, so the alias is
+/// refused here, before any session read, target match or core call, with the answer the object
+/// PUT arm gives it.
+fn query_route_response(request_id: RequestId, bucket: &str, route: QueryRoute) -> Response {
+    match route {
+        QueryRoute::Unsupported(sub) => error_response(
+            request_id,
+            StatusCode::NOT_IMPLEMENTED,
+            "NotImplemented",
+            &format!("the `{sub}` S3 subresource/operation is not supported"),
+        ),
+        QueryRoute::PartRead => error_response(
+            request_id,
+            StatusCode::NOT_IMPLEMENTED,
+            "NotImplemented",
+            "the `partNumber` S3 subresource selects one part of an object, and GetObject / \
+             HeadObject by part number are not implemented",
+        ),
+        QueryRoute::IllFormed(_) | QueryRoute::Multipart(_) if bucket.contains('/') => {
+            invalid_bucket_name(request_id)
+        }
+        QueryRoute::IllFormed(why) => {
+            error_response(request_id, StatusCode::BAD_REQUEST, "InvalidArgument", &why)
+        }
+        QueryRoute::Multipart(op) => multipart_response(request_id, op),
+    }
+}
+
+/// `400 InvalidBucketName` for a bucket name that decoded to contain `/`, which no S3 bucket
+/// name can: the answer of the object PUT arm and of every multipart route.
+fn invalid_bucket_name(request_id: RequestId) -> Response {
+    error_response(
+        request_id,
+        StatusCode::BAD_REQUEST,
+        "InvalidBucketName",
+        "the specified bucket is not valid: a bucket name cannot contain `/`",
+    )
+}
+
+/// A single-shot PUT body's declared length (#671): its `Content-Length`. `Ok(None)` when it
+/// declares none — no `Content-Length`, or a `Transfer-Encoding` body whose length is only
+/// known once it has all arrived — which the PUT arm answers `411`. `Err` for a value that is
+/// not a plain run of ASCII digits fitting a `u64` (stricter than `u64::from_str`, which takes
+/// a leading `+`).
+fn declared_content_length(headers: &axum::http::HeaderMap) -> Result<Option<u64>, ()> {
+    if headers.contains_key("transfer-encoding") {
+        return Ok(None);
+    }
+    let Some(value) = headers.get("content-length") else {
+        return Ok(None);
+    };
+    let raw = value.to_str().map_err(|_| ())?;
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    raw.parse::<u64>().map(Some).map_err(|_| ())
+}
