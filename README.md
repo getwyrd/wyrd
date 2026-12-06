@@ -202,9 +202,10 @@ want to hear about vulnerabilities early. Please report them **privately** — s
 
 ## Contributing & governance
 
-Contributions are welcome. Please read the
-[Code of Conduct](docs/governance/CODE_OF_CONDUCT.md) and
-[Governance](docs/governance/GOVERNANCE.md) documents before getting involved.
+Contributions are welcome. Please read the getwyrd
+[Code of Conduct](https://github.com/getwyrd/.github/blob/main/CODE_OF_CONDUCT.md) and
+[Governance](https://github.com/getwyrd/.github/blob/main/GOVERNANCE.md) documents, and Wyrd's
+[governance addendum](docs/governance/GOVERNANCE.md), before getting involved.
 
 ## License
 

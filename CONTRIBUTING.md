@@ -4,7 +4,7 @@ Thank you for your interest in contributing to Wyrd.
 
 Before contributing, please read the project's Governance documentation and Security Policy.
 
-- Governance: docs/governance/
+- Governance: the getwyrd [governance](https://github.com/getwyrd/.github/blob/main/GOVERNANCE.md) and [Code of Conduct](https://github.com/getwyrd/.github/blob/main/CODE_OF_CONDUCT.md), plus Wyrd's [addendum](docs/governance/GOVERNANCE.md)
 - Security Policy: SECURITY.md
 
 ## Development workflow
