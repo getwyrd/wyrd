@@ -19,10 +19,11 @@
 //! **The probe is dialed on the OPERATOR-CONFIGURED health address** — the same
 //! `with_health_bind(..)` knob the `wyrd d-server --health-bind ADDR` flag plumbs
 //! (`cli.rs`) — a stable, discoverable address, *not* an OS-assigned ephemeral port
-//! read back through an in-process getter. Each test reserves a concrete loopback
-//! address, configures the server to bind the probe there, and dials exactly that
-//! address (the address it configured), so the deployment boundary a real supervisor
-//! crosses is what is exercised.
+//! read back through an in-process getter. Each test's serve helper reserves a concrete
+//! loopback address, configures the server to bind the probe there, and waits until the
+//! server holds it (retrying on a fresh address when another bind took the port first,
+//! #1125); the test then dials exactly that address (the address it configured), so the
+//! deployment boundary a real supervisor crosses is what is exercised.
 //!
 //! Driven in-process over real loopback gRPC (the same shape as
 //! `crates/chunkstore-grpc/tests/round_trip.rs`), against the real `DServer::serve`
@@ -36,7 +37,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tonic::server::NamedService;
 use tonic_health::pb::health_check_response::ServingStatus as WireServingStatus;
 use tonic_health::pb::health_client::HealthClient;
@@ -68,8 +69,11 @@ fn fs_store() -> (FsChunkStore, tempfile::TempDir) {
 /// Reserve a concrete loopback address by binding an ephemeral port, reading it back,
 /// and dropping the listener — so the test can hand the server a **known, configured**
 /// health-bind address (the operator's `--health-bind ADDR`) rather than discovering an
-/// OS-assigned port after the fact. A standard "reserve a free port" pattern; the tiny
-/// re-bind window is tolerated (loopback, single test process).
+/// OS-assigned port after the fact. The port is FREE again once this returns, so any bind
+/// in the window before the server's own (another test's `127.0.0.1:0` listener, another
+/// reservation, a foreign process) can be handed it (#1125). Only
+/// [`serve_controllable_trying_first`] calls this, and it owns that race: it retries on a
+/// fresh reservation when the server loses the port.
 async fn reserve_addr() -> SocketAddr {
     let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -147,6 +151,56 @@ impl ChunkStore for ControllableStore {
     }
 }
 
+/// The store one serve ATTEMPT is built over: the test's [`ControllableStore`], shared
+/// across attempts (a failed attempt drops only its own reference, not the test's store),
+/// plus a witness that fires on the first `health()` read.
+///
+/// `DServer::serve` binds the probe listener on the configured address BEFORE it spawns
+/// the readiness refresher, and the refresher's reads are the only `health()` calls while
+/// the helper waits: no data-plane client exists yet, so the data plane's own `Health` RPC
+/// cannot fire it. A failed probe bind returns before the refresher exists. So a fired
+/// witness proves THIS server holds the configured probe port. Something merely answering
+/// on that port proves nothing, because a foreign listener on a taken port answers too.
+struct WitnessedStore {
+    inner: Arc<ControllableStore>,
+    health_read: watch::Sender<bool>,
+}
+
+#[async_trait]
+impl ChunkStore for WitnessedStore {
+    async fn put_fragment(
+        &self,
+        id: FragmentId,
+        fragment: Bytes,
+        deadline_millis: Option<u64>,
+    ) -> Result<()> {
+        self.inner.put_fragment(id, fragment, deadline_millis).await
+    }
+
+    async fn get_fragment(&self, id: FragmentId) -> Result<Option<Bytes>> {
+        self.inner.get_fragment(id).await
+    }
+
+    async fn list_fragments(&self) -> Result<Vec<FragmentId>> {
+        self.inner.list_fragments().await
+    }
+
+    async fn delete_fragment(&self, id: FragmentId) -> Result<()> {
+        self.inner.delete_fragment(id).await
+    }
+
+    async fn health(&self) -> Result<Health> {
+        // Fire on ENTRY, not on return: a `Stalling` read never returns.
+        self.health_read.send_replace(true);
+        self.inner.health().await
+    }
+}
+
+/// How many health-bind addresses [`serve_controllable_trying_first`] tries before it gives
+/// up. Losing the port is rare (#1125: an intermittent CI failure), so losing it this many
+/// times in a row means something other than port churn is wrong, and the test fails.
+const HEALTH_BIND_ATTEMPTS: usize = 8;
+
 /// The named `grpc.health.v1` service the readiness status is ALSO keyed on — the
 /// `ChunkStoreServer`'s own registered name. `DServer::serve` publishes the same
 /// store-derived status on this name AND the empty-name overall service (the default
@@ -158,31 +212,27 @@ fn readiness_service_name() -> &'static str {
     <ChunkStoreServer<()> as NamedService>::NAME
 }
 
-/// Bind, register, and serve one D server over `store` with the given admission posture
-/// and health-refresh cadence, binding the health probe on the **caller-supplied,
-/// configured** `health_bind` address. Return its data endpoint, a shutdown trigger,
-/// and the serve task. The health endpoint the test dials is `health_bind` itself —
-/// the configured address, not a getter read-back.
-async fn serve_controllable(
-    store: ControllableStore,
-    admission: AdmissionControl,
-    health_bind: SocketAddr,
-    health_refresh_interval: Duration,
-) -> (
+/// One served D server: the **configured** health-probe address it holds (the address the
+/// test dials), its data endpoint, a shutdown trigger, and the serve task.
+type Served = (
+    SocketAddr,
     String,
     oneshot::Sender<()>,
     tokio::task::JoinHandle<Result<()>>,
-) {
+);
+
+/// Bind, register, and serve one D server over `store` with the given admission posture
+/// and health-refresh cadence, binding the health probe on a reserved, **configured**
+/// address. The health endpoint the test dials is that returned address itself, the
+/// configured one, not a getter read-back.
+async fn serve_controllable(
+    store: ControllableStore,
+    admission: AdmissionControl,
+    health_refresh_interval: Duration,
+) -> Served {
     // A large-but-valid health bound (tokio's Semaphore rejects `usize::MAX`): the
     // default-envelope tests never mean to hit it.
-    serve_controllable_bounded(
-        store,
-        admission,
-        health_bind,
-        health_refresh_interval,
-        1 << 20,
-    )
-    .await
+    serve_controllable_bounded(store, admission, health_refresh_interval, 1 << 20).await
 }
 
 /// As [`serve_controllable`], with the probe surface's concurrency bound set
@@ -190,48 +240,124 @@ async fn serve_controllable(
 async fn serve_controllable_bounded(
     store: ControllableStore,
     admission: AdmissionControl,
-    health_bind: SocketAddr,
     health_refresh_interval: Duration,
     health_max_concurrent_requests: usize,
-) -> (
-    String,
-    oneshot::Sender<()>,
-    tokio::task::JoinHandle<Result<()>>,
-) {
-    let coord = Arc::new(MemCoordination::new());
-    let server = DServer::bind(store, "127.0.0.1:0".parse().unwrap())
-        .await
-        .expect("bind")
-        .with_admission_control(admission)
-        .with_health_bind(health_bind)
-        .with_health_refresh_interval(health_refresh_interval)
-        .with_health_max_concurrent_requests(health_max_concurrent_requests);
-    // The server binds the probe exactly where we configured it — assert the knob is
-    // honoured before serving, so the address we dial below is unambiguously the
-    // configured one.
-    assert_eq!(
-        server.health_bind(),
-        Some(health_bind),
-        "the server binds the health probe on the configured address",
-    );
-    let endpoint = server.endpoint().to_string();
-    let lease = server
-        .register(&*coord, DSERVER_GROUP, Duration::from_secs(3600))
-        .await
-        .expect("register");
-    let (tx, rx) = oneshot::channel();
-    let handle = tokio::spawn(
-        server.serve(coord, lease, Duration::from_secs(3600), async move {
+) -> Served {
+    // Lost ports are only recovered from here; the regression test is what inspects them.
+    let (served, _lost) = serve_controllable_trying_first(
+        store,
+        admission,
+        health_refresh_interval,
+        health_max_concurrent_requests,
+        None,
+    )
+    .await;
+    served
+}
+
+/// As [`serve_controllable_bounded`], trying `first` as the health-bind address before any
+/// fresh reservation, and reporting the addresses it lost on the way.
+/// [`a_taken_health_port_is_retried_on_a_fresh_address`] uses it to hand the helper a port a
+/// foreign server already holds.
+///
+/// Each attempt configures the server with `with_health_bind(addr)`, asserts the knob is
+/// honoured, and waits until THIS server holds `addr` (the [`WitnessedStore`] witness)
+/// before returning `addr` for the test to dial. If `serve` instead ends with the probe
+/// bind's `AddrInUse` (the port was taken in the window before `serve` bound it, #1125),
+/// the attempt is discarded and the next one binds a fresh reservation. So no test dials or
+/// asserts anything until the configured port is this server's own; any other `serve`
+/// failure still fails the test.
+///
+/// Alongside the server it returns the addresses it LOST, in the order it tried them: each
+/// was configured on an attempt whose probe bind was refused with `AddrInUse`. Every
+/// attempt is either lost or the one returned, so the attempts were exactly `lost` followed
+/// by the returned address.
+async fn serve_controllable_trying_first(
+    store: ControllableStore,
+    admission: AdmissionControl,
+    health_refresh_interval: Duration,
+    health_max_concurrent_requests: usize,
+    mut first: Option<SocketAddr>,
+) -> (Served, Vec<SocketAddr>) {
+    let store = Arc::new(store);
+    let mut lost = Vec::new();
+    for _ in 0..HEALTH_BIND_ATTEMPTS {
+        let health_bind = match first.take() {
+            Some(addr) => addr,
+            None => reserve_addr().await,
+        };
+        let (health_read, mut health_read_rx) = watch::channel(false);
+        let witnessed = WitnessedStore {
+            inner: Arc::clone(&store),
+            health_read,
+        };
+        let coord = Arc::new(MemCoordination::new());
+        let server = DServer::bind(witnessed, "127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bind")
+            .with_admission_control(admission.clone())
+            .with_health_bind(health_bind)
+            .with_health_refresh_interval(health_refresh_interval)
+            .with_health_max_concurrent_requests(health_max_concurrent_requests);
+        // The server binds the probe exactly where we configured it — assert the knob is
+        // honoured before serving, so the address the test dials is unambiguously the
+        // configured one.
+        assert_eq!(
+            server.health_bind(),
+            Some(health_bind),
+            "the server binds the health probe on the configured address",
+        );
+        let endpoint = server.endpoint().to_string();
+        let lease = server
+            .register(&*coord, DSERVER_GROUP, Duration::from_secs(3600))
+            .await
+            .expect("register");
+        let (tx, rx) = oneshot::channel();
+        let stop = async move {
             let _ = rx.await;
-        }),
+        };
+        let handle = tokio::spawn(server.serve(coord, lease, Duration::from_secs(3600), stop));
+
+        // Wait until THIS server holds the configured probe port. The witness's sender
+        // lives in the store `serve` owns, so `wait_for` errs only once `serve` has ended
+        // without the refresher reading health, which means the probe bind failed.
+        let bound = tokio::time::timeout(
+            Duration::from_secs(5),
+            health_read_rx.wait_for(|read| *read),
+        )
+        .await
+        .expect("serve binds the health probe, or fails to, within the budget")
+        .is_ok();
+        if bound {
+            return ((health_bind, endpoint, tx, handle), lost);
+        }
+        let err = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("the serve task ends once it has dropped its store")
+            .expect("serve task joins")
+            .expect_err("serve ended before reading health, so it failed");
+        match err.downcast_ref::<std::io::Error>() {
+            Some(io) if io.kind() == std::io::ErrorKind::AddrInUse => {
+                // libtest captures this, so a pass stays quiet; a failing test shows it.
+                eprintln!(
+                    "health probe port {health_bind} was taken before serve bound it; \
+                     retrying on a fresh address (#1125)"
+                );
+                lost.push(health_bind);
+            }
+            _ => panic!("serve failed for a reason other than a taken health port: {err}"),
+        }
+    }
+    panic!(
+        "the health probe lost all {HEALTH_BIND_ATTEMPTS} addresses it tried to another \
+         bind: {lost:?}"
     );
-    (endpoint, tx, handle)
 }
 
 /// Dial `endpoint`'s `grpc.health.v1.Health` service, retrying the TCP connect within a
-/// bounded budget — the probe listener is bound at `serve` time (a background task), so
-/// the very first dial can race ahead of it. A real supervisor's probe likewise retries
-/// until the socket is up; the retry is not masking a missing bind.
+/// bounded budget. The serve helpers return only once the server holds its configured
+/// probe port, so the first dial normally lands; the retry absorbs a transient connect
+/// error and cannot mask a missing or foreign bind, which the helpers rule out first.
 async fn health_client(endpoint: &str) -> HealthClient<tonic::transport::Channel> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let endpoint =
@@ -293,11 +419,9 @@ async fn check_reports_serving_while_the_store_is_healthy() {
         entered: None,
         gate: None,
     };
-    let health_bind = reserve_addr().await;
-    let (_endpoint, shutdown, handle) = serve_controllable(
+    let (health_bind, _endpoint, shutdown, handle) = serve_controllable(
         controllable,
         AdmissionControl::default(),
-        health_bind,
         Duration::from_millis(20),
     )
     .await;
@@ -334,11 +458,9 @@ async fn check_reports_not_serving_once_unhealthy_or_erroring() {
         entered: None,
         gate: None,
     };
-    let health_bind = reserve_addr().await;
-    let (_endpoint, shutdown, handle) = serve_controllable(
+    let (health_bind, _endpoint, shutdown, handle) = serve_controllable(
         controllable,
         AdmissionControl::default(),
-        health_bind,
         Duration::from_millis(20),
     )
     .await;
@@ -407,11 +529,9 @@ async fn the_default_empty_service_check_tracks_the_store() {
         entered: None,
         gate: None,
     };
-    let health_bind = reserve_addr().await;
-    let (_endpoint, shutdown, handle) = serve_controllable(
+    let (health_bind, _endpoint, shutdown, handle) = serve_controllable(
         controllable,
         AdmissionControl::default(),
-        health_bind,
         Duration::from_millis(20),
     )
     .await;
@@ -474,11 +594,9 @@ async fn a_connected_watch_stream_does_not_pin_shutdown() {
         entered: None,
         gate: None,
     };
-    let health_bind = reserve_addr().await;
-    let (_endpoint, shutdown, handle) = serve_controllable(
+    let (health_bind, _endpoint, shutdown, handle) = serve_controllable(
         controllable,
         AdmissionControl::default(),
-        health_bind,
         Duration::from_millis(20),
     )
     .await;
@@ -543,11 +661,9 @@ async fn a_hanging_health_probe_fails_closed_within_a_bounded_wait() {
         entered: None,
         gate: None,
     };
-    let health_bind = reserve_addr().await;
-    let (_endpoint, shutdown, handle) = serve_controllable(
+    let (health_bind, _endpoint, shutdown, handle) = serve_controllable(
         controllable,
         AdmissionControl::default(),
-        health_bind,
         Duration::from_millis(20),
     )
     .await;
@@ -595,12 +711,10 @@ async fn established_watch_streams_count_against_the_probe_bound() {
         entered: None,
         gate: None,
     };
-    let health_bind = reserve_addr().await;
     // A deliberately TINY bound so a handful of held-open watches saturate it.
-    let (_endpoint, shutdown, handle) = serve_controllable_bounded(
+    let (health_bind, _endpoint, shutdown, handle) = serve_controllable_bounded(
         controllable,
         AdmissionControl::default(),
-        health_bind,
         Duration::from_millis(20),
         2,
     )
@@ -690,11 +804,9 @@ async fn checks_still_answer_with_watch_streams_held_open() {
         entered: None,
         gate: None,
     };
-    let health_bind = reserve_addr().await;
-    let (_endpoint, shutdown, handle) = serve_controllable(
+    let (health_bind, _endpoint, shutdown, handle) = serve_controllable(
         controllable,
         AdmissionControl::default(),
-        health_bind,
         Duration::from_millis(20),
     )
     .await;
@@ -747,11 +859,9 @@ async fn shutdown_publishes_not_serving_before_draining() {
         entered: None,
         gate: None,
     };
-    let health_bind = reserve_addr().await;
-    let (_endpoint, shutdown, handle) = serve_controllable(
+    let (health_bind, _endpoint, shutdown, handle) = serve_controllable(
         controllable,
         AdmissionControl::default(),
-        health_bind,
         Duration::from_millis(20),
     )
     .await;
@@ -818,11 +928,9 @@ async fn liveness_stays_serving_when_the_store_is_unhealthy() {
         entered: None,
         gate: None,
     };
-    let health_bind = reserve_addr().await;
-    let (_endpoint, shutdown, handle) = serve_controllable(
+    let (health_bind, _endpoint, shutdown, handle) = serve_controllable(
         controllable,
         AdmissionControl::default(),
-        health_bind,
         Duration::from_millis(20),
     )
     .await;
@@ -889,11 +997,13 @@ async fn a_health_bind_failure_revokes_the_registration() {
         gate: None,
     };
 
-    // Occupy the probe port so `serve`'s health bind fails.
-    let occupied = reserve_addr().await;
-    let _blocker = tokio::net::TcpListener::bind(occupied)
+    // Occupy the probe port so `serve`'s health bind fails. The blocker binds a port and
+    // keeps holding it. Reserving a port and binding it again would leave a window in
+    // which another bind could take it first (#1125).
+    let blocker = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("hold the probe port");
+        .expect("hold a probe port");
+    let occupied = blocker.local_addr().expect("read the held probe port");
 
     let coord = Arc::new(MemCoordination::new());
     let server = DServer::bind(controllable, "127.0.0.1:0".parse().unwrap())
@@ -929,6 +1039,129 @@ async fn a_health_bind_failure_revokes_the_registration() {
         0,
         "a health-bind failure must revoke the registration, not leave a phantom endpoint"
     );
+    drop(blocker);
+}
+
+/// Regression for #1125: the probe address the helper reserves is FREE until
+/// `DServer::serve` binds it, so another bind can take it in between. The probe bind
+/// then fails in the background task, and the test dials a foreign socket ("cannot
+/// connect", or `Unimplemented` from another test's data plane). Reproduced
+/// deterministically: a foreign D server's data plane, which serves no health service,
+/// holds the first address the helper is handed. The helper must notice the lost bind,
+/// retry on a fresh reservation, and return only once the configured probe address is
+/// this server's own.
+///
+/// The test checks the retry itself, not only its outcome: the helper's first attempt must
+/// have been handed the taken port and refused, and a later attempt must have produced the
+/// server. Red without the retry: a single-attempt helper never serves this server's probe,
+/// and a helper that skips the taken port loses nothing, so the test fails either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_taken_health_port_is_retried_on_a_fresh_address() {
+    // The foreign server: a D server serving only its data plane, on an OS-assigned
+    // port, which is what another test's `DServer::bind(store, "127.0.0.1:0")` holds.
+    let (foreign_store, _foreign_dir) = fs_store();
+    let foreign_coord = Arc::new(MemCoordination::new());
+    let foreign = DServer::bind(foreign_store, "127.0.0.1:0".parse().unwrap())
+        .await
+        .expect("bind the foreign data plane");
+    let taken: SocketAddr = foreign
+        .endpoint()
+        .strip_prefix("http://")
+        .and_then(|addr| addr.parse().ok())
+        .expect("the foreign endpoint is http://<loopback addr>");
+    let foreign_lease = foreign
+        .register(&*foreign_coord, DSERVER_GROUP, Duration::from_secs(3600))
+        .await
+        .expect("register the foreign server");
+    let (foreign_shutdown, foreign_rx) = oneshot::channel::<()>();
+    let foreign_handle = tokio::spawn(foreign.serve(
+        foreign_coord,
+        foreign_lease,
+        Duration::from_secs(3600),
+        async move {
+            let _ = foreign_rx.await;
+        },
+    ));
+
+    let (store, _dir) = fs_store();
+    let health = Arc::new(Mutex::new(HealthMode::Healthy));
+    let controllable = ControllableStore {
+        inner: store,
+        health: Arc::clone(&health),
+        entered: None,
+        gate: None,
+    };
+    // Hand the helper the TAKEN address first: the race, already won by the foreign server.
+    let ((health_bind, _endpoint, shutdown, handle), lost) = serve_controllable_trying_first(
+        controllable,
+        AdmissionControl::default(),
+        Duration::from_millis(20),
+        1 << 20,
+        Some(taken),
+    )
+    .await;
+
+    // The retry happened. The helper's attempts were exactly `lost` (each refused with
+    // `AddrInUse`) followed by the returned address, so `lost` starting with `taken` means
+    // the first attempt was handed the taken port and refused, and the returned server came
+    // from a later attempt: at least two in all. Only the prefix is pinned. Under real port
+    // churn, a fresh reservation can be lost too and retried again, which is the recovery
+    // under test and not a failure.
+    let attempts = lost.len() + 1;
+    assert_eq!(
+        lost.first(),
+        Some(&taken),
+        "the first attempt is handed the taken port {taken} and refused; \
+         the helper made {attempts} attempt(s) and lost {lost:?}",
+    );
+    assert!(
+        attempts >= 2,
+        "the helper retried after losing the taken port: {attempts} attempt(s)",
+    );
+    assert_ne!(
+        health_bind, taken,
+        "the helper must not hand back a port another server holds"
+    );
+
+    // The configured address the helper returns answers a `grpc.health.v1` probe, SERVING
+    // for the healthy store, and not `Unimplemented` from the foreign data plane...
+    let mut client = health_client(&format!("http://{health_bind}")).await;
+    let name = readiness_service_name();
+    wait_for_check(
+        &mut client,
+        name,
+        WireServingStatus::Serving,
+        Duration::from_secs(5),
+    )
+    .await;
+    // ...and it is THIS server's probe: it tracks THIS test's store.
+    *health.lock().unwrap() = HealthMode::Unhealthy;
+    wait_for_check(
+        &mut client,
+        name,
+        WireServingStatus::NotServing,
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // Tear both servers down. Each join is bounded and checked, so a shutdown that hangs,
+    // a `serve` error, or a panicked serve task fails this test instead of being dropped.
+    // A failed `send` only means that `serve` has already ended, and the join then reports
+    // why. The probe client hangs up first, so the bound only has to cover the data drain
+    // and the probe surface's bounded grace (`HEALTH_SHUTDOWN_GRACE`).
+    drop(client);
+    let _ = shutdown.send(());
+    tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("the retried server's serve() returns after shutdown")
+        .expect("the retried server's serve task joins")
+        .expect("the retried server exits cleanly at shutdown");
+    let _ = foreign_shutdown.send(());
+    tokio::time::timeout(Duration::from_secs(10), foreign_handle)
+        .await
+        .expect("the foreign server's serve() returns after shutdown")
+        .expect("the foreign server's serve task joins")
+        .expect("the foreign server exits cleanly at shutdown");
 }
 
 /// The library backstop for the CLI's `:0` refusal: `with_health_bind` on an ephemeral
@@ -972,14 +1205,8 @@ async fn health_check_answers_while_the_data_plane_is_saturated() {
         max_concurrent_requests: 1,
         ..AdmissionControl::default()
     };
-    let health_bind = reserve_addr().await;
-    let (endpoint, shutdown, handle) = serve_controllable(
-        controllable,
-        admission,
-        health_bind,
-        Duration::from_millis(20),
-    )
-    .await;
+    let (health_bind, endpoint, shutdown, handle) =
+        serve_controllable(controllable, admission, Duration::from_millis(20)).await;
 
     let mut client = health_client(&format!("http://{health_bind}")).await;
     let name = readiness_service_name();
