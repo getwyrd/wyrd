@@ -32,6 +32,13 @@ name: mutants
 #     sweep was ~18–22 min, and sharding gives generous headroom under the per-job
 #     `timeout-minutes` backstop.
 #
+# A PR labelled `move-only` skips mutants-pr. The label says the PR only relocates
+# code, which a reviewer checks with `git diff --color-moved`; `--in-diff` would count
+# every moved line as new and test hundreds of mutants of unchanged code until the
+# 30-minute limit cancels the job. Skipping is safe: the nightly sweep still covers the
+# moved code. The label is the author's claim, not verified: if a later push changes
+# behaviour, remove the label and mutants-pr runs again.
+#
 # NOTE: neither `timeout-minutes` nor the shard count is what keeps a runaway mutant
 # from killing a shard. A mutant that turns a loop counter into a no-op
 # (`i += 1` → `i *= 1`) makes an allocating loop run forever and OOM-kills the runner
@@ -42,7 +49,9 @@ name: mutants
 
 on:
   pull_request:
-    types: [opened, reopened, synchronize]
+    # `labeled` / `unlabeled`: adding or removing `move-only` re-evaluates mutants-pr.
+    # Any other label event starts a run whose jobs all skip (see `concurrency`).
+    types: [opened, reopened, synchronize, labeled, unlabeled]
   schedule:
     - cron: "0 4 * * *" # 04:00 UTC nightly full sweep
   workflow_dispatch:
@@ -50,8 +59,21 @@ on:
 permissions:
   contents: read
 
+# Every run lands in `mutants-<github.ref>`, so a new push cancels the previous head's
+# run, EXCEPT a label event that is not `move-only` on an open PR. Such a run starts no
+# job, but the group cancels on entry, before any job's `if:` is evaluated: sharing it
+# would let an unrelated label cancel a running mutants-pr, and because a merged PR's
+# events carry the base branch as `github.ref`, a label on a merged PR would cancel the
+# nightly or manual sweep. So it gets `mutants-label-<run_id>` instead. Every other
+# group here begins `mutants-refs/` (`github.ref` always begins `refs/`) and the run id
+# is unique, so that run cancels nothing and is never cancelled.
 concurrency:
-  group: mutants-${{ github.ref }}
+  group: >-
+    ${{ github.event_name == 'pull_request'
+    && (github.event.action == 'labeled' || github.event.action == 'unlabeled')
+    && !(github.event.label.name == 'move-only' && github.event.pull_request.state == 'open')
+    && format('mutants-label-{0}', github.run_id)
+    || format('mutants-{0}', github.ref) }}
   cancel-in-progress: true
 
 jobs:
@@ -59,7 +81,16 @@ jobs:
   # enough to run per-PR. `--in-diff` is applied on top of the `--package`
   # filters, so it stays scoped to the correctness crates.
   mutants-pr:
-    if: github.event_name == 'pull_request'
+    # Skipped while the PR carries `move-only` (see the header). On a label event it
+    # runs only when `move-only` is removed from an open PR; no other label event
+    # (including any on a closed or merged PR) starts it.
+    if: >-
+      github.event_name == 'pull_request'
+      && !contains(github.event.pull_request.labels.*.name, 'move-only')
+      && ((github.event.action != 'labeled' && github.event.action != 'unlabeled')
+      || (github.event.action == 'unlabeled'
+      && github.event.label.name == 'move-only'
+      && github.event.pull_request.state == 'open'))
     runs-on: ubuntu-latest
     # A cancelled job shows as a failed check (`continue-on-error` only covers a
     # failing step), so leave room for large PRs: ~150 mutants took ~20 min serially.
