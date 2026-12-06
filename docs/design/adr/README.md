@@ -14,7 +14,7 @@ Numbered, immutable records of significant decisions and *why* they were made. A
 
 The rules are in ADR-0001 (lifecycle), ADR-0037 (proposals and specs), ADR-0038
 (supersession) and
-[GOVERNANCE.md](../../governance/GOVERNANCE.md) (who accepts). In order:
+the getwyrd [governance](https://github.com/getwyrd/.github/blob/main/GOVERNANCE.md) (who accepts). In order:
 
 1. **Open an issue** that states the question. Every pull request needs one, and the
    discussion before there is a draft belongs there.
@@ -27,7 +27,7 @@ The rules are in ADR-0001 (lifecycle), ADR-0037 (proposals and specs), ADR-0038
 4. **Add it to the index** below, with status `Proposed`, in the same pull request.
 5. **Open the pull request** with `Refs #N` for the issue. Discussion happens there; a
    Proposed ADR may be edited freely, before and after it merges.
-6. **Accept it.** When the architecture board (GOVERNANCE.md) agrees and no **[OPEN]**
+6. **Accept it.** When the architecture board agrees and no **[OPEN]**
    items are left, change `status:` to `Accepted` and the index row to match, then merge.
    This edit is the act of acceptance; only a maintainer makes it, never an agent. From
    here the file is frozen (`docs-immutability`).
