@@ -52,8 +52,9 @@
 //! * **(D)** it touches only what it wrote: an occupied run prefix refuses the run (exit 2, nothing
 //!   written, the planted object untouched); a key planted where the run's first object goes,
 //!   behind a guard listing the relay answers empty as a stale one would, is found by the `HEAD`
-//!   before its write, `oracle` on `HeadObject`, that `HEAD` the last request, nothing written and
-//!   the key untouched and not reported as the run's; the run prefix's listing before any write
+//!   before its write, or by the GET after it where the relay answers that `HEAD` 404 too,
+//!   `oracle` on the one that found it, that request the last, nothing written and the key
+//!   untouched and not reported as the run's; the run prefix's listing before any write
 //!   answered 201 is `protocol` on `ListObjectsV2`, the run's first and last request, nothing
 //!   written; credentials the gateway refuses (a wrong secret, `SignatureDoesNotMatch`; an access
 //!   key id it does not hold, `InvalidAccessKeyId`) and a `--bucket` it does not hold
@@ -712,6 +713,33 @@ type Stated = fn(u64) -> Vec<String>;
 
 /// Which requests a leg picks.
 type Picks = fn(&Request) -> bool;
+
+/// The paths the relay has seen a PUT of, so a policy can tell a read of an object the run wrote
+/// from the GET that proves the key absent before its PUT, which is the same request on the wire.
+#[derive(Clone, Default)]
+struct Written(Arc<Mutex<std::collections::BTreeSet<String>>>);
+
+impl Written {
+    /// Note `request` if it is a PUT; whether it is anything but the GET that claims a key,
+    /// a whole GET of a path not yet PUT.
+    fn after_put(&self, request: &Request) -> bool {
+        let mut seen = self.0.lock().expect("lock");
+        if request.operation() == Operation::PutObject {
+            seen.insert(request.path.clone());
+        }
+        request.operation() != Operation::GetObject || seen.contains(&request.path)
+    }
+}
+
+/// Whether `record[i]` is anything but the GET that claims a key: a whole GET with no PUT of
+/// its path before it.
+fn put_before(record: &[Exchange], i: usize) -> bool {
+    record[i].request.operation() != Operation::GetObject
+        || record[..i].iter().any(|e| {
+            e.request.operation() == Operation::PutObject
+                && e.request.path == record[i].request.path
+        })
+}
 
 /// What the relay does with one request.
 enum Act {
@@ -1972,8 +2000,10 @@ async fn b_one_wrong_byte_in_a_whole_get_is_integrity_and_stops_the_run() {
     let run_id = "smoke-b3";
     let gateway = start_gateway(BUILD, run_id).await;
     let armed = Arc::new(AtomicBool::new(true));
+    let written = Written::default();
     let policy: Policy = Arc::new(move |request: &Request| {
-        let whole = request.operation() == Operation::GetObject
+        let whole = written.after_put(request)
+            && request.operation() == Operation::GetObject
             && request.header("if-none-match").is_none();
         if whole {
             Act::Forward(Edit::FlipByte(Arc::clone(&armed)))
@@ -2051,8 +2081,9 @@ async fn b_a_get_body_past_the_object_is_integrity_and_read_no_further() {
                 && e.header("if-none-match").is_none()
                 && e.key() == Some(target.as_str())
         };
+        let written = Written::default();
         let policy: Policy = Arc::new(move |request: &Request| {
-            if flood(request) {
+            if written.after_put(request) && flood(request) {
                 let head = format!(
                     "{status}\r\nx-amz-request-id: 0123456789ABCDEF0123456789ABCDEF\r\n\
                      Transfer-Encoding: chunked\r\n\r\n"
@@ -2117,8 +2148,9 @@ fn body_reads() -> [(&'static str, Operation, Picks); 5] {
 /// listed as left in place. The run, and the answer the client got.
 async fn body_edited(run_id: &str, picked: Picks, edit: Edit, case: &str) -> (Ran, Reply) {
     let gateway = start_gateway(BUILD, run_id).await;
+    let written = Written::default();
     let policy: Policy = Arc::new(move |request: &Request| {
-        if picked(request) {
+        if written.after_put(request) && picked(request) {
             Act::Forward(edit.clone())
         } else {
             Act::Forward(Edit::None)
@@ -2127,9 +2159,11 @@ async fn body_edited(run_id: &str, picked: Picks, edit: Edit, case: &str) -> (Ra
     let relay = Relay::start(gateway.addr, policy).await;
     let ran = smoke(&relay, run_id, &[], &[]).await;
     let record = relay.exchanges();
-    let edited = position(&record, "request whose answer was to be edited", |e| {
-        picked(&e.request)
-    });
+    let edited = (0..record.len())
+        .find(|&i| picked(&record[i].request) && put_before(&record, i))
+        .unwrap_or_else(|| {
+            panic!("{case}: the relay saw no request whose answer was to be edited")
+        });
     assert_last(&record, edited, case);
     let answer = reply(&record[edited]).clone();
     assert!(
@@ -2657,66 +2691,80 @@ async fn d_an_occupied_run_prefix_refuses_the_run_and_writes_nothing() {
 async fn d_a_key_a_stale_guard_listing_missed_is_found_before_its_write_and_never_touched() {
     // A key is planted where the run's first object goes; the relay answers the listing of the
     // run prefix before any write with an empty page, scoped right, as a stale one would. The
-    // `HEAD` the run sends before it records and writes each key finds it: FAIL, `oracle` on
-    // `HeadObject`, that `HEAD` the last request, nothing sent that names the key but it, the
-    // key's bytes as planted, and the key never reported as the run's.
-    let run_id = "smoke-d-stale-guard";
-    let gateway = start_gateway(BUILD, run_id).await;
-    let planted_key = format!("{run_id}/s1/0");
-    let planted_bytes = b"someone else's".to_vec();
-    put(&direct(&gateway, BUCKET), &planted_key, &planted_bytes).await;
-    let policy: Policy = Arc::new(move |request: &Request| {
-        if prefix_guard(request) {
-            let body = format!(
-                "{XML_DECL}<ListBucketResult xmlns=\"{S3_NS}\"><Name>{BUCKET}</Name>\
-                 <Prefix>{run_id}/</Prefix><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys>\
-                 <IsTruncated>false</IsTruncated></ListBucketResult>"
-            );
-            let server = format!("wyrd/{BUILD}");
-            Act::Answer(answer(
-                "200 OK",
-                &[("Content-Type", "application/xml"), ("Server", &server)],
-                body.as_bytes(),
-            ))
+    // `HEAD` and the GET the run sends before it records and writes each key find it: the
+    // `HEAD`, or, where the relay answers that `HEAD` 404 as a stale one would too, the GET.
+    // FAIL, `oracle` on the one that found it, that request the last, nothing sent that could
+    // write the key, its bytes as planted, and the key never reported as the run's.
+    for (run_id, stale_head) in [("smoke-d-stale-guard", false), ("smoke-d-stale-head", true)] {
+        let gateway = start_gateway(BUILD, run_id).await;
+        let planted_key = format!("{run_id}/s1/0");
+        let planted_bytes = b"someone else's".to_vec();
+        put(&direct(&gateway, BUCKET), &planted_key, &planted_bytes).await;
+        let target = planted_key.clone();
+        let policy: Policy = Arc::new(move |request: &Request| {
+            if prefix_guard(request) {
+                let body = format!(
+                    "{XML_DECL}<ListBucketResult xmlns=\"{S3_NS}\"><Name>{BUCKET}</Name>\
+                     <Prefix>{run_id}/</Prefix><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys>\
+                     <IsTruncated>false</IsTruncated></ListBucketResult>"
+                );
+                let server = format!("wyrd/{BUILD}");
+                Act::Answer(answer(
+                    "200 OK",
+                    &[("Content-Type", "application/xml"), ("Server", &server)],
+                    body.as_bytes(),
+                ))
+            } else if stale_head
+                && request.operation() == Operation::HeadObject
+                && request.key() == Some(target.as_str())
+            {
+                Act::Answer(answer("404 Not Found", &[], b""))
+            } else {
+                Act::Forward(Edit::None)
+            }
+        });
+        let relay = Relay::start(gateway.addr, policy).await;
+        let ran = smoke(&relay, run_id, &[], &[]).await;
+        let (operation, found_by) = if stale_head {
+            (Operation::GetObject, "GetObject")
         } else {
-            Act::Forward(Edit::None)
-        }
-    });
-    let relay = Relay::start(gateway.addr, policy).await;
-    let ran = smoke(&relay, run_id, &[], &[]).await;
-    let case = "(D) a key the stale guard listing missed";
-    ran.expect_code(EXIT_FAIL, case);
-    ran.expect_in_output(
-        &format!("fatal: oracle on HeadObject: before the run wrote {planted_key:?}"),
-        case,
-    );
-    let record = relay.exchanges();
-    let head = position(&record, "the HEAD of the planted key", |e| {
-        e.request.operation() == Operation::HeadObject
-            && e.request.key() == Some(planted_key.as_str())
-    });
-    assert_eq!(
-        reply(&record[head]).status,
-        200,
-        "{case}: the gateway did not find the planted key"
-    );
-    assert_last(&record, head, case);
-    assert!(
-        relay.mutating().is_empty(),
-        "{case}: a write was sent before the run stopped"
-    );
-    assert!(
-        !ran.stdout
-            .contains(&format!("left in place: {planted_key:?}")),
-        "{case}: the planted key is reported as the run's"
-    );
-    let mut only = BTreeMap::new();
-    only.insert(planted_key, planted_bytes);
-    assert_eq!(
-        contents(&gateway, BUCKET, &format!("{run_id}/")).await,
-        Some(only),
-        "{case}: the planted object is not untouched and alone"
-    );
+            (Operation::HeadObject, "HeadObject")
+        };
+        let case = format!("(D) a key the stale guard listing missed, found by {found_by}");
+        ran.expect_code(EXIT_FAIL, &case);
+        ran.expect_in_output(
+            &format!("fatal: oracle on {found_by}: before the run wrote {planted_key:?}"),
+            &case,
+        );
+        let record = relay.exchanges();
+        let found = position(&record, "the request that found the planted key", |e| {
+            e.request.operation() == operation
+                && e.request.key() == Some(planted_key.as_str())
+                && e.by == By::Gateway
+        });
+        assert_eq!(
+            reply(&record[found]).status,
+            200,
+            "{case}: the gateway did not find the planted key"
+        );
+        assert_last(&record, found, &case);
+        assert!(
+            relay.mutating().is_empty(),
+            "{case}: a write was sent before the run stopped"
+        );
+        assert!(
+            !ran.stdout
+                .contains(&format!("left in place: {planted_key:?}")),
+            "{case}: the planted key is reported as the run's"
+        );
+        let mut only = BTreeMap::new();
+        only.insert(planted_key, planted_bytes);
+        assert_eq!(
+            contents(&gateway, BUCKET, &format!("{run_id}/")).await,
+            Some(only),
+            "{case}: the planted object is not untouched and alone"
+        );
+    }
 }
 
 /// Whether `request` is the listing of the run prefix that comes before any write: one key, of
@@ -3631,9 +3679,16 @@ async fn d_a_put_answered_before_its_upload_was_read_never_passes() {
             "  fatal: oracle on GetObject: answered 404 to a read of a key the run wrote",
             case,
         );
-        let get = position(&record, "GET of the key the relay answered for", |e| {
-            e.request.operation() == Operation::GetObject && e.request.key() == Some(&target)
-        });
+        // The read-back after the PUT, not the GET before it that claims the key.
+        let get = put
+            + position(
+                &record[put..],
+                "GET of the key the relay answered for",
+                |e| {
+                    e.request.operation() == Operation::GetObject
+                        && e.request.key() == Some(&target)
+                },
+            );
         assert_eq!(
             (record[get].by, reply(&record[get]).status, get),
             (By::Gateway, 404, put + 1),

@@ -35,18 +35,19 @@
 //!   5xx or a malformed 2xx `protocol`, anything else stops the run INCONCLUSIVE, and the bucket is
 //!   reported as left in place. A bucket by that name created at any other time is not seen.
 //!
-//! **The run's record.** Every key is proved absent by a `HEAD` of it (`Smoke::claim`), then
-//! recorded, before the request that could create it (each object's PUT, and every key a probe
-//! names): the listing before any write can be stale and still name the scope asked, so a key
-//! already there is found by a second, independent look, `oracle` on `HeadObject`, and is never
-//! written, deleted or recorded. A key is forgotten only on two answers, after a delete and after a
-//! probe alike: a `HEAD` of it that answers `404` with no body, read whole (`absence`, the one
-//! absence check), and then a GET of it that answers `404 NoSuchKey` (`read_absence`), so a key one
-//! read path still serves (a stale cache, say) is not called gone. Any other answer keeps the key
-//! recorded: a 2xx is `oracle`, another status, another code or a `404` with bytes after a `HEAD`'s
-//! head is `protocol`, after a probe as after a delete, and no answer or a cut proves nothing.
-//! Cleanup deletes from that record alone, never from a listing (§15: membership, not name shape),
-//! and a delete's own answer, a `<DeleteResult>` included, never forgets a key.
+//! **The run's record.** Every key is proved absent by a `HEAD` and a GET of it (`Smoke::claim`),
+//! then recorded, before the request that could create it (each object's PUT, and every key a
+//! probe names): the listing before any write can be stale and still name the scope asked, so a
+//! key already there is found by a second, independent look, `oracle` on `HeadObject` or
+//! `GetObject`, and is never written, deleted or recorded. A key is forgotten only on two answers,
+//! after a delete and after a probe alike: a `HEAD` of it that answers `404` with no body, read
+//! whole (`absence`, the one absence check), and then a GET of it that answers `404 NoSuchKey`
+//! (`read_absence`), so a key one read path still serves (a stale cache, say) is not called gone.
+//! Any other answer keeps the key recorded: a 2xx is `oracle`, another status, another code or a
+//! `404` with bytes after a `HEAD`'s head is `protocol`, after a probe as after a delete, and no
+//! answer or a cut proves nothing. Cleanup deletes from that record alone, never from a listing
+//! (§15: membership, not name shape), and a delete's own answer, a `<DeleteResult>` included,
+//! never forgets a key.
 //!
 //! **Stopping.** Every answer is judged before the next request is sent. A listing is asked
 //! for one page at a time, and a page whose status is not `200` ends it before the next page
@@ -993,26 +994,30 @@ impl<E: Endpoint> Smoke<E> {
         Ok(())
     }
 
-    /// Prove `key` absent by a `HEAD` of it ([`absence`]), then record it, before the request
-    /// that could create it. The listing before any write showed the run prefix empty, but a
-    /// listing can be stale and still name the scope asked; a point read of each key is a
-    /// second, independent look, so a key already there is never overwritten, and never
-    /// deleted as the run's. Found there (a 2xx), it is `oracle`, the run's own fatal fact on
-    /// `HeadObject`: under the assumption that no other client writes under the run prefix
-    /// while the run does (§15), the listing missed it. A wrong status or a body after the
-    /// head is `protocol`; no answer, or a cut, proves nothing either way. Either of those stops
-    /// the run there, with nothing sent that could write the key, and the key not recorded:
-    /// it is not the run's.
+    /// Prove `key` absent by a `HEAD` of it ([`absence`]) and a GET of it ([`Smoke::read_gone`]),
+    /// the same two looks that forget a key, then record it, before the request that could create
+    /// it. The listing before any write showed the run prefix empty, but a listing can be stale and
+    /// still name the scope asked; a point read of each key is a second, independent look, so a key
+    /// already there is never overwritten, and never deleted as the run's. Found there (a 2xx), it
+    /// is `oracle`, the run's own fatal fact on `HeadObject` or `GetObject`, whichever found it:
+    /// under the assumption that no other client writes under the run prefix while the run does
+    /// (§15), the listing missed it. A wrong status or a body after the head is `protocol`; no
+    /// answer, or a cut, proves nothing either way. Either of those stops the run there, with
+    /// nothing sent that could write the key, and the key not recorded: it is not the run's.
     async fn claim(&mut self, key: &str) -> Step {
         let answer = self.endpoint().head(key).await;
-        match absence(key, &answer) {
+        let (mut found, mut operation) = (absence(key, &answer), Operation::HeadObject);
+        if matches!(found, Absence::Proved) {
+            (found, operation) = (self.read_gone(key).await, Operation::GetObject);
+        }
+        match found {
             Absence::Proved => {
                 self.record.insert(key.to_owned());
                 Ok(())
             }
             Absence::Fatal(class, detail) => {
                 self.own.push(matrix::Fatal {
-                    operation: Operation::HeadObject,
+                    operation,
                     class,
                     detail: format!(
                         "before the run wrote {key:?}, under a run prefix the listing before any \
