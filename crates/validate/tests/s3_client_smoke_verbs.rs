@@ -2551,6 +2551,19 @@ fn listing_v1_page(keys: &[&str], truncated: bool, next_marker: Option<&str>) ->
     )
 }
 
+/// `page`, as the answer to a request sent from `cursor`: it echoes that cursor, as S3 and
+/// Wyrd do (`<ContinuationToken>` on a version 2 page, `<Marker>` on a version 1 page).
+fn echoing(page: &str, cursor: &str) -> String {
+    if page.contains("<Marker></Marker>") {
+        page.replace("<Marker></Marker>", &format!("<Marker>{cursor}</Marker>"))
+    } else {
+        page.replace(
+            "</ListBucketResult>",
+            &format!("<ContinuationToken>{cursor}</ContinuationToken></ListBucketResult>"),
+        )
+    }
+}
+
 /// A whole `<DeleteResult>` reporting `keys` deleted.
 fn delete_result(keys: &[&str]) -> String {
     let rows: String = keys
@@ -3003,6 +3016,293 @@ async fn a_listing_whose_later_page_is_unreadable_reports_no_listing_at_all() {
             );
         }
         other => panic!("a cut second page must fail the whole listing: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_listing_page_that_does_not_answer_what_was_asked_is_refused() {
+    // Each page is read whole and is a well-formed `<ListBucketResult>`, but it is not the
+    // answer to the request: another bucket or prefix (a cached or misrouted page, whose
+    // emptiness proves nothing about the one asked), none named, more keys than `max-keys=2`,
+    // or keys grouped under `<CommonPrefixes>` though no delimiter was sent. Each is refused on
+    // its first page, the whole listing with it, and no second request is sent.
+    let base = listing_v2(&["list/a", "list/b"], None);
+    let grouped = base.replace(
+        "</ListBucketResult>",
+        "<CommonPrefixes><Prefix>list/x/</Prefix></CommonPrefixes></ListBucketResult>",
+    );
+    // (case, page, what the refusal names)
+    let cases: Vec<(&str, String, &str)> = vec![
+        (
+            "another-bucket",
+            base.replace(&format!("<Name>{BUCKET}</Name>"), "<Name>elsewhere</Name>"),
+            "names the bucket \"elsewhere\"",
+        ),
+        (
+            "no-name",
+            base.replace(&format!("<Name>{BUCKET}</Name>"), ""),
+            "names no <Name>",
+        ),
+        (
+            "another-prefix",
+            base.replace("<Prefix>list/</Prefix>", "<Prefix>other/</Prefix>"),
+            "names the prefix \"other/\"",
+        ),
+        (
+            "no-prefix",
+            base.replace("<Prefix>list/</Prefix>", ""),
+            "names the prefix \"\"",
+        ),
+        (
+            "more-than-max-keys",
+            listing_v2(&["list/a", "list/b", "list/c"], None),
+            "lists 3 keys; max-keys=2",
+        ),
+        ("common-prefixes", grouped, "<CommonPrefixes>"),
+        (
+            "max-keys-0",
+            listing_v2(&[], None).replace("<MaxKeys>2</MaxKeys>", "<MaxKeys>0</MaxKeys>"),
+            "echoes <MaxKeys> \"0\"",
+        ),
+        (
+            "max-keys-more",
+            base.replace("<MaxKeys>2</MaxKeys>", "<MaxKeys>1000</MaxKeys>"),
+            "echoes <MaxKeys> \"1000\"",
+        ),
+        (
+            "no-max-keys",
+            base.replace("<MaxKeys>2</MaxKeys>", ""),
+            "echoes no <MaxKeys>",
+        ),
+        (
+            "key-count-past-the-rows",
+            listing_v2(&[], None).replace("<KeyCount>0</KeyCount>", "<KeyCount>1</KeyCount>"),
+            "<KeyCount> is \"1\", and it lists 0 keys",
+        ),
+        (
+            "no-key-count",
+            base.replace("<KeyCount>2</KeyCount>", ""),
+            "names no <KeyCount>",
+        ),
+        (
+            "a-cursor-not-sent",
+            listing_v2(&[], None).replace(
+                "</ListBucketResult>",
+                "<ContinuationToken>later</ContinuationToken></ListBucketResult>",
+            ),
+            "echoes <ContinuationToken> \"later\"; none was sent",
+        ),
+        (
+            "a-marker-on-a-version-2-page",
+            listing_v2(&[], None).replace(
+                "</ListBucketResult>",
+                "<Marker>list/m</Marker></ListBucketResult>",
+            ),
+            "echoes <Marker> \"list/m\", which this listing never sends",
+        ),
+        (
+            "more-rows-than-its-own-max-keys",
+            base.replace("<MaxKeys>2</MaxKeys>", "<MaxKeys>1</MaxKeys>"),
+            "lists 2 keys; it echoes <MaxKeys> 1",
+        ),
+        (
+            "a-next-token-on-a-page-that-ends",
+            listing_v2(&[], None).replace(
+                "</ListBucketResult>",
+                "<NextContinuationToken>more</NextContinuationToken></ListBucketResult>",
+            ),
+            "is not truncated, yet names \"more\" to continue from",
+        ),
+        (
+            "a-next-marker-on-a-version-2-page",
+            listing_v2(&[], None).replace(
+                "</ListBucketResult>",
+                "<NextMarker>list/m</NextMarker></ListBucketResult>",
+            ),
+            "names <NextMarker> \"list/m\", which this listing never reads",
+        ),
+        (
+            "out-of-order",
+            listing_v2(&["list/b", "list/a"], None),
+            "lists \"list/a\" after \"list/b\", not in ascending order",
+        ),
+        (
+            "start-after",
+            listing_v2(&[], None).replace(
+                "</ListBucketResult>",
+                "<StartAfter>list/z</StartAfter></ListBucketResult>",
+            ),
+            "echoes <StartAfter>",
+        ),
+        (
+            "delimiter",
+            listing_v2(&[], None).replace(
+                "</ListBucketResult>",
+                "<Delimiter>/</Delimiter></ListBucketResult>",
+            ),
+            "echoes <Delimiter>",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (case, page, names) in cases {
+        let mut endpoint = Endpoint::start(vec![Script::ended(ok_with_length(
+            case,
+            page.len(),
+            page.as_bytes(),
+        ))])
+        .await;
+        let client = client(endpoint.addr, deadlines());
+        let listed = bounded(case, client.list_objects_v2("list/", 2)).await;
+        drop(client);
+        let heads = endpoint.heads().await;
+        if heads.len() != 1 {
+            failures.push(format!("{case}: {} requests sent", heads.len()));
+        }
+        match listed {
+            Err(ListingError::Page {
+                page: 1,
+                cause: NoResult::Answered(answer),
+            }) if answer.head.status == 200
+                && matches!(&answer.outcome, Outcome::Unreadable { detail, .. }
+                    if detail.contains(names)) =>
+            {
+                eprintln!("GREEN {case}: {answer}");
+            }
+            other => failures.push(format!("{case}: not refused naming {names:?}: {other:?}")),
+        }
+    }
+    // The version 1 listing is held to the same, its cursor being the `<Marker>` it echoes.
+    let v1_cases = [
+        (
+            "v1-another-prefix",
+            listing_v1(&["list/a"]).replace("<Prefix>list/</Prefix>", "<Prefix>other/</Prefix>"),
+            "names the prefix",
+        ),
+        (
+            "v1-a-next-marker-on-a-page-that-ends",
+            listing_v1(&["list/a"]).replace(
+                "</ListBucketResult>",
+                "<NextMarker>list/a</NextMarker></ListBucketResult>",
+            ),
+            "is not truncated, yet names \"list/a\" to continue from",
+        ),
+        (
+            "v1-a-marker-not-sent",
+            listing_v1(&["list/a"]).replace("<Marker></Marker>", "<Marker>list/0</Marker>"),
+            "echoes <Marker> \"list/0\"; none was sent",
+        ),
+    ];
+    for (case, page, names) in v1_cases {
+        let mut endpoint = Endpoint::start(vec![Script::ended(ok_with_length(
+            case,
+            page.len(),
+            page.as_bytes(),
+        ))])
+        .await;
+        let client = client(endpoint.addr, deadlines());
+        let listed = bounded(case, client.list_objects_v1("list/", 2)).await;
+        drop(client);
+        let _ = endpoint.heads().await;
+        if !matches!(&listed, Err(ListingError::Page { page: 1, cause: NoResult::Answered(answer) })
+            if matches!(&answer.outcome, Outcome::Unreadable { detail, .. }
+                if detail.contains(names)))
+        {
+            failures.push(format!("{case}: not refused naming {names:?}: {listed:?}"));
+        }
+    }
+    // `max-keys=0` asked, `<MaxKeys>0</MaxKeys>` echoed, no row: the page is what was asked, and
+    // is read (Wyrd answers such a request with exactly that page).
+    let page = listing_v2(&[], None).replace("<MaxKeys>2</MaxKeys>", "<MaxKeys>0</MaxKeys>");
+    let mut endpoint = Endpoint::start(vec![Script::ended(ok_with_length(
+        "max-keys-0-asked",
+        page.len(),
+        page.as_bytes(),
+    ))])
+    .await;
+    let client = client(endpoint.addr, deadlines());
+    let listed = bounded("max-keys=0", client.list_objects_v2("list/", 0)).await;
+    drop(client);
+    let _ = endpoint.heads().await;
+    if !matches!(&listed, Ok(listing) if listing.entries.is_empty()) {
+        failures.push(format!("max-keys=0 asked and echoed: not read: {listed:?}"));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test]
+async fn a_version_1_page_listing_a_key_at_or_before_its_marker_is_refused() {
+    // The second page echoes the marker it was asked from, `list/b`, and lists `list/a` and
+    // `list/c`. `list/a` is not on the first page, so every key appears once across the pages:
+    // only the order shows the endpoint did not start after the marker.
+    let first = listing_v1_page(&["list/b"], true, None);
+    let second = echoing(
+        &listing_v1_page(&["list/a", "list/c"], false, None),
+        "list/b",
+    );
+    let mut endpoint = Endpoint::start(vec![
+        Script::ended(ok_with_length("page-1", first.len(), first.as_bytes())),
+        Script::ended(ok_with_length("page-2", second.len(), second.as_bytes())),
+    ])
+    .await;
+    let client = client(endpoint.addr, deadlines());
+    let listed = bounded("ListObjects", client.list_objects_v1("list/", 2)).await;
+    drop(client);
+    let _ = endpoint.heads().await;
+    let want = "lists \"list/a\", not after the <Marker> \"list/b\" it was asked from";
+    let refused = match &listed {
+        Err(ListingError::Page {
+            page: 2,
+            cause: NoResult::Answered(answer),
+        }) => matches!(&answer.outcome,
+            Outcome::Unreadable { detail, .. } if detail.contains(want)),
+        _ => false,
+    };
+    assert!(
+        refused,
+        "a page listing a key before its marker must be refused: {listed:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_later_listing_page_that_does_not_echo_its_cursor_is_refused() {
+    // The second page answers a request sent from the first page's token, and does not echo it:
+    // nothing shows it answers that request rather than another (a first page, a cached one),
+    // so it is refused, the listing with it. The same page echoing the token is read.
+    for echoes in [false, true] {
+        let first = listing_v2(&["list/a", "list/b"], Some("page-two"));
+        let second = listing_v2(&["list/c"], None);
+        let second = if echoes {
+            echoing(&second, "page-two")
+        } else {
+            second
+        };
+        let mut endpoint = Endpoint::start(vec![
+            Script::ended(ok_with_length("page-1", first.len(), first.as_bytes())),
+            Script::ended(ok_with_length("page-2", second.len(), second.as_bytes())),
+        ])
+        .await;
+        let client = client(endpoint.addr, deadlines());
+        let listed = bounded("ListObjectsV2", client.list_objects_v2("list/", 2)).await;
+        drop(client);
+        let _ = endpoint.heads().await;
+        if echoes {
+            let listing = listed.unwrap_or_else(|e| panic!("an echoing page is read: {e}"));
+            assert_eq!(listing.entries.len(), 3);
+        } else {
+            let want = "echoes <ContinuationToken> none; \"page-two\" was sent";
+            let refused = match &listed {
+                Err(ListingError::Page {
+                    page: 2,
+                    cause: NoResult::Answered(answer),
+                }) => matches!(&answer.outcome,
+                    Outcome::Unreadable { detail, .. } if detail.contains(want)),
+                _ => false,
+            };
+            assert!(
+                refused,
+                "a later page with no echo of its cursor must be refused: {listed:?}"
+            );
+        }
     }
 }
 
@@ -3570,10 +3870,13 @@ async fn list_objects_v1_follows_a_next_marker_and_the_last_key_where_a_page_nam
         // A <NextMarker> that is not the page's last key: followed, not the key.
         listing_v1_page(&["list/a", "list/b"], true, Some("list/b-continued")),
         // No <NextMarker>: continue after the last key, S3's rule for version 1.
-        listing_v1_page(&["list/c"], true, None),
+        echoing(
+            &listing_v1_page(&["list/c"], true, None),
+            "list/b-continued",
+        ),
         // An empty <NextMarker> names nothing: the last key again.
-        listing_v1_page(&["list/d"], true, Some("")),
-        listing_v1_page(&["list/e"], false, None),
+        echoing(&listing_v1_page(&["list/d"], true, Some("")), "list/c"),
+        echoing(&listing_v1_page(&["list/e"], false, None), "list/d"),
     ];
     let scripts = pages
         .iter()
@@ -3621,6 +3924,12 @@ async fn a_listing_still_truncated_after_max_listing_pages_pages_stops_there() {
                 let body = match verb {
                     DocumentVerb::ListV2 => listing_v2(&[&key], Some(&format!("token-{page}"))),
                     _ => listing_v1_page(&[&key], true, None),
+                };
+                // Each page after the first echoes the cursor its request was sent from.
+                let body = match (page, verb) {
+                    (1, _) => body,
+                    (_, DocumentVerb::ListV2) => echoing(&body, &format!("token-{}", page - 1)),
+                    _ => echoing(&body, &format!("list/{:03}", page - 1)),
                 };
                 Script::ended(ok_with_length(
                     &format!("page-{page}"),
@@ -4199,7 +4508,8 @@ async fn a_get_2xx_whose_framing_cannot_mark_the_objects_end_keeps_its_status_an
     enum Read {
         /// Refused before a byte is streamed.
         Refused(BodyError),
-        /// Streamed, and failing when drained: its bytes are not the framing it declares.
+        /// Streamed, and failing when drained: its bytes are not the framing it declares, so the
+        /// failure is `Malformed` (bytes the endpoint sent), not a transport cut.
         FailsWhenDrained,
         /// Streamed whole, to the end its framing marks.
         Whole,
@@ -4216,7 +4526,8 @@ async fn a_get_2xx_whose_framing_cannot_mark_the_objects_end_keeps_its_status_an
         };
         // Chunked beside a `Content-Length`: the `Transfer-Encoding` overrides the length (RFC
         // 9112 §6.3 rule 3), and hyper drops it before the client sees the head, so the body
-        // streams as chunked. Raw bytes that are no chunk fail when drained; whole chunks
+        // streams as chunked. Raw bytes that are no chunk fail when drained, as bytes that are
+        // not framing (`Malformed`); whole chunks
         // stream to their terminal chunk. That the server sent both, which §6.3 says to handle
         // as an error, is not reported (deferred: #1165).
         let both = [
@@ -4264,7 +4575,14 @@ async fn a_get_2xx_whose_framing_cannot_mark_the_objects_end_keeps_its_status_an
                 (Err(error), Read::Refused(expected)) => assert_eq!(error, expected, "{case}"),
                 (Ok(mut body), Read::FailsWhenDrained) => {
                     assert_eq!(body.content_length(), None, "{case}: chunked declares none");
-                    assert_body_cut(&mut body, None, &case).await;
+                    match bounded(&case, body.next_piece()).await {
+                        Err(S3Error::Body(BodyError::Malformed {
+                            declared: None,
+                            received: 0,
+                            detail,
+                        })) => assert!(!detail.is_empty(), "{case}"),
+                        other => panic!("{case}: not refused as malformed framing: {other:?}"),
+                    }
                 }
                 (Ok(mut body), Read::Whole) => {
                     assert_eq!(body.content_length(), None, "{case}: chunked declares none");

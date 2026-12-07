@@ -113,10 +113,20 @@ pub enum BodyError {
         /// The answer's `x-amz-request-id` header.
         request_id: Option<String>,
     },
-    /// GET: reading the body failed after `received` bytes (a cut connection, a framing
-    /// error such as chunked framing that ends before its terminal chunk). `declared` is the
+    /// GET: reading the body failed after `received` bytes, with nothing the endpoint sent
+    /// shown wrong (a cut connection, chunked framing that ends before its terminal chunk, a
+    /// connection the client itself lost): the body's end was not seen. `declared` is the
     /// `Content-Length`, or `None` for a chunked body, which declares none.
     Transport {
+        declared: Option<u64>,
+        received: u64,
+        detail: String,
+    },
+    /// GET: after `received` bytes of the body, bytes arrived where its chunk framing was due
+    /// that are not framing (a chunk-size line that is not hex or runs past `u64`, a chunk with
+    /// no CRLF after it). Bytes the endpoint sent, where [`BodyError::Transport`] is a body it
+    /// stopped sending. `declared` as for [`BodyError::Transport`].
+    Malformed {
         declared: Option<u64>,
         received: u64,
         detail: String,
@@ -250,6 +260,13 @@ impl fmt::Display for BodyError {
             } => write!(
                 f,
                 "reading the chunked body failed after {received} bytes: {detail}"
+            ),
+            Self::Malformed {
+                received, detail, ..
+            } => write!(
+                f,
+                "after {received} bytes of the body the endpoint sent bytes that are not its \
+                 framing: {detail}"
             ),
             Self::Length { declared, received } => write!(
                 f,

@@ -29,10 +29,11 @@
 //! empty body it is.
 //!
 //! The client then reads the body itself ([`read_whole`]), under [`BUFFERED_BODY_BUDGET`] and
-//! the body-idle and body deadlines, so a body that stalls, is cut, overruns its framing or
-//! runs past the budget is a [`BodyFailure`] beside the head it came after, never a timeout or
-//! a transport error in its place. A 2xx GET body is not read here: it streams, as
-//! [`super::S3Client::get_object`]'s does ([`Fetched`]).
+//! the body-idle and body deadlines, so a body that stalls, is cut, overruns its framing, is
+//! framed by bytes that are not framing, or runs past the budget is a [`BodyFailure`] beside the
+//! head it came after, never a timeout or a transport error in its place. A read that fails is
+//! read as `super::response`'s `failed_read` reads every one. A 2xx GET body is not read here:
+//! it streams, as [`super::S3Client::get_object`]'s does ([`Fetched`]).
 //!
 //! A call whose response the SDK never saw (no connection, a deadline before the head, a
 //! request the SDK would not build) has no head to keep, and is the [`S3Error`] it always was,
@@ -65,10 +66,12 @@ use bytes::Bytes;
 use http_body::Body as _;
 use tokio::time::Instant;
 
-use super::body::{error_chain, source_of, ObjectBody};
+use super::body::{error_chain, ObjectBody};
 use super::error::{BodyError, ErrorCode, Phase, S3Error};
-use super::response::{error_document, whole_document, Framing, BUFFERED_BODY_BUDGET};
-use super::wire::Overrun;
+use super::response::{
+    decimal_length, error_document, failed_read, whole_document, FailedRead, Framing,
+    BUFFERED_BODY_BUDGET,
+};
 use super::REQUEST_ID_HEADER;
 
 /// A response head as the server sent it: the status and every header field line, but a
@@ -90,7 +93,7 @@ pub struct Head {
 impl Head {
     /// The head of `response`, read from the raw header bytes: the SDK's UTF-8 view skips a
     /// value it cannot decode.
-    fn of(response: &HttpResponse) -> Self {
+    pub(super) fn of(response: &HttpResponse) -> Self {
         Self {
             status: response.status().as_u16(),
             fields: response
@@ -144,6 +147,16 @@ impl Head {
     /// The `x-amz-request-id` header, read as [`Head::header`] reads one.
     pub fn request_id(&self) -> Option<&str> {
         self.header(REQUEST_ID_HEADER)
+    }
+
+    /// The length the head's `Content-Length` declares, read by the rule the client frames a
+    /// body by (`super::response`, `Framing::of`): every field line together, each one or more
+    /// comma-separated copies of one decimal length, as hyper reads them. So `5, 5`, and `5` on
+    /// two lines, declare 5. `None` when the head carries no such line, or its lines do not all
+    /// give one length: the client refuses that head's body as framing that cannot mark its end.
+    pub(crate) fn content_length(&self) -> Option<u64> {
+        let lines: Vec<&[u8]> = self.header_lines("content-length").collect();
+        decimal_length(&lines)
     }
 }
 
@@ -211,9 +224,16 @@ pub enum BodyFailure {
         limit: Duration,
         received: u64,
     },
-    /// Reading failed after `received` bytes: a connection cut mid-body, a body short of its
-    /// `Content-Length`, chunked framing that ends before its terminal chunk.
+    /// Reading failed after `received` bytes, with nothing the endpoint sent shown wrong: a
+    /// connection cut mid-body, a body short of its `Content-Length`, chunked framing that ends
+    /// before its terminal chunk, a connection the client itself lost. The body's end was not
+    /// seen.
     Transport { received: u64, detail: String },
+    /// After `received` bytes of the body, bytes arrived where its chunk framing was due that
+    /// are not framing: a chunk-size line that is not hex or runs past `u64`, a chunk with no
+    /// CRLF after it. Bytes the endpoint sent, where [`BodyFailure::Transport`] is a body it
+    /// stopped sending.
+    Malformed { received: u64, detail: String },
     /// The body ended where its framing says, after `received` bytes, and the endpoint had sent
     /// at least `after` more bytes past that end.
     Overrun { received: u64, after: u64 },
@@ -266,6 +286,11 @@ impl fmt::Display for BodyFailure {
                     "reading the body failed after {received} bytes: {detail}"
                 )
             }
+            Self::Malformed { received, detail } => write!(
+                f,
+                "after {received} bytes of the body the endpoint sent bytes that are not its \
+                 framing: {detail}"
+            ),
             Self::Overrun { received, after } => write!(
                 f,
                 "the body ended where its framing says, after {received} bytes, but the \
@@ -570,7 +595,8 @@ fn framing_of_no_body(framing: Framing, status: u16, get: bool, head_request: bo
 ///
 /// The end is hyper's to find, as for a GET body (`super::body`): a `Content-Length` body is
 /// read to exactly that length, a chunked one to its terminal chunk, and a connection that
-/// closes short of either is a transport error; at that end the connector checks that nothing
+/// closes short of either is a transport error, where chunk framing that arrived and is not
+/// framing is [`BodyFailure::Malformed`]; at that end the connector checks that nothing
 /// followed it. A body that declares neither ends where the connection does, so a cut cannot
 /// be told from its end, as for every error body the SDK buffers: a cut document is still
 /// refused by its reading. A `304` has no body, whatever its `Content-Length` says
@@ -617,19 +643,19 @@ pub(super) async fn read_whole(
         match frame {
             None => return Ok(Bytes::from(held)),
             Some(Err(e)) => {
-                let detail = match source_of::<Overrun>(e.as_ref()) {
-                    Some(overrun) => {
-                        return Err(BodyFailure::Overrun {
-                            received,
-                            after: overrun.after,
-                        })
+                let detail = error_chain(e.as_ref());
+                return match failed_read(e.as_ref()) {
+                    FailedRead::Overrun(after) => Err(BodyFailure::Overrun { received, after }),
+                    FailedRead::Malformed => Err(BodyFailure::Malformed { received, detail }),
+                    FailedRead::Cut
+                        if refused_by_the_sdks_length_check(
+                            status, declared, received, &detail,
+                        ) =>
+                    {
+                        Ok(Bytes::new())
                     }
-                    None => error_chain(e.as_ref()),
+                    FailedRead::Cut => Err(BodyFailure::Transport { received, detail }),
                 };
-                if refused_by_the_sdks_length_check(status, declared, received, &detail) {
-                    return Ok(Bytes::new());
-                }
-                return Err(BodyFailure::Transport { received, detail });
             }
             // A trailer section never gets here: the connector drops it (`super::wire`).
             Some(Ok(frame)) => {

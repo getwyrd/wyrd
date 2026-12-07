@@ -22,11 +22,24 @@
 //! The buffered body of an error response is then read by [`error_document`], strictly, by the
 //! rules [`whole_document`] holds every document the client reads to.
 //!
+//! A read of a response body that fails is read one way, whoever was reading it
+//! ([`failed_read`]): bytes the endpoint sent that are wrong (framing that is not framing, bytes
+//! past the body's end) are a fact about the answer, and anything else is not: the body's end
+//! was not seen.
+//!
+//! A buffered body that fails while it is read is one the SDK reports in words only, and
+//! [`super::S3Error::Unreadable`] keeps those words. The failure that is no fact about the answer
+//! is told apart as it happens, for the calls that report it beside their outcome
+//! (`super::Seen`): a body that ended before its framing did ([`BodyCut`]), where a body that
+//! arrived and is wrong is such a fact.
+//!
 //! The verbs that report an answer whole (`super::answer`) take the body from the SDK at the
 //! same hook instead, and read it themselves; [`Framing`] and [`whole_document`] are shared
 //! with them.
 
+use std::error::Error;
 use std::fmt;
+use std::io::ErrorKind;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{ready, Context, Poll};
@@ -39,7 +52,9 @@ use aws_sdk_s3::primitives::SdkBody;
 use bytes::Bytes;
 use http_body::Frame;
 
+use super::body::{error_chain, source_of};
 use super::error::ErrorCode;
+use super::wire::Overrun;
 
 /// The most bytes of a response body the client buffers: 64 KiB.
 ///
@@ -148,8 +163,9 @@ fn ows_trimmed(mut value: &[u8]) -> &[u8] {
 
 /// The `Content-Length` field lines: one or more comma-separated copies of one decimal length,
 /// as hyper accepts (`hyper` 1.10.1 `headers.rs:45-70`). Digits only (no sign, no blank
-/// element), and no value past `u64`.
-fn decimal_length(values: &[&[u8]]) -> Option<u64> {
+/// element), and no value past `u64`. `None` for no line at all, and for lines that do not all
+/// give one length.
+pub(super) fn decimal_length(values: &[&[u8]]) -> Option<u64> {
     let mut length = None;
     for element in values.iter().flat_map(|value| value.split(|&b| b == b',')) {
         let digits = ows_trimmed(element);
@@ -222,18 +238,95 @@ impl fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
+/// A body the SDK was buffering that ended before its framing did, with nothing the endpoint
+/// sent shown wrong ([`FailedRead::Cut`]): the peer closed short of the declared
+/// `Content-Length` or of a chunked body's terminal chunk, reset the connection, the socket
+/// failed, or the client lost the connection itself. Both facts are the client's own
+/// measurement, taken as the read failed. Nothing in it says the answer is wrong: only that its
+/// end was not seen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BodyCut {
+    /// The body bytes that had arrived before the cut. None of a PUT's or a DELETE's success:
+    /// the first byte of one is refused instead, as a body that success never has.
+    pub(crate) received: u64,
+    /// What the failed read reported, with its source chain.
+    pub(crate) detail: String,
+}
+
+impl fmt::Display for BodyCut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the connection ended the response body after {} bytes, before its framing did: {}",
+            self.received, self.detail
+        )
+    }
+}
+
+/// What a failed read of a response body is evidence of ([`failed_read`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FailedRead {
+    /// The body ended where its framing says, and the endpoint had sent at least this many
+    /// bytes past that end (`super::wire`'s `Overrun`).
+    Overrun(u64),
+    /// Bytes arrived where the body's framing was due, and they are not framing: the endpoint
+    /// sent them, so they are a fact about its answer.
+    Malformed,
+    /// Neither: nothing the endpoint sent is shown wrong. The body's end was not seen.
+    Cut,
+}
+
+/// What `e`, a failed read of a response body, is evidence of. The one reading of such a
+/// failure, for every body the client reads and whoever buffers it: the SDK ([`Budgeted`]), the
+/// client itself (`super::answer`'s `read_whole`), or the caller piece by piece
+/// ([`super::ObjectBody`]).
+///
+/// The rule: **a failed read is a fact about the answer only on bytes that arrived.** Two
+/// failures are that. The connector finds bytes after the body's end (`Overrun`). And hyper's
+/// decoder gives chunk framing it cannot read (a size line that is not hex or runs past `u64`,
+/// a missing CRLF, an extension or trailer section past its limit) an I/O error of kind
+/// `InvalidInput` or `InvalidData` (`hyper` 1.12.0 `proto/h1/decode.rs:266-283`, `:366-679`).
+///
+/// Every other failure is a cut, which claims less. hyper reports a connection that closes
+/// before the body's end as `UnexpectedEof` (`decode.rs:160-164` short of a `Content-Length`,
+/// `:255-259` inside chunk framing, `:491-497` inside chunk data), and a socket's own failure
+/// (a reset, a timeout the kernel reports) under the kind the socket gave. A failure with no
+/// I/O error beneath it is a cut too: hyper's own account of a connection that failed or was
+/// dropped under a body (`proto/h1/dispatch.rs:132`, `:559`), a count the connector could not
+/// take (a socket it could not check, a connection task that ended first: `super::wire`), and
+/// any failure this does not know. None of them is a byte the endpoint sent.
+///
+/// [`Refusal`], this module's own finding about bytes that arrived, never comes here: the guard
+/// raises it itself, on a read that did not fail.
+pub(super) fn failed_read(e: &(dyn Error + 'static)) -> FailedRead {
+    if let Some(overrun) = source_of::<Overrun>(e) {
+        return FailedRead::Overrun(overrun.after);
+    }
+    match source_of::<std::io::Error>(e).map(std::io::Error::kind) {
+        Some(ErrorKind::InvalidInput | ErrorKind::InvalidData) => FailedRead::Malformed,
+        _ => FailedRead::Cut,
+    }
+}
+
 /// The per-call interceptor described in the module docs.
 #[derive(Debug)]
 pub(super) struct ResponseGuard {
     /// Where a streamed success's framing is recorded; `None` for a call whose every
     /// response body is buffered.
     streamed: Option<Arc<OnceLock<Framing>>>,
+    /// Where a cut of a buffered body is recorded ([`BodyCut`]); `None` for a GET, which
+    /// reports none.
+    cut: Option<Arc<OnceLock<BodyCut>>>,
 }
 
 impl ResponseGuard {
-    /// For a PUT or a DELETE: the SDK buffers every response body.
-    pub(super) fn buffered() -> Self {
-        Self { streamed: None }
+    /// For a PUT or a DELETE: the SDK buffers every response body, and a cut of it is recorded
+    /// in `cut`.
+    pub(super) fn buffered(cut: Arc<OnceLock<BodyCut>>) -> Self {
+        Self {
+            streamed: None,
+            cut: Some(cut),
+        }
     }
 
     /// For a GET: a success streams, and its framing is recorded in the returned slot.
@@ -241,6 +334,7 @@ impl ResponseGuard {
         let slot = Arc::new(OnceLock::new());
         let guard = Self {
             streamed: Some(Arc::clone(&slot)),
+            cut: None,
         };
         (guard, slot)
     }
@@ -290,6 +384,7 @@ impl Intercept for ResponseGuard {
             cap,
             received: 0,
             exceeded: false,
+            cut: self.cut.clone(),
         });
         Ok(())
     }
@@ -328,11 +423,17 @@ impl Cap {
 /// It keeps the default `is_end_stream` and `size_hint`, which promise nothing: the SDK's
 /// collection reads neither, and an exact hint forwarded from a large declared length would
 /// invite a consumer to reserve that much.
+///
+/// A read that fails is passed on as the failure it is. One that shows nothing the endpoint
+/// sent wrong ([`FailedRead::Cut`]) is also recorded in `cut`, with the bytes counted so far
+/// ([`BodyCut`]).
 struct Budgeted {
     inner: SdkBody,
     cap: Cap,
     received: u64,
     exceeded: bool,
+    /// Where a cut of this body is recorded, for a call that reports one.
+    cut: Option<Arc<OnceLock<BodyCut>>>,
 }
 
 impl http_body::Body for Budgeted {
@@ -358,6 +459,16 @@ impl http_body::Body for Budgeted {
             if this.received > this.cap.bytes() {
                 this.exceeded = true;
                 return Poll::Ready(Some(Err(this.cap.refusal(this.received).into())));
+            }
+        }
+        if let (Some(Err(e)), Some(slot)) = (&frame, &this.cut) {
+            if failed_read(e.as_ref()) == FailedRead::Cut {
+                // One response per call (retries are off), and the SDK drops a body at its
+                // first error, so the slot is empty here.
+                let _ = slot.set(BodyCut {
+                    received: this.received,
+                    detail: error_chain(e.as_ref()),
+                });
             }
         }
         Poll::Ready(frame)
@@ -584,4 +695,155 @@ fn start_tag_end(xml: &[u8]) -> Option<usize> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    //! [`failed_read`], the one reading of a body read that failed, and what [`Budgeted`]
+    //! records of it for a PUT or a DELETE. The failures are built here, each of the type the
+    //! client meets it as: the legs that reach them over a socket
+    //! (`tests/smoke_loopback.rs`, `tests/s3_client_*.rs`) cannot make a connection task end
+    //! early, or pick the kind a socket fails with.
+
+    use std::io;
+
+    use http_body::Body as _;
+
+    use super::*;
+
+    /// `inner`, one level down a source chain: hyper and the SDK both wrap what they pass on.
+    #[derive(Debug)]
+    struct Wrapped(BoxError);
+
+    impl fmt::Display for Wrapped {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("error reading a body from connection")
+        }
+    }
+
+    impl Error for Wrapped {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            Some(self.0.as_ref())
+        }
+    }
+
+    /// What the connector fails a body with when it could not count what followed the response
+    /// (`super::wire`'s `State::Lost`): a message, with no I/O error beneath it.
+    fn lost() -> BoxError {
+        "the connection's task ended before it counted what followed the response".into()
+    }
+
+    fn read_of(e: BoxError) -> FailedRead {
+        // As found bare, and as found beneath a wrapper: the reading follows the source chain.
+        let bare = failed_read(e.as_ref());
+        let wrapped = Wrapped(e);
+        assert_eq!(failed_read(&wrapped), bare, "{wrapped:?}");
+        bare
+    }
+
+    #[test]
+    fn a_failed_read_is_a_fact_about_the_answer_only_on_bytes_that_arrived() {
+        // Bytes the endpoint sent: past the body's end, or where framing was due.
+        assert_eq!(read_of(Overrun { after: 3 }.into()), FailedRead::Overrun(3));
+        for kind in [ErrorKind::InvalidInput, ErrorKind::InvalidData] {
+            assert_eq!(
+                read_of(io::Error::new(kind, "Invalid chunk size line").into()),
+                FailedRead::Malformed,
+                "{kind:?}"
+            );
+        }
+        // No byte the endpoint sent: a close before the body's end, and a socket's own failures.
+        for kind in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+            ErrorKind::TimedOut,
+            ErrorKind::Other,
+        ] {
+            assert_eq!(
+                read_of(io::Error::new(kind, "the socket's account").into()),
+                FailedRead::Cut,
+                "{kind:?}"
+            );
+        }
+        // Nor is a failure with no I/O error beneath it: the client lost the body itself.
+        assert_eq!(read_of(lost()), FailedRead::Cut);
+    }
+
+    /// A body whose first read fails with `e`, after `before` (when it holds any bytes).
+    #[derive(Debug)]
+    struct Fails {
+        before: Option<Bytes>,
+        e: Option<BoxError>,
+    }
+
+    impl http_body::Body for Fails {
+        type Data = Bytes;
+        type Error = BoxError;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+            let this = self.get_mut();
+            if let Some(before) = this.before.take().filter(|bytes| !bytes.is_empty()) {
+                return Poll::Ready(Some(Ok(Frame::data(before))));
+            }
+            Poll::Ready(this.e.take().map(Err))
+        }
+    }
+
+    /// The cut [`Budgeted`] records, under `cap`, of a buffered body that gives `before` and
+    /// then fails with `e`; the body is read until it ends or fails, as the SDK reads one.
+    async fn cut_recorded(cap: Cap, before: &'static [u8], e: BoxError) -> Option<BodyCut> {
+        let slot = Arc::new(OnceLock::new());
+        let mut body = Budgeted {
+            inner: SdkBody::from_body_1_x(Fails {
+                before: Some(Bytes::from_static(before)),
+                e: Some(e),
+            }),
+            cap,
+            received: 0,
+            exceeded: false,
+            cut: Some(Arc::clone(&slot)),
+        };
+        loop {
+            let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+            match frame {
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => break,
+            }
+        }
+        slot.get().cloned()
+    }
+
+    #[tokio::test]
+    async fn a_buffered_body_the_client_lost_is_recorded_as_cut_and_malformed_framing_is_not() {
+        // A PUT's success, no byte of body yet. A body lost with no I/O error beneath the
+        // failure is cut, as one whose connection closed is: neither is a byte the endpoint
+        // sent, so neither may be read as an answer that is wrong.
+        let cut = cut_recorded(Cap::NoBody, b"", lost()).await;
+        assert_eq!(cut.as_ref().map(|cut| cut.received), Some(0), "{cut:?}");
+        let eof = io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "unexpected EOF during chunk size line",
+        );
+        let cut = cut_recorded(Cap::NoBody, b"", eof.into()).await;
+        assert_eq!(cut.as_ref().map(|cut| cut.received), Some(0), "{cut:?}");
+        // An error response's body, four bytes in: the count is what had arrived.
+        let cut = cut_recorded(Cap::Budget, b"<Err", lost()).await;
+        assert_eq!(cut.as_ref().map(|cut| cut.received), Some(4), "{cut:?}");
+        // Bytes that arrived and are wrong are no cut: nothing is recorded, and the failure
+        // stands as the answer's.
+        let not_framing = io::Error::new(ErrorKind::InvalidInput, "Invalid chunk size line");
+        assert_eq!(
+            cut_recorded(Cap::NoBody, b"", not_framing.into()).await,
+            None
+        );
+        assert_eq!(
+            cut_recorded(Cap::NoBody, b"", Overrun { after: 1 }.into()).await,
+            None
+        );
+    }
 }

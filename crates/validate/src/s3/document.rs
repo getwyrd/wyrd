@@ -173,6 +173,174 @@ pub(super) struct Page {
     pub(super) entries: Vec<ListEntry>,
     /// What the next request continues from, or `None` when this page ends the listing.
     pub(super) next: Option<String>,
+    /// The `<Name>`: the bucket the page says it lists.
+    name: Option<String>,
+    /// The `<Prefix>`: the prefix the page says it lists under (absent read as none).
+    prefix: Option<String>,
+    /// The scope the page echoes besides its bucket and prefix ([`Page::answering`]).
+    echoed: Echoed,
+}
+
+/// What a page echoes of the request it answers, beside its bucket and prefix: each element as
+/// sent, when it is there.
+#[derive(Debug, Default)]
+struct Echoed {
+    max_keys: Option<String>,
+    key_count: Option<String>,
+    continuation: Option<String>,
+    start_after: Option<String>,
+    marker: Option<String>,
+    delimiter: Option<String>,
+}
+
+impl Page {
+    /// This page, if it answers what was asked of it: `bucket`, `prefix` (an absent `<Prefix>`
+    /// names the empty one), at most `max_keys` keys, from `from` (the continuation token or
+    /// marker sent, `None` on a first page), with no delimiter and no `start-after`, which the
+    /// client never sends. So the page must name the bucket and prefix; echo a `<MaxKeys>` of at
+    /// most `max_keys` (0 only when 0 was asked), and list no more rows than either; echo no
+    /// `<StartAfter>` or `<Delimiter>`; echo exactly `from` as its version's cursor
+    /// (`<ContinuationToken>`, or `<Marker>`, empty or absent for none) and none of the other
+    /// version's; list its keys in ascending byte order, and, a version 1 page asked
+    /// from a marker, only keys after it; and, a version 2 page, count in `<KeyCount>` exactly
+    /// the rows it lists. A page
+    /// of another scope (a cached or misrouted answer: another bucket, prefix or cursor, a
+    /// `max-keys=0` not asked) is no evidence about the one asked, and one whose count disagrees
+    /// with its rows is missing some: either is refused, so an empty page is taken as proof that
+    /// the asked scope holds nothing only when it says it is that scope's first page and holds
+    /// no row.
+    pub(super) fn answering(
+        self,
+        bucket: &str,
+        prefix: &str,
+        max_keys: u16,
+        from: Option<&str>,
+        version: Version,
+    ) -> Result<Self, String> {
+        match self.name.as_deref() {
+            Some(name) if name == bucket => {}
+            Some(name) => {
+                return Err(format!(
+                    "the listing names the bucket {name:?}; {bucket:?} was asked"
+                ))
+            }
+            None => return Err("the listing names no <Name>".to_string()),
+        }
+        let listed = self.prefix.as_deref().unwrap_or_default();
+        if listed != prefix {
+            return Err(format!(
+                "the listing names the prefix {listed:?}; {prefix:?} was asked"
+            ));
+        }
+        if self.entries.len() > usize::from(max_keys) {
+            return Err(format!(
+                "the listing page lists {} keys; max-keys={max_keys} was asked",
+                self.entries.len()
+            ));
+        }
+        let echoed = &self.echoed;
+        match echoed.max_keys.as_deref().map(|text| (text, decimal(text))) {
+            // At most what was asked, and none only when none was asked.
+            Some((_, Some(echo)))
+                if echo <= u64::from(max_keys) && (echo >= 1 || max_keys == 0) =>
+            {
+                // The page holds to the limit it declares, as to the one asked.
+                if self.entries.len() as u64 > echo {
+                    return Err(format!(
+                        "the listing page lists {} keys; it echoes <MaxKeys> {echo}",
+                        self.entries.len()
+                    ));
+                }
+            }
+            Some((text, _)) => {
+                return Err(format!(
+                    "the listing echoes <MaxKeys> {text:?}; max-keys={max_keys} was asked"
+                ))
+            }
+            None => return Err("the listing echoes no <MaxKeys>".to_string()),
+        }
+        for (element, value) in [
+            ("StartAfter", &echoed.start_after),
+            ("Delimiter", &echoed.delimiter),
+        ] {
+            if let Some(value) = value {
+                return Err(format!(
+                    "the listing echoes <{element}> {value:?}, which was never sent"
+                ));
+            }
+        }
+        let ((cursor, element), (other, other_element)) = match version {
+            Version::V2 => (
+                (&echoed.continuation, "ContinuationToken"),
+                (&echoed.marker, "Marker"),
+            ),
+            Version::V1 => (
+                (&echoed.marker, "Marker"),
+                (&echoed.continuation, "ContinuationToken"),
+            ),
+        };
+        // The other version's cursor is never sent: any of it is another request's page.
+        if let Some(echo) = other.as_deref().filter(|echo| !echo.is_empty()) {
+            return Err(format!(
+                "the listing echoes <{other_element}> {echo:?}, which this listing never sends"
+            ));
+        }
+        // An echo of no cursor is an empty `<Marker>` (version 1 echoes one on every page). A
+        // page asked from a cursor must echo that one: S3 and Wyrd both do, and one that does
+        // not cannot show it answers that request.
+        let echo = cursor.as_deref().filter(|echo| !echo.is_empty());
+        if echo != from {
+            let echo = echo.map_or_else(|| "none".to_string(), |echo| format!("{echo:?}"));
+            let sent = from.map_or_else(|| "none".to_string(), |from| format!("{from:?}"));
+            return Err(format!(
+                "the listing echoes <{element}> {echo}; {sent} was sent"
+            ));
+        }
+        // S3 lists keys in ascending UTF-8 byte order, and a version 1 page asked from a marker
+        // lists only keys after it: a page that does not is not the page asked, though the keys
+        // of every page together could still look right. A key listed twice is the caller's
+        // to judge, against what it wrote, on one page as across pages.
+        if let Some(pair) = self
+            .entries
+            .windows(2)
+            .find(|pair| pair[0].key.as_bytes() > pair[1].key.as_bytes())
+        {
+            return Err(format!(
+                "the listing page lists {:?} after {:?}, not in ascending order",
+                pair[1].key, pair[0].key
+            ));
+        }
+        if let (Version::V1, Some(marker)) = (version, from) {
+            if let Some(entry) = self
+                .entries
+                .iter()
+                .find(|entry| entry.key.as_bytes() <= marker.as_bytes())
+            {
+                return Err(format!(
+                    "the listing page lists {:?}, not after the <Marker> {marker:?} it was asked \
+                     from",
+                    entry.key
+                ));
+            }
+        }
+        if version == Version::V2 {
+            let rows = self.entries.len();
+            match echoed
+                .key_count
+                .as_deref()
+                .map(|text| (text, decimal(text)))
+            {
+                Some((_, Some(count))) if count == rows as u64 => {}
+                Some((text, _)) => {
+                    return Err(format!(
+                        "the listing's <KeyCount> is {text:?}, and it lists {rows} keys"
+                    ))
+                }
+                None => return Err("the listing names no <KeyCount>".to_string()),
+            }
+        }
+        Ok(self)
+    }
 }
 
 const LISTING: &str = "ListBucketResult";
@@ -182,16 +350,47 @@ const DELETE_RESULT: &str = "DeleteResult";
 /// `true` or `false`; every `<Contents>` has exactly one `<Key>` and one `<Size>` (decimal
 /// digits only) and at most one `<ETag>`. A truncated page must say what the next request
 /// continues from (see [`Version`]); a page that cannot is refused, since following it would
-/// either stop short or start over.
+/// either stop short or start over. A page with a `<CommonPrefixes>` is refused too: the client
+/// never sends a delimiter, so a group there stands for keys the page does not list, and reading
+/// only its `<Contents>` would report a prefix that holds them as one that holds nothing. So is
+/// a page that ends the listing yet names a cursor to continue from, or names the other
+/// version's next cursor: it cannot show whether more keys follow.
 pub(super) fn listing_page(body: &[u8], version: Version) -> Result<Page, String> {
     let document = whole_document(body, LISTING)
         .map_err(|fault| fault.describe("the listing body", LISTING))?;
     let root = document.root_element();
-    let [truncated, token, marker] = fields(
+    let [truncated, token, marker, name, prefix] = fields(
         root,
         LISTING,
-        ["IsTruncated", "NextContinuationToken", "NextMarker"],
+        [
+            "IsTruncated",
+            "NextContinuationToken",
+            "NextMarker",
+            "Name",
+            "Prefix",
+        ],
     )?;
+    // What the page echoes of its request, held to it by `Page::answering`.
+    let [max_keys, key_count, continuation, start_after, request_marker, delimiter] = fields(
+        root,
+        LISTING,
+        [
+            "MaxKeys",
+            "KeyCount",
+            "ContinuationToken",
+            "StartAfter",
+            "Marker",
+            "Delimiter",
+        ],
+    )?;
+    let echoed = Echoed {
+        max_keys,
+        key_count,
+        continuation,
+        start_after,
+        marker: request_marker,
+        delimiter,
+    };
     let truncated = match truncated.as_deref() {
         Some("true") => true,
         Some("false") => false,
@@ -202,6 +401,20 @@ pub(super) fn listing_page(body: &[u8], version: Version) -> Result<Page, String
         }
         None => return Err("the listing names no <IsTruncated>".to_string()),
     };
+    if let Some(group) = root
+        .children()
+        .find(|node| node.is_element() && node.tag_name().name() == "CommonPrefixes")
+    {
+        let prefix = group
+            .children()
+            .find(|node| node.is_element() && node.tag_name().name() == "Prefix")
+            .and_then(|node| node.text())
+            .unwrap_or_default();
+        return Err(format!(
+            "the listing groups keys under the <CommonPrefixes> {prefix:?}, though no delimiter \
+             was sent: the keys it stands for are not listed"
+        ));
+    }
     let mut entries = Vec::new();
     for contents in root
         .children()
@@ -214,6 +427,22 @@ pub(super) fn listing_page(body: &[u8], version: Version) -> Result<Page, String
             format!("the <Size> of {key:?} is {size:?}, not a decimal number of bytes")
         })?;
         entries.push(ListEntry { key, size, etag });
+    }
+    // A cursor to continue from on a page that ends the listing, or the other version's cursor,
+    // contradicts the page: it cannot show whether more keys follow.
+    let (own, other, other_element) = match version {
+        Version::V2 => (&token, &marker, "NextMarker"),
+        Version::V1 => (&marker, &token, "NextContinuationToken"),
+    };
+    if let Some(other) = other.as_deref().filter(|other| !other.is_empty()) {
+        return Err(format!(
+            "the listing page names <{other_element}> {other:?}, which this listing never reads"
+        ));
+    }
+    if let (false, Some(own)) = (truncated, own.as_deref().filter(|own| !own.is_empty())) {
+        return Err(format!(
+            "the listing page is not truncated, yet names {own:?} to continue from"
+        ));
     }
     let next = match (truncated, version) {
         (false, _) => None,
@@ -231,7 +460,13 @@ pub(super) fn listing_page(body: &[u8], version: Version) -> Result<Page, String
                 )?,
         ),
     };
-    Ok(Page { entries, next })
+    Ok(Page {
+        entries,
+        next,
+        name,
+        prefix,
+        echoed,
+    })
 }
 
 /// The rows of a `<DeleteResult>`, in document order: every `<Deleted>` with exactly one

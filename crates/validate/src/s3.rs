@@ -50,9 +50,13 @@
 //! * answers kept whole for the verbs `smoke` sends beyond those three (`s3/verbs.rs`, #938):
 //!   HEAD, a ranged and a conditional GET, `ListObjectsV2` and `ListObjects` followed across
 //!   pages, bulk `DeleteObjects` row by row, and one [`Probe`] of each operation the capability
-//!   matrix may declare unsupported. Each reports the head as the server sent it, every header
-//!   field line included but a `Content-Length` beside a `Transfer-Encoding`, which hyper
-//!   drops (above), and reads the body itself, under the budget and the body deadlines,
+//!   matrix may declare unsupported; and, for `smoke` alone (#939), a whole GET and one page of
+//!   either listing reported the same way, and, beside a PUT's and a DELETE's outcome, the
+//!   head of its answer, whether that answer's body ended before its framing did, and, for a
+//!   PUT, whether its source had ended when the head arrived (`Seen`). Each reports the head as
+//!   the server sent it, every header field line included but a `Content-Length` beside a
+//!   `Transfer-Encoding`, which hyper drops (above), and reads the body itself, under the
+//!   budget and the body deadlines,
 //!   so a body that fails after a 2xx head is reported beside that 2xx, never in its place
 //!   ([`Answer`], `s3/answer.rs`), and a 2xx that carries an S3 `<Error>` document in place
 //!   of its success body is reported with that document's code and message beside the 2xx.
@@ -61,8 +65,10 @@
 //!   [`S3Error::RequestNotBuilt`], since nothing was sent: an endpoint `PathStyle` refuses, a
 //!   bucket name the SDK reads as none (empty or all white space), a bucket name that makes the
 //!   URL longer than an `http` URI may be, a [`Probe`]'s key or upload id too long for one. The
-//!   SDK panics on a key too long for a URI, so [`S3Client::probe`] refuses it first; the other
-//!   verbs that name a key do not check it.
+//!   SDK panics on a key too long for a URI, so [`S3Client::probe`] refuses it first, and every
+//!   listing refuses a prefix and continuation too long for one, the continuation being the
+//!   endpoint's to choose; the other verbs that name a key do not check it (`smoke` refuses a
+//!   `--run-id` under which a key it writes would pass S3's 1,024 bytes).
 
 mod answer;
 mod body;
@@ -74,7 +80,7 @@ mod wire;
 
 use std::fmt::Write as _;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use aws_sdk_s3::config::endpoint::{Endpoint, EndpointFuture, Params, ResolveEndpoint};
@@ -100,6 +106,7 @@ pub use response::BUFFERED_BODY_BUDGET;
 pub use verbs::Probe;
 
 use body::Upload;
+pub(crate) use response::BodyCut;
 use response::{error_document, Framing, ResponseGuard};
 use wire::WireClient;
 
@@ -240,15 +247,15 @@ impl S3Client {
     /// hyper, which it does not: it looks at the socket only once a response has ended
     /// (`s3/wire.rs`).
     ///
-    /// Nothing detects a false receipt of either kind today: no scenario drives this client
-    /// yet. Once scenarios do, the read-back check of proposal 0017's oracle will catch one
-    /// only on a single-writer key that is read back before its next successful overwrite.
-    /// That read hashes to a prior generation, or is a `404`: a fatal `integrity` or `oracle`
-    /// failure. It will not catch every one. On the contention pool a read may return any
-    /// value written to the key, and the key may settle on any of them, so a concurrent PUT
-    /// the server never got can leave another permitted value and no mismatch. A
-    /// single-writer write that is overwritten before anything reads it back leaves no trace
-    /// either.
+    /// The read-back check of proposal 0017's oracle catches a false receipt only on a
+    /// single-writer key that is read back before its next successful overwrite. That read
+    /// hashes to a prior generation, or is a `404`: a fatal `integrity` or `oracle` failure.
+    /// `smoke` (#939) writes each key once and reads it back right after its PUT, so it
+    /// catches one there. Later scenarios will not catch every one. On the contention pool a
+    /// read may return any value written to the key, and the key may settle on any of them, so
+    /// a concurrent PUT the server never got can leave another permitted value and no
+    /// mismatch. A single-writer write that is overwritten before anything reads it back
+    /// leaves no trace either.
     ///
     /// **Nothing outlives the call.** When this returns, the source has been dropped and the
     /// connection closed, whatever the server did: answered early, stopped reading, or both.
@@ -273,6 +280,35 @@ impl S3Client {
     /// addresses, a wider `net.ipv4.ip_local_port_range`, or `net.ipv4.tcp_tw_reuse = 1`
     /// (Linux's default, `2`, reuses ports on loopback only).
     pub async fn put_object(&self, key: &str, source: PutSource) -> Result<PutOutcome, S3Error> {
+        self.put_object_seen(key, source).await.0
+    }
+
+    /// [`S3Client::put_object`], with what the call saw of its answer ([`Seen`]): the head as
+    /// it arrived (status and every header field line), whenever a response reached the
+    /// client, whether the source had ended by then, and a cut of the answer's body. The
+    /// outcome is the one `put_object` reports; the rest adds what that outcome does not keep,
+    /// which 2xx a success was, the headers beside it, whether an answer the outcome calls
+    /// unreadable was only cut short, and whether a head whose body a deadline then cut had
+    /// come early, for `smoke` to hold the answer to the capability matrix's `PutObject` row
+    /// (#939).
+    pub(crate) async fn put_object_seen(
+        &self,
+        key: &str,
+        source: PutSource,
+    ) -> (Result<PutOutcome, S3Error>, Seen) {
+        let recorded = Recorded::default();
+        let outcome = self.put_recording(key, source, &recorded).await;
+        (outcome, recorded.seen())
+    }
+
+    /// The body of [`S3Client::put_object_seen`]: the PUT, what it saw of its answer recorded
+    /// into `recorded`.
+    async fn put_recording(
+        &self,
+        key: &str,
+        source: PutSource,
+        recorded: &Recorded,
+    ) -> Result<PutOutcome, S3Error> {
         let length = i64::try_from(source.length()).map_err(|_| S3Error::RequestNotBuilt {
             detail: format!(
                 "declared length {} does not fit a Content-Length",
@@ -289,11 +325,18 @@ impl S3Client {
             .body(ByteStream::from_body_1_x(body))
             .customize()
             .interceptor(ResponseArrival(Arc::clone(&upload)))
-            .interceptor(ResponseGuard::buffered())
+            .interceptor(HeadSeen(Arc::clone(&recorded.head)))
+            .interceptor(ResponseGuard::buffered(Arc::clone(&recorded.cut)))
             .send();
         let sent = on_own_runtime(upload.request_first(request)).await?;
         // The source has been dropped and the connection closed by here.
         //
+        // How the source stood when the head arrived is kept for the caller whatever became of
+        // the answer after it: the checks below read it only for a success head the SDK handed
+        // back, and a head whose body a deadline cut is not one of those.
+        if let Some(ended) = upload.source_ended_at_the_answer() {
+            let _ = recorded.source_ended.set(ended);
+        }
         // Whether an answer came early is settled by its head: a success head that arrived
         // before the source had ended is the early acknowledgement, whether its body is then
         // read whole or refused while being read (a PUT success carries no body, so any is
@@ -353,16 +396,28 @@ impl S3Client {
 
     /// DELETE `key`.
     pub async fn delete_object(&self, key: &str) -> Result<(), S3Error> {
-        self.sdk
+        self.delete_object_seen(key).await.0
+    }
+
+    /// [`S3Client::delete_object`], with what the call saw of its answer ([`Seen`]), as
+    /// [`S3Client::put_object_seen`] reports a PUT's: which 2xx a success was and its headers,
+    /// and a cut of the answer's body by its connection, for `smoke` to hold the answer to the
+    /// capability matrix's `DeleteObject` row (#939).
+    pub(crate) async fn delete_object_seen(&self, key: &str) -> (Result<(), S3Error>, Seen) {
+        let recorded = Recorded::default();
+        let outcome = self
+            .sdk
             .delete_object()
             .bucket(&self.bucket)
             .key(key)
             .customize()
-            .interceptor(ResponseGuard::buffered())
+            .interceptor(HeadSeen(Arc::clone(&recorded.head)))
+            .interceptor(ResponseGuard::buffered(Arc::clone(&recorded.cut)))
             .send()
             .await
             .map(|_| ())
-            .map_err(|e| self.classify(e))
+            .map_err(|e| self.classify(e));
+        (outcome, recorded.seen())
     }
 
     /// Map an SDK failure onto the one [`S3Error`] variant for where it happened.
@@ -653,6 +708,69 @@ impl Intercept for ResponseArrival {
         _cfg: &mut ConfigBag,
     ) -> Result<(), BoxError> {
         self.0.answered(request_id(context.response()));
+        Ok(())
+    }
+}
+
+/// What a PUT or a DELETE saw of its answer, beside the outcome the call reports
+/// ([`S3Client::put_object_seen`], [`S3Client::delete_object_seen`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Seen {
+    /// The head as it arrived: the status and every header field line. `None` when no
+    /// response head arrived.
+    pub(crate) head: Option<Head>,
+    /// The cut, when the answer's body ended before its framing did with nothing the endpoint
+    /// sent shown wrong ([`BodyCut`]). The call's outcome is then [`S3Error::Unreadable`], as it
+    /// is for a body that arrived and is wrong; this is what tells the two apart. `None` for
+    /// every other outcome.
+    pub(crate) cut: Option<BodyCut>,
+    /// For a PUT: whether its source had ended when the response head arrived, as the client
+    /// recorded it at that moment (`body::Upload`). It stands however the answer's body then
+    /// ended, a deadline that cut the wait for it included. `None` when no response head
+    /// arrived, and for a DELETE, which has no source.
+    pub(crate) source_ended: Option<bool>,
+}
+
+/// Where a PUT or a DELETE records what [`Seen`] reports: its interceptors the head
+/// ([`HeadSeen`]) and a cut of the body ([`ResponseGuard::buffered`]), and a PUT itself how its
+/// source stood when the head arrived.
+#[derive(Debug, Default)]
+struct Recorded {
+    head: Arc<OnceLock<Head>>,
+    cut: Arc<OnceLock<BodyCut>>,
+    source_ended: OnceLock<bool>,
+}
+
+impl Recorded {
+    /// What was recorded, once the call has returned.
+    fn seen(&self) -> Seen {
+        Seen {
+            head: self.head.get().cloned(),
+            cut: self.cut.get().cloned(),
+            source_ended: self.source_ended.get().copied(),
+        }
+    }
+}
+
+/// Records the head of a call's response as it arrived, status and every header field line
+/// ([`Head`]), at the hook `s3/answer.rs`'s capture records one: before any interceptor may
+/// change the response. It reads only, and leaves the body to the SDK and the
+/// [`ResponseGuard`]. Retries are off, so a call gets one response at most.
+#[derive(Debug)]
+struct HeadSeen(Arc<OnceLock<Head>>);
+
+impl Intercept for HeadSeen {
+    fn name(&self) -> &'static str {
+        "wyrd-validate response head"
+    }
+
+    fn read_after_transmit(
+        &self,
+        context: &BeforeDeserializationInterceptorContextRef<'_>,
+        _runtime_components: &RuntimeComponents,
+        _cfg: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        let _ = self.0.set(Head::of(context.response()));
         Ok(())
     }
 }

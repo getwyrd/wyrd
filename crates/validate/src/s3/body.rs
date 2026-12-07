@@ -24,7 +24,7 @@ use tokio::task::Unconstrained;
 use tokio::time::Instant;
 
 use super::error::{BodyError, Phase, S3Error};
-use super::wire::Overrun;
+use super::response::{failed_read, FailedRead};
 
 /// The pieces of a PUT body.
 type Pieces = Pin<Box<dyn Stream<Item = Result<Bytes, BoxError>> + Send + Sync>>;
@@ -133,6 +133,14 @@ impl Upload {
     /// The source's own failure, if it failed.
     pub(super) fn failure(&self) -> Option<&BodyError> {
         self.failure.get()
+    }
+
+    /// Whether the source had ended when the request saw the response head, as recorded then
+    /// ([`Upload::answered`]); `None` when the request saw no response head. The record does
+    /// not change afterwards, however the answer's body then ends: read whole, refused, cut, or
+    /// never, a deadline ending the wait.
+    pub(super) fn source_ended_at_the_answer(&self) -> Option<bool> {
+        self.answer.get().map(|answer| answer.source_ended)
     }
 
     /// The error for a success that arrived before the source had ended; `None` when the
@@ -382,8 +390,9 @@ pub(super) fn error_chain(err: &(dyn Error + 'static)) -> String {
 /// window cannot keep the caller pending past it. The body ends only where its framing says
 /// it does: at its declared `Content-Length`, or at the terminal chunk of a chunked body. A
 /// body that fails, ends short of that point or runs past it is a [`BodyError`], never a
-/// shorter or longer object. After the first error every later call returns that error
-/// again.
+/// shorter or longer object: [`BodyError::Transport`] when its end was not seen,
+/// [`BodyError::Malformed`] when bytes arrived that are not its framing. After the first error
+/// every later call returns that error again.
 ///
 /// No byte budget applies here: the body streams, so what the client holds of it does not
 /// grow with its size ([`super::BUFFERED_BODY_BUDGET`] caps only the bodies the SDK
@@ -489,20 +498,31 @@ impl ObjectBody {
                 self.received = received;
                 Ok(Some(piece))
             }
-            // A read that failed, or the connector's check at the body's end (`s3/wire.rs`):
-            // hyper's body ended where the framing says, and more had arrived past it.
-            Some(Err(e)) => Err(S3Error::Body(match source_of::<Overrun>(&e) {
-                Some(overrun) => BodyError::Overrun {
-                    declared: self.declared,
-                    received: self.received,
-                    after: overrun.after,
-                },
-                None => BodyError::Transport {
-                    declared: self.declared,
-                    received: self.received,
-                    detail: DisplayErrorContext(&e).to_string(),
-                },
-            })),
+            // A read that failed, read as every failed read of a response body is
+            // (`failed_read`): the connector's check at the body's end (`s3/wire.rs`: hyper's
+            // body ended where the framing says, and more had arrived past it), framing bytes
+            // that arrived and are not framing, or a body whose end was not seen.
+            Some(Err(e)) => {
+                let (declared, received) = (self.declared, self.received);
+                let detail = || DisplayErrorContext(&e).to_string();
+                Err(S3Error::Body(match failed_read(&e) {
+                    FailedRead::Overrun(after) => BodyError::Overrun {
+                        declared,
+                        received,
+                        after,
+                    },
+                    FailedRead::Malformed => BodyError::Malformed {
+                        declared,
+                        received,
+                        detail: detail(),
+                    },
+                    FailedRead::Cut => BodyError::Transport {
+                        declared,
+                        received,
+                        detail: detail(),
+                    },
+                }))
+            }
             None => match self.declared.filter(|&d| self.received != d) {
                 Some(declared) => Err(S3Error::Body(BodyError::Length {
                     declared,

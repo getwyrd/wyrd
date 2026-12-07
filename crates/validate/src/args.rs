@@ -1,4 +1,5 @@
-//! The argument surface, parsed strictly: ten required flags and three optional tuning flags.
+//! The argument surface, parsed strictly: ten required flags, three optional tuning flags, and
+//! one more optional flag, `--server-version`.
 //!
 //! Hand-rolled in the shape of `wyrd`'s `ParsedArgs` (`crates/server/src/cli.rs:2533-2570`)
 //! so the two binaries read as one product — same `--flag value` pairs, same "needs a value"
@@ -17,10 +18,23 @@
 //! configuration echo prints every tuning value with where it came from — `(given)`,
 //! `(default)` or `(derived)` — so a default is recorded, never silent. A tuning value is a
 //! positive decimal integer: digits only (no sign, no unit), not zero, and within `u64`.
+//!
+//! [`OPTIONAL_FLAGS`] holds `--server-version`, the release the endpoint runs, which selects
+//! the capability matrix's profile (proposal 0017 §3). Absent, the run reads the release from
+//! the endpoint's `Server` header instead; given, it wins over that header. It is read by the
+//! matrix's version grammar here ([`crate::matrix::parse_version`]), so a value that names no
+//! version is refused before anything is sent.
+//!
+//! Three of the required flags are typed here too, for `smoke` (#939), each value still echoed
+//! as given: `--scenario` must name a scenario this tool has ([`SCENARIOS`]); `--duration` is a
+//! positive whole number of seconds, minutes, hours or days ([`Args::duration_seconds`]); and
+//! `--workers` is a positive decimal integer ([`Args::worker_count`]). Which counts a scenario
+//! can run is the scenario's to say: `smoke` runs one worker.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::matrix;
 use crate::sizes::TuningFlags;
 
 /// Every required flag `wyrd-validate` accepts, in the order the resolved configuration echoes
@@ -50,14 +64,24 @@ pub const TUNING_FLAGS: [&str; 3] = [
     "segment-threshold-bytes",
 ];
 
-/// The parsed argument surface: one value per flag in [`FLAGS`], each exactly as given, and
-/// the tuning flags in [`TUNING_FLAGS`] that were given.
+/// The optional flags that are not tuning: `--server-version` (see the module docs).
+pub const OPTIONAL_FLAGS: [&str; 1] = ["server-version"];
+
+/// The scenarios this tool runs (proposal 0017 §8). `--scenario` naming any other is refused.
+pub const SCENARIOS: [&str; 1] = ["smoke"];
+
+/// The units `--duration` takes, each with its length in seconds.
+const DURATION_UNITS: [(char, u64); 4] = [('s', 1), ('m', 60), ('h', 60 * 60), ('d', 24 * 60 * 60)];
+
+/// The parsed argument surface: one value per flag in [`FLAGS`], each exactly as given, the
+/// tuning flags in [`TUNING_FLAGS`] that were given, and `--server-version` when given.
 ///
-/// Values are kept as the operator typed them, and none is empty. Typing them (a duration
-/// grammar, a worker count, the scenario and placement vocabularies of proposal 0017 §8/§10)
-/// belongs to the slices that consume them; this slice's contract is that none is dropped or
-/// invented. The tuning flags are the exception: they are typed here, as byte counts, because
-/// the size classes are computed from them ([`crate::sizes`]).
+/// Values are kept as the operator typed them, and none is empty: the echo prints each as
+/// given. The placement vocabulary of proposal 0017 §10 belongs to the slice that consumes it;
+/// this slice's contract is that no value is dropped or invented. The tuning flags are typed
+/// here, as byte counts, because the size classes are computed from them ([`crate::sizes`]);
+/// `--scenario`, `--duration` and `--workers` are checked here and the last two kept typed as
+/// well, beside their text, because `smoke` runs by them (#939).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
     pub endpoint: String,
@@ -72,6 +96,12 @@ pub struct Args {
     pub driver_placement: String,
     /// The tuning flags as given; an absent one is `None`, resolved later.
     pub tuning: TuningFlags,
+    /// `--server-version` as given, when it was: a version the matrix's grammar reads.
+    pub server_version: Option<String>,
+    /// `--duration`, in seconds.
+    pub duration_seconds: u64,
+    /// `--workers`, as a count.
+    pub worker_count: u64,
 }
 
 impl Args {
@@ -119,6 +149,15 @@ pub enum ArgError {
     Zero(&'static str),
     /// A tuning flag whose value does not fit in 64 bits.
     TooLarge { flag: &'static str, value: String },
+    /// `--scenario` naming no scenario in [`SCENARIOS`].
+    UnknownScenario(String),
+    /// `--duration` that is not ASCII digits followed by one unit of `s`, `m`, `h` or `d`, is
+    /// zero, or is more seconds than 64 bits hold.
+    Duration { value: String, reason: &'static str },
+    /// `--workers` that is not a positive decimal integer within `u64`.
+    Workers(String),
+    /// `--server-version` that the matrix's version grammar does not read.
+    ServerVersion(matrix::VersionError),
 }
 
 impl fmt::Display for ArgError {
@@ -152,6 +191,25 @@ impl fmt::Display for ArgError {
             Self::TooLarge { flag, value } => {
                 write!(f, "flag `--{flag}` value `{value}` does not fit in 64 bits")
             }
+            Self::UnknownScenario(value) => {
+                let names: Vec<String> = SCENARIOS.iter().map(|name| format!("`{name}`")).collect();
+                write!(
+                    f,
+                    "flag `--scenario` names no scenario this tool runs: `{value}`; the scenarios \
+                     are {}",
+                    names.join(", ")
+                )
+            }
+            Self::Duration { value, reason } => write!(
+                f,
+                "flag `--duration` needs a positive whole number of seconds, minutes, hours or \
+                 days (`90s`, `15m`, `2h`, `7d`), not `{value}`: {reason}"
+            ),
+            Self::Workers(value) => write!(
+                f,
+                "flag `--workers` needs a positive integer worker count, not `{value}`"
+            ),
+            Self::ServerVersion(e) => write!(f, "flag `--server-version`: {e}"),
         }
     }
 }
@@ -162,6 +220,8 @@ impl std::error::Error for ArgError {}
 pub fn parse(args: &[String]) -> Result<Args, ArgError> {
     let mut given: BTreeMap<&'static str, String> = BTreeMap::new();
     let mut byte_counts: BTreeMap<&'static str, u64> = BTreeMap::new();
+    // The typed required flags, each read as it is met, like a tuning value.
+    let (mut duration_seconds, mut worker_count) = (0, 0);
     let mut i = 0;
     while i < args.len() {
         let token = &args[i];
@@ -171,6 +231,7 @@ pub fn parse(args: &[String]) -> Result<Args, ArgError> {
         let flag = FLAGS
             .iter()
             .chain(TUNING_FLAGS.iter())
+            .chain(OPTIONAL_FLAGS.iter())
             .copied()
             .find(|known| *known == name)
             .ok_or_else(|| ArgError::UnknownFlag(token.clone()))?;
@@ -189,6 +250,17 @@ pub fn parse(args: &[String]) -> Result<Args, ArgError> {
         } else {
             None
         };
+        match flag {
+            "scenario" if !SCENARIOS.contains(&value.as_str()) => {
+                return Err(ArgError::UnknownScenario(value.clone()));
+            }
+            "duration" => duration_seconds = duration(value)?,
+            "workers" => worker_count = workers(value)?,
+            "server-version" => {
+                matrix::parse_version(value).map_err(ArgError::ServerVersion)?;
+            }
+            _ => {}
+        }
         if given.insert(flag, value.clone()).is_some() {
             return Err(ArgError::Repeated(flag));
         }
@@ -204,6 +276,8 @@ pub fn parse(args: &[String]) -> Result<Args, ArgError> {
         max_root_value_bytes: byte_counts.get("max-root-value-bytes").copied(),
         segment_threshold_bytes: byte_counts.get("segment-threshold-bytes").copied(),
     };
+
+    let server_version = given.remove("server-version");
 
     // A flag that was never given is recorded as missing, and the placeholder it leaves in
     // the struct is discarded with the whole `Args` below — it can never reach a caller.
@@ -226,11 +300,54 @@ pub fn parse(args: &[String]) -> Result<Args, ArgError> {
         run_id: take("run-id"),
         driver_placement: take("driver-placement"),
         tuning,
+        server_version,
+        duration_seconds,
+        worker_count,
     };
     if !missing.is_empty() {
         return Err(ArgError::Missing(missing));
     }
     Ok(parsed)
+}
+
+/// `--duration` in seconds: one or more ASCII digits (no sign, no space, no fraction), then
+/// exactly one unit of [`DURATION_UNITS`], not zero, and no more seconds than `u64` holds.
+fn duration(value: &str) -> Result<u64, ArgError> {
+    let refuse = |reason| ArgError::Duration {
+        value: value.to_string(),
+        reason,
+    };
+    let unit = value.chars().last().ok_or(refuse("it is empty"))?;
+    let Some(&(_, seconds_per)) = DURATION_UNITS.iter().find(|(name, _)| *name == unit) else {
+        return Err(refuse(
+            "it does not end in one of the units `s`, `m`, `h`, `d`",
+        ));
+    };
+    // The unit is one ASCII byte, so this slices on a character boundary.
+    let digits = &value[..value.len() - 1];
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(refuse("the count before the unit is not decimal digits"));
+    }
+    let count: u64 = digits
+        .parse()
+        .map_err(|_| refuse("the count does not fit in 64 bits"))?;
+    match count.checked_mul(seconds_per) {
+        Some(0) => Err(refuse("a run of no time validates nothing")),
+        Some(seconds) => Ok(seconds),
+        None => Err(refuse("that many seconds do not fit in 64 bits")),
+    }
+}
+
+/// `--workers` as a count: ASCII digits only, not zero, within `u64`.
+fn workers(value: &str) -> Result<u64, ArgError> {
+    let refuse = || ArgError::Workers(value.to_string());
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(refuse());
+    }
+    match value.parse::<u64>() {
+        Ok(0) | Err(_) => Err(refuse()),
+        Ok(count) => Ok(count),
+    }
 }
 
 /// A tuning flag's value as a byte count: ASCII digits only (so no `+`, which
@@ -253,8 +370,8 @@ fn byte_count(flag: &'static str, value: &str) -> Result<u64, ArgError> {
     }
 }
 
-/// The usage summary appended to every argument error: the required flags on one line, then
-/// the optional tuning flags on the next.
+/// The usage summary appended to every argument error: the required flags on one line, the
+/// optional tuning flags on the next, then the other optional flag and the scenarios.
 pub fn usage() -> String {
     let flags: Vec<String> = FLAGS
         .iter()
@@ -265,8 +382,10 @@ pub fn usage() -> String {
         .map(|flag| format!("[--{flag} <BYTES>]"))
         .collect();
     format!(
-        "usage: wyrd-validate {}\n       optional tuning: {}",
+        "usage: wyrd-validate {}\n       optional tuning: {}\n       optional: \
+         [--server-version <VERSION>]\n       scenarios: {}",
         flags.join(" "),
-        tuning.join(" ")
+        tuning.join(" "),
+        SCENARIOS.join(", ")
     )
 }

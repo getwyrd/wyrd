@@ -38,6 +38,33 @@ const LONGEST_URI: usize = 65_534;
 /// `src/operation/upload_part.rs:403-427`).
 const URI_ROOM: usize = 64;
 
+/// What a listing's bucket, prefix and continuation leave free of [`LONGEST_URI`], for the rest
+/// of the URI the SDK writes around them: `/`, `?list-type=2`, `&prefix=`, `&max-keys=` and its
+/// number, `&continuation-token=` or `&marker=`, `x-id=ListObjects...`, well under this.
+const LISTING_URI_ROOM: usize = 128;
+
+/// Why the SDK must not be handed a listing of `prefix` in `bucket` continuing from `from`: the
+/// three, percent-encoded as the SDK encodes a path segment and a query value (URI's unreserved
+/// characters as they are, every other byte as three), leave fewer than [`LISTING_URI_ROOM`]
+/// bytes of [`LONGEST_URI`]. The SDK panics on a URI past it (`InvalidUri(TooLong)`), and a
+/// continuation token or marker is the endpoint's to choose: one of a few tens of KiB, which a
+/// listing page under its budget can carry, can pass the limit once encoded. Such a page is
+/// [`S3Error::RequestNotBuilt`], nothing sent.
+fn listing_too_long(bucket: &str, prefix: &str, from: Option<&str>) -> Option<NoResult> {
+    let encoded = path_segment(bucket).len()
+        + path_segment(prefix).len()
+        + from.map_or(0, |from| path_segment(from).len());
+    (encoded + LISTING_URI_ROOM > LONGEST_URI).then(|| {
+        NoResult::NoAnswer(S3Error::RequestNotBuilt {
+            detail: format!(
+                "the bucket, prefix and continuation of this listing take {encoded} bytes \
+                 percent-encoded, which leaves fewer than {LISTING_URI_ROOM} of the \
+                 {LONGEST_URI} bytes a URI may have"
+            ),
+        })
+    })
+}
+
 /// One request for an operation the capability matrix may declare unsupported, sent as the
 /// SDK sends that operation. Object and multipart probes name a key in the client's bucket;
 /// the multipart ones after the first name an upload id the caller chooses, since none can be
@@ -215,6 +242,26 @@ impl S3Client {
         Ok(self.answer(captured, SuccessBody::Empty).await)
     }
 
+    /// GET `key` whole: no `Range`, no condition, the request [`S3Client::get_object`] sends,
+    /// reported as [`S3Client::get_object_range`] reports its answer. A 2xx streams the object
+    /// beside its head, so which 2xx it was and its headers are kept; anything else is read
+    /// whole. `smoke` sends it for the capability matrix's whole-object `GetObject` row (#939).
+    pub(crate) async fn get_object_fetched(&self, key: &str) -> Result<Fetched, S3Error> {
+        let (capture, taken) = Capture::new(true);
+        let sent = self
+            .sdk
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .customize()
+            .config_override(body_as_sent())
+            .interceptor(capture)
+            .send()
+            .await;
+        let captured = self.captured(sent, &taken)?;
+        Ok(self.fetched(captured).await)
+    }
+
     /// GET bytes `first` to `last` (inclusive) of `key`: `Range: bytes={first}-{last}`, as
     /// given. A `206` streams exactly the bytes its `Content-Length` declares; its
     /// `Content-Range` is in the head as sent.
@@ -279,6 +326,9 @@ impl S3Client {
         let mut listing = Listing::default();
         let mut token = None;
         for page in 1..=MAX_LISTING_PAGES {
+            if let Some(cause) = listing_too_long(&self.bucket, prefix, token.as_deref()) {
+                return Err(ListingError::Page { page, cause });
+            }
             let (capture, taken) = Capture::new(true);
             let sent = self
                 .sdk
@@ -286,12 +336,21 @@ impl S3Client {
                 .bucket(&self.bucket)
                 .prefix(prefix)
                 .max_keys(i32::from(page_size))
-                .set_continuation_token(token.take())
+                .set_continuation_token(token.clone())
                 .customize()
                 .interceptor(capture)
                 .send()
                 .await;
-            match self.page(sent, &taken, Version::V2, &mut listing).await {
+            match self
+                .page(
+                    sent,
+                    &taken,
+                    Version::V2,
+                    (prefix, page_size, token.as_deref()),
+                    &mut listing,
+                )
+                .await
+            {
                 Ok(None) => return Ok(listing),
                 Ok(next) => token = next,
                 Err(cause) => return Err(ListingError::Page { page, cause }),
@@ -300,6 +359,85 @@ impl S3Client {
         Err(ListingError::TooManyPages {
             pages: MAX_LISTING_PAGES,
         })
+    }
+
+    /// One `ListObjectsV2` page of the keys under `prefix`, at most `max_keys` of them, from
+    /// `continuation` (the first page when `None`), never followed: the page's entries and head
+    /// as a [`Listing`] of that page alone, and the `<NextContinuationToken>` it names when it
+    /// says more keys follow. Read as each page of [`S3Client::list_objects_v2`] is. One
+    /// request, whatever the endpoint answers, so the caller sees each page before it asks for
+    /// the next: `smoke` (#939) asks one before it writes anything, where one key or one more
+    /// page is already the answer, and follows its listings page by page.
+    pub(crate) async fn list_objects_v2_page(
+        &self,
+        prefix: &str,
+        max_keys: u16,
+        continuation: Option<String>,
+    ) -> Result<(Listing, Option<String>), NoResult> {
+        if let Some(cause) = listing_too_long(&self.bucket, prefix, continuation.as_deref()) {
+            return Err(cause);
+        }
+        let mut listing = Listing::default();
+        let (capture, taken) = Capture::new(true);
+        let sent = self
+            .sdk
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(prefix)
+            .max_keys(i32::from(max_keys))
+            .set_continuation_token(continuation.clone())
+            .customize()
+            .interceptor(capture)
+            .send()
+            .await;
+        let next = self
+            .page(
+                sent,
+                &taken,
+                Version::V2,
+                (prefix, max_keys, continuation.as_deref()),
+                &mut listing,
+            )
+            .await?;
+        Ok((listing, next))
+    }
+
+    /// One `ListObjects` (version 1) page, as [`S3Client::list_objects_v2_page`] is one
+    /// `ListObjectsV2` page: from `marker` (the first page when `None`), with what the next
+    /// page continues from when this one is truncated, read as each page of
+    /// [`S3Client::list_objects_v1`] is.
+    pub(crate) async fn list_objects_v1_page(
+        &self,
+        prefix: &str,
+        max_keys: u16,
+        marker: Option<String>,
+    ) -> Result<(Listing, Option<String>), NoResult> {
+        if let Some(cause) = listing_too_long(&self.bucket, prefix, marker.as_deref()) {
+            return Err(cause);
+        }
+        let mut listing = Listing::default();
+        let (capture, taken) = Capture::new(true);
+        let sent = self
+            .sdk
+            .list_objects()
+            .bucket(&self.bucket)
+            .prefix(prefix)
+            .max_keys(i32::from(max_keys))
+            .set_marker(marker.clone())
+            .customize()
+            .interceptor(capture)
+            .send()
+            .await;
+        let next = self
+            .page(
+                sent,
+                &taken,
+                Version::V1,
+                (prefix, max_keys, marker.as_deref()),
+                &mut listing,
+            )
+            .await?;
+        Ok((listing, next))
     }
 
     /// `ListObjects` (version 1) of the keys under `prefix`, `page_size` keys a page
@@ -313,6 +451,9 @@ impl S3Client {
         let mut listing = Listing::default();
         let mut marker = None;
         for page in 1..=MAX_LISTING_PAGES {
+            if let Some(cause) = listing_too_long(&self.bucket, prefix, marker.as_deref()) {
+                return Err(ListingError::Page { page, cause });
+            }
             let (capture, taken) = Capture::new(true);
             let sent = self
                 .sdk
@@ -320,12 +461,21 @@ impl S3Client {
                 .bucket(&self.bucket)
                 .prefix(prefix)
                 .max_keys(i32::from(page_size))
-                .set_marker(marker.take())
+                .set_marker(marker.clone())
                 .customize()
                 .interceptor(capture)
                 .send()
                 .await;
-            match self.page(sent, &taken, Version::V1, &mut listing).await {
+            match self
+                .page(
+                    sent,
+                    &taken,
+                    Version::V1,
+                    (prefix, page_size, marker.as_deref()),
+                    &mut listing,
+                )
+                .await
+            {
                 Ok(None) => return Ok(listing),
                 Ok(next) => marker = next,
                 Err(cause) => return Err(ListingError::Page { page, cause }),
@@ -583,6 +733,7 @@ impl S3Client {
         sent: Result<O, SdkError<E, HttpResponse>>,
         taken: &Taken,
         version: Version,
+        (prefix, max_keys, from): (&str, u16, Option<&str>),
         listing: &mut Listing,
     ) -> Result<Option<String>, NoResult>
     where
@@ -590,7 +741,13 @@ impl S3Client {
     {
         let captured = self.captured(sent, taken).map_err(NoResult::NoAnswer)?;
         let (head, body) = self.read(captured).await;
-        match settle(&head, body, |body| listing_page(body, version)) {
+        // A page is read, then held to what was asked (`Page::answering`): the bucket, the
+        // prefix, the cursor, and at most `max-keys` keys.
+        let read = |body: &Bytes| {
+            listing_page(body, version)
+                .and_then(|page| page.answering(&self.bucket, prefix, max_keys, from, version))
+        };
+        match settle(&head, body, read) {
             Ok(page) => {
                 listing.entries.extend(page.entries);
                 listing.pages.push(head);
