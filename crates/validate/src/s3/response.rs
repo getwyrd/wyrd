@@ -1,5 +1,7 @@
 //! What the client accepts of a response before the SDK reads it (invariant: a response that
-//! is not a whole, well-formed, correctly framed S3 response is never reported as one).
+//! is not a whole, well-formed, correctly framed S3 response is never reported as one, save
+//! one that carries a `Content-Length` beside a `Transfer-Encoding`, which hyper drops, so the
+//! response is read by its `Transfer-Encoding` alone: [`Framing::Untrusted`]; deferred: #1165).
 //!
 //! The SDK reads every body it does not stream whole before it deserializes anything: every
 //! error response, and every PUT or DELETE response, success included
@@ -85,12 +87,17 @@ pub(super) enum Framing {
     /// closes (or, for a `204`, there is none), so for a body that has one a cut connection
     /// cannot be told apart from the end.
     Undeclared,
-    /// Framing no conforming server sends: a `Transfer-Encoding` together with a
-    /// `Content-Length` (RFC 9112 §6.2 forbids sending both, and §6.3 says to treat it as an
-    /// error), a `Transfer-Encoding` other than exactly `chunked`, a `Content-Length` that is
-    /// not one decimal length, a `204` that frames a body (RFC 9112 §6.1, RFC 9110 §8.6), or
-    /// a `Transfer-Encoding` on a `304` to anything but a GET (RFC 9112 §6.1). The header
-    /// values as sent, joined when repeated.
+    /// Framing no conforming server sends: a `Transfer-Encoding` other than exactly
+    /// `chunked`, a `Content-Length` that is not one decimal length, a `204` that frames a
+    /// body (RFC 9112 §6.1, RFC 9110 §8.6), or a `Transfer-Encoding` on a `304` to anything
+    /// but a GET (RFC 9112 §6.1). The header values as sent, joined when repeated.
+    ///
+    /// Not a `Content-Length` beside a `Transfer-Encoding`, though RFC 9112 §6.2 forbids
+    /// sending both: §6.3 has the `Transfer-Encoding` override the `Content-Length`, and says
+    /// such a message "ought to be handled as an error", but hyper drops the `Content-Length`
+    /// from the head before the client reads it (`hyper` 1.13.0 `proto/h1/role.rs:1169-1173`).
+    /// The response is framed by its `Transfer-Encoding` alone, and the client does not report
+    /// that the server sent both (deferred: #1165).
     Untrusted {
         transfer_encoding: Option<String>,
         content_length: Option<String>,

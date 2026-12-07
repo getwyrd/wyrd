@@ -479,8 +479,14 @@ impl ObjectBody {
         // reported as an unexpected EOF (`hyper` 1.10.1 `proto/h1/decode.rs:160-164` for a
         // length, `:259-269` inside chunk framing, `:497-501` inside chunk data). At that end
         // the connector checks that nothing followed it, and fails the body with an
-        // [`Overrun`] if anything did (`s3/wire.rs`). A response framed both ways, neither
-        // way, or in a coding other than `chunked` never gets here (`S3Client::get_object`).
+        // [`Overrun`] if anything did (`s3/wire.rs`). A response framed neither way, or in a
+        // coding other than `chunked`, never gets here (`S3Client::get_object`). One chunked
+        // that also declares a length does, as chunked. RFC 9112 §6.3 has the
+        // `Transfer-Encoding` override the `Content-Length`, and says such a message "ought to
+        // be handled as an error"; hyper drops the `Content-Length` from a head that carries a
+        // `Transfer-Encoding` (`hyper` 1.13.0 `proto/h1/role.rs:1169-1173`), so `declared` is
+        // `None`, the terminal chunk alone marks the end, and the client does not report that
+        // the server sent both (deferred: #1165).
         // The two length checks below therefore guard against hyper itself: no framing a peer
         // can send reaches them.
         match next {

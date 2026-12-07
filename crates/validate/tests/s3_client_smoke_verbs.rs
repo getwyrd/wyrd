@@ -2,7 +2,8 @@
 //! PUT, GET and DELETE of one object — HEAD, a ranged and a conditional GET, `ListObjectsV2` and
 //! `ListObjects` (#955), bulk `DeleteObjects` and one probe of each operation the capability
 //! matrix may declare unsupported (#956) — each reporting what the server sent: status, every
-//! header field line, S3 code and message, body.
+//! header field line hyper keeps (all but a `Content-Length` beside a `Transfer-Encoding`), S3
+//! code and message, body.
 //!
 //! The production [`S3Client`] runs against three kinds of endpoint, all on loopback:
 //!
@@ -41,18 +42,25 @@
 //!   `MAX_LISTING_PAGES` pages stops there; a repeated header comes back line by line, one
 //!   that is not text included; a `304` to a conditional GET that frames a body with any
 //!   coding or declares a `Content-Length` is not refused, nor is a HEAD's answer with any
-//!   coding, while framing no server may send on either stays refused.
-//! * **(H)** an S3 error through every new verb keeps its status, every header line, its code
-//!   and its message: the gateway's own `NoSuchBucket` and `NoSuchKey`, and a scripted `403
-//!   AccessDenied`. An `<Error>` with no `<Code>`, a body that is not one whole `<Error>`, and
-//!   a HEAD's bodiless `403` are each reported as what they are.
+//!   coding, while a `Content-Length` that is no length stays refused on either; one beside a
+//!   `Transfer-Encoding` is overridden by it (RFC 9112 §6.3) and dropped by hyper, so the
+//!   answer reads as with the `Transfer-Encoding` alone.
+//! * **(H)** an S3 error through every new verb keeps its status, every header line hyper
+//!   keeps, its code and its message: the gateway's own `NoSuchBucket` and `NoSuchKey`, and a
+//!   scripted `403 AccessDenied`. An `<Error>` with no `<Code>`, a body that is not one whole
+//!   `<Error>`, and a HEAD's bodiless `403` are each reported as what they are.
 //!
 //! Beside them: a request the SDK stops before it calls the connector is `RequestNotBuilt`
 //! and reaches no endpoint, while one that reached the endpoint and got no answer stays
 //! `NoResponse`; a GET's answer that carries an `x-amz-checksum-*` header is read as sent, and
 //! its request asks for no checksum; a HEAD answered with a body keeps its `200` beside the
 //! overrun; framing that cannot mark a body's end is refused beside the status, and a GET's 2xx
-//! streams only under framing that marks the object's end.
+//! streams only under framing that marks the object's end. Chunked framing beside a
+//! `Content-Length` is read as chunked, the `Transfer-Encoding` overriding the length (RFC 9112
+//! §6.3): hyper drops the `Content-Length` from the head, so the answer's head carries none; a
+//! listing's `200` is the listing, an error's body the error, and a GET's body streams to its
+//! terminal chunk, or fails when drained if its bytes are not chunks. That the server sent both
+//! headers, which §6.3 says to handle as an error, is not reported (deferred: #1165).
 //!
 //! #956's legs, as its brief names them:
 //!
@@ -132,8 +140,9 @@ use wyrd_metadata_redb::RedbMetadataStore;
 use wyrd_server::Gateway;
 use wyrd_traits::{MetadataStore, WriteBatch};
 use wyrd_validate::s3::{
-    Answer, BodyError, BodyFailure, DeleteResult, DeleteRow, Fetched, KeyError, ListEntry, Listing,
-    ListingError, NoResult, Outcome, Probe, S3Error, BUFFERED_BODY_BUDGET, MAX_LISTING_PAGES,
+    Answer, BodyError, BodyFailure, DeleteResult, DeleteRow, Fetched, Head, KeyError, ListEntry,
+    Listing, ListingError, NoResult, Outcome, Probe, S3Error, BUFFERED_BODY_BUDGET,
+    MAX_LISTING_PAGES,
 };
 use wyrd_validate::{
     resolve_config, Deadlines, ErrorCode, ObjectBody, Phase, PutSource, ResolvedConfig, S3Client,
@@ -4119,7 +4128,8 @@ async fn bytes_after_a_bodiless_answer_that_frames_a_body_are_still_an_overrun()
 }
 
 #[tokio::test]
-async fn a_bodiless_answer_whose_framing_no_server_may_send_stays_refused() {
+async fn a_bodiless_answer_whose_framing_no_server_may_send_is_refused_unless_a_coding_overrides_its_length(
+) {
     let refused = |coding: Option<&str>, length: Option<&str>| {
         Outcome::BodyFailed(BodyFailure::Framing {
             transfer_encoding: coding.map(str::to_string),
@@ -4132,12 +4142,30 @@ async fn a_bodiless_answer_whose_framing_no_server_may_send_stays_refused() {
     ];
     let not_a_length: [(&str, String); 1] = [("Content-Length", "five".to_string())];
     let te_only: [(&str, String); 1] = [("Transfer-Encoding", "gzip, chunked".to_string())];
-    let both_refused = refused(Some("gzip, chunked"), Some("5"));
     let length_refused = refused(None, Some("five"));
-    // Both headers (RFC 9112 §6.2 forbids them in any message) and a length that is none.
+    // Both headers, which RFC 9112 §6.2 forbids in any message: the `Transfer-Encoding`
+    // overrides the `Content-Length` (RFC 9112 §6.3 rule 3), and hyper drops the length before
+    // the client sees the head, so each answer reads as it does with the `Transfer-Encoding`
+    // alone, which a bodiless answer may carry (RFC 9112 §6.1): a `304` to a GET as the
+    // bodiless `304` it is, a HEAD's `200` as an empty success, its head carrying the
+    // `Transfer-Encoding` as sent and no `Content-Length`. That the server sent both, which
+    // §6.3 says to handle as an error, is not reported (deferred: #1165). A length that is
+    // none stays refused.
+    let no_body = Outcome::Error {
+        code: ErrorCode::NoBody,
+        message: None,
+    };
+    let empty_success = Outcome::Success { body: Bytes::new() };
+    // A `both` answer's head: the `Transfer-Encoding` line as sent, and no `Content-Length`,
+    // hyper having dropped it.
+    let coding_alone = |answer: &Answer| {
+        carries_codings(answer, &["gzip, chunked"])
+            && answer.head.header_lines("content-length").next().is_none()
+    };
+    const ALONE: &str = "the `Transfer-Encoding` as sent and no `Content-Length`";
     type Headers<'a> = &'a [(&'a str, String)];
     let conditional: [(Headers<'_>, &Outcome); 2] =
-        [(&both, &both_refused), (&not_a_length, &length_refused)];
+        [(&both, &no_body), (&not_a_length, &length_refused)];
     for (headers, expected) in conditional {
         let response = head("304 Not Modified", "no-body-refused", headers);
         let mut endpoint = Endpoint::start(vec![Script::ended(response)]).await;
@@ -4155,12 +4183,18 @@ async fn a_bodiless_answer_whose_framing_no_server_may_send_stays_refused() {
         };
         assert_eq!(answer.head.status, 304, "{answer:?}");
         assert_eq!(&answer.outcome, expected, "{headers:?}");
+        if headers == both.as_slice() {
+            assert!(
+                coding_alone(&answer),
+                "{headers:?}: expected {ALONE}, got {answer:?}"
+            );
+        }
     }
     // The same on a HEAD, and a `204` that frames a body, which RFC 9112 §6.1 forbids in answer
     // to anything.
     let te_refused = refused(Some("gzip, chunked"), None);
     let on_head: [(&str, u16, Headers<'_>, &Outcome); 3] = [
-        ("200 OK", 200, &both, &both_refused),
+        ("200 OK", 200, &both, &empty_success),
         ("200 OK", 200, &not_a_length, &length_refused),
         ("204 No Content", 204, &te_only, &te_refused),
     ];
@@ -4175,6 +4209,12 @@ async fn a_bodiless_answer_whose_framing_no_server_may_send_stays_refused() {
         let _ = endpoint.heads().await;
         assert_eq!(answer.head.status, code, "{answer:?}");
         assert_eq!(&answer.outcome, expected, "{status} {headers:?}");
+        if headers == both.as_slice() {
+            assert!(
+                coding_alone(&answer),
+                "{status} {headers:?}: expected {ALONE}, got {answer:?}"
+            );
+        }
     }
 }
 
@@ -4290,16 +4330,19 @@ async fn a_head_answered_with_a_body_keeps_its_200_and_reports_the_bytes_as_an_o
     }
 }
 
-// --- framing that cannot mark where a body ends: refused, the status kept -------------------
+// --- framing that cannot mark where a body ends: refused, the status kept; both headers: chunked ---
 
 #[tokio::test]
-async fn an_answer_whose_framing_cannot_mark_its_end_is_refused_beside_its_status() {
+async fn an_unknown_coding_is_refused_beside_the_answers_status_and_both_headers_read_as_chunked() {
     let error = b"<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>";
     let mut failures = Vec::new();
     for verb in READ_VERBS {
         // A listing page's 2xx is read whole here; a GET's streams, so only its error is.
         let listing = matches!(verb, ReadVerb::ListV2 | ReadVerb::ListV1);
-        let page = listing_v2(&["list/a"], None);
+        let page = match verb {
+            ReadVerb::ListV1 => listing_v1(&["list/a"]),
+            _ => listing_v2(&["list/a"], None),
+        };
         let answers: &[(&str, u16, &[u8])] = if listing {
             &[
                 ("200 OK", 200, page.as_bytes()),
@@ -4309,8 +4352,12 @@ async fn an_answer_whose_framing_cannot_mark_its_end_is_refused_beside_its_statu
             &[("403 Forbidden", 403, error)]
         };
         for &(status, code, body) in answers {
-            // Without the refusal each of these reads as a whole body: `gzip` to the
-            // connection's close, and the chunked one to its terminal chunk.
+            // Without the refusal `gzip` reads as a whole body, to the connection's close.
+            // Chunked beside a `Content-Length` is not refused: the `Transfer-Encoding`
+            // overrides the length (RFC 9112 §6.3 rule 3), and hyper drops it before the client
+            // sees the head, so the head reports the `Transfer-Encoding` alone and the body is
+            // read to its terminal chunk, as with `chunked` alone. That the server sent both,
+            // which §6.3 says to handle as an error, is not reported (deferred: #1165).
             let unknown_coding = {
                 let mut response = head(
                     status,
@@ -4334,32 +4381,76 @@ async fn an_answer_whose_framing_cannot_mark_its_end_is_refused_beside_its_statu
                 response.extend_from_slice(b"\r\n0\r\n\r\n");
                 response
             };
-            let length = body.len().to_string();
+            let refused = Outcome::BodyFailed(BodyFailure::Framing {
+                transfer_encoding: Some("gzip".to_string()),
+                content_length: None,
+            });
+            let access_denied = Outcome::Error {
+                code: ErrorCode::Code("AccessDenied".to_string()),
+                message: Some("Access Denied".to_string()),
+            };
             let framings = [
-                ("gzip", unknown_coding, "gzip", None),
-                ("both", both, "chunked", Some(length.as_str())),
+                ("gzip", unknown_coding, refused),
+                ("both", both, access_denied),
             ];
-            for (name, response, coding, declared) in framings {
+            // The head of a `both` answer: its `Content-Length` line is not there, hyper having
+            // dropped it, and its one `Transfer-Encoding` line is the `chunked` sent.
+            let as_chunked_alone = |head: &Head| {
+                head.header_lines("content-length").next().is_none()
+                    && head.header("transfer-encoding") == Some("chunked")
+            };
+            const ALONE: &str = "under a head with `Transfer-Encoding: chunked` and no length";
+            for (name, response, expected) in framings {
                 let case = format!("{verb:?} {status} {name}");
                 let mut endpoint = Endpoint::start(vec![Script::ended(response)]).await;
                 let client = client(endpoint.addr, deadlines());
+                if code == 200 && name == "both" {
+                    // A listing page's 200, read to its terminal chunk: the listing itself.
+                    let listed = match verb {
+                        ReadVerb::ListV1 => {
+                            bounded(&case, client.list_objects_v1("list/", 2)).await
+                        }
+                        _ => bounded(&case, client.list_objects_v2("list/", 2)).await,
+                    };
+                    drop(client);
+                    let _ = endpoint.heads().await;
+                    match listed {
+                        Ok(listing)
+                            if keys_and_sizes(&listing) == [("list/a".to_string(), 7)]
+                                && matches!(
+                                    listing.pages.as_slice(),
+                                    [page] if page.status == 200
+                                        && page.request_id() == Some("framing")
+                                        && as_chunked_alone(page)
+                                ) =>
+                        {
+                            eprintln!("GREEN {case}: {listing:?}");
+                        }
+                        other => {
+                            failures.push(format!(
+                                "{case}: expected the listing {ALONE}, got {other:?}"
+                            ));
+                        }
+                    }
+                    continue;
+                }
                 let got = bounded(&case, verb.error_answer(&client, "list/")).await;
                 drop(client);
                 let _ = endpoint.heads().await;
-                let expected = Outcome::BodyFailed(BodyFailure::Framing {
-                    transfer_encoding: Some(coding.to_string()),
-                    content_length: declared.map(str::to_string),
-                });
                 match got {
                     Ok(answer)
                         if answer.head.status == code
                             && answer.head.request_id() == Some("framing")
+                            && (name != "both" || as_chunked_alone(&answer.head))
                             && answer.outcome == expected =>
                     {
                         eprintln!("GREEN {case}: {answer}");
                     }
                     other => {
-                        failures.push(format!("{case}: expected {expected:?}, got {other:?}"));
+                        let head = if name == "both" { ALONE } else { "" };
+                        failures.push(format!(
+                            "{case}: expected {expected:?} {head}, got {other:?}"
+                        ));
                     }
                 }
             }
@@ -4367,7 +4458,7 @@ async fn an_answer_whose_framing_cannot_mark_its_end_is_refused_beside_its_statu
     }
     assert!(
         failures.is_empty(),
-        "{} case(s) not refused as they must be:\n{}",
+        "{} case(s) not read as they must be:\n{}",
         failures.len(),
         failures.join("\n")
     );
@@ -4413,35 +4504,62 @@ fn get_2xx(verb: ReadVerb) -> (&'static str, u16) {
 #[tokio::test]
 async fn a_get_2xx_whose_framing_cannot_mark_the_objects_end_keeps_its_status_and_is_not_streamed()
 {
+    /// What the client does with a case's body.
+    enum Read {
+        /// Refused before a byte is streamed.
+        Refused(BodyError),
+        /// Streamed, and failing when drained: its bytes are not the framing it declares, so the
+        /// failure is `Malformed` (bytes the endpoint sent), not a transport cut.
+        FailsWhenDrained,
+        /// Streamed whole, to the end its framing marks.
+        Whole,
+    }
     for verb in GET_VERBS {
         let (status, code) = get_2xx(verb);
         let sent = b"the bytes as sent";
-        // Without the refusal each of these reads as a whole object, to the connection's close.
-        let with_body = |headers: &[(&str, String)]| {
+        // Without the refusal each of the first two reads as a whole object, to the
+        // connection's close.
+        let with_body = |headers: &[(&str, String)], body: &[u8]| {
             let mut response = head(status, "get-framing", headers);
-            response.extend_from_slice(sent);
+            response.extend_from_slice(body);
             response
         };
-        let cases: [(&str, Vec<u8>, BodyError); 3] = [
-            ("no framing", with_body(&[]), BodyError::LengthUndeclared),
+        // Chunked beside a `Content-Length`: the `Transfer-Encoding` overrides the length (RFC
+        // 9112 §6.3 rule 3), and hyper drops it before the client sees the head, so the body
+        // streams as chunked. Raw bytes that are no chunk fail when drained, as bytes that are
+        // not framing (`Malformed`); whole chunks
+        // stream to their terminal chunk. That the server sent both, which §6.3 says to handle
+        // as an error, is not reported (deferred: #1165).
+        let both = [
+            ("Transfer-Encoding", "chunked".to_string()),
+            ("Content-Length", sent.len().to_string()),
+        ];
+        let mut chunks = format!("{:x}\r\n", sent.len()).into_bytes();
+        chunks.extend_from_slice(sent);
+        chunks.extend_from_slice(b"\r\n0\r\n\r\n");
+        let cases: [(&str, Vec<u8>, Read); 4] = [
+            (
+                "no framing",
+                with_body(&[], sent),
+                Read::Refused(BodyError::LengthUndeclared),
+            ),
             (
                 "an untrusted coding",
-                with_body(&[("Transfer-Encoding", "gzip".to_string())]),
-                BodyError::Framing {
+                with_body(&[("Transfer-Encoding", "gzip".to_string())], sent),
+                Read::Refused(BodyError::Framing {
                     transfer_encoding: Some("gzip".to_string()),
                     content_length: None,
-                },
+                }),
             ),
             (
                 "both headers",
-                with_body(&[
-                    ("Transfer-Encoding", "chunked".to_string()),
-                    ("Content-Length", sent.len().to_string()),
-                ]),
-                BodyError::Framing {
-                    transfer_encoding: Some("chunked".to_string()),
-                    content_length: Some(sent.len().to_string()),
-                },
+                with_body(&both, sent),
+                Read::FailsWhenDrained,
+            ),
+            (
+                "both headers, well-formed chunks",
+                with_body(&both, &chunks),
+                Read::Whole,
             ),
         ];
         for (name, response, expected) in cases {
@@ -4453,12 +4571,28 @@ async fn a_get_2xx_whose_framing_cannot_mark_the_objects_end_keeps_its_status_an
             };
             assert_eq!(head.status, code, "{case}");
             assert_eq!(head.request_id(), Some("get-framing"), "{case}");
-            match body {
-                Err(error) => assert_eq!(error, expected, "{case}"),
-                Ok(body) => panic!(
+            match (body, expected) {
+                (Err(error), Read::Refused(expected)) => assert_eq!(error, expected, "{case}"),
+                (Ok(mut body), Read::FailsWhenDrained) => {
+                    assert_eq!(body.content_length(), None, "{case}: chunked declares none");
+                    match bounded(&case, body.next_piece()).await {
+                        Err(S3Error::Body(BodyError::Malformed {
+                            declared: None,
+                            received: 0,
+                            detail,
+                        })) => assert!(!detail.is_empty(), "{case}"),
+                        other => panic!("{case}: not refused as malformed framing: {other:?}"),
+                    }
+                }
+                (Ok(mut body), Read::Whole) => {
+                    assert_eq!(body.content_length(), None, "{case}: chunked declares none");
+                    assert_eq!(read_all(&mut body).await, sent, "{case}: the bytes as sent");
+                }
+                (Ok(body), Read::Refused(_)) => panic!(
                     "{case}: streamed, declaring {:?}, where a cut could read as the end",
                     body.content_length()
                 ),
+                (Err(error), _) => panic!("{case}: refused, where it streams: {error:?}"),
             }
             assert_sent_once(verb, endpoint, client, &case).await;
         }

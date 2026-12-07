@@ -1222,6 +1222,34 @@ fn the_audit_policy_records_what_cargo_deny_cannot_see() {
     );
 }
 
+/// Does `cfg`'s `[advisories]` table ACTIVELY set `key = "all"`? (#543, #1164)
+///
+/// Not a substring match: a raw `contains` also passes on a commented-out line, or on the key
+/// set under some other table. Each line's `#` comment is stripped first (none of the values
+/// this inspects contains a `#`), only the lines between the `[advisories]` header and the
+/// next table header count, and the key line must read exactly `key = "all"` up to
+/// whitespace around the `=`. Hand-rolled over the string `read()` returns, so the test needs
+/// no `toml` dependency.
+fn advisories_scope_is_all(cfg: &str, key: &str) -> bool {
+    let mut in_advisories = false;
+    for line in cfg.lines() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.starts_with('[') {
+            in_advisories = line == "[advisories]";
+            continue;
+        }
+        if !in_advisories {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == key && v.trim() == r#""all""# {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// #543: the shipped-artifact wall must carry NO exception for an off-by-default backend.
 ///
 /// `cargo deny`'s `[advisories] ignore` entries are keyed by advisory ID alone — cargo-deny
@@ -1284,21 +1312,79 @@ fn the_shipped_artifact_wall_carries_no_off_by_default_backend_exception() {
     );
 
     // BOTH walls must audit unsoundness across the WHOLE graph. cargo-deny's default scope
-    // is `workspace` — our own crates only — which silently ignores every transitive
-    // unsoundness advisory. That default is what hid RUSTSEC-2026-0190 (`anyhow` <= 1.0.102,
-    // UB in `Error::downcast_mut()`) from the shipped-artifact wall, and RUSTSEC-2026-0097
-    // (rand 0.7.3) from the TiKV one. Dropping this back to the default would re-blind both
-    // walls without failing anything — hence a test.
+    // is `workspace` — direct dependencies of our crates only — which silently ignores every
+    // transitive unsoundness advisory. That default is what hid RUSTSEC-2026-0190 (`anyhow`
+    // <= 1.0.102, UB in `Error::downcast_mut()`) from the shipped-artifact wall, and
+    // RUSTSEC-2026-0097 (rand 0.7.3) from the TiKV one. Dropping this back to the default
+    // would re-blind both walls without failing anything — hence a test.
+    //
+    // The same holds for UNMAINTAINED advisories (#1164): cargo-deny 0.22.0 changed the unset
+    // `unmaintained` default from `all` to `workspace`, which never reports the transitive
+    // bincode / chrono / rustls-pemfile and so left their ignores waiving nothing. Both keys
+    // are checked as ACTIVE settings of the `[advisories]` table, not as substrings: a
+    // commented-out line would re-blind the wall just as surely as a deleted one.
     for (name, cfg) in [
         ("deny.toml", &deny),
         ("deny-all-features.toml", &all_features),
     ] {
         assert!(
-            cfg.contains(r#"unsound = "all""#),
-            "{name} must set `unsound = \"all\"`: cargo-deny's default scope is `workspace`, \
-             which never raises a TRANSITIVE unsoundness advisory — and every crate we link is \
+            advisories_scope_is_all(cfg, "unsound"),
+            "{name} must set `unsound = \"all\"` in `[advisories]`: cargo-deny's default scope \
+             is `workspace`, which raises an unsoundness advisory only for a DIRECT dependency \
+             of one of our crates, never a TRANSITIVE one — and most crates we link are \
              transitive, so the wall would be blind to exactly the class of bug it exists for \
              (#543)"
+        );
+        assert!(
+            advisories_scope_is_all(cfg, "unmaintained"),
+            "{name} must set `unmaintained = \"all\"` in `[advisories]`: since cargo-deny \
+             0.22.0 the unset scope is `workspace`, which raises an unmaintained advisory only \
+             for a DIRECT dependency of one of our crates, never a TRANSITIVE one — and every \
+             unmaintained crate we waive (bincode, chrono, rustls-pemfile) is transitive, so \
+             those ignores would go dead (#1164)"
+        );
+    }
+
+    // The check above must not degrade into a substring match: run the same helper on
+    // synthetic configs that a raw `contains` would wrongly accept.
+    let real = "[advisories]\nversion = 2\nunmaintained = \"all\"\nignore = []\n";
+    assert!(
+        advisories_scope_is_all(real, "unmaintained"),
+        "the active line is accepted"
+    );
+    assert!(
+        advisories_scope_is_all(
+            "[advisories]\nunmaintained = \"all\" # why\n",
+            "unmaintained"
+        ),
+        "an active line with a trailing comment is accepted"
+    );
+    for (case, synthetic) in [
+        (
+            "commented out",
+            "[advisories]\n# unmaintained = \"all\"\nignore = []\n",
+        ),
+        ("absent", "[advisories]\nversion = 2\nignore = []\n"),
+        (
+            "set to workspace",
+            "[advisories]\nunmaintained = \"workspace\"\n",
+        ),
+        (
+            "under another table",
+            "[advisories]\nversion = 2\n[licenses]\nunmaintained = \"all\"\n",
+        ),
+        (
+            "before the table",
+            "unmaintained = \"all\"\n[advisories]\nversion = 2\n",
+        ),
+        (
+            "only in a comment",
+            "[advisories]\nversion = 2 # unmaintained = \"all\"\n",
+        ),
+    ] {
+        assert!(
+            !advisories_scope_is_all(synthetic, "unmaintained"),
+            "advisories_scope_is_all must reject a config with the key {case}: {synthetic:?}"
         );
     }
 }

@@ -17,15 +17,22 @@
 //!   present;
 //! * a strict reading of every response: one that is not a whole, well-formed, correctly
 //!   framed S3 response is never reported as one — not as a clean S3 error, not as a
-//!   success, not as a shorter object. An error body is read by the client itself, not the
+//!   success, not as a shorter object — save one that carries a `Content-Length` beside a
+//!   `Transfer-Encoding`, which is read by its `Transfer-Encoding` alone as hyper drops the
+//!   length (below; deferred: #1165). An error body is read by the client itself, not the
 //!   SDK: empty is "no body", an `<Error>` without a `<Code>`, or with an empty one, is "no
 //!   code in body", and anything but one whole `<Error>` document whose `<Code>` and
 //!   `<Message>` hold only text is [`S3Error::Unreadable`]. Framing that cannot mark where a
-//!   body ends is refused: both `Transfer-Encoding` and `Content-Length`, a transfer coding
-//!   other than exactly `chunked`, a `204` that frames a body, a `Transfer-Encoding` on a
-//!   `304` to anything but a GET or a HEAD, or neither header on a GET object. So are bytes
-//!   after the end the framing marks, a success of the PUT or DELETE of one object that
-//!   carries a body, and a success the SDK cannot read, with the SDK's diagnostic kept;
+//!   body ends is refused: a transfer coding other than exactly `chunked`, a `204` that frames
+//!   a body, a `Transfer-Encoding` on a `304` to anything but a GET or a HEAD, or neither
+//!   header on a GET object. So are bytes after the end the framing marks, a success of the
+//!   PUT or DELETE of one object that carries a body, and a success the SDK cannot read, with
+//!   the SDK's diagnostic kept. One framing a sender must not send is not reported: a
+//!   `Content-Length` beside a `Transfer-Encoding` (RFC 9112 §6.2). RFC 9112 §6.3 has the
+//!   `Transfer-Encoding` override the `Content-Length`, and says such a message "ought to be
+//!   handled as an error"; hyper (from 1.13) drops the `Content-Length` from the head before
+//!   the client reads it, so the client never sees it, and reads and reports the response as
+//!   one with its `Transfer-Encoding` alone (deferred: #1165);
 //! * a byte budget, [`BUFFERED_BODY_BUDGET`] (64 KiB), on every body the SDK buffers — on the
 //!   PUT, GET and DELETE of one object, every error response and every PUT or DELETE
 //!   response — and on every body the client reads whole itself (an [`Answer`]'s: a HEAD's, a
@@ -46,9 +53,10 @@
 //!   matrix may declare unsupported; and, for `smoke` alone (#939), a whole GET and one page of
 //!   either listing reported the same way, and, beside a PUT's and a DELETE's outcome, the
 //!   head of its answer, whether that answer's body ended before its framing did, and, for a
-//!   PUT, whether its source had ended when the head arrived (`Seen`). Each
-//!   reports the head as the server sent it, every header field line included, and reads the
-//!   body itself, under the budget and the body deadlines,
+//!   PUT, whether its source had ended when the head arrived (`Seen`). Each reports the head as
+//!   the server sent it, every header field line included but a `Content-Length` beside a
+//!   `Transfer-Encoding`, which hyper drops (above), and reads the body itself, under the
+//!   budget and the body deadlines,
 //!   so a body that fails after a 2xx head is reported beside that 2xx, never in its place
 //!   ([`Answer`], `s3/answer.rs`), and a 2xx that carries an S3 `<Error>` document in place
 //!   of its success body is reported with that document's code and message beside the 2xx.
