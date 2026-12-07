@@ -45,7 +45,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use wyrd_core::metadata::{self, seggrp_key, ChunkRef, EcScheme, SegmentNonce, SEGGRP_MARKER};
@@ -76,9 +76,21 @@ const CONVERGE_RUNS: usize = 6;
 /// of its judges them, and only an operator can end a `Completed` one.
 const FOREIGN_CLOCK: &str = "logical";
 
-/// A fixed stamp under [`FOREIGN_CLOCK`]. No wall clock is read in this file: the reaper never
-/// judges a foreign-clocked stamp, and every lease below is far behind any wall clock.
+/// A fixed stamp under [`FOREIGN_CLOCK`]. The reaper never judges a foreign-clocked stamp, and
+/// every lease below is far behind any wall clock. Only D10 reads the wall clock ([`wall_now`]).
 const STAMP: u64 = 1_000;
+
+/// The deployment wall clock, read once by D10 at seeding: its session is under the clock the
+/// one-shot's reaper reads, so its tombstone must be stamped inside that clock's window.
+// wall-clock exempt: the reaper under test reads the deployment wall clock, so a stamp it must
+// judge inside its window comes from that same clock (#619).
+#[allow(clippy::disallowed_methods)]
+fn wall_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_millis() as u64
+}
 
 /// The authorization, as the record spells it: the last key of the `Completed` state object.
 const AUTHORIZED: &str = ",\"operator_expiry_authorized\":true";
@@ -368,9 +380,14 @@ fn completed_authorized() -> String {
 
 /// A `Completed` state, `extra` spelled after its `completion`.
 fn completed_with(extra: &str) -> String {
+    completed_at(STAMP, extra)
+}
+
+/// A `Completed` state stamped `stamp`, `extra` spelled after its `completion`.
+fn completed_at(stamp: u64, extra: &str) -> String {
     format!(
         "{{\"kind\":\"Completed\",\"completion\":{{\"inode\":7,\"version\":1,\"etag\":\
-         \"{}-1\",\"completed_at_millis\":{STAMP},\"complete_fingerprint\":\"{}\"}}{extra}}}",
+         \"{}-1\",\"completed_at_millis\":{stamp},\"complete_fingerprint\":\"{}\"}}{extra}}}",
         "ab".repeat(32),
         "cd".repeat(32)
     )
@@ -480,6 +497,16 @@ fn name(key: &[u8]) -> String {
     String::from_utf8_lossy(key).into_owned()
 }
 
+/// Whether one line of `stderr` names `id`'s session held for its foreign clock.
+fn names_foreign_hold(stderr: &str, id: &UploadId) -> bool {
+    let key = format!("mpu:{id}");
+    stderr.lines().any(|line| {
+        line.contains("reaper-session-held")
+            && line.contains("foreign-clock")
+            && line.contains(&key)
+    })
+}
+
 /// What a session's records hold: its `mpu:` value and its `slot:` records.
 fn held(store: &Store, id: &UploadId) -> (Option<Bytes>, Vec<(Vec<u8>, Bytes)>) {
     (store.value(&mpu_key(id)), store.range(&slot_range(id)))
@@ -490,10 +517,11 @@ fn held(store: &Store, id: &UploadId) -> (Option<Bytes>, Vec<(Vec<u8>, Bytes)>) 
 /// **D1, D2, D3 — the verb authorizes, and the next one-shot ends that session and no other.**
 /// Two `Completed@4` tombstones under a clock the reaper does not own, X and Y, each holding
 /// `slot:` records a Complete overtook, with `mpuctl` counting both. A one-shot alone leaves both
-/// where they are: nothing ends such a session. `wyrd mpu expire` of X exits 0, prints the
-/// one-shot for this store, audits the authorization, and writes exactly one key: X's record,
-/// now carrying the authorization, still present. The next one-shot deletes X's record and its
-/// slots and releases exactly one admission slot; Y is byte for byte as seeded.
+/// where they are, held and named, and fails: nothing ends such a session. `wyrd mpu expire` of X
+/// exits 0, prints the one-shot for this store, audits the authorization, and writes exactly one
+/// key: X's record, now carrying the authorization, still present. The next one-shot deletes X's
+/// record and its slots and releases exactly one admission slot; Y is byte for byte as seeded,
+/// and still held.
 #[test]
 fn expire_authorizes_and_the_next_one_shot_ends_that_session_alone() {
     let store = Store::new();
@@ -511,8 +539,15 @@ fn expire_authorizes_and_the_next_one_shot_ends_that_session_alone() {
     let y_seeded = held(&store, &y);
 
     // The defect: a one-shot alone ends neither — no clock of the reaper judges their windows.
+    // Each is held and named, so the one-shot fails.
     let (status, stderr) = store.reap_once();
-    assert!(status.success(), "the one-shot runs:\n{stderr}");
+    assert!(!status.success(), "the one-shot holds both:\n{stderr}");
+    for id in [&x, &y] {
+        assert!(
+            names_foreign_hold(&stderr, id),
+            "the one-shot names {id} held:\n{stderr}"
+        );
+    }
     assert_eq!(
         store.value(&mpu_key(&x)),
         Some(foreign_completed(&x)),
@@ -547,9 +582,13 @@ fn expire_authorizes_and_the_next_one_shot_ends_that_session_alone() {
     );
     assert_eq!(store.counted(), 2, "the expiry does not touch the count");
 
-    // D2: the next one-shot performs the ordinary terminal delete.
+    // D2: the next one-shot performs the ordinary terminal delete. Y, unauthorized, is still held.
     let (status, stderr) = store.reap_once();
-    assert!(status.success(), "the one-shot runs:\n{stderr}");
+    assert!(!status.success(), "the one-shot still holds Y:\n{stderr}");
+    assert!(
+        names_foreign_hold(&stderr, &y) && !names_foreign_hold(&stderr, &x),
+        "the one-shot names Y held, and X no longer:\n{stderr}"
+    );
     assert_eq!(store.value(&mpu_key(&x)), None, "mpu:{x} deleted");
     assert!(
         store.range(&slot_range(&x)).is_empty(),
@@ -926,14 +965,21 @@ fn abort_of_a_completed_session_points_at_expire() {
 
 /// **D10 — the consumer judges `foreign` itself.** A `Completed` session under the clock the
 /// one-shot's reaper owns, carrying the authorization — a record the verb refuses to write
-/// (D5), but a restore or a hand edit can leave. Its tombstone window is the custodian's to
-/// judge, so the authorization ends nothing: after [`CONVERGE_RUNS`] one-shots its record, its
-/// slots and `mpuctl` are byte for byte as seeded.
+/// (D5), but a restore or a hand edit can leave — stamped at seeding, inside `W_tombstone`. Its
+/// tombstone window is the custodian's to judge, so the authorization ends nothing: after
+/// [`CONVERGE_RUNS`] one-shots its record, its slots and `mpuctl` are byte for byte as seeded.
 #[test]
 fn an_authorization_under_the_reapers_own_clock_ends_nothing() {
     let store = Store::new();
     let id = upload(0x81);
-    let seeded = raw_session(&id, WALL_CLOCK_SOURCE, 4, 1, &completed_authorized());
+    let stamped = wall_now();
+    let seeded = raw_session(
+        &id,
+        WALL_CLOCK_SOURCE,
+        4,
+        1,
+        &completed_at(stamped, AUTHORIZED),
+    );
     let counted = ledger(1);
     store.seed(vec![
         counted.clone(),
@@ -951,7 +997,8 @@ fn an_authorization_under_the_reapers_own_clock_ends_nothing() {
     assert_eq!(
         store.value(&mpu_key(&id)),
         Some(seeded),
-        "the record is as seeded"
+        "the record is as seeded, {} ms after its stamp",
+        wall_now().saturating_sub(stamped)
     );
     assert_eq!(
         store.range(&slot_range(&id)),

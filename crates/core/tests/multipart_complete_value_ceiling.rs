@@ -373,9 +373,15 @@ impl Upload {
         };
         let publish = PublishRequest {
             fresh_inode: FRESH_INODE,
-            completed_at_millis: COMPLETED_AT,
         };
-        within(complete_upload(&self.store, &self.id, &request, &publish)).await
+        within(complete_upload(
+            &self.store,
+            &self.id,
+            &request,
+            &publish,
+            || COMPLETED_AT,
+        ))
+        .await
     }
 
     /// The session's epoch, attempts and stored bytes; it must be `Open`.

@@ -1724,11 +1724,9 @@ mod tests {
                 fenced_at_millis: 2_000,
                 clock_source: "wall",
             };
-            let publish = PublishRequest {
-                fresh_inode: inode,
-                completed_at_millis: 3_000,
-            };
-            let outcome = complete_upload(&self.store.inner, id, &request, &publish).await;
+            let publish = PublishRequest { fresh_inode: inode };
+            let outcome =
+                complete_upload(&self.store.inner, id, &request, &publish, || 3_000).await;
             assert!(
                 matches!(outcome, Ok(CompleteOutcome::Published(_))),
                 "{outcome:?}"

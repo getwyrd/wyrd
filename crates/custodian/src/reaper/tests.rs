@@ -470,10 +470,21 @@ async fn traced_on<R>(
     policy: &ReaperPolicy,
     f: impl AsyncFnOnce(&ReaperContext<'_>) -> R,
 ) -> (R, String) {
+    traced_under(store, clock, WALL_CLOCK_SOURCE, policy, f).await
+}
+
+/// [`traced_on`], the reaper's clock named `clock_source`.
+async fn traced_under<R>(
+    store: &Store,
+    clock: &(dyn Clock + Sync),
+    clock_source: &str,
+    policy: &ReaperPolicy,
+    f: impl AsyncFnOnce(&ReaperContext<'_>) -> R,
+) -> (R, String) {
     let ctx = ReaperContext {
         meta: store,
         clock,
-        clock_source: WALL_CLOCK_SOURCE,
+        clock_source,
         policy,
     };
     let capture = Capture::default();
@@ -500,16 +511,18 @@ async fn judge(store: &Store, policy: &ReaperPolicy) -> (Option<Pass>, String) {
 // ───────────────────────────── the tests ─────────────────────────────
 
 /// The windows sit inside the bounds the slice was given, and the default policy carries them,
-/// the shipped profile and the retain tombstone.
+/// the shipped profile and `W_tombstone` — two minutes, the round-1 sign-off's value — as the
+/// tombstone input: the window, never a clock's name.
 #[test]
 fn the_windows_and_the_default_policy_are_the_shipped_values() {
     assert_eq!(W_OPEN_MILLIS, 604_800_000);
     assert_eq!(W_SESSION_MILLIS, 2_592_000_000);
+    assert_eq!(W_TOMBSTONE_MILLIS, 120_000);
     let policy = ReaperPolicy::default();
     assert_eq!(policy.w_open_millis, W_OPEN_MILLIS);
     assert_eq!(policy.w_session_millis, W_SESSION_MILLIS);
     assert_eq!(policy.profile, Budget::shipped());
-    assert_eq!(policy.tombstone(), Tombstone::Retain);
+    assert_eq!(policy.tombstone(), Tombstone::Window(W_TOMBSTONE_MILLIS));
     assert_eq!(Arm::Idle.as_str(), "idle");
     assert_eq!(Arm::Ceiling.as_str(), "residency-ceiling");
 }
@@ -2362,4 +2375,162 @@ fn fence_cost_counts_every_operation_and_byte() {
         .put(b"k333".to_vec(), Bytes::from_static(b"vvvvv"))
         .delete(b"k4444".to_vec());
     assert_eq!(fence_cost(&batch), (4, (2 + 3) + 3 + (4 + 5) + 5));
+}
+
+// ───────────────────────────── the tombstone window ─────────────────────────────
+
+/// The `Completed@4` session record of `id` under `clock`, its publication stamped `stamp`,
+/// created an hour before it.
+fn completed_at(id: &UploadId, clock: &str, stamp: u64) -> (Vec<u8>, Bytes) {
+    let json = format!(
+        "{{\"parent\":42,\"object\":\"bucket/{id}\",\"created_at_millis\":{},\
+         \"clock_source\":\"{clock}\",\"segment_nonce\":\"{id}\",\"epoch\":4,\"attempts\":1,\
+         \"state\":{{\"kind\":\"Completed\",\"completion\":{{\"inode\":7,\"version\":1,\
+         \"etag\":\"{}-1\",\"completed_at_millis\":{stamp},\"complete_fingerprint\":\"{}\"}}}}}}",
+        stamp.saturating_sub(HOUR),
+        "ab".repeat(32),
+        "cd".repeat(32)
+    );
+    (mpu_key(id), canonical!(SessionRecord, json))
+}
+
+/// The `mpuctl` count `store` holds.
+fn counted(store: &Store) -> u64 {
+    let ledger = store.value(MPUCTL_KEY).expect("the ledger");
+    decode_admission_record(&ledger).unwrap().count()
+}
+
+/// One fenced record-only step over `store`, as the operator one-shot runs it, its reaper
+/// reading `clock` under the name `clock_source`: what the step answers, and what it emitted.
+async fn step_under(
+    store: &Store,
+    policy: &ReaperPolicy,
+    clock: &(dyn Clock + Sync),
+    clock_source: &str,
+) -> (Reconciled, String) {
+    let coord = wyrd_coordination_mem::MemCoordination::new();
+    let leader = crate::Custodian::elect(&coord, "zone-reaper")
+        .await
+        .unwrap();
+    let mut zone = crate::FencedZone::new();
+    zone.install(leader.leadership());
+    let now = clock.now_millis();
+    let (outcome, log) = traced_under(store, clock, clock_source, policy, async |ctx| {
+        crate::reconcile_step(&zone, &leader, None, None, None, None, Some(ctx), now).await
+    })
+    .await;
+    (outcome.expect("the step runs"), log)
+}
+
+/// **`W_tombstone` is judged at its exact and neighbouring ticks.** Three `Completed` sessions
+/// under the reaper's own clock, owing nothing, stamped `W_tombstone − 1`, exactly
+/// `W_tombstone` and `W_tombstone + 1` before the reaper's reading. One step deletes the last
+/// alone — the window is `now − completed_at > W_tombstone`, strict (`0016:2211`) — and releases
+/// exactly its one admission slot; the other two records are byte for byte as seeded.
+#[tokio::test]
+async fn the_tombstone_window_is_judged_at_its_exact_and_neighbouring_ticks() {
+    let local = profile(1_500);
+    let window = W_TOMBSTONE_MILLIS;
+    let (inside, exact, past) = (upload(0x90), upload(0x91), upload(0x92));
+    let kept = [
+        completed_at(&inside, WALL_CLOCK_SOURCE, T - window + 1),
+        completed_at(&exact, WALL_CLOCK_SOURCE, T - window),
+    ];
+    let store = Store::seeded([
+        ledger(3, &local),
+        kept[0].clone(),
+        kept[1].clone(),
+        completed_at(&past, WALL_CLOCK_SOURCE, T - window - 1),
+    ]);
+
+    let (outcome, log) = step_logged(&store, &policy(local)).await;
+
+    assert_eq!(store.value(&mpu_key(&past)), None, "{outcome:?}\n{log}");
+    for (key, value) in &kept {
+        assert_eq!(store.value(key).as_ref(), Some(value), "{outcome:?}\n{log}");
+    }
+    assert_eq!(counted(&store), 2, "exactly one slot released\n{log}");
+    assert!(
+        !log.contains("reaper-session-held"),
+        "nothing is held\n{log}"
+    );
+}
+
+/// **A tombstone stamped ahead of the reaper's clock by more than `δ_clock` is held, not
+/// judged.** Two `Completed` sessions under the reaper's own clock, owing nothing: one stamped
+/// exactly `δ_clock` after its reading (judged: inside the window, kept, not held) and one
+/// stamped a tick later (held and named — its stamp is from a clock that is not this one — and
+/// kept). Neither record moves, the count is unchanged, and one hold is named, on
+/// `completed_at_millis`.
+#[tokio::test]
+async fn a_tombstone_stamped_ahead_of_the_clock_is_held() {
+    let local = profile(1_500);
+    let (at_edge, ahead) = (upload(0x93), upload(0x94));
+    let seeded = [
+        completed_at(&at_edge, WALL_CLOCK_SOURCE, T + DELTA_CLOCK_MILLIS),
+        completed_at(&ahead, WALL_CLOCK_SOURCE, T + DELTA_CLOCK_MILLIS + 1),
+    ];
+    let store = Store::seeded([ledger(2, &local), seeded[0].clone(), seeded[1].clone()]);
+
+    let (outcome, log) = step_logged(&store, &policy(local)).await;
+
+    for (key, value) in &seeded {
+        assert_eq!(store.value(key).as_ref(), Some(value), "{outcome:?}\n{log}");
+    }
+    assert_eq!(counted(&store), 2, "{log}");
+    assert_eq!(log.matches("stamp-ahead-of-clock").count(), 1, "{log}");
+    let held = log
+        .lines()
+        .find(|line| line.contains("stamp-ahead-of-clock"))
+        .expect("the hold");
+    assert!(
+        held.contains(&format!("mpu:{ahead}")) && held.contains("completed_at_millis"),
+        "{held}"
+    );
+    assert_eq!(outcome, Reconciled::Blocked, "a hold blocks the step");
+}
+
+/// **The judgment reads the context's clock and its `clock_source`.** A reaper context whose
+/// clock is named `logical` and reads a day after [`T`]. A `Completed` session stamped under
+/// `wall` far in that clock's past is foreign to it: held and named `foreign-clock`, and kept —
+/// a judgment on a fixed `wall` name would delete it. Two stamped under `logical`, owing
+/// nothing: the one stamped `W_tombstone + 1` before the context's reading is deleted, and the
+/// one stamped `W_tombstone` before it kept — measured on the context's clock, not on `T`. The
+/// count drops by exactly one.
+#[tokio::test]
+async fn the_judgment_reads_the_contexts_clock_and_clock_source() {
+    const LOGICAL: &str = "logical";
+    let local = profile(1_500);
+    let window = W_TOMBSTONE_MILLIS;
+    let reading = T + DAY;
+    let (wall_stamped, own_past, own_inside) = (upload(0x95), upload(0x96), upload(0x97));
+    let kept = [
+        completed_at(&wall_stamped, WALL_CLOCK_SOURCE, 1_000),
+        completed_at(&own_inside, LOGICAL, reading - window),
+    ];
+    let store = Store::seeded([
+        ledger(3, &local),
+        kept[0].clone(),
+        kept[1].clone(),
+        completed_at(&own_past, LOGICAL, reading - window - 1),
+    ]);
+
+    let (outcome, log) =
+        step_under(&store, &policy(local), &ManualClock::new(reading), LOGICAL).await;
+
+    assert_eq!(store.value(&mpu_key(&own_past)), None, "{outcome:?}\n{log}");
+    for (key, value) in &kept {
+        assert_eq!(store.value(key).as_ref(), Some(value), "{outcome:?}\n{log}");
+    }
+    assert_eq!(counted(&store), 2, "exactly one slot released\n{log}");
+    let held: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("reaper-session-held"))
+        .collect();
+    assert_eq!(held.len(), 1, "{log}");
+    assert!(
+        held[0].contains("foreign-clock") && held[0].contains(&format!("mpu:{wall_stamped}")),
+        "{}",
+        held[0]
+    );
 }

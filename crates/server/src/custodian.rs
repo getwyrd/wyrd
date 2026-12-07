@@ -722,7 +722,8 @@ impl CustodianService {
         // position.
         let clock = LoopClock::new(clock);
         // The multipart reaper's windows and profile: the defaults, with no CLI flag (#625). Its
-        // tombstone input is the one the retirement leg reads below.
+        // tombstone input — `W_tombstone`, judged per session on this loop's clock under the
+        // reaper's `clock_source` — is the one the retirement leg reads below.
         let policy = ReaperPolicy::default();
         let mut first_interval = true;
         loop {
@@ -801,9 +802,10 @@ impl CustodianService {
                 // states: chunk-wide evidence taken from a partial fleet strands what a missing
                 // server holds.
                 operator_fleet_size,
-                // Routed through the reaper's policy, where `W_tombstone` will be measured: until
-                // it is, every `Completed` multipart session keeps its record, and its admission
-                // slot.
+                // Routed through the reaper's policy, where `W_tombstone` is: a `Completed`
+                // multipart session keeps its record and its admission slot until its own stamp is
+                // that old on this loop's clock and nothing is owed for it. One stamped under
+                // another clock keeps them until an operator expires it.
                 tombstone: policy.tombstone(),
             };
             // Scrub and reconstruction run as TWO passes, not one. `reconcile_step` short-

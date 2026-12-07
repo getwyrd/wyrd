@@ -50,7 +50,8 @@
 //!   catch (the operator count is only ever equal to `configured.len()` there).
 //! * [`deployed_retirement_leg_waits_for_the_whole_operator_fleet_and_keeps_completed_tombstones`]
 //!   — the two inputs the loop hands the multipart retirement leg (#1013): the same
-//!   `operator_fleet_size` it gates GC on, and the tombstone input `Retain`. On a startup-partial
+//!   `operator_fleet_size` it gates GC on, and the tombstone input `W_tombstone`, with the completed
+//!   upload published at the loop's own instant, inside its window. On a startup-partial
 //!   fleet an aborted upload's untrusted staging entry is held (`partial-fleet`, on the log sink),
 //!   its record and every fragment of its chunk kept, while the leg still walks the trusted residue
 //!   beside it; a completed upload's residue is walked away and its record kept. Once the whole
@@ -1446,8 +1447,8 @@ async fn deployed_retirement_leg_waits_for_the_whole_operator_fleet_and_keeps_co
     // `run_reconstruction_until`): `operator_fleet_size`, the count it gates GC on, since an
     // untrusted record of an aborted upload is retired by CHUNK ID from the fleet's listings and a
     // listing that misses a server strands that server's fragments; and the tombstone input,
-    // `Retain` until #625 measures `W_tombstone`, since deleting a completed upload's record early
-    // turns an identical Complete retry from `AlreadyCompleted` into `NoSuchUpload`.
+    // `W_tombstone` (#1099), since deleting a completed upload's record inside its window turns an
+    // identical Complete retry from `AlreadyCompleted` into `NoSuchUpload`.
     enable_log_callsites();
     let meta = MemMeta::default();
     meta.commit(WriteBatch::new().put(bucket_key(BUCKET), Bytes::from_static(BUCKET_MARKER)))
@@ -1502,11 +1503,10 @@ async fn deployed_retirement_leg_waits_for_the_whole_operator_fleet_and_keeps_co
         fenced_at_millis: 2_000,
         clock_source: "wall",
     };
-    let publish = PublishRequest {
-        fresh_inode: 9,
-        completed_at_millis: 3_000,
-    };
-    let outcome = complete_upload(&meta, &completed, &request, &publish).await;
+    // Published at the loop's own instant, so its tombstone is inside `W_tombstone` whenever the
+    // loop below judges it.
+    let publish = PublishRequest { fresh_inode: 9 };
+    let outcome = complete_upload(&meta, &completed, &request, &publish, || LOOP_NOW).await;
     assert!(
         matches!(outcome, Ok(CompleteOutcome::Published(_))),
         "{outcome:?}"
