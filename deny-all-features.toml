@@ -46,11 +46,20 @@
 db-path = "target/advisory-dbs"
 version = 2
 yanked = "deny"
-# Must match `deny.toml`. cargo-deny's default unsound scope is `workspace` — only our own
-# crates — which would leave every TRANSITIVE unsoundness in the optional backend trees
-# unchecked, including RUSTSEC-2026-0097 below (rand 0.7.3, reached through tikv-client).
-# A wall over a graph we do not otherwise audit has to look at the whole graph.
+# Must match `deny.toml`. cargo-deny's default unsound scope is `workspace` — only DIRECT
+# dependencies of our crates — which would leave every TRANSITIVE unsoundness in the
+# optional backend trees unchecked, including RUSTSEC-2026-0097 below (rand 0.7.3, reached
+# through tikv-client). A wall over a graph we do not otherwise audit has to look at the
+# whole graph.
 unsound = "all"
+# Must match `deny.toml`, for the same reason: since cargo-deny 0.22.0 an unset unmaintained
+# scope means `workspace` — DIRECT dependencies of our crates only — and every unmaintained
+# crate waived below is TRANSITIVE, deeper than that (bincode via `madsim`, chrono via
+# `madsim-tonic`, rustls-pemfile via `tonic` 0.10 <- tikv-client). Under `workspace` all
+# three ignores would waive nothing. Set explicitly so a tool-default change cannot narrow
+# the wall again. (#1164)
+# A dead ignore is only a warning (`advisory-not-detected`) — that fail-open is #1166.
+unmaintained = "all"
 
 # THE tikv-client EXPOSURE BOUNDARY (#543).
 #

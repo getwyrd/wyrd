@@ -68,13 +68,22 @@ db-path = "target/advisory-dbs"
 version = 2
 yanked = "deny"
 # Unsoundness advisories — a safe API that can cause UB — are scoped, not on/off:
-# cargo-deny's default is `workspace`, i.e. only advisories against OUR OWN crates. That
-# is close to useless here, because every crate we link is transitive; the shipped graph
-# carried RUSTSEC-2026-0190 (`anyhow` <= 1.0.102: UB via `Error::downcast_mut()` after
+# cargo-deny's default is `workspace`, i.e. only advisories against a DIRECT dependency of
+# one of our crates, never a TRANSITIVE one deeper in the graph. That is close to useless
+# here, because most of what we link is transitive; the shipped graph carried
+# RUSTSEC-2026-0190 (`anyhow` <= 1.0.102: UB via `Error::downcast_mut()` after
 # `Error::context`) and the wall said nothing. `all` audits the whole graph, which is the
 # only scope that matches what "the dependency wall" claims to be. (#543; the anyhow bump
 # to the patched 1.0.103 lands with this, so the wall is green on a real fix, not a waiver.)
 unsound = "all"
+# Unmaintained advisories need the same scope, for the same reason. cargo-deny 0.22.0
+# changed the unset default from `all` to `workspace` — DIRECT dependencies of our crates
+# only — and both crates waived below are TRANSITIVE, deeper than that: bincode via
+# `madsim`, chrono via `madsim-tonic`. Under `workspace` neither is reported, so both
+# ignores waive nothing. Set explicitly so a tool-default change cannot narrow the wall
+# again. (#1164)
+# A dead ignore is only a warning (`advisory-not-detected`) — that fail-open is #1166.
+unmaintained = "all"
 ignore = [
     # bincode 1.3.3 is "unmaintained" — its team declared 1.3.3 complete and
     # ceased development; this is a maintenance notice, not a vulnerability. It
