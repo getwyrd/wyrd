@@ -204,8 +204,9 @@ impl Page {
     /// version's; and, a version 2 page, count in `<KeyCount>` exactly the rows it lists. A page
     /// of another scope (a cached or misrouted answer: another bucket, prefix or cursor, a
     /// `max-keys=0` not asked) is no evidence about the one asked, and one whose count disagrees
-    /// with its rows is missing some: either is refused, so an empty page is taken as proof that the asked scope holds
-    /// nothing only when it says it is that scope's first page and holds no row.
+    /// with its rows is missing some: either is refused, so an empty page is taken as proof that
+    /// the asked scope holds nothing only when it says it is that scope's first page and holds
+    /// no row.
     pub(super) fn answering(
         self,
         bucket: &str,

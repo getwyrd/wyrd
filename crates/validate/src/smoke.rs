@@ -35,10 +35,12 @@
 //!   reported as left in place. A bucket by that name created at any other time is not seen.
 //!
 //! **The run's record.** Every key is recorded before the request that could create it (each
-//! object's PUT, and every key a probe names) and forgotten only on one answer: a `HEAD` of it
-//! that answers `404` with no body, read whole (`absence`, the one absence check, after a
-//! delete and after a probe alike). Any other answer keeps the key recorded: a 2xx is `oracle`,
-//! another status or a `404` with bytes after its head is `protocol`, after a probe as after a
+//! object's PUT, and every key a probe names) and forgotten only on two answers, after a delete
+//! and after a probe alike: a `HEAD` of it that answers `404` with no body, read whole
+//! (`absence`, the one absence check), and then a GET of it that answers `404 NoSuchKey`
+//! (`read_absence`), so a key one read path still serves (a stale cache, say) is not called
+//! gone. Any other answer keeps the key recorded: a 2xx is `oracle`, another status, another
+//! code or a `404` with bytes after a `HEAD`'s head is `protocol`, after a probe as after a
 //! delete, and no answer or a cut proves nothing. Cleanup deletes from that record alone, never
 //! from a listing (§15: membership, not name shape), and a delete's own answer, a
 //! `<DeleteResult>` included, never forgets a key.
@@ -563,8 +565,8 @@ enum ProbeBucket {
     /// A listing: a bucket by that name exists.
     Exists(String),
     /// An answer that is not the defined one (proposal 0017 §7): a 5xx, whatever its body, or a
-    /// 2xx whose body is not one listing page, ill-framed included, and not merely cut short. It
-    /// says nothing of whether the bucket exists.
+    /// 2xx other than `200`, or a `200` whose body is not one listing page, ill-framed included,
+    /// and not merely cut short. It says nothing of whether the bucket exists.
     Protocol(String),
     /// Anything else: no answer, or an answer that neither lists nor refuses the name as one
     /// with no bucket. A bucket by that name may exist.
@@ -615,7 +617,9 @@ fn probe_bucket_check(
                 | BodyFailure::OverBudget { .. }
         )
     );
-    if (500..=599).contains(&status) || ((200..=299).contains(&status) && seen) {
+    // A 2xx other than the listing's `200` is wrong by its head alone, whatever its body.
+    let wrong_success = (201..=299).contains(&status);
+    if (500..=599).contains(&status) || wrong_success || (status == 200 && seen) {
         return ProbeBucket::Protocol(format!(
             "a listing of the probe bucket {probe:?} answered {answer}, neither a listing nor \
              a refusal"
@@ -669,8 +673,8 @@ struct Written {
 ///
 /// Every request goes through [`Smoke::endpoint`], which first shows the endpoint the run's
 /// record as it stands ([`Endpoint::witness`]): the simulation checks there that a key is
-/// recorded before any request that could create it, and forgotten only after a `HEAD` proved
-/// it absent.
+/// recorded before any request that could create it, and forgotten only after a `HEAD` and a
+/// GET proved it gone.
 trait Endpoint {
     /// The run's record, as it stands before the next request. Nothing to do on the wire.
     fn witness(&self, _record: &BTreeSet<String>) {}
@@ -900,7 +904,7 @@ impl<E: Endpoint> Smoke<E> {
             etag: etag.clone(),
             answer,
         })?;
-        if size >= 2 {
+        if size > 0 {
             let (first, last) = (size / 4, size / 2);
             let answer = self.endpoint().get_range(&key, first, last).await;
             self.judge(Exercise::GetObjectRanged {
@@ -1007,14 +1011,19 @@ impl<E: Endpoint> Smoke<E> {
     }
 
     /// Prove absent the key a refused probe of `operation` named, by a `HEAD` of it, judged by
-    /// the run's one absence check ([`absence`]). Proved, the key is forgotten. A fatal fact is
-    /// the run's own, on `operation`: a 2xx means something wrote the key although its probe
-    /// was refused (`oracle`), and a wrong status or a body is `protocol`, the class a delete's
-    /// follow-up gets for the same answer. No answer, or a cut before any byte, proves nothing
-    /// either way. Either of those stops the run there, and the key stays recorded.
+    /// the run's one absence check ([`absence`]), then a GET of it ([`Smoke::read_gone`]).
+    /// Proved, the key is forgotten. A fatal fact is the run's own, on `operation`: a 2xx means
+    /// something wrote the key although its probe was refused (`oracle`), and a wrong status or
+    /// a body is `protocol`, the class a delete's follow-up gets for the same answer. No answer,
+    /// or a cut before any byte, proves nothing either way. Either of those stops the run there,
+    /// and the key stays recorded.
     async fn probe_key_absent(&mut self, operation: Operation, key: &str) -> Step {
         let answer = self.endpoint().head(key).await;
-        match absence(key, &answer) {
+        let mut found = absence(key, &answer);
+        if matches!(found, Absence::Proved) {
+            found = self.read_gone(key).await;
+        }
+        match found {
             Absence::Proved => {
                 self.record.remove(key);
                 Ok(())
@@ -1033,14 +1042,25 @@ impl<E: Endpoint> Smoke<E> {
         }
     }
 
+    /// A GET of `key`, sent right after a `HEAD` of it answered `404` with no body: the read a
+    /// key that is gone must refuse too ([`read_absence`]), so one path that still serves it (a
+    /// stale cache, say) is not missed behind the other.
+    async fn read_gone(&mut self, key: &str) -> Absence {
+        // Nothing should arrive, so nothing of a body is kept: a 2xx is a fact whatever it holds.
+        let answer = self.endpoint().get(key, 0).await;
+        read_absence(key, &answer)
+    }
+
     /// The single-object DELETE of `key`, then its follow-up ([`Smoke::followed`]).
     async fn delete_one(&mut self, key: String) -> Step {
         let answer = self.endpoint().delete_one(&key).await;
         let keys = [key];
-        self.followed(&keys, |follow_ups| Exercise::DeleteObject {
-            key: keys[0].clone(),
-            answer: answer.clone(),
-            follow_ups,
+        self.followed(Operation::DeleteObject, &keys, |follow_ups| {
+            Exercise::DeleteObject {
+                key: keys[0].clone(),
+                answer: answer.clone(),
+                follow_ups,
+            }
         })
         .await
     }
@@ -1049,10 +1069,12 @@ impl<E: Endpoint> Smoke<E> {
     /// `<DeleteResult>` forgets nothing.
     async fn delete_many(&mut self, keys: Vec<String>) -> Step {
         let answer = self.endpoint().delete_many(&keys).await;
-        self.followed(&keys, |follow_ups| Exercise::DeleteObjects {
-            keys: keys.clone(),
-            answer: answer.clone(),
-            follow_ups,
+        self.followed(Operation::DeleteObjects, &keys, |follow_ups| {
+            Exercise::DeleteObjects {
+                keys: keys.clone(),
+                answer: answer.clone(),
+                follow_ups,
+            }
         })
         .await
     }
@@ -1060,10 +1082,13 @@ impl<E: Endpoint> Smoke<E> {
     /// A delete of `keys` that has answered, as the exercise `delete` makes of its follow-ups.
     /// Its own answer is judged first, with no follow-up: if that already ends the run (a fatal
     /// fact, or no answer at all), no `HEAD` is sent. Otherwise one `HEAD` of each key, in
-    /// order, each sent only after the one before proved its key absent ([`absence`], which
-    /// alone forgets a key); then the delete is judged with every follow-up sent.
+    /// order, each sent only after the one before proved its key absent: its `HEAD` by
+    /// [`absence`], then a GET of it by [`read_absence`], which together alone forget a key;
+    /// then the delete is judged with every follow-up sent. A GET that does not prove its key
+    /// gone ends the run there, the run's own fatal fact on `operation` or no answer.
     async fn followed(
         &mut self,
+        operation: Operation,
         keys: &[String],
         delete: impl Fn(Vec<(String, matrix::Answer)>) -> Exercise,
     ) -> Step {
@@ -1076,12 +1101,27 @@ impl<E: Endpoint> Smoke<E> {
         for key in keys {
             let answer = self.endpoint().head(key).await;
             let absent = matches!(absence(key, &answer), Absence::Proved);
-            if absent {
-                self.record.remove(key);
-            }
             follow_ups.push((key.clone(), answer));
             if !absent {
                 break;
+            }
+            match self.read_gone(key).await {
+                Absence::Proved => {
+                    self.record.remove(key);
+                }
+                Absence::Fatal(class, detail) => {
+                    self.own.push(matrix::Fatal {
+                        operation,
+                        class,
+                        detail: format!("a key the {operation:?} deleted: {detail}"),
+                    });
+                    return Err(Stopped);
+                }
+                Absence::Unproved(why) => {
+                    return Err(self.stop(format!(
+                        "{why}, a key the {operation:?} deleted, which does not prove it gone"
+                    )))
+                }
             }
         }
         self.judge(delete(follow_ups))
@@ -1228,6 +1268,57 @@ fn absence(key: &str, answer: &matrix::Answer) -> Absence {
     Absence::Fatal(
         matrix::FailureClass::Protocol,
         format!("the HEAD of {key:?} answered 404 with {body}; a HEAD answers with no body"),
+    )
+}
+
+/// Whether a GET of `key`, sent after a `HEAD` of it answered `404` with no body, proves the key
+/// gone too: `404` with S3's `NoSuchKey` `<Error>`, read whole. A 2xx serves a key the `HEAD`
+/// called gone (`oracle`); another status, another code, or a body that is not one `<Error>`
+/// is `protocol`. No answer, or a `404` cut before its body ended, proves nothing either way.
+fn read_absence(key: &str, answer: &matrix::Answer) -> Absence {
+    let response = match answer {
+        matrix::Answer::NoAnswer { why } => {
+            return Absence::Unproved(format!("the GET of {key:?} got no answer ({why})"))
+        }
+        matrix::Answer::Response(response) => response,
+    };
+    let got = response.status;
+    if (200..=299).contains(&got) {
+        return Absence::Fatal(
+            matrix::FailureClass::Oracle,
+            format!(
+                "{key:?} answered {got} to a GET after a HEAD of it answered 404: the key is \
+                 still served"
+            ),
+        );
+    }
+    if got == 404 {
+        match (&response.error_code, &response.body) {
+            (_, Body::Cut { why, .. }) => {
+                return Absence::Unproved(format!(
+                    "the GET of {key:?} answered 404 and was cut off: {why}"
+                ))
+            }
+            (Some(ErrorCode::Code(code)), Body::Empty) if code == "NoSuchKey" => {
+                return Absence::Proved
+            }
+            _ => {}
+        }
+    }
+    let code = match &response.error_code {
+        Some(ErrorCode::Code(code)) => format!(" {code}"),
+        _ => String::new(),
+    };
+    let body = match &response.body {
+        Body::Unreadable { why } => format!(", {why}"),
+        _ => String::new(),
+    };
+    Absence::Fatal(
+        matrix::FailureClass::Protocol,
+        format!(
+            "the GET of {key:?} answered {got}{code}{body}; a GET of a key that is gone answers \
+             404 NoSuchKey"
+        ),
     )
 }
 

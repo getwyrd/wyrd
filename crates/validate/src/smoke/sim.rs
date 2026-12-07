@@ -175,6 +175,9 @@ struct State {
     /// The run's record, as last witnessed.
     record: BTreeSet<String>,
     /// Keys whose last request was a `HEAD` answered `404` with no body.
+    headed: BTreeSet<String>,
+    /// Keys whose last two requests were such a `HEAD` and then a GET answered `404 NoSuchKey`
+    /// with no body: proved gone.
     proved: BTreeSet<String>,
     log: Vec<Sent>,
     /// The index of the request to fault, and the draw that picks its fault.
@@ -219,8 +222,9 @@ impl Sim {
             kind,
             keys: keys.iter().map(|key| (*key).to_owned()).collect(),
         };
-        // A request that names a key ends whatever its last `HEAD` proved.
+        // A request that names a key ends whatever its last `HEAD` and GET proved.
         for key in keys {
+            state.headed.remove(*key);
             state.proved.remove(*key);
         }
         let index = state.log.len();
@@ -295,11 +299,10 @@ impl Sim {
     }
 }
 
-/// An S3 `<Error>` answer with `code`.
+/// An S3 `<Error>` answer with `code`, as the client reports one read whole: the code, and no
+/// body beside it (`observe::of_answer`).
 fn error(status: u16, code: &str) -> Response {
-    let mut response = Response::new(status).with_error_code(ErrorCode::Code(code.to_owned()));
-    response.body = Body::Bytes(format!("<Error><Code>{code}</Code></Error>").into_bytes());
-    response
+    Response::new(status).with_error_code(ErrorCode::Code(code.to_owned()))
 }
 
 /// `right`, as `says` makes it.
@@ -357,7 +360,8 @@ impl Endpoint for Sim {
         for key in forgotten {
             if !state.proved.contains(&key) {
                 state.breaches.push(format!(
-                    "{key:?} left the record with no HEAD proving it absent as its last request"
+                    "{key:?} left the record with no HEAD and GET proving it gone as its last \
+                     requests"
                 ));
             }
         }
@@ -413,9 +417,36 @@ impl Endpoint for Sim {
     }
 
     async fn get(&self, key: &str, _most: u64) -> matrix::Answer {
+        let headed = self.state.borrow().headed.contains(key);
         let draw = self.sent(Kind::Get, &[key]);
         let right = self.whole(key);
-        self.read(draw, right)
+        let answered = match draw {
+            // A key that is gone may still be served on this read path: a stale cache, say.
+            Some(draw) if right.status == 404 => {
+                let faults = [
+                    (Says::Nothing, Does::Asked),
+                    (Says::ServerError, Does::Asked),
+                    (Says::Cut, Does::Asked),
+                    (Says::Exists, Does::Asked),
+                ];
+                let (says, _) = self.inject(draw, &faults);
+                answer(says, right)
+            }
+            _ => self.read(draw, right),
+        };
+        let gone = matches!(
+            &answered,
+            matrix::Answer::Response(Response {
+                status: 404,
+                error_code: Some(ErrorCode::Code(code)),
+                body: Body::Empty,
+                ..
+            }) if code == "NoSuchKey"
+        );
+        if headed && gone {
+            self.state.borrow_mut().proved.insert(key.to_owned());
+        }
+        answered
     }
 
     async fn head(&self, key: &str) -> matrix::Answer {
@@ -451,7 +482,7 @@ impl Endpoint for Sim {
             })
         );
         if clean_404 {
-            self.state.borrow_mut().proved.insert(key.to_owned());
+            self.state.borrow_mut().headed.insert(key.to_owned());
         }
         answered
     }
@@ -914,7 +945,7 @@ fn a_put_of_a_key_not_yet_recorded_is_a_breach() {
 }
 
 #[test]
-fn a_key_forgotten_with_no_head_proving_it_absent_is_a_breach() {
+fn a_key_forgotten_with_no_head_and_get_proving_it_gone_is_a_breach() {
     let sim = Sim::new(profile(), None);
     let key = "sim-run/s1/1".to_owned();
     sim.witness(&BTreeSet::from([key.clone()]));
@@ -923,15 +954,31 @@ fn a_key_forgotten_with_no_head_proving_it_absent_is_a_breach() {
     // A delete acknowledged is not proof: forgetting the key on it is the breach.
     let _ = sim.delete_one(&key).now_or_never().expect("ready");
     sim.witness(&BTreeSet::new());
-    let state = sim.state.borrow();
-    assert!(
-        state
+    let breached = |sim: &Sim| {
+        sim.state
+            .borrow()
             .breaches
             .iter()
-            .any(|b| b.contains("no HEAD proving it absent")),
-        "{:?}",
-        state.breaches
-    );
+            .any(|b| b.contains("no HEAD and GET proving it gone"))
+    };
+    assert!(breached(&sim), "{:?}", sim.state.borrow().breaches);
+    // Nor is a `HEAD` answered 404 alone: the GET that follows must refuse the key too.
+    let sim = Sim::new(profile(), None);
+    sim.witness(&BTreeSet::from([key.clone()]));
+    let _ = sim.put(&key, &payload).now_or_never().expect("ready");
+    let _ = sim.delete_one(&key).now_or_never().expect("ready");
+    let _ = sim.head(&key).now_or_never().expect("ready");
+    sim.witness(&BTreeSet::new());
+    assert!(breached(&sim), "{:?}", sim.state.borrow().breaches);
+    // Both, in that order, are.
+    let sim = Sim::new(profile(), None);
+    sim.witness(&BTreeSet::from([key.clone()]));
+    let _ = sim.put(&key, &payload).now_or_never().expect("ready");
+    let _ = sim.delete_one(&key).now_or_never().expect("ready");
+    let _ = sim.head(&key).now_or_never().expect("ready");
+    let _ = sim.get(&key, 0).now_or_never().expect("ready");
+    sim.witness(&BTreeSet::new());
+    assert!(!breached(&sim), "{:?}", sim.state.borrow().breaches);
 }
 
 #[test]

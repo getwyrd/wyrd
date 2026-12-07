@@ -14,16 +14,16 @@
 //!
 //! * **(A)** against the gateway as it is: exit 0; the summary names every `required` and
 //!   `unsupported` row of `pre-0.1` with at least one pass; the relay saw each unsupported
-//!   operation answered by the gateway with the row's declared status and code, and each
-//!   required row's wire forms answered by the gateway (a PUT under the run prefix; a whole GET,
-//!   200; a ranged GET, 206; a GET with `If-None-Match` of the object's `ETag`, 304, and of
-//!   another strong tag, 200; a HEAD, 200; a single DELETE with no operation query, 204, then a
-//!   HEAD of that key, 404; a `POST ?delete`, 200, then a HEAD of each key it named, 404; both
-//!   listings of the run prefix, 200), and a HEAD of each key a probe named, after it, 404.
-//!   Afterwards nothing is under the run prefix, and every key outside it, in both of the test's
-//!   buckets, holds the bytes it held before. A run whose every HEAD answer states its
-//!   `Content-Length` as copies of the one length (`0, 0` and `N, N` on a line, or `N` on two
-//!   lines), the forms the client frames a body by, passes too.
+//!   operation answered by the gateway with the row's declared status and code, and each required
+//!   row's wire forms answered by the gateway (a PUT under the run prefix; a whole GET, 200; a
+//!   ranged GET, 206, the one-byte object's included; a GET with `If-None-Match` of the object's
+//!   `ETag`, 304, and of another strong tag, 200; a HEAD, 200; a single DELETE with no operation
+//!   query, 204, then a HEAD of that key, 404, and a GET of it, 404 `NoSuchKey`; a `POST ?delete`,
+//!   200, then the same of each key it named; both listings of the run prefix, 200), and the same
+//!   of each key a probe named, after it. Afterwards nothing is under the run prefix, and every key
+//!   outside it, in both of the test's buckets, holds the bytes it held before. A run whose every
+//!   HEAD answer states its `Content-Length` as copies of the one length (`0, 0` and `N, N` on a
+//!   line, or `N` on two lines), the forms the client frames a body by, passes too.
 //! * **(B)** a wrong success fails the run (exit 4, FAIL): the relay answers `CopyObject` 200 with
 //!   a `<CopyObjectResult>` (the key it named left in place, nothing sent after it); answers
 //!   `GetBucketLocation` with a 200 head and cuts the body; flips one byte of a whole GET's body;
@@ -60,7 +60,9 @@
 //!   `protocol`; a bulk delete acknowledged in full and not done is `oracle` on the first
 //!   follow-up HEAD, which is the last request, with the keys left in place and named; a faked
 //!   delete (bulk or single) whose follow-up HEAD answers 404 with bytes after its head is
-//!   `protocol`, the keys still listed, never "nothing left"; a probe key's HEAD answered 200 is
+//!   `protocol`, the keys still listed, never "nothing left"; a key a GET still serves after its
+//!   delete and a HEAD found it gone is `oracle` on `DeleteObject`, that GET the last request
+//!   and the key left in place; a probe key's HEAD answered 200 is
 //!   `oracle`, and answered 500 or 404 with bytes after its head is `protocol`, as a delete's
 //!   follow-up would be, that HEAD the last request and the key listed; a delete answered 500
 //!   gets no follow-up; a `<DeleteResult>` cut after the deadline, with every key then proved
@@ -1613,6 +1615,13 @@ async fn a_smoke_run_passes_against_loopback_and_leaves_nothing_but_what_was_the
                     .is_some_and(|(a, b)| a.parse::<u64>().is_ok() && b.parse::<u64>().is_ok())
             })
     });
+    // The one-byte object is read by range too: its one byte, `bytes=0-0`, the only span the
+    // sweep asks that names a single byte at offset 0.
+    assert_gateway_answered(&record, "ranged GET of the one-byte object", 206, |e| {
+        e.request.operation() == Operation::GetObjectRanged
+            && under_run(e)
+            && e.request.header("range") == Some("bytes=0-0")
+    });
     assert_gateway_answered(
         &record,
         "If-None-Match GET of the object's ETag",
@@ -1620,8 +1629,9 @@ async fn a_smoke_run_passes_against_loopback_and_leaves_nothing_but_what_was_the
         |e| {
             e.request.operation() == Operation::GetObject
                 && under_run(e)
-                && e.request.header("if-none-match")
-                    == Some(etag_of(e.request.key().unwrap_or_default()).as_str())
+                && e.request
+                    .header("if-none-match")
+                    .is_some_and(|tag| tag == etag_of(e.request.key().unwrap_or_default()).as_str())
         },
     );
     assert_gateway_answered(
@@ -1642,6 +1652,24 @@ async fn a_smoke_run_passes_against_loopback_and_leaves_nothing_but_what_was_the
     assert_gateway_answered(&record, "HEAD of a run key", 200, |e| {
         e.request.operation() == Operation::HeadObject && under_run(e)
     });
+    // Proved gone after index `i`: a HEAD of `key` answered 404 by the gateway, and right after
+    // it a GET of `key` answered 404 `NoSuchKey`.
+    let gone_after = |i: usize, key: &str| {
+        record[i + 1..].windows(2).any(|pair| {
+            let (head, get) = (&pair[0], &pair[1]);
+            head.request.operation() == Operation::HeadObject
+                && head.request.key() == Some(key)
+                && head.by == By::Gateway
+                && reply(head).status == 404
+                && get.request.operation() == Operation::GetObject
+                && get.request.key() == Some(key)
+                && get.request.header("if-none-match").is_none()
+                && get.request.header("range").is_none()
+                && get.by == By::Gateway
+                && reply(get).status == 404
+                && reply(get).code().as_deref() == Some("NoSuchKey")
+        })
+    };
     // A single DELETE with no operation query, 204, then a HEAD of that key, 404.
     let deletes: Vec<usize> = record
         .iter()
@@ -1660,16 +1688,11 @@ async fn a_smoke_run_passes_against_loopback_and_leaves_nothing_but_what_was_the
         "the relay saw no single DELETE answered 204"
     );
     assert!(
-        deletes.iter().any(|&i| {
-            let key = record[i].request.key();
-            record[i + 1..].iter().any(|e| {
-                e.request.operation() == Operation::HeadObject
-                    && e.request.key() == key
-                    && e.by == By::Gateway
-                    && reply(e).status == 404
-            })
-        }),
-        "no single DELETE was followed by a HEAD of its key answered 404"
+        deletes
+            .iter()
+            .any(|&i| gone_after(i, record[i].request.key().unwrap_or_default())),
+        "no single DELETE was followed by a HEAD of its key answered 404, then a GET of it \
+         answered 404 NoSuchKey"
     );
     // A `POST ?delete`, 200, then a HEAD of each key it named, 404.
     let bulk: Vec<usize> = record
@@ -1691,17 +1714,10 @@ async fn a_smoke_run_passes_against_loopback_and_leaves_nothing_but_what_was_the
     assert!(
         bulk.iter().any(|&i| {
             let keys = record[i].request.delete_keys();
-            !keys.is_empty()
-                && keys.iter().all(|key| {
-                    record[i + 1..].iter().any(|e| {
-                        e.request.operation() == Operation::HeadObject
-                            && e.request.key() == Some(key.as_str())
-                            && e.by == By::Gateway
-                            && reply(e).status == 404
-                    })
-                })
+            !keys.is_empty() && keys.iter().all(|key| gone_after(i, key))
         }),
-        "no bulk delete was followed by a 404 HEAD of every key it named"
+        "no bulk delete was followed by a 404 HEAD, then a 404 NoSuchKey GET, of every key it \
+         named"
     );
     for (operation, what) in [
         (Operation::ListObjectsV2, "ListObjectsV2 (list-type=2)"),
@@ -1715,8 +1731,8 @@ async fn a_smoke_run_passes_against_loopback_and_leaves_nothing_but_what_was_the
     }
 
     // Every key a probe named is under the run prefix, and was proved absent: a HEAD of it after
-    // the probe, answered 404 by the gateway. The CopyObject probe copies from an object the run
-    // wrote, named as sent.
+    // the probe, answered 404 by the gateway, then a GET of it answered 404 NoSuchKey. The
+    // CopyObject probe copies from an object the run wrote, named as sent.
     let puts = put_keys(&record, run_id);
     let mut named = 0;
     for (i, exchange) in record.iter().enumerate() {
@@ -1743,13 +1759,9 @@ async fn a_smoke_run_passes_against_loopback_and_leaves_nothing_but_what_was_the
             "the {operation:?} probe named {key:?}, outside the run prefix"
         );
         assert!(
-            record[i + 1..].iter().any(|e| {
-                e.request.operation() == Operation::HeadObject
-                    && e.request.key() == Some(key)
-                    && e.by == By::Gateway
-                    && reply(e).status == 404
-            }),
-            "no HEAD of {key:?}, the key the {operation:?} probe named, was answered 404 after it"
+            gone_after(i, key),
+            "no HEAD of {key:?}, the key the {operation:?} probe named, was answered 404 after it, \
+             then a GET of it 404 NoSuchKey"
         );
         if operation == Operation::CopyObject {
             let source = exchange
@@ -3199,6 +3211,67 @@ async fn d_a_probe_key_head_answered_a_malformed_404_is_protocol() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d_a_key_a_get_still_serves_after_its_delete_is_oracle_and_left_in_place() {
+    // The gateway deletes the key the single DELETE names and the HEAD after it finds it gone;
+    // the relay then answers the GET of it that follows with its bytes, as a stale cache in
+    // front of the endpoint would. FAIL, `oracle` on `DeleteObject`, that GET the last request,
+    // the key left in place.
+    let run_id = "smoke-d-stale-get";
+    let gateway = start_gateway(BUILD, run_id).await;
+    let deleted: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&deleted);
+    let policy: Policy = Arc::new(move |request: &Request| {
+        let mut deleted = seen.lock().expect("lock");
+        match (request.operation(), request.key()) {
+            (Operation::DeleteObject, Some(key)) if !request.has_operation_query() => {
+                deleted.get_or_insert_with(|| key.to_owned());
+                Act::Forward(Edit::None)
+            }
+            (Operation::GetObject, Some(key))
+                if deleted.as_deref() == Some(key)
+                    && request.header("range").is_none()
+                    && request.header("if-none-match").is_none() =>
+            {
+                Act::Answer(answer(
+                    "200 OK",
+                    &[("ETag", "\"d41d8cd98f00b204e9800998ecf8427e\"")],
+                    b"",
+                ))
+            }
+            _ => Act::Forward(Edit::None),
+        }
+    });
+    let relay = Relay::start(gateway.addr, policy).await;
+    let ran = smoke(&relay, run_id, &[], &[]).await;
+    let case = "(D) a GET serves a key after its delete and a HEAD found it gone";
+    ran.expect_code(EXIT_FAIL, case);
+    ran.expect_in_output(
+        "fatal: oracle on DeleteObject: a key the DeleteObject deleted: ",
+        case,
+    );
+    let record = relay.exchanges();
+    let key = deleted
+        .lock()
+        .expect("lock")
+        .clone()
+        .expect("a single DELETE was sent");
+    let stale = position(&record, "the GET the relay answered", |e| {
+        e.request.operation() == Operation::GetObject && e.by == By::Relay
+    });
+    let head = stale - 1;
+    assert!(
+        record[head].request.operation() == Operation::HeadObject
+            && record[head].request.key() == Some(key.as_str())
+            && record[head].by == By::Gateway
+            && reply(&record[head]).status == 404,
+        "{case}: the GET did not follow a HEAD of {key:?} the gateway answered 404"
+    );
+    assert_last(&record, stale, case);
+    ran.expect_in_output("still served", case);
+    assert_left_in_place(&ran, &key);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn d_a_fatal_delete_answer_gets_no_follow_up() {
     let internal = || {
         let body = format!(
@@ -3656,7 +3729,8 @@ async fn d_a_probe_bucket_not_proved_absent_after_its_refused_create_fails_and_i
     // The gateway refuses `CreateBucket` as the row declares; the relay then answers the
     // listing of the probe bucket the run sends right after it: with a listing, as an endpoint
     // that created the bucket anyway would (`oracle`), or with a 503, a 200 whose whole body is
-    // not a listing, or a 200 whose chunk framing is not framing (`protocol`: an answer, and not
+    // not a listing, a 200 whose chunk framing is not framing, or a 206 whose body is then cut
+    // (`protocol`: an answer, and not
     // the defined one). Its first listing of
     // that name, before any write, is the gateway's (`404 NoSuchBucket`). Each is FAIL on
     // `CreateBucket`, that listing the run's last request (no `DeleteBucket` that could hide
@@ -3689,6 +3763,12 @@ async fn d_a_probe_bucket_not_proved_absent_after_its_refused_create_fails_and_i
             "ill-framed",
             protocol,
         ),
+        (
+            "smoke-d-bucket-after-create-206-cut",
+            "206 Partial Content",
+            "cut",
+            protocol,
+        ),
     ];
     for (run_id, status, kind, fatal) in cases {
         let gateway = start_gateway(BUILD, run_id).await;
@@ -3710,6 +3790,17 @@ async fn d_a_probe_bucket_not_proved_absent_after_its_refused_create_fails_and_i
                         "{XML_DECL}<Error><Code>ServiceUnavailable</Code>\
                          <Message>injected</Message></Error>"
                     ),
+                    "cut" => {
+                        // Its head says 206, which no listing answers, and then its body is cut
+                        // short: the head alone is the answer.
+                        let mut cut = answer(
+                            status,
+                            &[("Content-Type", "application/xml")],
+                            &[b' '; 1000],
+                        );
+                        cut.truncate(cut.len() - 982);
+                        return Act::Answer(cut);
+                    }
                     "ill-framed" => {
                         // Chunked, with `zz` where a chunk-size line is due: bytes the endpoint
                         // sent that are not framing, not a body cut short.
