@@ -215,6 +215,26 @@ impl S3Client {
         Ok(self.answer(captured, SuccessBody::Empty).await)
     }
 
+    /// GET `key` whole: no `Range`, no condition, the request [`S3Client::get_object`] sends,
+    /// reported as [`S3Client::get_object_range`] reports its answer. A 2xx streams the object
+    /// beside its head, so which 2xx it was and its headers are kept; anything else is read
+    /// whole. `smoke` sends it for the capability matrix's whole-object `GetObject` row (#939).
+    pub(crate) async fn get_object_fetched(&self, key: &str) -> Result<Fetched, S3Error> {
+        let (capture, taken) = Capture::new(true);
+        let sent = self
+            .sdk
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .customize()
+            .config_override(body_as_sent())
+            .interceptor(capture)
+            .send()
+            .await;
+        let captured = self.captured(sent, &taken)?;
+        Ok(self.fetched(captured).await)
+    }
+
     /// GET bytes `first` to `last` (inclusive) of `key`: `Range: bytes={first}-{last}`, as
     /// given. A `206` streams exactly the bytes its `Content-Length` declares; its
     /// `Content-Range` is in the head as sent.
@@ -300,6 +320,63 @@ impl S3Client {
         Err(ListingError::TooManyPages {
             pages: MAX_LISTING_PAGES,
         })
+    }
+
+    /// One `ListObjectsV2` page of the keys under `prefix`, at most `max_keys` of them, from
+    /// `continuation` (the first page when `None`), never followed: the page's entries and head
+    /// as a [`Listing`] of that page alone, and the `<NextContinuationToken>` it names when it
+    /// says more keys follow. Read as each page of [`S3Client::list_objects_v2`] is. One
+    /// request, whatever the endpoint answers, so the caller sees each page before it asks for
+    /// the next: `smoke` (#939) asks one before it writes anything, where one key or one more
+    /// page is already the answer, and follows its listings page by page.
+    pub(crate) async fn list_objects_v2_page(
+        &self,
+        prefix: &str,
+        max_keys: u16,
+        continuation: Option<String>,
+    ) -> Result<(Listing, Option<String>), NoResult> {
+        let mut listing = Listing::default();
+        let (capture, taken) = Capture::new(true);
+        let sent = self
+            .sdk
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(prefix)
+            .max_keys(i32::from(max_keys))
+            .set_continuation_token(continuation)
+            .customize()
+            .interceptor(capture)
+            .send()
+            .await;
+        let next = self.page(sent, &taken, Version::V2, &mut listing).await?;
+        Ok((listing, next))
+    }
+
+    /// One `ListObjects` (version 1) page, as [`S3Client::list_objects_v2_page`] is one
+    /// `ListObjectsV2` page: from `marker` (the first page when `None`), with what the next
+    /// page continues from when this one is truncated, read as each page of
+    /// [`S3Client::list_objects_v1`] is.
+    pub(crate) async fn list_objects_v1_page(
+        &self,
+        prefix: &str,
+        max_keys: u16,
+        marker: Option<String>,
+    ) -> Result<(Listing, Option<String>), NoResult> {
+        let mut listing = Listing::default();
+        let (capture, taken) = Capture::new(true);
+        let sent = self
+            .sdk
+            .list_objects()
+            .bucket(&self.bucket)
+            .prefix(prefix)
+            .max_keys(i32::from(max_keys))
+            .set_marker(marker)
+            .customize()
+            .interceptor(capture)
+            .send()
+            .await;
+        let next = self.page(sent, &taken, Version::V1, &mut listing).await?;
+        Ok((listing, next))
     }
 
     /// `ListObjects` (version 1) of the keys under `prefix`, `page_size` keys a page

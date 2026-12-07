@@ -1,6 +1,6 @@
 [package]
 name = "wyrd-validate"
-description = "The blackbox validator (proposal 0017): an out-of-process tool that drives a Wyrd deployment through its S3 front door the way a client does. The library carries the argument surface, the S3 client every scenario calls through, derived payloads and size classes; the binary still resolves its configuration, echoes it, and exits."
+description = "The blackbox validator (proposal 0017): an out-of-process tool that drives a Wyrd deployment through its S3 front door the way a client does. The library carries the argument surface, the S3 client every scenario calls through, derived payloads and size classes, and the capability matrix; the binary runs the smoke scenario against the endpoint, judges every answer by the matrix profile the server's release selects, and touches only keys it wrote in that run."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
