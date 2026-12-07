@@ -336,13 +336,19 @@ impl S3Client {
                 .bucket(&self.bucket)
                 .prefix(prefix)
                 .max_keys(i32::from(page_size))
-                .set_continuation_token(token.take())
+                .set_continuation_token(token.clone())
                 .customize()
                 .interceptor(capture)
                 .send()
                 .await;
             match self
-                .page(sent, &taken, Version::V2, (prefix, page_size), &mut listing)
+                .page(
+                    sent,
+                    &taken,
+                    Version::V2,
+                    (prefix, page_size, token.as_deref()),
+                    &mut listing,
+                )
                 .await
             {
                 Ok(None) => return Ok(listing),
@@ -379,13 +385,19 @@ impl S3Client {
             .bucket(&self.bucket)
             .prefix(prefix)
             .max_keys(i32::from(max_keys))
-            .set_continuation_token(continuation)
+            .set_continuation_token(continuation.clone())
             .customize()
             .interceptor(capture)
             .send()
             .await;
         let next = self
-            .page(sent, &taken, Version::V2, (prefix, max_keys), &mut listing)
+            .page(
+                sent,
+                &taken,
+                Version::V2,
+                (prefix, max_keys, continuation.as_deref()),
+                &mut listing,
+            )
             .await?;
         Ok((listing, next))
     }
@@ -411,13 +423,19 @@ impl S3Client {
             .bucket(&self.bucket)
             .prefix(prefix)
             .max_keys(i32::from(max_keys))
-            .set_marker(marker)
+            .set_marker(marker.clone())
             .customize()
             .interceptor(capture)
             .send()
             .await;
         let next = self
-            .page(sent, &taken, Version::V1, (prefix, max_keys), &mut listing)
+            .page(
+                sent,
+                &taken,
+                Version::V1,
+                (prefix, max_keys, marker.as_deref()),
+                &mut listing,
+            )
             .await?;
         Ok((listing, next))
     }
@@ -443,13 +461,19 @@ impl S3Client {
                 .bucket(&self.bucket)
                 .prefix(prefix)
                 .max_keys(i32::from(page_size))
-                .set_marker(marker.take())
+                .set_marker(marker.clone())
                 .customize()
                 .interceptor(capture)
                 .send()
                 .await;
             match self
-                .page(sent, &taken, Version::V1, (prefix, page_size), &mut listing)
+                .page(
+                    sent,
+                    &taken,
+                    Version::V1,
+                    (prefix, page_size, marker.as_deref()),
+                    &mut listing,
+                )
                 .await
             {
                 Ok(None) => return Ok(listing),
@@ -709,7 +733,7 @@ impl S3Client {
         sent: Result<O, SdkError<E, HttpResponse>>,
         taken: &Taken,
         version: Version,
-        (prefix, max_keys): (&str, u16),
+        (prefix, max_keys, from): (&str, u16, Option<&str>),
         listing: &mut Listing,
     ) -> Result<Option<String>, NoResult>
     where
@@ -718,10 +742,10 @@ impl S3Client {
         let captured = self.captured(sent, taken).map_err(NoResult::NoAnswer)?;
         let (head, body) = self.read(captured).await;
         // A page is read, then held to what was asked (`Page::answering`): the bucket, the
-        // prefix, and at most `max-keys` keys.
+        // prefix, the cursor, and at most `max-keys` keys.
         let read = |body: &Bytes| {
             listing_page(body, version)
-                .and_then(|page| page.answering(&self.bucket, prefix, max_keys))
+                .and_then(|page| page.answering(&self.bucket, prefix, max_keys, from, version))
         };
         match settle(&head, body, read) {
             Ok(page) => {

@@ -177,19 +177,41 @@ pub(super) struct Page {
     name: Option<String>,
     /// The `<Prefix>`: the prefix the page says it lists under (absent read as none).
     prefix: Option<String>,
+    /// The scope the page echoes besides its bucket and prefix ([`Page::answering`]).
+    echoed: Echoed,
+}
+
+/// What a page echoes of the request it answers, beside its bucket and prefix: each element as
+/// sent, when it is there.
+#[derive(Debug, Default)]
+struct Echoed {
+    max_keys: Option<String>,
+    key_count: Option<String>,
+    continuation: Option<String>,
+    start_after: Option<String>,
+    marker: Option<String>,
+    delimiter: Option<String>,
 }
 
 impl Page {
-    /// This page, if it answers what was asked: it names `bucket` and `prefix` (an absent
-    /// `<Prefix>` names the empty one), and lists at most `max_keys` keys. A page that names
-    /// another bucket or prefix (a cached or misrouted answer) is no evidence about the one
-    /// asked, and one longer than asked does not page as asked: either is refused, so an empty
-    /// page of the wrong scope is never taken as proof that the asked one holds nothing.
+    /// This page, if it answers what was asked of it: `bucket`, `prefix` (an absent `<Prefix>`
+    /// names the empty one), at most `max_keys` keys, from `from` (the continuation token or
+    /// marker sent, `None` on a first page), with no delimiter and no `start-after`, which the
+    /// client never sends. So the page must name the bucket and prefix; echo a `<MaxKeys>` of at
+    /// least 1 and at most `max_keys`, and list no more; echo no `<StartAfter>` or
+    /// `<Delimiter>`, and no `<ContinuationToken>` or `<Marker>` other than `from`; and, a
+    /// version 2 page, count in `<KeyCount>` exactly the rows it lists. A page of another scope
+    /// (a cached or misrouted answer: another bucket, prefix or cursor, `max-keys=0`) is no
+    /// evidence about the one asked, and one whose count disagrees with its rows is missing
+    /// some: either is refused, so an empty page is taken as proof that the asked scope holds
+    /// nothing only when it says it is that scope's first page and holds no row.
     pub(super) fn answering(
         self,
         bucket: &str,
         prefix: &str,
         max_keys: u16,
+        from: Option<&str>,
+        version: Version,
     ) -> Result<Self, String> {
         match self.name.as_deref() {
             Some(name) if name == bucket => {}
@@ -211,6 +233,55 @@ impl Page {
                 "the listing page lists {} keys; max-keys={max_keys} was asked",
                 self.entries.len()
             ));
+        }
+        let echoed = &self.echoed;
+        match echoed.max_keys.as_deref().map(|text| (text, decimal(text))) {
+            Some((_, Some(echo))) if echo >= 1 && echo <= u64::from(max_keys) => {}
+            Some((text, _)) => {
+                return Err(format!(
+                    "the listing echoes <MaxKeys> {text:?}; max-keys={max_keys} was asked"
+                ))
+            }
+            None => return Err("the listing echoes no <MaxKeys>".to_string()),
+        }
+        for (element, value) in [
+            ("StartAfter", &echoed.start_after),
+            ("Delimiter", &echoed.delimiter),
+        ] {
+            if let Some(value) = value {
+                return Err(format!(
+                    "the listing echoes <{element}> {value:?}, which was never sent"
+                ));
+            }
+        }
+        let (cursor, element) = match version {
+            Version::V2 => (&echoed.continuation, "ContinuationToken"),
+            Version::V1 => (&echoed.marker, "Marker"),
+        };
+        // An echo of no cursor is an empty `<Marker>` (version 1 echoes one on every page).
+        if let Some(echo) = cursor.as_deref().filter(|echo| !echo.is_empty()) {
+            if Some(echo) != from {
+                return Err(format!(
+                    "the listing echoes <{element}> {echo:?}; {} was sent",
+                    from.map_or_else(|| "none".to_string(), |from| format!("{from:?}"))
+                ));
+            }
+        }
+        if version == Version::V2 {
+            let rows = self.entries.len();
+            match echoed
+                .key_count
+                .as_deref()
+                .map(|text| (text, decimal(text)))
+            {
+                Some((_, Some(count))) if count == rows as u64 => {}
+                Some((text, _)) => {
+                    return Err(format!(
+                        "the listing's <KeyCount> is {text:?}, and it lists {rows} keys"
+                    ))
+                }
+                None => return Err("the listing names no <KeyCount>".to_string()),
+            }
         }
         Ok(self)
     }
@@ -241,6 +312,27 @@ pub(super) fn listing_page(body: &[u8], version: Version) -> Result<Page, String
             "Prefix",
         ],
     )?;
+    // What the page echoes of its request, held to it by `Page::answering`.
+    let [max_keys, key_count, continuation, start_after, request_marker, delimiter] = fields(
+        root,
+        LISTING,
+        [
+            "MaxKeys",
+            "KeyCount",
+            "ContinuationToken",
+            "StartAfter",
+            "Marker",
+            "Delimiter",
+        ],
+    )?;
+    let echoed = Echoed {
+        max_keys,
+        key_count,
+        continuation,
+        start_after,
+        marker: request_marker,
+        delimiter,
+    };
     let truncated = match truncated.as_deref() {
         Some("true") => true,
         Some("false") => false,
@@ -299,6 +391,7 @@ pub(super) fn listing_page(body: &[u8], version: Version) -> Result<Page, String
         next,
         name,
         prefix,
+        echoed,
     })
 }
 

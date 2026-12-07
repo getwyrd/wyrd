@@ -73,7 +73,8 @@
 //!   (`oracle` on the `GetObject` that reads it back, or `protocol` on the PUT had the client's
 //!   source not ended), and nothing is deleted;
 //!   a probe-bucket listing after the refused `CreateBucket` answered with a listing is `oracle`
-//!   on `CreateBucket`, that listing the last request and the bucket left in place; the guard
+//!   on `CreateBucket`, and answered 503 `protocol`, that listing the last request and the
+//!   bucket left in place; the guard
 //!   listing answered with a `<CommonPrefixes>` page hiding a key is `protocol`, nothing written;
 //!   a `--run-id` too long for a key is refused with no connection, and a continuation token too
 //!   long for a URI is INCONCLUSIVE with the keys kept, never a panic;
@@ -3641,70 +3642,93 @@ async fn d_a_probe_bucket_listing_answered_200_stops_the_run_before_any_write() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d_a_probe_bucket_listed_after_its_refused_create_is_oracle_and_left_in_place() {
+async fn d_a_probe_bucket_not_proved_absent_after_its_refused_create_fails_and_is_left_in_place() {
     // The gateway refuses `CreateBucket` as the row declares; the relay then answers the listing
-    // of the probe bucket the run sends right after it with a listing, as an endpoint that
-    // created the bucket anyway would. Its first listing of that name, before any write, is the
-    // gateway's (`404 NoSuchBucket`). FAIL, `oracle` on `CreateBucket`, that listing the run's
-    // last request (no `DeleteBucket` that could hide what the create did), the bucket named
-    // as left in place.
-    let run_id = "smoke-d-bucket-after-create";
-    let gateway = start_gateway(BUILD, run_id).await;
-    let listings = Arc::new(AtomicUsize::new(0));
-    let seen = Arc::clone(&listings);
-    let policy: Policy = Arc::new(move |request: &Request| {
-        let (bucket, key) = request.target();
-        let probe_listing =
-            request.operation() == Operation::ListObjectsV2 && key.is_none() && bucket != BUCKET;
-        if probe_listing && seen.fetch_add(1, Ordering::SeqCst) == 1 {
-            let body = format!(
-                "{XML_DECL}<ListBucketResult xmlns=\"{S3_NS}\"><Name>{bucket}</Name><Prefix></Prefix>\
-                 <KeyCount>0</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated>\
-                 </ListBucketResult>"
-            );
-            Act::Answer(answer(
-                "200 OK",
-                &[("Content-Type", "application/xml")],
-                body.as_bytes(),
-            ))
-        } else {
-            Act::Forward(Edit::None)
-        }
-    });
-    let relay = Relay::start(gateway.addr, policy).await;
-    let ran = smoke(&relay, run_id, &[], &[]).await;
-    let case = "(D) the probe bucket listed after its refused CreateBucket";
-    ran.expect_code(EXIT_FAIL, case);
-    ran.expect_in_output(
-        "fatal: oracle on CreateBucket: the bucket the refused CreateBucket probe named",
-        case,
-    );
-    let record = relay.exchanges();
-    let create = position(&record, "the CreateBucket probe", |e| {
-        e.request.operation() == Operation::CreateBucket
-    });
-    assert_eq!(
-        reply(&record[create]).status,
-        400,
-        "{case}: the gateway did not refuse the create"
-    );
-    let after = position(&record, "the listing after the create", |e| {
-        e.by == By::Relay && e.request.operation() == Operation::ListObjectsV2
-    });
-    assert_eq!(
-        after,
-        create + 1,
-        "{case}: the listing did not follow the create"
-    );
-    assert_last(&record, after, case);
-    let probe = record[after].request.target().0.to_string();
-    ran.expect_in_output(&format!("left in place: bucket {probe:?}"), case);
-    assert!(
-        !record
-            .iter()
-            .any(|e| e.request.operation() == Operation::DeleteBucket),
-        "{case}: a DeleteBucket was sent after the create"
-    );
+    // of the probe bucket the run sends right after it: with a listing, as an endpoint that
+    // created the bucket anyway would (`oracle`), or with a 503 (`protocol`: an answer, and not
+    // the defined one). Its first listing of that name, before any write, is the gateway's
+    // (`404 NoSuchBucket`). Either is FAIL on `CreateBucket`, that listing the run's last
+    // request (no `DeleteBucket` that could hide what the create did), and the bucket named as
+    // left in place.
+    // (run id, status line, whether the answer is a listing, the fatal fact)
+    let cases = [
+        (
+            "smoke-d-bucket-after-create",
+            "200 OK",
+            true,
+            "fatal: oracle on CreateBucket: the bucket the refused CreateBucket probe named",
+        ),
+        (
+            "smoke-d-bucket-after-create-503",
+            "503 Service Unavailable",
+            false,
+            "fatal: protocol on CreateBucket: the listing of the probe bucket after the refused \
+             CreateBucket probe",
+        ),
+    ];
+    for (run_id, status, listing, fatal) in cases {
+        let gateway = start_gateway(BUILD, run_id).await;
+        let listings = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&listings);
+        let policy: Policy = Arc::new(move |request: &Request| {
+            let (bucket, key) = request.target();
+            let probe_listing = request.operation() == Operation::ListObjectsV2
+                && key.is_none()
+                && bucket != BUCKET;
+            if probe_listing && seen.fetch_add(1, Ordering::SeqCst) == 1 {
+                let body = if listing {
+                    format!(
+                        "{XML_DECL}<ListBucketResult xmlns=\"{S3_NS}\"><Name>{bucket}</Name>\
+                         <Prefix></Prefix><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys>\
+                         <IsTruncated>false</IsTruncated></ListBucketResult>"
+                    )
+                } else {
+                    format!(
+                        "{XML_DECL}<Error><Code>ServiceUnavailable</Code>\
+                         <Message>injected</Message></Error>"
+                    )
+                };
+                Act::Answer(answer(
+                    status,
+                    &[("Content-Type", "application/xml")],
+                    body.as_bytes(),
+                ))
+            } else {
+                Act::Forward(Edit::None)
+            }
+        });
+        let relay = Relay::start(gateway.addr, policy).await;
+        let ran = smoke(&relay, run_id, &[], &[]).await;
+        let case = format!("(D) the probe bucket answered {status} after its refused CreateBucket");
+        ran.expect_code(EXIT_FAIL, &case);
+        ran.expect_in_output(fatal, &case);
+        let record = relay.exchanges();
+        let create = position(&record, "the CreateBucket probe", |e| {
+            e.request.operation() == Operation::CreateBucket
+        });
+        assert_eq!(
+            reply(&record[create]).status,
+            400,
+            "{case}: the gateway did not refuse the create"
+        );
+        let after = position(&record, "the listing after the create", |e| {
+            e.by == By::Relay && e.request.operation() == Operation::ListObjectsV2
+        });
+        assert_eq!(
+            after,
+            create + 1,
+            "{case}: the listing did not follow the create"
+        );
+        assert_last(&record, after, &case);
+        let probe = record[after].request.target().0.to_string();
+        ran.expect_in_output(&format!("left in place: bucket {probe:?}"), &case);
+        assert!(
+            !record
+                .iter()
+                .any(|e| e.request.operation() == Operation::DeleteBucket),
+            "{case}: a DeleteBucket was sent after the create"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

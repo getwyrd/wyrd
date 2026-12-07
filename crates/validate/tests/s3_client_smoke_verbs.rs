@@ -3037,6 +3037,55 @@ async fn a_listing_page_that_does_not_answer_what_was_asked_is_refused() {
             "lists 3 keys; max-keys=2",
         ),
         ("common-prefixes", grouped, "<CommonPrefixes>"),
+        (
+            "max-keys-0",
+            listing_v2(&[], None).replace("<MaxKeys>2</MaxKeys>", "<MaxKeys>0</MaxKeys>"),
+            "echoes <MaxKeys> \"0\"",
+        ),
+        (
+            "max-keys-more",
+            base.replace("<MaxKeys>2</MaxKeys>", "<MaxKeys>1000</MaxKeys>"),
+            "echoes <MaxKeys> \"1000\"",
+        ),
+        (
+            "no-max-keys",
+            base.replace("<MaxKeys>2</MaxKeys>", ""),
+            "echoes no <MaxKeys>",
+        ),
+        (
+            "key-count-past-the-rows",
+            listing_v2(&[], None).replace("<KeyCount>0</KeyCount>", "<KeyCount>1</KeyCount>"),
+            "<KeyCount> is \"1\", and it lists 0 keys",
+        ),
+        (
+            "no-key-count",
+            base.replace("<KeyCount>2</KeyCount>", ""),
+            "names no <KeyCount>",
+        ),
+        (
+            "a-cursor-not-sent",
+            listing_v2(&[], None).replace(
+                "</ListBucketResult>",
+                "<ContinuationToken>later</ContinuationToken></ListBucketResult>",
+            ),
+            "echoes <ContinuationToken> \"later\"; none was sent",
+        ),
+        (
+            "start-after",
+            listing_v2(&[], None).replace(
+                "</ListBucketResult>",
+                "<StartAfter>list/z</StartAfter></ListBucketResult>",
+            ),
+            "echoes <StartAfter>",
+        ),
+        (
+            "delimiter",
+            listing_v2(&[], None).replace(
+                "</ListBucketResult>",
+                "<Delimiter>/</Delimiter></ListBucketResult>",
+            ),
+            "echoes <Delimiter>",
+        ),
     ];
     let mut failures = Vec::new();
     for (case, page, names) in cases {
@@ -3066,23 +3115,36 @@ async fn a_listing_page_that_does_not_answer_what_was_asked_is_refused() {
             other => failures.push(format!("{case}: not refused naming {names:?}: {other:?}")),
         }
     }
-    // The version 1 listing is held to the same.
-    let page = listing_v1(&["list/a"]).replace("<Prefix>list/</Prefix>", "<Prefix>other/</Prefix>");
-    let mut endpoint = Endpoint::start(vec![Script::ended(ok_with_length(
-        "v1-another-prefix",
-        page.len(),
-        page.as_bytes(),
-    ))])
-    .await;
-    let client = client(endpoint.addr, deadlines());
-    let listed = bounded("v1", client.list_objects_v1("list/", 2)).await;
-    drop(client);
-    let _ = endpoint.heads().await;
-    if !matches!(&listed, Err(ListingError::Page { page: 1, cause: NoResult::Answered(answer) })
-        if matches!(&answer.outcome, Outcome::Unreadable { detail, .. }
-            if detail.contains("names the prefix")))
-    {
-        failures.push(format!("v1 another prefix: not refused: {listed:?}"));
+    // The version 1 listing is held to the same, its cursor being the `<Marker>` it echoes.
+    let v1_cases = [
+        (
+            "v1-another-prefix",
+            listing_v1(&["list/a"]).replace("<Prefix>list/</Prefix>", "<Prefix>other/</Prefix>"),
+            "names the prefix",
+        ),
+        (
+            "v1-a-marker-not-sent",
+            listing_v1(&["list/a"]).replace("<Marker></Marker>", "<Marker>list/0</Marker>"),
+            "echoes <Marker> \"list/0\"; none was sent",
+        ),
+    ];
+    for (case, page, names) in v1_cases {
+        let mut endpoint = Endpoint::start(vec![Script::ended(ok_with_length(
+            case,
+            page.len(),
+            page.as_bytes(),
+        ))])
+        .await;
+        let client = client(endpoint.addr, deadlines());
+        let listed = bounded(case, client.list_objects_v1("list/", 2)).await;
+        drop(client);
+        let _ = endpoint.heads().await;
+        if !matches!(&listed, Err(ListingError::Page { page: 1, cause: NoResult::Answered(answer) })
+            if matches!(&answer.outcome, Outcome::Unreadable { detail, .. }
+                if detail.contains(names)))
+        {
+            failures.push(format!("{case}: not refused naming {names:?}: {listed:?}"));
+        }
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }

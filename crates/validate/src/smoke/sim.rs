@@ -592,7 +592,7 @@ impl Endpoint for Sim {
                 "simulated: a listing of a bucket that does not exist".to_owned(),
             ),
             (Says::Nothing, _) => ProbeBucket::Unproved("simulated: no answer".to_owned()),
-            _ => ProbeBucket::Unproved("simulated: 500 InternalError".to_owned()),
+            _ => ProbeBucket::ServerError("simulated: 500 InternalError".to_owned()),
         }
     }
 
@@ -781,12 +781,10 @@ fn check(seed: u64) -> Result<(), String> {
         return say("the run went on past a fault".to_owned());
     }
     // An answer that never came, or was cut with nothing wrong in what arrived, proves nothing
-    // either way: INCONCLUSIVE; so does a probe-bucket listing that neither lists nor refuses
-    // the name, which is the run's own check, not a row. Every other fault shows a fact the run
-    // can name: FAIL.
+    // either way: INCONCLUSIVE. Every other fault shows a fact the run can name, a 5xx to the
+    // probe-bucket listing included: FAIL.
     let (says, does) = injected.fault;
-    let unproved_bucket = injected.sent.kind == Kind::ProbeBucket && says == Says::ServerError;
-    let expected = if matches!(says, Says::Nothing | Says::Cut) || unproved_bucket {
+    let expected = if matches!(says, Says::Nothing | Says::Cut) {
         EXIT_INCONCLUSIVE
     } else {
         EXIT_FAIL
