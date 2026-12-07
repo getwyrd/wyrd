@@ -3655,8 +3655,9 @@ async fn d_a_probe_bucket_listing_answered_200_stops_the_run_before_any_write() 
 async fn d_a_probe_bucket_not_proved_absent_after_its_refused_create_fails_and_is_left_in_place() {
     // The gateway refuses `CreateBucket` as the row declares; the relay then answers the
     // listing of the probe bucket the run sends right after it: with a listing, as an endpoint
-    // that created the bucket anyway would (`oracle`), or with a 503 or a 200 whose whole body
-    // is not a listing (`protocol`: an answer, and not the defined one). Its first listing of
+    // that created the bucket anyway would (`oracle`), or with a 503, a 200 whose whole body is
+    // not a listing, or a 200 whose chunk framing is not framing (`protocol`: an answer, and not
+    // the defined one). Its first listing of
     // that name, before any write, is the gateway's (`404 NoSuchBucket`). Each is FAIL on
     // `CreateBucket`, that listing the run's last request (no `DeleteBucket` that could hide
     // what the create did), and the bucket named as left in place.
@@ -3682,6 +3683,12 @@ async fn d_a_probe_bucket_not_proved_absent_after_its_refused_create_fails_and_i
             "garbled",
             protocol,
         ),
+        (
+            "smoke-d-bucket-after-create-ill-framed",
+            "200 OK",
+            "ill-framed",
+            protocol,
+        ),
     ];
     for (run_id, status, kind, fatal) in cases {
         let gateway = start_gateway(BUILD, run_id).await;
@@ -3703,6 +3710,19 @@ async fn d_a_probe_bucket_not_proved_absent_after_its_refused_create_fails_and_i
                         "{XML_DECL}<Error><Code>ServiceUnavailable</Code>\
                          <Message>injected</Message></Error>"
                     ),
+                    "ill-framed" => {
+                        // Chunked, with `zz` where a chunk-size line is due: bytes the endpoint
+                        // sent that are not framing, not a body cut short.
+                        return Act::Answer(
+                            format!(
+                                "HTTP/1.1 {status}\r\nx-amz-request-id: \
+                                 0123456789ABCDEF0123456789ABCDEF\r\n\
+                                 Content-Type: application/xml\r\n\
+                                 Transfer-Encoding: chunked\r\n\r\nzz\r\n"
+                            )
+                            .into_bytes(),
+                        );
+                    }
                     _ => "not a listing".to_owned(),
                 };
                 Act::Answer(answer(

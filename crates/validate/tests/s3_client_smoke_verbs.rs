@@ -3092,6 +3092,27 @@ async fn a_listing_page_that_does_not_answer_what_was_asked_is_refused() {
             "echoes <Marker> \"list/m\", which this listing never sends",
         ),
         (
+            "more-rows-than-its-own-max-keys",
+            base.replace("<MaxKeys>2</MaxKeys>", "<MaxKeys>1</MaxKeys>"),
+            "lists 2 keys; it echoes <MaxKeys> 1",
+        ),
+        (
+            "a-next-token-on-a-page-that-ends",
+            listing_v2(&[], None).replace(
+                "</ListBucketResult>",
+                "<NextContinuationToken>more</NextContinuationToken></ListBucketResult>",
+            ),
+            "is not truncated, yet names \"more\" to continue from",
+        ),
+        (
+            "a-next-marker-on-a-version-2-page",
+            listing_v2(&[], None).replace(
+                "</ListBucketResult>",
+                "<NextMarker>list/m</NextMarker></ListBucketResult>",
+            ),
+            "names <NextMarker> \"list/m\", which this listing never reads",
+        ),
+        (
             "start-after",
             listing_v2(&[], None).replace(
                 "</ListBucketResult>",
@@ -3142,6 +3163,14 @@ async fn a_listing_page_that_does_not_answer_what_was_asked_is_refused() {
             "v1-another-prefix",
             listing_v1(&["list/a"]).replace("<Prefix>list/</Prefix>", "<Prefix>other/</Prefix>"),
             "names the prefix",
+        ),
+        (
+            "v1-a-next-marker-on-a-page-that-ends",
+            listing_v1(&["list/a"]).replace(
+                "</ListBucketResult>",
+                "<NextMarker>list/a</NextMarker></ListBucketResult>",
+            ),
+            "is not truncated, yet names \"list/a\" to continue from",
         ),
         (
             "v1-a-marker-not-sent",

@@ -83,7 +83,9 @@ use crate::matrix::{
     self, Body, Exercise, Expected, Listed, Operation, Profile, RowResult, RunVerdict, Unproved,
 };
 use crate::payload::Payload;
-use crate::s3::{Answer, ErrorCode, Head, NoResult, Outcome, Probe, PutSource, S3Client};
+use crate::s3::{
+    Answer, BodyFailure, ErrorCode, Head, NoResult, Outcome, Probe, PutSource, S3Client,
+};
 use crate::{ResolvedConfig, EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_IO, EXIT_OK, EXIT_USAGE};
 
 /// The one worker count `smoke` runs. Worker pools are #749.
@@ -561,8 +563,8 @@ enum ProbeBucket {
     /// A listing: a bucket by that name exists.
     Exists(String),
     /// An answer that is not the defined one (proposal 0017 §7): a 5xx, whatever its body, or a
-    /// 2xx whose body arrived whole and is not one listing page. It says nothing of whether the
-    /// bucket exists.
+    /// 2xx whose body is not one listing page, ill-framed included, and not merely cut short. It
+    /// says nothing of whether the bucket exists.
     Protocol(String),
     /// Anything else: no answer, or an answer that neither lists nor refuses the name as one
     /// with no bucket. A bucket by that name may exist.
@@ -602,8 +604,18 @@ fn probe_bucket_check(
         return ProbeBucket::Absent;
     }
     let status = answer.head.status;
-    let whole = !matches!(answer.outcome, Outcome::BodyFailed(_));
-    if (500..=599).contains(&status) || ((200..=299).contains(&status) && whole) {
+    // A body cut or timed out is unseen past a count, and shows nothing wrong; one whose framing
+    // cannot mark its end, carries bytes that are not framing, or runs past its end is an answer
+    // no S3 server sends.
+    let seen = !matches!(
+        answer.outcome,
+        Outcome::BodyFailed(
+            BodyFailure::Timeout { .. }
+                | BodyFailure::Transport { .. }
+                | BodyFailure::OverBudget { .. }
+        )
+    );
+    if (500..=599).contains(&status) || ((200..=299).contains(&status) && seen) {
         return ProbeBucket::Protocol(format!(
             "a listing of the probe bucket {probe:?} answered {answer}, neither a listing nor \
              a refusal"

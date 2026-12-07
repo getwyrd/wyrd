@@ -198,13 +198,13 @@ impl Page {
     /// names the empty one), at most `max_keys` keys, from `from` (the continuation token or
     /// marker sent, `None` on a first page), with no delimiter and no `start-after`, which the
     /// client never sends. So the page must name the bucket and prefix; echo a `<MaxKeys>` of at
-    /// most `max_keys` (0 only when 0 was asked), and list no more; echo no `<StartAfter>` or
-    /// `<Delimiter>`; echo exactly `from` as its version's cursor (`<ContinuationToken>`, or
-    /// `<Marker>`, empty or absent for none) and none of the other version's; and, a version 2
-    /// page, count in `<KeyCount>` exactly the rows it lists. A page of another scope
-    /// (a cached or misrouted answer: another bucket, prefix or cursor, `max-keys=0`) is no
-    /// evidence about the one asked, and one whose count disagrees with its rows is missing
-    /// some: either is refused, so an empty page is taken as proof that the asked scope holds
+    /// most `max_keys` (0 only when 0 was asked), and list no more rows than either; echo no
+    /// `<StartAfter>` or `<Delimiter>`; echo exactly `from` as its version's cursor
+    /// (`<ContinuationToken>`, or `<Marker>`, empty or absent for none) and none of the other
+    /// version's; and, a version 2 page, count in `<KeyCount>` exactly the rows it lists. A page
+    /// of another scope (a cached or misrouted answer: another bucket, prefix or cursor, a
+    /// `max-keys=0` not asked) is no evidence about the one asked, and one whose count disagrees
+    /// with its rows is missing some: either is refused, so an empty page is taken as proof that the asked scope holds
     /// nothing only when it says it is that scope's first page and holds no row.
     pub(super) fn answering(
         self,
@@ -239,7 +239,16 @@ impl Page {
         match echoed.max_keys.as_deref().map(|text| (text, decimal(text))) {
             // At most what was asked, and none only when none was asked.
             Some((_, Some(echo)))
-                if echo <= u64::from(max_keys) && (echo >= 1 || max_keys == 0) => {}
+                if echo <= u64::from(max_keys) && (echo >= 1 || max_keys == 0) =>
+            {
+                // The page holds to the limit it declares, as to the one asked.
+                if self.entries.len() as u64 > echo {
+                    return Err(format!(
+                        "the listing page lists {} keys; it echoes <MaxKeys> {echo}",
+                        self.entries.len()
+                    ));
+                }
+            }
             Some((text, _)) => {
                 return Err(format!(
                     "the listing echoes <MaxKeys> {text:?}; max-keys={max_keys} was asked"
@@ -313,7 +322,9 @@ const DELETE_RESULT: &str = "DeleteResult";
 /// continues from (see [`Version`]); a page that cannot is refused, since following it would
 /// either stop short or start over. A page with a `<CommonPrefixes>` is refused too: the client
 /// never sends a delimiter, so a group there stands for keys the page does not list, and reading
-/// only its `<Contents>` would report a prefix that holds them as one that holds nothing.
+/// only its `<Contents>` would report a prefix that holds them as one that holds nothing. So is
+/// a page that ends the listing yet names a cursor to continue from, or names the other
+/// version's next cursor: it cannot show whether more keys follow.
 pub(super) fn listing_page(body: &[u8], version: Version) -> Result<Page, String> {
     let document = whole_document(body, LISTING)
         .map_err(|fault| fault.describe("the listing body", LISTING))?;
@@ -386,6 +397,22 @@ pub(super) fn listing_page(body: &[u8], version: Version) -> Result<Page, String
             format!("the <Size> of {key:?} is {size:?}, not a decimal number of bytes")
         })?;
         entries.push(ListEntry { key, size, etag });
+    }
+    // A cursor to continue from on a page that ends the listing, or the other version's cursor,
+    // contradicts the page: it cannot show whether more keys follow.
+    let (own, other, other_element) = match version {
+        Version::V2 => (&token, &marker, "NextMarker"),
+        Version::V1 => (&marker, &token, "NextContinuationToken"),
+    };
+    if let Some(other) = other.as_deref().filter(|other| !other.is_empty()) {
+        return Err(format!(
+            "the listing page names <{other_element}> {other:?}, which this listing never reads"
+        ));
+    }
+    if let (false, Some(own)) = (truncated, own.as_deref().filter(|own| !own.is_empty())) {
+        return Err(format!(
+            "the listing page is not truncated, yet names {own:?} to continue from"
+        ));
     }
     let next = match (truncated, version) {
         (false, _) => None,
