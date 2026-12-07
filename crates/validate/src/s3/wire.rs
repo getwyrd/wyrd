@@ -1,7 +1,8 @@
 //! The client's HTTP connector: every request on a TCP connection of its own, driven through
 //! hyper's own HTTP/1.1 connection, so the client sees what the endpoint sent after the end
 //! of a response (invariant: a response that is not a whole, correctly framed S3 response is
-//! never reported as one).
+//! never reported as one, save one that carries a `Content-Length` beside a `Transfer-Encoding`,
+//! which hyper drops, framing the body by the `Transfer-Encoding` alone; deferred: #1165).
 //!
 //! hyper reads exactly what a response's framing says, a `Content-Length` worth of body or a
 //! chunked body up to its terminal chunk, trailer section and final CRLF, and hands that over
