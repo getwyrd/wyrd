@@ -182,7 +182,9 @@ const DELETE_RESULT: &str = "DeleteResult";
 /// `true` or `false`; every `<Contents>` has exactly one `<Key>` and one `<Size>` (decimal
 /// digits only) and at most one `<ETag>`. A truncated page must say what the next request
 /// continues from (see [`Version`]); a page that cannot is refused, since following it would
-/// either stop short or start over.
+/// either stop short or start over. A page with a `<CommonPrefixes>` is refused too: the client
+/// never sends a delimiter, so a group there stands for keys the page does not list, and reading
+/// only its `<Contents>` would report a prefix that holds them as one that holds nothing.
 pub(super) fn listing_page(body: &[u8], version: Version) -> Result<Page, String> {
     let document = whole_document(body, LISTING)
         .map_err(|fault| fault.describe("the listing body", LISTING))?;
@@ -202,6 +204,20 @@ pub(super) fn listing_page(body: &[u8], version: Version) -> Result<Page, String
         }
         None => return Err("the listing names no <IsTruncated>".to_string()),
     };
+    if let Some(group) = root
+        .children()
+        .find(|node| node.is_element() && node.tag_name().name() == "CommonPrefixes")
+    {
+        let prefix = group
+            .children()
+            .find(|node| node.is_element() && node.tag_name().name() == "Prefix")
+            .and_then(|node| node.text())
+            .unwrap_or_default();
+        return Err(format!(
+            "the listing groups keys under the <CommonPrefixes> {prefix:?}, though no delimiter \
+             was sent: the keys it stands for are not listed"
+        ));
+    }
     let mut entries = Vec::new();
     for contents in root
         .children()

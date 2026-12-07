@@ -28,7 +28,11 @@
 //!   prove from a 2xx that it owns a bucket, so a name a conforming endpoint cannot hold is the
 //!   first guard; the second is a listing of that name before any write, which must answer
 //!   `404 NoSuchBucket` or `400 InvalidBucketName`, or the run stops INCONCLUSIVE with nothing
-//!   written. A bucket by that name created after the listing is not seen.
+//!   written. The probe bucket is recorded before the `CreateBucket` probe and forgotten only
+//!   when the same listing, right after the refused create and before any later probe, answers
+//!   so again: a listing then is `oracle` on `CreateBucket`, anything else stops the run
+//!   INCONCLUSIVE, and the bucket is reported as left in place. A bucket by that name created at
+//!   any other time is not seen.
 //!
 //! **The run's record.** Every key is recorded before the request that could create it (each
 //! object's PUT, and every key a probe names) and forgotten only on one answer: a `HEAD` of it
@@ -103,6 +107,23 @@ const UPLOAD_ID: &str = "wyrd-validate-smoke-no-such-upload";
 /// ([`other_tag`]).
 const OTHER_TAG: &str = "\"wyrd-validate-smoke-other-tag\"";
 
+/// The most bytes S3 allows a key. A `--run-id` under which a key the run writes would take more
+/// is refused before any request: no endpoint can store such a key, and a URI that names one
+/// stays well inside what the client can send ([`longest_key`]).
+const LONGEST_KEY: usize = 1024;
+
+/// The bytes of the longest key a run under `run_id` writes or names: a probe's key, or an
+/// object's, in a sweep numbered as high as a sweep can be.
+fn longest_key(run_id: &str) -> usize {
+    let dir = format!("{run_id}/s{}/", u64::MAX);
+    let object = dir.len() + LARGEST_OBJECT.to_string().len();
+    probes(&dir, "", "")
+        .iter()
+        .filter_map(probe_key)
+        .map(str::len)
+        .fold(object, usize::max)
+}
+
 /// The start of every probe-bucket name ([`probe_bucket`]). The `~` is what breaks S3's bucket-
 /// naming rules, today's (lower-case letters, digits, `.` and `-`) and the legacy us-east-1
 /// ones (which add upper case and `_`) alike; it is one of URI's unreserved characters, so the
@@ -127,9 +148,10 @@ pub fn probe_bucket(run_id: &str) -> String {
 /// outcome to `err`, and the exit status.
 ///
 /// Refused before any connection: a `--workers` other than one (INCONCLUSIVE), a `--bucket`
-/// that is [`probe_bucket`]'s name (usage), a `--server-version` that selects no profile
-/// (INCONCLUSIVE). The requests run on a current-thread runtime of their own, on a thread of
-/// their own, so this may be called from any context and blocks until the run ends.
+/// that is [`probe_bucket`]'s name (usage), a `--run-id` under which a key the run writes would
+/// be longer than the 1,024 bytes S3 allows a key (usage), a `--server-version` that selects no
+/// profile (INCONCLUSIVE). The requests run on a current-thread runtime of their own, on a
+/// thread of their own, so this may be called from any context and blocks until the run ends.
 pub fn run(config: &ResolvedConfig, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     let args = &config.args;
     if args.worker_count != WORKERS {
@@ -149,6 +171,17 @@ pub fn run(config: &ResolvedConfig, out: &mut dyn Write, err: &mut dyn Write) ->
              probes use (derived from `--run-id`), so a probe would name the bucket under test. \
              Nothing was sent; choose another `--bucket` or `--run-id`",
             args.bucket
+        );
+        return EXIT_USAGE;
+    }
+    let longest = longest_key(&args.run_id);
+    if longest > LONGEST_KEY {
+        let _ = writeln!(
+            err,
+            "wyrd-validate: under `--run-id` of {} bytes, the longest key this run writes takes \
+             {longest} bytes, past the {LONGEST_KEY} S3 allows a key. Nothing was sent; choose \
+             a shorter `--run-id`",
+            args.run_id.len()
         );
         return EXIT_USAGE;
     }
@@ -371,18 +404,23 @@ async fn go(plan: Plan) -> Report {
     // The probe-bucket absence check, before any write.
     let mut bound = config.clone();
     bound.args.bucket.clone_from(&probe);
-    if let Err(why) = probe_bucket_absent(&S3Client::new(&bound), &probe).await {
+    let probe_client = S3Client::new(&bound);
+    if let Err(why) = probe_bucket_absent(&probe_client, &probe).await {
         return Report::not_started(Some(selected), why);
     }
 
     let mut smoke = Smoke {
-        endpoint: client,
+        endpoint: Wire {
+            client,
+            probe_bucket: probe_client,
+        },
         seed: config.args.seed.clone(),
         prefix,
         probe,
         sizes,
         profile: selected.profile,
         record: BTreeSet::new(),
+        bucket: None,
         witnesses: BTreeMap::new(),
         passes: BTreeMap::new(),
         own: Vec::new(),
@@ -512,24 +550,35 @@ fn misconfiguration(answer: &Answer, config: &ResolvedConfig) -> Option<String> 
     Some(cause)
 }
 
-/// Whether a listing of the probe bucket shows no bucket by that name: `404 NoSuchBucket` (as
-/// Wyrd answers a name with no record) or `400 InvalidBucketName`. Anything else, a listing
-/// included, may mean a bucket by that name exists, and the run sends no bucket probe.
-async fn probe_bucket_absent(client: &S3Client, probe: &str) -> Result<(), String> {
-    let answer = match client.list_objects_v2_page("", 1, None).await {
+/// What a listing of the probe bucket showed about whether a bucket by that name exists
+/// ([`probe_bucket_check`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProbeBucket {
+    /// `404 NoSuchBucket` (as Wyrd answers a name with no record) or `400 InvalidBucketName`.
+    Absent,
+    /// A listing: a bucket by that name exists.
+    Exists(String),
+    /// Anything else: no answer, or an answer that neither lists nor refuses the name as one
+    /// with no bucket. A bucket by that name may exist.
+    Unproved(String),
+}
+
+/// What `page`, a one-key listing of the probe bucket `probe`, shows about it.
+fn probe_bucket_check(
+    probe: &str,
+    page: Result<(crate::s3::Listing, Option<String>), NoResult>,
+) -> ProbeBucket {
+    let answer = match page {
         Err(NoResult::Answered(answer)) => answer,
         Ok((listing, _)) => {
             let status = listing.pages.first().map_or(0, |head| head.status);
-            return Err(format!(
-                "a listing of the probe bucket {probe:?} answered HTTP {status} with a listing: \
-                 a bucket by that name may exist, so no bucket probe can be sent. No write was \
-                 sent"
+            return ProbeBucket::Exists(format!(
+                "a listing of the probe bucket {probe:?} answered HTTP {status} with a listing"
             ));
         }
         Err(NoResult::NoAnswer(e)) => {
-            return Err(format!(
-                "a listing of the probe bucket {probe:?} got no answer ({e}), so the run cannot \
-                 show no bucket by that name exists. No write was sent"
+            return ProbeBucket::Unproved(format!(
+                "a listing of the probe bucket {probe:?} got no answer ({e})"
             ))
         }
     };
@@ -551,13 +600,29 @@ async fn probe_bucket_absent(client: &S3Client, probe: &str) -> Result<(), Strin
         _ => false,
     };
     if absent {
-        return Ok(());
+        return ProbeBucket::Absent;
     }
-    Err(format!(
+    ProbeBucket::Unproved(format!(
         "a listing of the probe bucket {probe:?} answered {answer}, not 404 NoSuchBucket or 400 \
-         InvalidBucketName: a bucket by that name may exist, so no bucket probe can be sent. No \
-         write was sent"
+         InvalidBucketName"
     ))
+}
+
+/// Whether a listing of the probe bucket shows no bucket by that name, before any write.
+/// Anything but [`ProbeBucket::Absent`] may mean a bucket by that name exists, and the run sends
+/// no bucket probe.
+async fn probe_bucket_absent(client: &S3Client, probe: &str) -> Result<(), String> {
+    match probe_bucket_check(probe, client.list_objects_v2_page("", 1, None).await) {
+        ProbeBucket::Absent => Ok(()),
+        ProbeBucket::Exists(why) => Err(format!(
+            "{why}: a bucket by that name may exist, so no bucket probe can be sent. No write \
+             was sent"
+        )),
+        ProbeBucket::Unproved(why) => Err(format!(
+            "{why}, so the run cannot show no bucket by that name exists, and no bucket probe \
+             can be sent. No write was sent"
+        )),
+    }
 }
 
 /// The run stopped at an exercise that did not pass, or at a key it could not prove absent.
@@ -610,15 +675,24 @@ trait Endpoint {
     async fn delete_one(&self, key: &str) -> matrix::Answer;
     /// The bulk `DeleteObjects` of `keys`.
     async fn delete_many(&self, keys: &[String]) -> matrix::Answer;
+    /// A one-key listing of the probe bucket `probe`, read as [`probe_bucket_check`] reads it.
+    async fn probe_bucket(&self, probe: &str) -> ProbeBucket;
 }
 
-impl Endpoint for S3Client {
+/// The binary's endpoint: the client of `--bucket`, and one of the probe bucket, which only
+/// lists it ([`Endpoint::probe_bucket`]).
+struct Wire {
+    client: S3Client,
+    probe_bucket: S3Client,
+}
+
+impl Endpoint for Wire {
     async fn put(&self, key: &str, payload: &Payload) -> (matrix::Answer, bool, Option<String>) {
         let pieces = payload
             .pieces()
             .map(|piece| Ok::<_, std::io::Error>(Bytes::from(piece)));
         let source = PutSource::new(payload.size(), stream::iter(pieces));
-        let (result, seen) = self.put_object_seen(key, source).await;
+        let (result, seen) = self.client.put_object_seen(key, source).await;
         let etag = seen
             .head
             .as_ref()
@@ -629,23 +703,23 @@ impl Endpoint for S3Client {
     }
 
     async fn get(&self, key: &str, most: u64) -> matrix::Answer {
-        observe::fetched(self.get_object_fetched(key).await, most).await
+        observe::fetched(self.client.get_object_fetched(key).await, most).await
     }
 
     async fn head(&self, key: &str) -> matrix::Answer {
-        observe::answered(self.head_object(key).await)
+        observe::answered(self.client.head_object(key).await)
     }
 
     async fn get_range(&self, key: &str, first: u64, last: u64) -> matrix::Answer {
         observe::fetched(
-            self.get_object_range(key, first, last).await,
+            self.client.get_object_range(key, first, last).await,
             last - first + 1,
         )
         .await
     }
 
     async fn get_if_none_match(&self, key: &str, tag: &str, most: u64) -> matrix::Answer {
-        observe::fetched(self.get_object_if_none_match(key, tag).await, most).await
+        observe::fetched(self.client.get_object_if_none_match(key, tag).await, most).await
     }
 
     /// One page at a time: each page is looked at before the next is asked for
@@ -659,11 +733,13 @@ impl Endpoint for S3Client {
         loop {
             let page = match form {
                 ListForm::V2 => {
-                    self.list_objects_v2_page(prefix, LISTING_PAGE, from.take())
+                    self.client
+                        .list_objects_v2_page(prefix, LISTING_PAGE, from.take())
                         .await
                 }
                 ListForm::V1 => {
-                    self.list_objects_v1_page(prefix, LISTING_PAGE, from.take())
+                    self.client
+                        .list_objects_v1_page(prefix, LISTING_PAGE, from.take())
                         .await
                 }
             };
@@ -675,16 +751,23 @@ impl Endpoint for S3Client {
     }
 
     async fn probe(&self, probe: &Probe) -> matrix::Answer {
-        observe::answered(S3Client::probe(self, probe).await)
+        observe::answered(self.client.probe(probe).await)
     }
 
     async fn delete_one(&self, key: &str) -> matrix::Answer {
-        let (result, seen) = self.delete_object_seen(key).await;
+        let (result, seen) = self.client.delete_object_seen(key).await;
         observe::deleted(result, &seen)
     }
 
     async fn delete_many(&self, keys: &[String]) -> matrix::Answer {
-        observe::delete_result(self.delete_objects(keys).await)
+        observe::delete_result(self.client.delete_objects(keys).await)
+    }
+
+    async fn probe_bucket(&self, probe: &str) -> ProbeBucket {
+        probe_bucket_check(
+            probe,
+            self.probe_bucket.list_objects_v2_page("", 1, None).await,
+        )
     }
 }
 
@@ -698,6 +781,10 @@ struct Smoke<E> {
     profile: &'static Profile,
     /// Every key the run may have written and has not proved absent (module docs).
     record: BTreeSet<String>,
+    /// The probe bucket, from before the `CreateBucket` probe that could create it until a
+    /// listing of it after that probe shows no bucket by its name
+    /// ([`Smoke::probe_bucket_still_absent`]); kept, it is reported as left in place.
+    bucket: Option<String>,
     /// One exercise per operation, which is all the run's verdict reads ([`Smoke::judge`]):
     /// the one that stopped the run, else the first that passed. Every other exercise is
     /// dropped once judged, so what the run holds does not grow with `--duration`.
@@ -842,13 +929,50 @@ impl<E: Endpoint> Smoke<E> {
                 self.record.insert(key.to_owned());
                 named.push((operation, key.to_owned()));
             }
+            if let Probe::CreateBucket { bucket } = &probe {
+                self.bucket = Some(bucket.clone());
+            }
             let answer = self.endpoint().probe(&probe).await;
             self.judge(Exercise::Other { operation, answer })?;
+            if operation == Operation::CreateBucket {
+                self.probe_bucket_still_absent().await?;
+            }
         }
         for (operation, key) in named {
             self.probe_key_absent(operation, &key).await?;
         }
         Ok(())
+    }
+
+    /// Prove that the refused `CreateBucket` created no bucket, by a listing of the probe bucket
+    /// right after it, before any later probe (`DeleteBucket` among them) could hide what it did.
+    /// A listing is `oracle`, the run's own fatal fact on `CreateBucket`: the endpoint refused
+    /// the create and holds the bucket, which the run leaves in place and names. Anything but
+    /// `404 NoSuchBucket` or `400 InvalidBucketName` proves nothing either way, and stops the
+    /// run there.
+    async fn probe_bucket_still_absent(&mut self) -> Step {
+        let probe = self.probe.clone();
+        match self.endpoint().probe_bucket(&probe).await {
+            ProbeBucket::Absent => {
+                self.bucket = None;
+                Ok(())
+            }
+            ProbeBucket::Exists(why) => {
+                self.own.push(matrix::Fatal {
+                    operation: Operation::CreateBucket,
+                    class: matrix::FailureClass::Oracle,
+                    detail: format!(
+                        "the bucket the refused CreateBucket probe named: {why}, so the bucket \
+                         exists"
+                    ),
+                });
+                Err(Stopped)
+            }
+            ProbeBucket::Unproved(why) => Err(self.stop(format!(
+                "{why}, after the refused CreateBucket probe, which does not prove it created no \
+                 bucket"
+            ))),
+        }
     }
 
     /// Prove absent the key a refused probe of `operation` named, by a `HEAD` of it, judged by
@@ -995,6 +1119,7 @@ impl<E: Endpoint> Smoke<E> {
             own: self.own,
             halt: self.halt,
             left: self.record,
+            bucket_left: self.bucket,
             sizes: self.sizes,
         }
     }
@@ -1215,6 +1340,9 @@ struct Ran {
     own: Vec<matrix::Fatal>,
     halt: Option<String>,
     left: BTreeSet<String>,
+    /// The probe bucket, when a `CreateBucket` probe was sent and no listing after it showed
+    /// that it created no bucket.
+    bucket_left: Option<String>,
     /// The object sizes each sweep wrote.
     sizes: Vec<u64>,
 }
@@ -1236,6 +1364,11 @@ impl Ran {
         }
         if let Some((operation, why)) = self.verdict.unproved.first() {
             return Some(format!("{operation:?} not proved: {}", unproved(why)));
+        }
+        if let Some(bucket) = &self.bucket_left {
+            return Some(format!(
+                "the bucket {bucket:?} the CreateBucket probe named was not proved absent"
+            ));
         }
         if !self.left.is_empty() {
             return Some(format!(
@@ -1387,6 +1520,14 @@ impl Ran {
         }
         if let Some(halt) = &self.halt {
             let _ = writeln!(text, "  stopped: {halt}");
+        }
+        if let Some(bucket) = &self.bucket_left {
+            let _ = writeln!(
+                text,
+                "  the bucket below was named by a CreateBucket probe and not proved absent after \
+                 it; the run sent nothing more for it, so it is left in place and may exist on \
+                 the endpoint\n  left in place: bucket {bucket:?}"
+            );
         }
         if self.left.is_empty() {
             text.push_str(

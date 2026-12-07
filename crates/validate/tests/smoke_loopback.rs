@@ -72,6 +72,11 @@
 //!   relay answers `200` on its head alone, the upload unread and never stored, cannot pass
 //!   (`oracle` on the `GetObject` that reads it back, or `protocol` on the PUT had the client's
 //!   source not ended), and nothing is deleted;
+//!   a probe-bucket listing after the refused `CreateBucket` answered with a listing is `oracle`
+//!   on `CreateBucket`, that listing the last request and the bucket left in place; the guard
+//!   listing answered with a `<CommonPrefixes>` page hiding a key is `protocol`, nothing written;
+//!   a `--run-id` too long for a key is refused with no connection, and a continuation token too
+//!   long for a URI is INCONCLUSIVE with the keys kept, never a panic;
 //!   `CreateBucket`, then `DeleteBucket`, answered 2xx by the relay is `unexpected-support`,
 //!   naming a bucket S3's rules forbid that is not `--bucket`, every test bucket intact; a
 //!   `--bucket` equal to the probe name is refused with no connection; a probe-bucket listing
@@ -2655,6 +2660,66 @@ async fn d_a_prefix_guard_listing_answered_201_is_protocol_and_nothing_follows()
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d_a_prefix_guard_listing_that_groups_keys_is_protocol_and_nothing_is_written() {
+    // A key is already under the run prefix, and the relay answers the guard's listing (which
+    // sends no delimiter) with a page that hides it behind a `<CommonPrefixes>`: no `<Contents>`,
+    // not truncated. Read as its `<Contents>` alone, the page says the prefix holds nothing;
+    // the run must not take it so. It is `protocol` on `ListObjectsV2`, FAIL, nothing written,
+    // and the planted key untouched.
+    let run_id = "smoke-d-guard-grouped";
+    let gateway = start_gateway(BUILD, run_id).await;
+    let planted_key = format!("{run_id}/s1/0");
+    let planted_bytes = b"someone else's".to_vec();
+    put(&direct(&gateway, BUCKET), &planted_key, &planted_bytes).await;
+    let grouped = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <ListBucketResult><Name>{BUCKET}</Name><Prefix>{run_id}/</Prefix><KeyCount>1</KeyCount>\
+         <MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated>\
+         <CommonPrefixes><Prefix>{run_id}/s1/</Prefix></CommonPrefixes></ListBucketResult>"
+    );
+    let server = format!("wyrd/{BUILD}");
+    let page = answer(
+        "200 OK",
+        &[("Content-Type", "application/xml"), ("Server", &server)],
+        grouped.as_bytes(),
+    );
+    let policy: Policy = Arc::new(move |request: &Request| {
+        if prefix_guard(request) {
+            Act::Answer(page.clone())
+        } else {
+            Act::Forward(Edit::None)
+        }
+    });
+    let relay = Relay::start(gateway.addr, policy).await;
+    let ran = smoke(&relay, run_id, &[], &[]).await;
+    let case = "(D) the prefix guard's listing groups keys under <CommonPrefixes>";
+    ran.expect_code(EXIT_FAIL, case);
+    ran.expect_in_output(
+        "fatal: protocol on ListObjectsV2: the listing of the run prefix before any write",
+        case,
+    );
+    ran.expect_in_output("<CommonPrefixes>", case);
+    ran.expect_in_output("written: nothing (stopped before any write)", case);
+    let record = relay.exchanges();
+    let guard = position(&record, "the prefix guard's listing", |e| {
+        prefix_guard(&e.request)
+    });
+    assert_eq!(
+        guard, 0,
+        "{case}: the guard was not the run's first request"
+    );
+    assert_last(&record, guard, case);
+    assert!(relay.mutating().is_empty(), "{case}: a write was sent");
+    let mut only = BTreeMap::new();
+    only.insert(planted_key, planted_bytes);
+    assert_eq!(
+        contents(&gateway, BUCKET, &format!("{run_id}/")).await,
+        Some(only),
+        "{case}: the planted object is not untouched and alone"
+    );
+}
+
 /// The prefix guard's listing of `bucket` was the run's first and last request, answered `by`
 /// with `status` and an `<Error>` whose code is `code`, and no write was sent.
 fn assert_only_the_guard(relay: &Relay, bucket: &str, by: By, status: u16, code: &str, case: &str) {
@@ -3449,6 +3514,74 @@ async fn d_delete_bucket_answered_2xx_is_unexpected_support_on_a_forbidden_name(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d_a_run_id_too_long_for_a_key_is_refused_before_any_request() {
+    // 12,000 `é`: 24,000 bytes, every key under it far past S3's 1024, and its listing's URI,
+    // percent-encoded, past what the SDK can build (it panics on one). Refused as a bad
+    // argument, with no connection; a run id just inside the limit runs.
+    let long = "é".repeat(12_000);
+    let gateway = start_gateway(BUILD, "smoke-d-long-run-id").await;
+    let relay = Relay::free(gateway.addr).await;
+    let ran = smoke(&relay, &long, &[], &[]).await;
+    let case = "(D) a --run-id too long for a key";
+    ran.expect_code(EXIT_USAGE, case);
+    ran.expect_in_output("past the 1024 S3 allows a key", case);
+    ran.expect_in_output("`--run-id`", case);
+    assert!(
+        !ran.both().contains("panicked"),
+        "{case}: the run panicked:\n{}",
+        ran.stderr
+    );
+    assert_eq!(relay.accepted(), 0, "{case}: a connection was opened");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d_a_continuation_too_long_for_a_uri_is_inconclusive_and_keeps_the_keys() {
+    // The sweep's first ListObjectsV2 page is truncated and names a continuation token of
+    // 21,000 `é`: 42,000 bytes, inside the page budget, and 126,000 once percent-encoded, past
+    // what a URI may hold. The next page cannot be asked for (the SDK would panic building it):
+    // INCONCLUSIVE, that page the run's last request, every object it wrote still there and
+    // listed as left in place.
+    let run_id = "smoke-d-long-token";
+    let gateway = start_gateway(BUILD, run_id).await;
+    let token = "é".repeat(21_000);
+    let page = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <ListBucketResult><Name>{BUCKET}</Name><Prefix>{run_id}/</Prefix><KeyCount>0</KeyCount>\
+         <MaxKeys>2</MaxKeys><IsTruncated>true</IsTruncated>\
+         <NextContinuationToken>{token}</NextContinuationToken></ListBucketResult>"
+    );
+    let server = format!("wyrd/{BUILD}");
+    let page = answer(
+        "200 OK",
+        &[("Content-Type", "application/xml"), ("Server", &server)],
+        page.as_bytes(),
+    );
+    let policy: Policy = Arc::new(move |request: &Request| {
+        if sweep_listing(request, Operation::ListObjectsV2) {
+            Act::Answer(page.clone())
+        } else {
+            Act::Forward(Edit::None)
+        }
+    });
+    let relay = Relay::start(gateway.addr, policy).await;
+    let ran = smoke(&relay, run_id, &[], &[]).await;
+    let case = "(D) a continuation token too long for a URI";
+    ran.expect_code(EXIT_INCONCLUSIVE, case);
+    ran.expect_in_output("bytes a URI may have", case);
+    assert!(
+        !ran.both().contains("panicked"),
+        "{case}: the run panicked:\n{}",
+        ran.stderr
+    );
+    let record = relay.exchanges();
+    let first = position(&record, "the sweep's first listing page", |e| {
+        sweep_listing(&e.request, Operation::ListObjectsV2)
+    });
+    assert_last(&record, first, case);
+    assert_still_there_and_listed(&ran, &record, &gateway, &put_keys(&record, run_id), case).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn d_a_bucket_equal_to_the_probe_name_is_refused_before_any_request() {
     let run_id = "smoke-d-same";
     let gateway = start_gateway(BUILD, run_id).await;
@@ -3505,6 +3638,73 @@ async fn d_a_probe_bucket_listing_answered_200_stops_the_run_before_any_write() 
     assert!(
         relay.mutating().is_empty(),
         "(D) probe bucket listed 200: a write was sent"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d_a_probe_bucket_listed_after_its_refused_create_is_oracle_and_left_in_place() {
+    // The gateway refuses `CreateBucket` as the row declares; the relay then answers the listing
+    // of the probe bucket the run sends right after it with a listing, as an endpoint that
+    // created the bucket anyway would. Its first listing of that name, before any write, is the
+    // gateway's (`404 NoSuchBucket`). FAIL, `oracle` on `CreateBucket`, that listing the run's
+    // last request (no `DeleteBucket` that could hide what the create did), the bucket named
+    // as left in place.
+    let run_id = "smoke-d-bucket-after-create";
+    let gateway = start_gateway(BUILD, run_id).await;
+    let listings = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&listings);
+    let policy: Policy = Arc::new(move |request: &Request| {
+        let (bucket, key) = request.target();
+        let probe_listing =
+            request.operation() == Operation::ListObjectsV2 && key.is_none() && bucket != BUCKET;
+        if probe_listing && seen.fetch_add(1, Ordering::SeqCst) == 1 {
+            let body = format!(
+                "{XML_DECL}<ListBucketResult xmlns=\"{S3_NS}\"><Name>{bucket}</Name><Prefix></Prefix>\
+                 <KeyCount>0</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated>\
+                 </ListBucketResult>"
+            );
+            Act::Answer(answer(
+                "200 OK",
+                &[("Content-Type", "application/xml")],
+                body.as_bytes(),
+            ))
+        } else {
+            Act::Forward(Edit::None)
+        }
+    });
+    let relay = Relay::start(gateway.addr, policy).await;
+    let ran = smoke(&relay, run_id, &[], &[]).await;
+    let case = "(D) the probe bucket listed after its refused CreateBucket";
+    ran.expect_code(EXIT_FAIL, case);
+    ran.expect_in_output(
+        "fatal: oracle on CreateBucket: the bucket the refused CreateBucket probe named",
+        case,
+    );
+    let record = relay.exchanges();
+    let create = position(&record, "the CreateBucket probe", |e| {
+        e.request.operation() == Operation::CreateBucket
+    });
+    assert_eq!(
+        reply(&record[create]).status,
+        400,
+        "{case}: the gateway did not refuse the create"
+    );
+    let after = position(&record, "the listing after the create", |e| {
+        e.by == By::Relay && e.request.operation() == Operation::ListObjectsV2
+    });
+    assert_eq!(
+        after,
+        create + 1,
+        "{case}: the listing did not follow the create"
+    );
+    assert_last(&record, after, case);
+    let probe = record[after].request.target().0.to_string();
+    ran.expect_in_output(&format!("left in place: bucket {probe:?}"), case);
+    assert!(
+        !record
+            .iter()
+            .any(|e| e.request.operation() == Operation::DeleteBucket),
+        "{case}: a DeleteBucket was sent after the create"
     );
 }
 

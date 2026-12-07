@@ -57,8 +57,10 @@
 //!   [`S3Error::RequestNotBuilt`], since nothing was sent: an endpoint `PathStyle` refuses, a
 //!   bucket name the SDK reads as none (empty or all white space), a bucket name that makes the
 //!   URL longer than an `http` URI may be, a [`Probe`]'s key or upload id too long for one. The
-//!   SDK panics on a key too long for a URI, so [`S3Client::probe`] refuses it first; the other
-//!   verbs that name a key do not check it.
+//!   SDK panics on a key too long for a URI, so [`S3Client::probe`] refuses it first, and every
+//!   listing refuses a prefix and continuation too long for one, the continuation being the
+//!   endpoint's to choose; the other verbs that name a key do not check it (`smoke` refuses a
+//!   `--run-id` under which a key it writes would pass S3's 1,024 bytes).
 
 mod answer;
 mod body;

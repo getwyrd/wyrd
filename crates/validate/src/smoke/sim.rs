@@ -21,11 +21,15 @@
 //!   named it was a `HEAD` answered `404` with no body; and no key the bucket holds under the run
 //!   prefix is ever missing from the record, an ambiguous outcome (a write whose answer never
 //!   came, or was cut, or lied) included.
-//! * **Stop on failure.** A run with a fault never passes, and stops there: no PUT or DELETE is
-//!   sent after the faulted request; an answer its own row already judges (none at all, a 5xx,
-//!   a wrong status, byte or tag) is the run's last request; and after one that looks right or
-//!   was cut, the last request is a read of a key it named (a GET of a PUT that answered and never stored, the follow-up `HEAD`s of a delete
-//!   that answered and did not delete, the `HEAD` of a key a refused probe created).
+//! * **Stop on failure.** A run with a fault never passes: an answer that never came, or was cut
+//!   with nothing wrong in what arrived, is INCONCLUSIVE, and every other fault FAIL, as the
+//!   binary's own report (`Report::write`) decides it. It stops there: no PUT or DELETE is sent
+//!   after the faulted request; an answer its own row already judges (none at all, a 5xx, a
+//!   wrong status, byte or tag) is the run's last request; and after one that looks right or was
+//!   cut, the last request is a read of a key it named (a GET of a PUT that answered and never
+//!   stored, the follow-up `HEAD`s of a delete that answered and did not delete, the `HEAD` of a
+//!   key a refused probe created) or, after a probe, the listing of the probe bucket.
+//! * **Buckets.** A probe bucket a refused `CreateBucket` created is reported as left in place.
 //! * **Touch only what it wrote.** Every request that names a key names one under the run
 //!   prefix, and a key outside it is never changed.
 //! * **A clean run cleans up.** With no fault, the run passes and leaves nothing: the record is
@@ -40,13 +44,13 @@ use std::time::Duration;
 
 use futures_util::FutureExt as _;
 
-use super::{Endpoint, ListForm, Smoke};
+use super::{End, Endpoint, ListForm, ProbeBucket, Report, Selected, Smoke, Source};
 use crate::matrix::{
-    self, Arrived, Body, DeclaredCode, DeleteResult, Expected, Listed, Operation, Outcome, Profile,
-    Response,
+    self, Arrived, Body, DeclaredCode, DeleteResult, Expected, Listed, Operation, Profile, Response,
 };
 use crate::payload::Payload;
 use crate::s3::{ErrorCode, Probe};
+use crate::{EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK};
 
 /// Seeds a default sweep runs.
 const SEEDS: u64 = 2000;
@@ -89,6 +93,8 @@ enum Kind {
     Probe,
     DeleteOne,
     DeleteMany,
+    /// A listing of the probe bucket, after the refused `CreateBucket`.
+    ProbeBucket,
 }
 
 impl Kind {
@@ -126,7 +132,7 @@ enum Says {
     NotFound,
     /// One byte of the object's body flipped.
     WrongByte,
-    /// `200`, to a `HEAD` of a key that does not exist.
+    /// `200`, to a `HEAD` of a key that does not exist; a listing, of a bucket that does not.
     Exists,
     /// `200` with no body, to a probe the profile declares refused.
     Accepted,
@@ -145,7 +151,7 @@ enum Does {
     Nothing,
     /// A bulk delete deletes its first key only.
     FirstOnly,
-    /// A probe that names a key creates it.
+    /// A probe that names a key creates it; a `CreateBucket` probe creates its bucket.
     Creates,
 }
 
@@ -163,6 +169,8 @@ struct Injected {
 struct State {
     /// The bucket: key to (bytes, entity-tag).
     bucket: BTreeMap<String, (Vec<u8>, String)>,
+    /// Whether the probe bucket exists.
+    probe_bucket: bool,
     tags: u64,
     /// The run's record, as last witnessed.
     record: BTreeSet<String>,
@@ -537,7 +545,8 @@ impl Endpoint for Sim {
             (Says::Cut, Does::Asked),
             (Says::Accepted, Does::Asked),
         ];
-        if key.is_some() {
+        let creates_bucket = matches!(probe, Probe::CreateBucket { .. });
+        if key.is_some() || creates_bucket {
             faults.extend([
                 (Says::Right, Does::Creates),
                 (Says::Nothing, Does::Creates),
@@ -545,14 +554,46 @@ impl Endpoint for Sim {
             ]);
         }
         let (says, does) = self.inject(draw, &faults);
-        if let (Does::Creates, Some(key)) = (does, key) {
-            let tag = self.next_tag();
-            self.state.borrow_mut().bucket.insert(
-                key.to_owned(),
-                (b"created by a refused probe".to_vec(), tag),
-            );
+        if does == Does::Creates {
+            if let Some(key) = key {
+                let tag = self.next_tag();
+                self.state.borrow_mut().bucket.insert(
+                    key.to_owned(),
+                    (b"created by a refused probe".to_vec(), tag),
+                );
+            }
+            if creates_bucket {
+                self.state.borrow_mut().probe_bucket = true;
+            }
         }
         answer(says, right)
+    }
+
+    async fn probe_bucket(&self, _probe: &str) -> ProbeBucket {
+        let draw = self.sent(Kind::ProbeBucket, &[]);
+        let exists = self.state.borrow().probe_bucket;
+        let right = if exists {
+            ProbeBucket::Exists("simulated: a listing of the probe bucket".to_owned())
+        } else {
+            ProbeBucket::Absent
+        };
+        let Some(draw) = draw else {
+            return right;
+        };
+        let mut faults = vec![
+            (Says::Nothing, Does::Asked),
+            (Says::ServerError, Does::Asked),
+        ];
+        if !exists {
+            faults.push((Says::Exists, Does::Asked));
+        }
+        match self.inject(draw, &faults) {
+            (Says::Exists, _) => ProbeBucket::Exists(
+                "simulated: a listing of a bucket that does not exist".to_owned(),
+            ),
+            (Says::Nothing, _) => ProbeBucket::Unproved("simulated: no answer".to_owned()),
+            _ => ProbeBucket::Unproved("simulated: 500 InternalError".to_owned()),
+        }
     }
 
     async fn delete_one(&self, key: &str) -> matrix::Answer {
@@ -617,7 +658,10 @@ impl Endpoint for Sim {
 struct Outcomes {
     sweeps_asked: u64,
     stopped: bool,
-    outcome: Outcome,
+    /// The exit status the binary's report gives the run (`Report::write`).
+    status: u8,
+    /// That report, stdout then stderr.
+    report: String,
     left: BTreeSet<String>,
     state: State,
 }
@@ -637,6 +681,7 @@ fn simulate(seed: u64, sweeps: u64, fault_at: Option<(usize, u64)>) -> Outcomes 
         sizes: SIZES.to_vec(),
         profile,
         record: BTreeSet::new(),
+        bucket: None,
         witnesses: BTreeMap::new(),
         passes: BTreeMap::new(),
         own: Vec::new(),
@@ -653,19 +698,26 @@ fn simulate(seed: u64, sweeps: u64, fault_at: Option<(usize, u64)>) -> Outcomes 
             .is_err();
     }
     let state = std::mem::take(&mut *smoke.endpoint.state.borrow_mut());
-    let report = smoke.finish(ran, Duration::from_secs(1), Duration::from_secs(1));
-    let mut outcome = report.verdict.outcome;
-    if report.halt.is_some() || !report.own.is_empty() || !report.left.is_empty() {
-        // `Report::write` never calls such a run PASS (`Ran::shortfall`).
-        if outcome == Outcome::Pass {
-            outcome = Outcome::Inconclusive;
-        }
-    }
+    let ran = smoke.finish(ran, Duration::from_secs(1), Duration::from_secs(1));
+    let left = ran.left.clone();
+    // The binary's own report decides the outcome, as it does for a run over the wire.
+    let report = Report {
+        selected: Some(Selected {
+            version: "0.0.0+git.0123abc".to_owned(),
+            source: Source::Given,
+            profile,
+        }),
+        end: End::Ran(Box::new(ran)),
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let status = report.write(&mut out, &mut err);
+    out.extend(err);
     Outcomes {
         sweeps_asked: sweeps,
         stopped,
-        outcome,
-        left: report.left,
+        status,
+        report: String::from_utf8_lossy(&out).into_owned(),
+        left,
         state,
     }
 }
@@ -687,8 +739,8 @@ fn check(seed: u64) -> Result<(), String> {
     let state = &run.state;
     let say = |what: String| {
         Err(format!(
-            "seed {seed} ({} sweeps asked, fault {:?}): {what}\nrequests: {:#?}",
-            run.sweeps_asked, state.injected, state.log
+            "seed {seed} ({} sweeps asked, fault {:?}): {what}\nreport:\n{}\nrequests: {:#?}",
+            run.sweeps_asked, state.injected, run.report, state.log
         ))
     };
     if let Some(breach) = state.breaches.first() {
@@ -714,8 +766,8 @@ fn check(seed: u64) -> Result<(), String> {
         if fault_at.is_some() {
             return say("the fault's request was never sent".to_owned());
         }
-        if run.stopped || run.outcome != Outcome::Pass {
-            return say(format!("a clean run did not pass: {:?}", run.outcome));
+        if run.stopped || run.status != EXIT_OK || state.probe_bucket {
+            return say(format!("a clean run did not pass: exit {}", run.status));
         }
         if !run.left.is_empty() || !held.is_empty() {
             return say(format!(
@@ -728,8 +780,25 @@ fn check(seed: u64) -> Result<(), String> {
     if !run.stopped {
         return say("the run went on past a fault".to_owned());
     }
-    if run.outcome == Outcome::Pass {
-        return say("a run with a fault passed".to_owned());
+    // An answer that never came, or was cut with nothing wrong in what arrived, proves nothing
+    // either way: INCONCLUSIVE; so does a probe-bucket listing that neither lists nor refuses
+    // the name, which is the run's own check, not a row. Every other fault shows a fact the run
+    // can name: FAIL.
+    let (says, does) = injected.fault;
+    let unproved_bucket = injected.sent.kind == Kind::ProbeBucket && says == Says::ServerError;
+    let expected = if matches!(says, Says::Nothing | Says::Cut) || unproved_bucket {
+        EXIT_INCONCLUSIVE
+    } else {
+        EXIT_FAIL
+    };
+    if run.status != expected {
+        return say(format!(
+            "the run exited {}, and {says:?} / {does:?} is exit {expected}",
+            run.status
+        ));
+    }
+    if state.probe_bucket && !run.report.contains("left in place: bucket") {
+        return say("the probe bucket exists, and the report does not say so".to_owned());
     }
     let after = &state.log[injected.index + 1..];
     if let Some(write) = after.iter().find(|sent| sent.kind.writes()) {
@@ -738,7 +807,6 @@ fn check(seed: u64) -> Result<(), String> {
     // Only an answer that settles nothing by itself lets the run look further: one that looks
     // right (the fault is in what the request did) or was cut. Any other the request's own row
     // already judges, so the faulted request is the last.
-    let (says, _) = injected.fault;
     if !after.is_empty() && !matches!(says, Says::Right | Says::Cut) {
         return say(format!(
             "{} request(s) followed an answer that already ends the run: {after:?}",
@@ -746,8 +814,10 @@ fn check(seed: u64) -> Result<(), String> {
         ));
     }
     if let Some(last) = after.last() {
-        let reads_named =
-            last.kind.reads() && last.keys.iter().all(|key| injected.sent.keys.contains(key));
+        // A refused `CreateBucket` that created its bucket is caught by the listing of it after.
+        let bucket_check = last.kind == Kind::ProbeBucket && injected.sent.kind == Kind::Probe;
+        let reads_named = bucket_check
+            || last.kind.reads() && last.keys.iter().all(|key| injected.sent.keys.contains(key));
         if !reads_named {
             return say(format!(
                 "the last request, {last:?}, is neither the faulted one nor a read of a key it \
@@ -796,8 +866,8 @@ fn every_seeded_fault_keeps_the_record_stops_the_run_and_leaves_only_what_it_rep
     if std::env::var_os("WYRD_VALIDATE_SIM_SEED").is_none() {
         assert_eq!(
             kinds.len(),
-            9,
-            "the sweep faulted only {kinds:?} of the nine request kinds"
+            10,
+            "the sweep faulted only {kinds:?} of the ten request kinds"
         );
         assert!(
             faults.len() >= 15,

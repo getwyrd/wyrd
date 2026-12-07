@@ -38,6 +38,33 @@ const LONGEST_URI: usize = 65_534;
 /// `src/operation/upload_part.rs:403-427`).
 const URI_ROOM: usize = 64;
 
+/// What a listing's bucket, prefix and continuation leave free of [`LONGEST_URI`], for the rest
+/// of the URI the SDK writes around them: `/`, `?list-type=2`, `&prefix=`, `&max-keys=` and its
+/// number, `&continuation-token=` or `&marker=`, `x-id=ListObjects...`, well under this.
+const LISTING_URI_ROOM: usize = 128;
+
+/// Why the SDK must not be handed a listing of `prefix` in `bucket` continuing from `from`: the
+/// three, percent-encoded as the SDK encodes a path segment and a query value (URI's unreserved
+/// characters as they are, every other byte as three), leave fewer than [`LISTING_URI_ROOM`]
+/// bytes of [`LONGEST_URI`]. The SDK panics on a URI past it (`InvalidUri(TooLong)`), and a
+/// continuation token or marker is the endpoint's to choose: one of a few tens of KiB, which a
+/// listing page under its budget can carry, can pass the limit once encoded. Such a page is
+/// [`S3Error::RequestNotBuilt`], nothing sent.
+fn listing_too_long(bucket: &str, prefix: &str, from: Option<&str>) -> Option<NoResult> {
+    let encoded = path_segment(bucket).len()
+        + path_segment(prefix).len()
+        + from.map_or(0, |from| path_segment(from).len());
+    (encoded + LISTING_URI_ROOM > LONGEST_URI).then(|| {
+        NoResult::NoAnswer(S3Error::RequestNotBuilt {
+            detail: format!(
+                "the bucket, prefix and continuation of this listing take {encoded} bytes \
+                 percent-encoded, which leaves fewer than {LISTING_URI_ROOM} of the \
+                 {LONGEST_URI} bytes a URI may have"
+            ),
+        })
+    })
+}
+
 /// One request for an operation the capability matrix may declare unsupported, sent as the
 /// SDK sends that operation. Object and multipart probes name a key in the client's bucket;
 /// the multipart ones after the first name an upload id the caller chooses, since none can be
@@ -299,6 +326,9 @@ impl S3Client {
         let mut listing = Listing::default();
         let mut token = None;
         for page in 1..=MAX_LISTING_PAGES {
+            if let Some(cause) = listing_too_long(&self.bucket, prefix, token.as_deref()) {
+                return Err(ListingError::Page { page, cause });
+            }
             let (capture, taken) = Capture::new(true);
             let sent = self
                 .sdk
@@ -335,6 +365,9 @@ impl S3Client {
         max_keys: u16,
         continuation: Option<String>,
     ) -> Result<(Listing, Option<String>), NoResult> {
+        if let Some(cause) = listing_too_long(&self.bucket, prefix, continuation.as_deref()) {
+            return Err(cause);
+        }
         let mut listing = Listing::default();
         let (capture, taken) = Capture::new(true);
         let sent = self
@@ -362,6 +395,9 @@ impl S3Client {
         max_keys: u16,
         marker: Option<String>,
     ) -> Result<(Listing, Option<String>), NoResult> {
+        if let Some(cause) = listing_too_long(&self.bucket, prefix, marker.as_deref()) {
+            return Err(cause);
+        }
         let mut listing = Listing::default();
         let (capture, taken) = Capture::new(true);
         let sent = self
@@ -390,6 +426,9 @@ impl S3Client {
         let mut listing = Listing::default();
         let mut marker = None;
         for page in 1..=MAX_LISTING_PAGES {
+            if let Some(cause) = listing_too_long(&self.bucket, prefix, marker.as_deref()) {
+                return Err(ListingError::Page { page, cause });
+            }
             let (capture, taken) = Capture::new(true);
             let sent = self
                 .sdk
