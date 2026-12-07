@@ -99,9 +99,11 @@ aws-sdk-s3 = { version = "1.144.0", default-features = false, features = ["rt-to
 # shipped graph (`cargo tree -p wyrd-validate -e normal`) and takes 13 out of it: itself,
 # `h2`, `tower` with `tower-layer` and `tower-service`, `rustls-native-certs`,
 # `rustls-pki-types`, `openssl-probe`, `base64`, `fnv`, `indexmap`, `ipnet`, and `socket2`
-# 0.5. Floors: the versions Cargo.lock resolves.
+# 0.5. Floors: the versions Cargo.lock resolves. hyper's, 1.13.0, is also the first that drops
+# a `Content-Length` sent beside a `Transfer-Encoding` (hyperium/hyper#4264), as the client's
+# reading of response framing assumes (`crates/validate/src/s3/response.rs`, #1163).
 aws-smithy-runtime-api = { version = "1.19.0", default-features = false, features = ["client", "http-1x"] }
-hyper = { version = "1.10.1", default-features = false, features = ["client", "http1"] }
+hyper = { version = "1.13.0", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1.20", default-features = false, features = ["tokio"] }
 # The HTTP framework hosting the gateway's S3 wire surface (issue #364,
 # m4-first-deployment-blueprint §5 "Primary integration surface"). Already in the

@@ -136,10 +136,12 @@ pub enum BodyError {
     /// connection could not be told apart from the end of the object.
     LengthUndeclared,
     /// GET: the response's framing cannot mark where the object ends, so its body is not read:
-    /// a `Transfer-Encoding` together with a `Content-Length` (RFC 9112 §6.2 forbids sending
-    /// both), a `Transfer-Encoding` other than exactly `chunked`, a `Content-Length` that is
-    /// not one decimal length, or a `204` that frames a body. The two header values as sent,
-    /// joined when repeated.
+    /// a `Transfer-Encoding` other than exactly `chunked`, a `Content-Length` that is not one
+    /// decimal length, or a `204` that frames a body. The two header values as sent, joined
+    /// when repeated. Not a `Content-Length` beside a `Transfer-Encoding`, though RFC 9112
+    /// §6.2 forbids sending both and §6.3 says to handle such a message as an error: hyper
+    /// drops the `Content-Length` from the head, so the response is framed by its
+    /// `Transfer-Encoding` alone, which §6.3 has override it (deferred: #1165).
     Framing {
         transfer_encoding: Option<String>,
         content_length: Option<String>,

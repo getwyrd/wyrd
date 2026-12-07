@@ -1,7 +1,9 @@
 //! Answers kept whole (#938): what the server sent in answer to one request, its head as it
 //! arrived and its body as far as it could be read (invariant: what the client reports is what
 //! the server sent; no answer is upgraded, none downgraded, nothing is filled in on the
-//! server's behalf, and a failure after a 2xx head never erases the 2xx).
+//! server's behalf, and a failure after a 2xx head never erases the 2xx). One header field
+//! line the server sent is not reported: a `Content-Length` beside a `Transfer-Encoding`,
+//! which hyper drops from the head before the client reads it ([`Head`]).
 //!
 //! The verbs that report an [`Answer`] (`super::verbs`) do not let the SDK read the response.
 //! A [`Capture`] sits on the call, as the response guard does on the older verbs
@@ -10,10 +12,11 @@
 //!
 //! * `read_after_transmit`, which every interceptor runs in the poll that hands the response
 //!   over, before any of them runs the hook that may change it (`aws-smithy-runtime` 1.16.0
-//!   `client/orchestrator.rs:510-514`): the status, every header field line as sent, and the
-//!   framing as [`framing_of_no_body`] reads it. Not later: the SDK's own interceptor for HEAD and
-//!   GET object drops an `Expires` header it cannot parse and adds an `ExpiresString` of its
-//!   own at the next hook (`aws-sdk-s3` 1.152.0 `s3_expires_interceptor.rs:30-56`);
+//!   `client/orchestrator.rs:510-514`): the status, every header field line as sent but the
+//!   `Content-Length` hyper drops ([`Head`]), and the framing as [`framing_of_no_body`] reads
+//!   it. Not later: the SDK's own interceptor for HEAD and GET object drops an `Expires` header
+//!   it cannot parse and adds an `ExpiresString` of its own at the next hook (`aws-sdk-s3`
+//!   1.152.0 `s3_expires_interceptor.rs:30-56`);
 //! * `modify_before_deserialization`: the body itself, taken away and replaced with an empty
 //!   one for the SDK to deserialize. What the SDK makes of that empty body is never consulted.
 //!
@@ -68,13 +71,19 @@ use super::response::{error_document, whole_document, Framing, BUFFERED_BODY_BUD
 use super::wire::Overrun;
 use super::REQUEST_ID_HEADER;
 
-/// A response head as the server sent it: the status and every header field line.
+/// A response head as the server sent it: the status and every header field line, but a
+/// `Content-Length` sent beside a `Transfer-Encoding`. hyper drops every `Content-Length` line
+/// from a head that carries a `Transfer-Encoding` before the client reads it (`hyper` 1.13.0
+/// `proto/h1/role.rs:1169-1173`), as RFC 9112 §6.3 has the `Transfer-Encoding` override it, so
+/// such a head carries the `Transfer-Encoding` alone. §6.3 also says such a message "ought to
+/// be handled as an error"; the client does not report it (deferred: #1165).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Head {
     /// The HTTP status.
     pub status: u16,
-    /// Every header field line, in the order hyper keeps them (grouped by name, each name's
-    /// lines in the order sent): the name lowercased, the value's bytes as sent.
+    /// Every header field line hyper keeps (all but a `Content-Length` beside a
+    /// `Transfer-Encoding`), in the order it keeps them (grouped by name, each name's lines in
+    /// the order sent): the name lowercased, the value's bytes as sent.
     fields: Vec<(String, Vec<u8>)>,
 }
 
@@ -100,7 +109,7 @@ impl Head {
     /// The value of header `name` (any case) as text, when the head carries exactly one field
     /// line of that name and its value is UTF-8. `None` when it carries none, more than one,
     /// or one that is not text: a repeated header is never read as its first line.
-    /// [`Head::header_lines`] gives every line as sent.
+    /// [`Head::header_lines`] gives every line the head keeps, as sent.
     pub fn header(&self, name: &str) -> Option<&str> {
         let mut lines = self
             .fields
@@ -114,7 +123,9 @@ impl Head {
         std::str::from_utf8(only).ok()
     }
 
-    /// Every field line of header `name` (any case), its value as sent, in order.
+    /// Every field line of header `name` (any case) the head keeps, its value as sent, in order:
+    /// never a `Content-Length` sent beside a `Transfer-Encoding`, which hyper drops ([`Head`]);
+    /// that the server sent both is not reported (deferred: #1165).
     pub fn header_lines<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [u8]> + 'a {
         self.fields
             .iter()
@@ -122,7 +133,8 @@ impl Head {
             .map(|(_, value)| value.as_slice())
     }
 
-    /// Every header field line: its name, lowercased, and its value as sent.
+    /// Every header field line the head keeps (not a `Content-Length` beside a
+    /// `Transfer-Encoding`, [`Head`]): its name, lowercased, and its value as sent.
     pub fn fields(&self) -> impl Iterator<Item = (&str, &[u8])> {
         self.fields
             .iter()
@@ -135,7 +147,8 @@ impl Head {
     }
 }
 
-/// One answer, whole: its head as sent, and what its body turned out to be.
+/// One answer, whole: its head as sent, but a `Content-Length` hyper drops ([`Head`]), and what
+/// its body turned out to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
     pub head: Head,
@@ -178,12 +191,15 @@ pub enum Outcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BodyFailure {
     /// The head's framing cannot mark where the body ends (as [`super::S3Client::get_object`]
-    /// refuses it): a `Transfer-Encoding` together with a `Content-Length`, a coding other than
-    /// exactly `chunked`, a `Content-Length` that is not one decimal length, a `204` that frames
-    /// a body, a `Transfer-Encoding` on a `304` to anything but a GET or a HEAD. Not a
-    /// `Transfer-Encoding` alone, of any coding, on an answer with no body for it to frame: a
-    /// `304` to a GET, or a response to a HEAD (RFC 9112 §6.1). The header values as sent, joined
-    /// when repeated. The body is not read at all.
+    /// refuses it): a coding other than exactly `chunked`, a `Content-Length` that is not one
+    /// decimal length, a `204` that frames a body, a `Transfer-Encoding` on a `304` to anything
+    /// but a GET or a HEAD. Not a `Transfer-Encoding` alone, of any coding, on an answer with no
+    /// body for it to frame: a `304` to a GET, or a response to a HEAD (RFC 9112 §6.1). Nor a
+    /// `Content-Length` beside a `Transfer-Encoding`, which hyper drops from the head: the
+    /// answer is framed by its `Transfer-Encoding` alone, which RFC 9112 §6.3 has override the
+    /// `Content-Length`, though §6.3 also says to handle such a message as an error
+    /// (deferred: #1165). The header values as sent, joined when repeated, but a `Content-Length`
+    /// hyper drops ([`Head`]) is `None`. The body is not read at all.
     Framing {
         transfer_encoding: Option<String>,
         content_length: Option<String>,
@@ -522,11 +538,15 @@ impl Intercept for Capture {
 /// "to indicate that the origin server would have applied a transfer coding": any coding, so
 /// `gzip, chunked` too, which [`Framing::of`] does not trust because for the older verbs it
 /// would have to mark a body's end. hyper gives both of these answers no body whatever their
-/// headers say (`hyper` 1.12.0 `proto/h1/role.rs:1301-1305`), so the header is reported in the head
+/// headers say (`hyper` 1.13.0 `proto/h1/role.rs:1311-1316`), so the header is reported in the head
 /// and no refusal stands beside it; the connector still reports any byte after the head
-/// (`super::wire`). Only that header alone: a `Content-Length` that is not one decimal length, or
-/// one beside a `Transfer-Encoding` (RFC 9112 §6.2 forbids both in any message), stays refused,
-/// and so does a `204` that frames a body, which §6.1 forbids however it was asked for.
+/// (`super::wire`). A `Content-Length` beside the `Transfer-Encoding` (RFC 9112 §6.2 forbids both
+/// in any message) changes nothing: hyper drops it from the head before the client reads it
+/// (`role.rs:1169-1173`), so the answer is read as one with the `Transfer-Encoding` alone, which
+/// §6.3 has override the `Content-Length`, though §6.3 also says to handle such a message as an
+/// error (deferred: #1165). A `Content-Length` that is not one decimal length, with no
+/// `Transfer-Encoding`, stays refused, and so does a `204` that frames a body, which §6.1
+/// forbids however it was asked for.
 fn framing_of_no_body(framing: Framing, status: u16, get: bool, head_request: bool) -> Framing {
     let no_body = match status {
         204 => false,
