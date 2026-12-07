@@ -15,7 +15,8 @@
 //!   sent: one the row calls fatal (a status other than `200`, a 2xx with no listing) is FAIL,
 //!   with nothing written. Before the row sees it, an answer that puts the invocation at
 //!   fault (`AccessDenied`, `InvalidAccessKeyId` or `SignatureDoesNotMatch` for the
-//!   credentials, `NoSuchBucket` or `PermanentRedirect` for `--bucket`: `misconfiguration`)
+//!   credentials, `AuthorizationHeaderMalformed` for `--region`, `NoSuchBucket` or
+//!   `PermanentRedirect` for `--bucket`: `misconfiguration`)
 //!   refuses the run as a bad argument would (exit 2), with nothing written.
 //!   That proves only that nothing was under the prefix when the run started: a writer that
 //!   enters it later is not seen, and a PUT sends no conditional-create header, so the run could
@@ -61,6 +62,8 @@
 //! what its answer may carry (`observe::fetched`), however much the endpoint sends.
 
 mod observe;
+#[cfg(test)]
+mod sim;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
@@ -373,7 +376,7 @@ async fn go(plan: Plan) -> Report {
     }
 
     let mut smoke = Smoke {
-        client,
+        endpoint: client,
         seed: config.args.seed.clone(),
         prefix,
         probe,
@@ -452,7 +455,9 @@ fn from_server_header(head: Option<&Head>) -> Result<Selected, String> {
 
 /// Why the listing of the run prefix before any write puts the invocation at fault, when it
 /// does: an `<Error>` at a 4xx whose code says the credentials were refused (`AccessDenied`,
-/// `InvalidAccessKeyId`, `SignatureDoesNotMatch`), that `--bucket` names no bucket
+/// `InvalidAccessKeyId`, `SignatureDoesNotMatch`), that the request was signed for a region the
+/// endpoint does not serve (`AuthorizationHeaderMalformed`, as Wyrd's gateway answers a
+/// credential scope whose region is not its own), that `--bucket` names no bucket
 /// (`NoSuchBucket`), or that the bucket is served by another endpoint or region
 /// (`PermanentRedirect`, at a 4xx or at the `301` S3 gives it). Such a run is refused
 /// ([`EXIT_USAGE`]), as a bad argument is, with nothing written. Every other answer that is not
@@ -489,6 +494,11 @@ fn misconfiguration(answer: &Answer, config: &ResolvedConfig) -> Option<String> 
             "the endpoint rejects the signature of the access key id {id}; the likely cause is \
              a wrong {} for it, or a `--region` its credential scope does not name",
             source.secret_var()
+        ),
+        "AuthorizationHeaderMalformed" => format!(
+            "the endpoint rejects the credential scope the access key id {id} signed under; the \
+             likely cause is a `--region` {region:?} the endpoint does not serve",
+            region = config.args.region
         ),
         "NoSuchBucket" => format!(
             "the endpoint holds no bucket {bucket:?}; the likely cause is a wrong `--bucket`"
@@ -569,9 +579,118 @@ struct Written {
     size: u64,
 }
 
-/// A run in progress: its client, its record, and what its exercises showed.
-struct Smoke {
-    client: S3Client,
+/// The requests a sweep sends, each answer observed as the matrix reads it: the lifecycle's one
+/// seam to the endpoint. [`S3Client`] is the binary's, over the wire; the seeded simulation in
+/// `smoke/sim.rs` answers in memory, with faults it injects by seed, so the record, the stops
+/// and the cleanup are driven deterministically through this same [`Smoke`] code.
+///
+/// Every request goes through [`Smoke::endpoint`], which first shows the endpoint the run's
+/// record as it stands ([`Endpoint::witness`]): the simulation checks there that a key is
+/// recorded before any request that could create it, and forgotten only after a `HEAD` proved
+/// it absent.
+trait Endpoint {
+    /// The run's record, as it stands before the next request. Nothing to do on the wire.
+    fn witness(&self, _record: &BTreeSet<String>) {}
+    /// A PUT of `payload` to `key`: the answer, whether the request body had ended when the
+    /// answer's head arrived, and the answer's `ETag`.
+    async fn put(&self, key: &str, payload: &Payload) -> (matrix::Answer, bool, Option<String>);
+    /// A whole GET of `key`, read no further than one byte past `most`.
+    async fn get(&self, key: &str, most: u64) -> matrix::Answer;
+    /// A HEAD of `key`.
+    async fn head(&self, key: &str) -> matrix::Answer;
+    /// A GET of `bytes=first-last` of `key`, read no further than one byte past the span.
+    async fn get_range(&self, key: &str, first: u64, last: u64) -> matrix::Answer;
+    /// A GET of `key` with `If-None-Match: tag`, read no further than one byte past `most`.
+    async fn get_if_none_match(&self, key: &str, tag: &str, most: u64) -> matrix::Answer;
+    /// `prefix` listed in `form`, followed page by page as [`observe::Pages`] reads them.
+    async fn listing(&self, form: ListForm, prefix: &str, expected: &[Listed]) -> matrix::Answer;
+    /// One probe of an operation the profile declares unsupported.
+    async fn probe(&self, probe: &Probe) -> matrix::Answer;
+    /// The single-object DELETE of `key`.
+    async fn delete_one(&self, key: &str) -> matrix::Answer;
+    /// The bulk `DeleteObjects` of `keys`.
+    async fn delete_many(&self, keys: &[String]) -> matrix::Answer;
+}
+
+impl Endpoint for S3Client {
+    async fn put(&self, key: &str, payload: &Payload) -> (matrix::Answer, bool, Option<String>) {
+        let pieces = payload
+            .pieces()
+            .map(|piece| Ok::<_, std::io::Error>(Bytes::from(piece)));
+        let source = PutSource::new(payload.size(), stream::iter(pieces));
+        let (result, seen) = self.put_object_seen(key, source).await;
+        let etag = seen
+            .head
+            .as_ref()
+            .and_then(|head| head.header("etag"))
+            .map(str::to_owned);
+        let (answer, ended) = observe::put(result, &seen);
+        (answer, ended, etag)
+    }
+
+    async fn get(&self, key: &str, most: u64) -> matrix::Answer {
+        observe::fetched(self.get_object_fetched(key).await, most).await
+    }
+
+    async fn head(&self, key: &str) -> matrix::Answer {
+        observe::answered(self.head_object(key).await)
+    }
+
+    async fn get_range(&self, key: &str, first: u64, last: u64) -> matrix::Answer {
+        observe::fetched(
+            self.get_object_range(key, first, last).await,
+            last - first + 1,
+        )
+        .await
+    }
+
+    async fn get_if_none_match(&self, key: &str, tag: &str, most: u64) -> matrix::Answer {
+        observe::fetched(self.get_object_if_none_match(key, tag).await, most).await
+    }
+
+    /// One page at a time: each page is looked at before the next is asked for
+    /// ([`observe::Pages`]), so a page that already ends the listing (a status other than
+    /// `200`, no listing in it, or entries that already disagree with `expected`: a key not
+    /// written, one of another size, one listed twice) is its answer, no further page is asked
+    /// for, and no later page can lose what it showed.
+    async fn listing(&self, form: ListForm, prefix: &str, expected: &[Listed]) -> matrix::Answer {
+        let mut pages = observe::Pages::new(expected.to_vec());
+        let mut from = None;
+        loop {
+            let page = match form {
+                ListForm::V2 => {
+                    self.list_objects_v2_page(prefix, LISTING_PAGE, from.take())
+                        .await
+                }
+                ListForm::V1 => {
+                    self.list_objects_v1_page(prefix, LISTING_PAGE, from.take())
+                        .await
+                }
+            };
+            match pages.add(page) {
+                observe::Paged::Next(next) => from = Some(next),
+                observe::Paged::Answer(answer) => return answer,
+            }
+        }
+    }
+
+    async fn probe(&self, probe: &Probe) -> matrix::Answer {
+        observe::answered(S3Client::probe(self, probe).await)
+    }
+
+    async fn delete_one(&self, key: &str) -> matrix::Answer {
+        let (result, seen) = self.delete_object_seen(key).await;
+        observe::deleted(result, &seen)
+    }
+
+    async fn delete_many(&self, keys: &[String]) -> matrix::Answer {
+        observe::delete_result(self.delete_objects(keys).await)
+    }
+}
+
+/// A run in progress: its endpoint, its record, and what its exercises showed.
+struct Smoke<E> {
+    endpoint: E,
     seed: String,
     prefix: String,
     probe: String,
@@ -592,7 +711,13 @@ struct Smoke {
     halt: Option<String>,
 }
 
-impl Smoke {
+impl<E: Endpoint> Smoke<E> {
+    /// The endpoint, for the next request, shown the record as it stands ([`Endpoint::witness`]).
+    fn endpoint(&self) -> &E {
+        self.endpoint.witness(&self.record);
+        &self.endpoint
+    }
+
     /// One sweep, under `<run-id>/s<sweep>/`: each size written, read whole, `HEAD`, read by
     /// range and by both conditions; both listings of the run prefix; every unsupported
     /// operation probed; then the sweep's keys deleted, one alone and the rest in bulk, each
@@ -634,32 +759,9 @@ impl Smoke {
     }
 
     /// The run prefix listed in `form`, [`LISTING_PAGE`] keys a page, followed one page at a
-    /// time: each page is looked at before the next is asked for ([`observe::Pages`]), so a
-    /// page that already ends the listing (a status other than `200`, no listing in it, or
-    /// entries that already disagree with `expected`: a key not written, one of another size,
-    /// one listed twice) is its answer, no further page is asked for, and no later page can
-    /// lose what it showed.
+    /// time ([`Endpoint::listing`]).
     async fn listing(&self, form: ListForm, expected: &[Listed]) -> matrix::Answer {
-        let mut pages = observe::Pages::new(expected.to_vec());
-        let mut from = None;
-        loop {
-            let page = match form {
-                ListForm::V2 => {
-                    self.client
-                        .list_objects_v2_page(&self.prefix, LISTING_PAGE, from.take())
-                        .await
-                }
-                ListForm::V1 => {
-                    self.client
-                        .list_objects_v1_page(&self.prefix, LISTING_PAGE, from.take())
-                        .await
-                }
-            };
-            match pages.add(page) {
-                observe::Paged::Next(next) => from = Some(next),
-                observe::Paged::Answer(answer) => return answer,
-            }
-        }
+        self.endpoint().listing(form, &self.prefix, expected).await
     }
 
     /// Write one object of `size` bytes (#744's payload for its key, generation 1) and read it
@@ -670,17 +772,7 @@ impl Smoke {
         let object: Vec<u8> = payload.pieces().flatten().collect();
         // Recorded before the request that could create it.
         self.record.insert(key.clone());
-        let pieces = payload
-            .pieces()
-            .map(|piece| Ok::<_, std::io::Error>(Bytes::from(piece)));
-        let source = PutSource::new(size, stream::iter(pieces));
-        let (result, seen) = self.client.put_object_seen(&key, source).await;
-        let etag = seen
-            .head
-            .as_ref()
-            .and_then(|head| head.header("etag"))
-            .map(str::to_owned);
-        let (answer, ended) = observe::put(result, &seen);
+        let (answer, ended, etag) = self.endpoint().put(&key, &payload).await;
         self.judge(Exercise::PutObject {
             answer,
             request_body_ended: ended,
@@ -692,12 +784,12 @@ impl Smoke {
 
         // Each GET is read no further than one byte past what its answer may carry: the object,
         // or the span asked.
-        let answer = observe::fetched(self.client.get_object_fetched(&key).await, size).await;
+        let answer = self.endpoint().get(&key, size).await;
         self.judge(Exercise::GetObject {
             object: object.clone(),
             answer,
         })?;
-        let answer = observe::answered(self.client.head_object(&key).await);
+        let answer = self.endpoint().head(&key).await;
         self.judge(Exercise::HeadObject {
             size,
             etag: etag.clone(),
@@ -705,11 +797,7 @@ impl Smoke {
         })?;
         if size >= 2 {
             let (first, last) = (size / 4, size / 2);
-            let answer = observe::fetched(
-                self.client.get_object_range(&key, first, last).await,
-                last - first + 1,
-            )
-            .await;
+            let answer = self.endpoint().get_range(&key, first, last).await;
             self.judge(Exercise::GetObjectRanged {
                 object: object.clone(),
                 first,
@@ -717,11 +805,7 @@ impl Smoke {
                 answer,
             })?;
         }
-        let answer = observe::fetched(
-            self.client.get_object_if_none_match(&key, &etag).await,
-            size,
-        )
-        .await;
+        let answer = self.endpoint().get_if_none_match(&key, &etag, size).await;
         self.judge(Exercise::GetObjectIfNoneMatchHit {
             sent: etag.clone(),
             etag: etag.clone(),
@@ -729,11 +813,7 @@ impl Smoke {
             answer,
         })?;
         let other = other_tag(&etag);
-        let answer = observe::fetched(
-            self.client.get_object_if_none_match(&key, &other).await,
-            size,
-        )
-        .await;
+        let answer = self.endpoint().get_if_none_match(&key, &other, size).await;
         self.judge(Exercise::GetObjectIfNoneMatchMiss {
             sent: other,
             etag,
@@ -762,7 +842,7 @@ impl Smoke {
                 self.record.insert(key.to_owned());
                 named.push((operation, key.to_owned()));
             }
-            let answer = observe::answered(self.client.probe(&probe).await);
+            let answer = self.endpoint().probe(&probe).await;
             self.judge(Exercise::Other { operation, answer })?;
         }
         for (operation, key) in named {
@@ -778,7 +858,7 @@ impl Smoke {
     /// follow-up gets for the same answer. No answer, or a cut before any byte, proves nothing
     /// either way. Either of those stops the run there, and the key stays recorded.
     async fn probe_key_absent(&mut self, operation: Operation, key: &str) -> Step {
-        let answer = observe::answered(self.client.head_object(key).await);
+        let answer = self.endpoint().head(key).await;
         match absence(key, &answer) {
             Absence::Proved => {
                 self.record.remove(key);
@@ -800,8 +880,7 @@ impl Smoke {
 
     /// The single-object DELETE of `key`, then its follow-up ([`Smoke::followed`]).
     async fn delete_one(&mut self, key: String) -> Step {
-        let (result, seen) = self.client.delete_object_seen(&key).await;
-        let answer = observe::deleted(result, &seen);
+        let answer = self.endpoint().delete_one(&key).await;
         let keys = [key];
         self.followed(&keys, |follow_ups| Exercise::DeleteObject {
             key: keys[0].clone(),
@@ -814,7 +893,7 @@ impl Smoke {
     /// The bulk `DeleteObjects` of `keys`, then their follow-ups ([`Smoke::followed`]). The
     /// `<DeleteResult>` forgets nothing.
     async fn delete_many(&mut self, keys: Vec<String>) -> Step {
-        let answer = observe::delete_result(self.client.delete_objects(&keys).await);
+        let answer = self.endpoint().delete_many(&keys).await;
         self.followed(&keys, |follow_ups| Exercise::DeleteObjects {
             keys: keys.clone(),
             answer: answer.clone(),
@@ -840,7 +919,7 @@ impl Smoke {
         drop(alone);
         let mut follow_ups = Vec::with_capacity(keys.len());
         for key in keys {
-            let answer = observe::answered(self.client.head_object(key).await);
+            let answer = self.endpoint().head(key).await;
             let absent = matches!(absence(key, &answer), Absence::Proved);
             if absent {
                 self.record.remove(key);

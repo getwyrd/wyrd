@@ -53,7 +53,8 @@
 //!   answered 201 is `protocol` on `ListObjectsV2`, the run's first and last request, nothing
 //!   written; credentials the gateway refuses (a wrong secret, `SignatureDoesNotMatch`; an
 //!   access key id it does not hold, `InvalidAccessKeyId`) and a `--bucket` it does not hold
-//!   (`NoSuchBucket`) refuse the run (exit 2) naming the likely cause, the guard listing its
+//!   (`NoSuchBucket`) and a `--region` it does not serve (`AuthorizationHeaderMalformed`)
+//!   refuse the run (exit 2) naming the likely cause, the guard listing its
 //!   only request, and so do a relay's `AccessDenied` at 403 and `PermanentRedirect` at 301 to
 //!   that listing, while `RequestTimeTooSkewed` at 403, a 500, or `AccessDenied` at 301 stay
 //!   `protocol`; a bulk delete acknowledged in full and not done is `oracle` on the first
@@ -2739,6 +2740,63 @@ async fn d_credentials_the_gateway_refuses_are_a_usage_error_after_the_guard_lis
             "{case}: a key outside the run changed"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d_a_region_the_gateway_does_not_serve_is_a_usage_error_after_the_guard_listing_alone() {
+    // The gateway checks the credential scope's region against its own before the signature
+    // (`crates/gateway-s3/src/sigv4.rs`, `verify_headers`) and refuses a mismatch 403
+    // `AuthorizationHeaderMalformed`: a wrong `--region`, so the run is refused (exit 2) naming
+    // the flag, after the guard listing and nothing else, not judged FAIL against an endpoint
+    // that answered rightly.
+    let run_id = "smoke-d-wrong-region";
+    let gateway = start_gateway(BUILD, run_id).await;
+    let before = outside_the_run(&gateway, run_id).await;
+    let relay = Relay::free(gateway.addr).await;
+    let wrong = "eu-north-9";
+    let ran = smoke(&relay, run_id, &[("region", wrong)], &[]).await;
+    let case = "(D) a --region the gateway does not serve";
+    ran.expect_code(EXIT_USAGE, case);
+    ran.expect_in_output(
+        &format!(
+            "refused: the listing of the run prefix \"{run_id}/\" before any write answered \
+             HTTP 403"
+        ),
+        case,
+    );
+    ran.expect_in_output("an S3 error, code AuthorizationHeaderMalformed", case);
+    ran.expect_in_output(
+        &format!("the likely cause is a `--region` {wrong:?} the endpoint does not serve"),
+        case,
+    );
+    ran.expect_in_output("The run wrote nothing", case);
+    ran.expect_in_output("written: nothing (refused before any write)", case);
+    ran.expect_in_output(
+        &format!("server-version = {BUILD} (from Server header)"),
+        case,
+    );
+    assert!(
+        !ran.both().contains(SECRET_KEY),
+        "{case}: the secret is in the output"
+    );
+    assert_only_the_guard(
+        &relay,
+        BUCKET,
+        By::Gateway,
+        403,
+        "AuthorizationHeaderMalformed",
+        case,
+    );
+    assert_eq!(
+        contents(&gateway, BUCKET, &format!("{run_id}/")).await,
+        Some(BTreeMap::new()),
+        "{case}: something was written under the run prefix"
+    );
+    assert_eq!(
+        outside_the_run(&gateway, run_id).await,
+        before,
+        "{case}: a key outside the run changed"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
