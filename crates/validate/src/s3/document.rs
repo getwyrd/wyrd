@@ -198,9 +198,10 @@ impl Page {
     /// names the empty one), at most `max_keys` keys, from `from` (the continuation token or
     /// marker sent, `None` on a first page), with no delimiter and no `start-after`, which the
     /// client never sends. So the page must name the bucket and prefix; echo a `<MaxKeys>` of at
-    /// least 1 and at most `max_keys`, and list no more; echo no `<StartAfter>` or
-    /// `<Delimiter>`, and no `<ContinuationToken>` or `<Marker>` other than `from`; and, a
-    /// version 2 page, count in `<KeyCount>` exactly the rows it lists. A page of another scope
+    /// most `max_keys` (0 only when 0 was asked), and list no more; echo no `<StartAfter>` or
+    /// `<Delimiter>`; echo exactly `from` as its version's cursor (`<ContinuationToken>`, or
+    /// `<Marker>`, empty or absent for none) and none of the other version's; and, a version 2
+    /// page, count in `<KeyCount>` exactly the rows it lists. A page of another scope
     /// (a cached or misrouted answer: another bucket, prefix or cursor, `max-keys=0`) is no
     /// evidence about the one asked, and one whose count disagrees with its rows is missing
     /// some: either is refused, so an empty page is taken as proof that the asked scope holds
@@ -236,7 +237,9 @@ impl Page {
         }
         let echoed = &self.echoed;
         match echoed.max_keys.as_deref().map(|text| (text, decimal(text))) {
-            Some((_, Some(echo))) if echo >= 1 && echo <= u64::from(max_keys) => {}
+            // At most what was asked, and none only when none was asked.
+            Some((_, Some(echo)))
+                if echo <= u64::from(max_keys) && (echo >= 1 || max_keys == 0) => {}
             Some((text, _)) => {
                 return Err(format!(
                     "the listing echoes <MaxKeys> {text:?}; max-keys={max_keys} was asked"
@@ -254,18 +257,32 @@ impl Page {
                 ));
             }
         }
-        let (cursor, element) = match version {
-            Version::V2 => (&echoed.continuation, "ContinuationToken"),
-            Version::V1 => (&echoed.marker, "Marker"),
+        let ((cursor, element), (other, other_element)) = match version {
+            Version::V2 => (
+                (&echoed.continuation, "ContinuationToken"),
+                (&echoed.marker, "Marker"),
+            ),
+            Version::V1 => (
+                (&echoed.marker, "Marker"),
+                (&echoed.continuation, "ContinuationToken"),
+            ),
         };
-        // An echo of no cursor is an empty `<Marker>` (version 1 echoes one on every page).
-        if let Some(echo) = cursor.as_deref().filter(|echo| !echo.is_empty()) {
-            if Some(echo) != from {
-                return Err(format!(
-                    "the listing echoes <{element}> {echo:?}; {} was sent",
-                    from.map_or_else(|| "none".to_string(), |from| format!("{from:?}"))
-                ));
-            }
+        // The other version's cursor is never sent: any of it is another request's page.
+        if let Some(echo) = other.as_deref().filter(|echo| !echo.is_empty()) {
+            return Err(format!(
+                "the listing echoes <{other_element}> {echo:?}, which this listing never sends"
+            ));
+        }
+        // An echo of no cursor is an empty `<Marker>` (version 1 echoes one on every page). A
+        // page asked from a cursor must echo that one: S3 and Wyrd both do, and one that does
+        // not cannot show it answers that request.
+        let echo = cursor.as_deref().filter(|echo| !echo.is_empty());
+        if echo != from {
+            let echo = echo.map_or_else(|| "none".to_string(), |echo| format!("{echo:?}"));
+            let sent = from.map_or_else(|| "none".to_string(), |from| format!("{from:?}"));
+            return Err(format!(
+                "the listing echoes <{element}> {echo}; {sent} was sent"
+            ));
         }
         if version == Version::V2 {
             let rows = self.entries.len();

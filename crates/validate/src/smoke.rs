@@ -27,12 +27,12 @@
 //!   from `--run-id`, never `--bucket` (a `--bucket` equal to it is refused, exit 2). No run can
 //!   prove from a 2xx that it owns a bucket, so a name a conforming endpoint cannot hold is the
 //!   first guard; the second is a listing of that name before any write, which must answer
-//!   `404 NoSuchBucket` (an `InvalidBucketName` proves only that the listing refused the name), or
-//!   the run stops INCONCLUSIVE with nothing written. The probe bucket is recorded before the
+//!   `404 NoSuchBucket` (an `InvalidBucketName` proves only that the listing refused the name),
+//!   or the run stops INCONCLUSIVE with nothing written. The probe bucket is recorded before the
 //!   `CreateBucket` probe and forgotten only when the same listing, right after the refused create
 //!   and before any later probe, answers so again: a listing then is `oracle` on `CreateBucket`, a
-//!   5xx `protocol`, anything else stops the run INCONCLUSIVE, and the bucket is reported as left
-//!   in place. A bucket by that name created at any other time is not seen.
+//!   5xx or a malformed 2xx `protocol`, anything else stops the run INCONCLUSIVE, and the bucket is
+//!   reported as left in place. A bucket by that name created at any other time is not seen.
 //!
 //! **The run's record.** Every key is recorded before the request that could create it (each
 //! object's PUT, and every key a probe names) and forgotten only on one answer: a `HEAD` of it
@@ -560,9 +560,10 @@ enum ProbeBucket {
     Absent,
     /// A listing: a bucket by that name exists.
     Exists(String),
-    /// A 5xx: an answer, and not the defined one, whatever its body (proposal 0017 §7). It says
-    /// nothing of whether the bucket exists.
-    ServerError(String),
+    /// An answer that is not the defined one (proposal 0017 §7): a 5xx, whatever its body, or a
+    /// 2xx whose body arrived whole and is not one listing page. It says nothing of whether the
+    /// bucket exists.
+    Protocol(String),
     /// Anything else: no answer, or an answer that neither lists nor refuses the name as one
     /// with no bucket. A bucket by that name may exist.
     Unproved(String),
@@ -600,9 +601,12 @@ fn probe_bucket_check(
     if absent {
         return ProbeBucket::Absent;
     }
-    if (500..=599).contains(&answer.head.status) {
-        return ProbeBucket::ServerError(format!(
-            "a listing of the probe bucket {probe:?} answered {answer}, a 5xx"
+    let status = answer.head.status;
+    let whole = !matches!(answer.outcome, Outcome::BodyFailed(_));
+    if (500..=599).contains(&status) || ((200..=299).contains(&status) && whole) {
+        return ProbeBucket::Protocol(format!(
+            "a listing of the probe bucket {probe:?} answered {answer}, neither a listing nor \
+             a refusal"
         ));
     }
     ProbeBucket::Unproved(format!(
@@ -620,7 +624,7 @@ async fn probe_bucket_absent(client: &S3Client, probe: &str) -> Result<(), Strin
             "{why}: a bucket by that name may exist, so no bucket probe can be sent. No write \
              was sent"
         )),
-        ProbeBucket::Unproved(why) | ProbeBucket::ServerError(why) => Err(format!(
+        ProbeBucket::Unproved(why) | ProbeBucket::Protocol(why) => Err(format!(
             "{why}, so the run cannot show no bucket by that name exists, and no bucket probe \
              can be sent. No write was sent"
         )),
@@ -949,8 +953,9 @@ impl<E: Endpoint> Smoke<E> {
     /// Prove that the refused `CreateBucket` created no bucket, by a listing of the probe bucket
     /// right after it, before any later probe (`DeleteBucket` among them) could hide what it did.
     /// A listing is `oracle`, the run's own fatal fact on `CreateBucket`: the endpoint refused
-    /// the create and holds the bucket, which the run leaves in place and names. A 5xx is
-    /// `protocol` there, whatever its body: an answer, and not the defined one. Anything else but
+    /// the create and holds the bucket, which the run leaves in place and names. A 5xx, or a
+    /// 2xx whose whole body is not a listing page, is `protocol` there: an answer, and not the
+    /// defined one. Anything else but
     /// `404 NoSuchBucket` proves nothing either way, and stops the run there. Each keeps the
     /// bucket recorded, so it is reported as left in place.
     async fn probe_bucket_still_absent(&mut self) -> Step {
@@ -971,7 +976,7 @@ impl<E: Endpoint> Smoke<E> {
                 });
                 Err(Stopped)
             }
-            ProbeBucket::ServerError(why) => {
+            ProbeBucket::Protocol(why) => {
                 self.own.push(matrix::Fatal {
                     operation: Operation::CreateBucket,
                     class: matrix::FailureClass::Protocol,

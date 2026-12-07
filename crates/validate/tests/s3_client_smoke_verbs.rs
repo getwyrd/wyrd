@@ -2542,6 +2542,19 @@ fn listing_v1_page(keys: &[&str], truncated: bool, next_marker: Option<&str>) ->
     )
 }
 
+/// `page`, as the answer to a request sent from `cursor`: it echoes that cursor, as S3 and
+/// Wyrd do (`<ContinuationToken>` on a version 2 page, `<Marker>` on a version 1 page).
+fn echoing(page: &str, cursor: &str) -> String {
+    if page.contains("<Marker></Marker>") {
+        page.replace("<Marker></Marker>", &format!("<Marker>{cursor}</Marker>"))
+    } else {
+        page.replace(
+            "</ListBucketResult>",
+            &format!("<ContinuationToken>{cursor}</ContinuationToken></ListBucketResult>"),
+        )
+    }
+}
+
 /// A whole `<DeleteResult>` reporting `keys` deleted.
 fn delete_result(keys: &[&str]) -> String {
     let rows: String = keys
@@ -3071,6 +3084,14 @@ async fn a_listing_page_that_does_not_answer_what_was_asked_is_refused() {
             "echoes <ContinuationToken> \"later\"; none was sent",
         ),
         (
+            "a-marker-on-a-version-2-page",
+            listing_v2(&[], None).replace(
+                "</ListBucketResult>",
+                "<Marker>list/m</Marker></ListBucketResult>",
+            ),
+            "echoes <Marker> \"list/m\", which this listing never sends",
+        ),
+        (
             "start-after",
             listing_v2(&[], None).replace(
                 "</ListBucketResult>",
@@ -3146,7 +3167,66 @@ async fn a_listing_page_that_does_not_answer_what_was_asked_is_refused() {
             failures.push(format!("{case}: not refused naming {names:?}: {listed:?}"));
         }
     }
+    // `max-keys=0` asked, `<MaxKeys>0</MaxKeys>` echoed, no row: the page is what was asked, and
+    // is read (Wyrd answers such a request with exactly that page).
+    let page = listing_v2(&[], None).replace("<MaxKeys>2</MaxKeys>", "<MaxKeys>0</MaxKeys>");
+    let mut endpoint = Endpoint::start(vec![Script::ended(ok_with_length(
+        "max-keys-0-asked",
+        page.len(),
+        page.as_bytes(),
+    ))])
+    .await;
+    let client = client(endpoint.addr, deadlines());
+    let listed = bounded("max-keys=0", client.list_objects_v2("list/", 0)).await;
+    drop(client);
+    let _ = endpoint.heads().await;
+    if !matches!(&listed, Ok(listing) if listing.entries.is_empty()) {
+        failures.push(format!("max-keys=0 asked and echoed: not read: {listed:?}"));
+    }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test]
+async fn a_later_listing_page_that_does_not_echo_its_cursor_is_refused() {
+    // The second page answers a request sent from the first page's token, and does not echo it:
+    // nothing shows it answers that request rather than another (a first page, a cached one),
+    // so it is refused, the listing with it. The same page echoing the token is read.
+    for echoes in [false, true] {
+        let first = listing_v2(&["list/a", "list/b"], Some("page-two"));
+        let second = listing_v2(&["list/c"], None);
+        let second = if echoes {
+            echoing(&second, "page-two")
+        } else {
+            second
+        };
+        let mut endpoint = Endpoint::start(vec![
+            Script::ended(ok_with_length("page-1", first.len(), first.as_bytes())),
+            Script::ended(ok_with_length("page-2", second.len(), second.as_bytes())),
+        ])
+        .await;
+        let client = client(endpoint.addr, deadlines());
+        let listed = bounded("ListObjectsV2", client.list_objects_v2("list/", 2)).await;
+        drop(client);
+        let _ = endpoint.heads().await;
+        if echoes {
+            let listing = listed.unwrap_or_else(|e| panic!("an echoing page is read: {e}"));
+            assert_eq!(listing.entries.len(), 3);
+        } else {
+            let want = "echoes <ContinuationToken> none; \"page-two\" was sent";
+            let refused = match &listed {
+                Err(ListingError::Page {
+                    page: 2,
+                    cause: NoResult::Answered(answer),
+                }) => matches!(&answer.outcome,
+                    Outcome::Unreadable { detail, .. } if detail.contains(want)),
+                _ => false,
+            };
+            assert!(
+                refused,
+                "a later page with no echo of its cursor must be refused: {listed:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -3713,10 +3793,13 @@ async fn list_objects_v1_follows_a_next_marker_and_the_last_key_where_a_page_nam
         // A <NextMarker> that is not the page's last key: followed, not the key.
         listing_v1_page(&["list/a", "list/b"], true, Some("list/b-continued")),
         // No <NextMarker>: continue after the last key, S3's rule for version 1.
-        listing_v1_page(&["list/c"], true, None),
+        echoing(
+            &listing_v1_page(&["list/c"], true, None),
+            "list/b-continued",
+        ),
         // An empty <NextMarker> names nothing: the last key again.
-        listing_v1_page(&["list/d"], true, Some("")),
-        listing_v1_page(&["list/e"], false, None),
+        echoing(&listing_v1_page(&["list/d"], true, Some("")), "list/c"),
+        echoing(&listing_v1_page(&["list/e"], false, None), "list/d"),
     ];
     let scripts = pages
         .iter()
@@ -3764,6 +3847,12 @@ async fn a_listing_still_truncated_after_max_listing_pages_pages_stops_there() {
                 let body = match verb {
                     DocumentVerb::ListV2 => listing_v2(&[&key], Some(&format!("token-{page}"))),
                     _ => listing_v1_page(&[&key], true, None),
+                };
+                // Each page after the first echoes the cursor its request was sent from.
+                let body = match (page, verb) {
+                    (1, _) => body,
+                    (_, DocumentVerb::ListV2) => echoing(&body, &format!("token-{}", page - 1)),
+                    _ => echoing(&body, &format!("list/{:03}", page - 1)),
                 };
                 Script::ended(ok_with_length(
                     &format!("page-{page}"),

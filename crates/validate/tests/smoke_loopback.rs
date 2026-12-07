@@ -2380,12 +2380,16 @@ async fn b_a_key_listed_again_on_a_later_page_is_oracle_before_the_page_after_it
     const MORE: &str = "wyrd-test-more";
     let run_id = "smoke-b-list-again";
     let gateway = start_gateway(BUILD, run_id).await;
-    let page_2 = format!(
-        "{XML_DECL}<ListBucketResult xmlns=\"{S3_NS}\"><Name>{BUCKET}</Name>\
-         <Prefix>{run_id}/</Prefix><KeyCount>1</KeyCount><MaxKeys>2</MaxKeys>\
-         <IsTruncated>true</IsTruncated><NextContinuationToken>{MORE}</NextContinuationToken>\
-         <Contents><Key>{run_id}/s1/1</Key><Size>1</Size></Contents></ListBucketResult>"
-    );
+    // Page 2 echoes the token it was asked from, as the gateway's own pages do.
+    let page_2 = move |token: &str| {
+        format!(
+            "{XML_DECL}<ListBucketResult xmlns=\"{S3_NS}\"><Name>{BUCKET}</Name>\
+             <Prefix>{run_id}/</Prefix><KeyCount>1</KeyCount><MaxKeys>2</MaxKeys>\
+             <IsTruncated>true</IsTruncated><ContinuationToken>{token}</ContinuationToken>\
+             <NextContinuationToken>{MORE}</NextContinuationToken>\
+             <Contents><Key>{run_id}/s1/1</Key><Size>1</Size></Contents></ListBucketResult>"
+        )
+    };
     let policy: Policy = Arc::new(move |request: &Request| {
         if !sweep_listing(request, Operation::ListObjectsV2) {
             return Act::Forward(Edit::None);
@@ -2393,10 +2397,10 @@ async fn b_a_key_listed_again_on_a_later_page_is_oracle_before_the_page_after_it
         match request.param("continuation-token") {
             None => Act::Forward(Edit::None),
             Some(MORE) => Act::Answer(cut_listing_page()),
-            Some(_) => Act::Answer(answer(
+            Some(token) => Act::Answer(answer(
                 "200 OK",
                 &[("Content-Type", "application/xml")],
-                page_2.as_bytes(),
+                page_2(token).as_bytes(),
             )),
         }
     });
@@ -2442,11 +2446,17 @@ async fn b_a_listing_that_never_ends_is_inconclusive_at_the_page_limit() {
     let gateway = start_gateway(BUILD, run_id).await;
     let policy: Policy = Arc::new(move |request: &Request| {
         if sweep_listing(request, Operation::ListObjectsV2) {
+            // Each page echoes the token it was asked from, as the gateway's own pages do.
+            let echo = request
+                .param("continuation-token")
+                .map_or(String::new(), |token| {
+                    format!("<ContinuationToken>{token}</ContinuationToken>")
+                });
             let body = format!(
                 "{XML_DECL}<ListBucketResult xmlns=\"{S3_NS}\"><Name>{BUCKET}</Name>\
                  <Prefix>{run_id}/</Prefix><KeyCount>0</KeyCount><MaxKeys>2</MaxKeys>\
-                 <IsTruncated>true</IsTruncated><NextContinuationToken>more</NextContinuationToken>\
-                 </ListBucketResult>"
+                 <IsTruncated>true</IsTruncated>{echo}\
+                 <NextContinuationToken>more</NextContinuationToken></ListBucketResult>"
             );
             Act::Answer(answer(
                 "200 OK",
@@ -3643,30 +3653,37 @@ async fn d_a_probe_bucket_listing_answered_200_stops_the_run_before_any_write() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn d_a_probe_bucket_not_proved_absent_after_its_refused_create_fails_and_is_left_in_place() {
-    // The gateway refuses `CreateBucket` as the row declares; the relay then answers the listing
-    // of the probe bucket the run sends right after it: with a listing, as an endpoint that
-    // created the bucket anyway would (`oracle`), or with a 503 (`protocol`: an answer, and not
-    // the defined one). Its first listing of that name, before any write, is the gateway's
-    // (`404 NoSuchBucket`). Either is FAIL on `CreateBucket`, that listing the run's last
-    // request (no `DeleteBucket` that could hide what the create did), and the bucket named as
-    // left in place.
-    // (run id, status line, whether the answer is a listing, the fatal fact)
+    // The gateway refuses `CreateBucket` as the row declares; the relay then answers the
+    // listing of the probe bucket the run sends right after it: with a listing, as an endpoint
+    // that created the bucket anyway would (`oracle`), or with a 503 or a 200 whose whole body
+    // is not a listing (`protocol`: an answer, and not the defined one). Its first listing of
+    // that name, before any write, is the gateway's (`404 NoSuchBucket`). Each is FAIL on
+    // `CreateBucket`, that listing the run's last request (no `DeleteBucket` that could hide
+    // what the create did), and the bucket named as left in place.
+    // (run id, status line, the body, the fatal fact)
+    let protocol = "fatal: protocol on CreateBucket: the listing of the probe bucket after the \
+                    refused CreateBucket probe";
     let cases = [
         (
             "smoke-d-bucket-after-create",
             "200 OK",
-            true,
+            "listing",
             "fatal: oracle on CreateBucket: the bucket the refused CreateBucket probe named",
         ),
         (
             "smoke-d-bucket-after-create-503",
             "503 Service Unavailable",
-            false,
-            "fatal: protocol on CreateBucket: the listing of the probe bucket after the refused \
-             CreateBucket probe",
+            "error",
+            protocol,
+        ),
+        (
+            "smoke-d-bucket-after-create-garbled",
+            "200 OK",
+            "garbled",
+            protocol,
         ),
     ];
-    for (run_id, status, listing, fatal) in cases {
+    for (run_id, status, kind, fatal) in cases {
         let gateway = start_gateway(BUILD, run_id).await;
         let listings = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&listings);
@@ -3676,17 +3693,17 @@ async fn d_a_probe_bucket_not_proved_absent_after_its_refused_create_fails_and_i
                 && key.is_none()
                 && bucket != BUCKET;
             if probe_listing && seen.fetch_add(1, Ordering::SeqCst) == 1 {
-                let body = if listing {
-                    format!(
+                let body = match kind {
+                    "listing" => format!(
                         "{XML_DECL}<ListBucketResult xmlns=\"{S3_NS}\"><Name>{bucket}</Name>\
                          <Prefix></Prefix><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys>\
                          <IsTruncated>false</IsTruncated></ListBucketResult>"
-                    )
-                } else {
-                    format!(
+                    ),
+                    "error" => format!(
                         "{XML_DECL}<Error><Code>ServiceUnavailable</Code>\
                          <Message>injected</Message></Error>"
-                    )
+                    ),
+                    _ => "not a listing".to_owned(),
                 };
                 Act::Answer(answer(
                     status,

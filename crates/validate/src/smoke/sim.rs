@@ -592,7 +592,7 @@ impl Endpoint for Sim {
                 "simulated: a listing of a bucket that does not exist".to_owned(),
             ),
             (Says::Nothing, _) => ProbeBucket::Unproved("simulated: no answer".to_owned()),
-            _ => ProbeBucket::ServerError("simulated: 500 InternalError".to_owned()),
+            _ => ProbeBucket::Protocol("simulated: 500 InternalError".to_owned()),
         }
     }
 
