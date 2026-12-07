@@ -173,6 +173,47 @@ pub(super) struct Page {
     pub(super) entries: Vec<ListEntry>,
     /// What the next request continues from, or `None` when this page ends the listing.
     pub(super) next: Option<String>,
+    /// The `<Name>`: the bucket the page says it lists.
+    name: Option<String>,
+    /// The `<Prefix>`: the prefix the page says it lists under (absent read as none).
+    prefix: Option<String>,
+}
+
+impl Page {
+    /// This page, if it answers what was asked: it names `bucket` and `prefix` (an absent
+    /// `<Prefix>` names the empty one), and lists at most `max_keys` keys. A page that names
+    /// another bucket or prefix (a cached or misrouted answer) is no evidence about the one
+    /// asked, and one longer than asked does not page as asked: either is refused, so an empty
+    /// page of the wrong scope is never taken as proof that the asked one holds nothing.
+    pub(super) fn answering(
+        self,
+        bucket: &str,
+        prefix: &str,
+        max_keys: u16,
+    ) -> Result<Self, String> {
+        match self.name.as_deref() {
+            Some(name) if name == bucket => {}
+            Some(name) => {
+                return Err(format!(
+                    "the listing names the bucket {name:?}; {bucket:?} was asked"
+                ))
+            }
+            None => return Err("the listing names no <Name>".to_string()),
+        }
+        let listed = self.prefix.as_deref().unwrap_or_default();
+        if listed != prefix {
+            return Err(format!(
+                "the listing names the prefix {listed:?}; {prefix:?} was asked"
+            ));
+        }
+        if self.entries.len() > usize::from(max_keys) {
+            return Err(format!(
+                "the listing page lists {} keys; max-keys={max_keys} was asked",
+                self.entries.len()
+            ));
+        }
+        Ok(self)
+    }
 }
 
 const LISTING: &str = "ListBucketResult";
@@ -189,10 +230,16 @@ pub(super) fn listing_page(body: &[u8], version: Version) -> Result<Page, String
     let document = whole_document(body, LISTING)
         .map_err(|fault| fault.describe("the listing body", LISTING))?;
     let root = document.root_element();
-    let [truncated, token, marker] = fields(
+    let [truncated, token, marker, name, prefix] = fields(
         root,
         LISTING,
-        ["IsTruncated", "NextContinuationToken", "NextMarker"],
+        [
+            "IsTruncated",
+            "NextContinuationToken",
+            "NextMarker",
+            "Name",
+            "Prefix",
+        ],
     )?;
     let truncated = match truncated.as_deref() {
         Some("true") => true,
@@ -247,7 +294,12 @@ pub(super) fn listing_page(body: &[u8], version: Version) -> Result<Page, String
                 )?,
         ),
     };
-    Ok(Page { entries, next })
+    Ok(Page {
+        entries,
+        next,
+        name,
+        prefix,
+    })
 }
 
 /// The rows of a `<DeleteResult>`, in document order: every `<Deleted>` with exactly one

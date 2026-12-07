@@ -80,11 +80,10 @@
 //!   `CreateBucket`, then `DeleteBucket`, answered 2xx by the relay is `unexpected-support`,
 //!   naming a bucket S3's rules forbid that is not `--bucket`, every test bucket intact; a
 //!   `--bucket` equal to the probe name is refused with no connection; a probe-bucket listing
-//!   answered 200, `400
-//!   InvalidRequest` or `404 NoSuchKey` stops the run before any write, and `400
-//!   InvalidBucketName` lets it run; a malformed `ETag` (`*`, `bare-etag`) on PUT and HEAD is
-//!   `protocol` on `PutObject` and is never sent back; every conditional GET answered 304 is
-//!   `protocol` on the non-matching one.
+//!   answered 200, `400 InvalidRequest`, `404 NoSuchKey` or `400 InvalidBucketName` stops the run
+//!   before any write, and only `404 NoSuchBucket` lets it run; a malformed `ETag` (`*`,
+//!   `bare-etag`) on PUT and HEAD is `protocol` on `PutObject` and is never sent back; every
+//!   conditional GET answered 304 is `protocol` on the non-matching one.
 //! * **(E)** scale and arguments: `--duration 2s` passes after at least 2 s; over a 7 s run the
 //!   binary's resident set does not grow with the sweeps (Linux); `--workers 3` is INCONCLUSIVE
 //!   after the echo with no connection; `--duration 7x`, `+5s` and `s` and `--scenario
@@ -3709,12 +3708,15 @@ async fn d_a_probe_bucket_listed_after_its_refused_create_is_oracle_and_left_in_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d_only_no_such_bucket_or_invalid_bucket_name_lets_the_run_write() {
-    // (status line, code, whether the run goes on to write)
+async fn d_only_no_such_bucket_lets_the_run_write() {
+    // (status line, code, whether the run goes on to write). `InvalidBucketName` proves only
+    // that the listing refused the name, not that no bucket by it exists for the operations the
+    // probes send; only `404 NoSuchBucket`, the gateway's own answer, does.
     let cases = [
         ("400 Bad Request", "InvalidRequest", false),
         ("404 Not Found", "NoSuchKey", false),
-        ("400 Bad Request", "InvalidBucketName", true),
+        ("400 Bad Request", "InvalidBucketName", false),
+        ("404 Not Found", "NoSuchBucket", true),
     ];
     for (status, code, writes) in cases {
         let run_id = format!("smoke-d-absent-{}", code.to_ascii_lowercase());

@@ -27,12 +27,12 @@
 //!   from `--run-id`, never `--bucket` (a `--bucket` equal to it is refused, exit 2). No run can
 //!   prove from a 2xx that it owns a bucket, so a name a conforming endpoint cannot hold is the
 //!   first guard; the second is a listing of that name before any write, which must answer
-//!   `404 NoSuchBucket` or `400 InvalidBucketName`, or the run stops INCONCLUSIVE with nothing
-//!   written. The probe bucket is recorded before the `CreateBucket` probe and forgotten only
-//!   when the same listing, right after the refused create and before any later probe, answers
-//!   so again: a listing then is `oracle` on `CreateBucket`, anything else stops the run
-//!   INCONCLUSIVE, and the bucket is reported as left in place. A bucket by that name created at
-//!   any other time is not seen.
+//!   `404 NoSuchBucket` (an `InvalidBucketName` proves only that the listing refused the name), or
+//!   the run stops INCONCLUSIVE with nothing written. The probe bucket is recorded before the
+//!   `CreateBucket` probe and forgotten only when the same listing, right after the refused create
+//!   and before any later probe, answers so again: a listing then is `oracle` on `CreateBucket`,
+//!   anything else stops the run INCONCLUSIVE, and the bucket is reported as left in place. A
+//!   bucket by that name created at any other time is not seen.
 //!
 //! **The run's record.** Every key is recorded before the request that could create it (each
 //! object's PUT, and every key a probe names) and forgotten only on one answer: a `HEAD` of it
@@ -554,7 +554,9 @@ fn misconfiguration(answer: &Answer, config: &ResolvedConfig) -> Option<String> 
 /// ([`probe_bucket_check`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProbeBucket {
-    /// `404 NoSuchBucket` (as Wyrd answers a name with no record) or `400 InvalidBucketName`.
+    /// `404 NoSuchBucket`, as Wyrd answers a name with no record. Nothing else: `400
+    /// InvalidBucketName` proves only that the listing refused the name, not that no bucket by
+    /// it exists for the operations the probes send.
     Absent,
     /// A listing: a bucket by that name exists.
     Exists(String),
@@ -582,29 +584,21 @@ fn probe_bucket_check(
             ))
         }
     };
-    let absent = match (&answer.head.status, &answer.outcome) {
+    let absent = matches!(
+        (&answer.head.status, &answer.outcome),
         (
             404,
             Outcome::Error {
                 code: ErrorCode::Code(code),
                 ..
             },
-        ) => code == "NoSuchBucket",
-        (
-            400,
-            Outcome::Error {
-                code: ErrorCode::Code(code),
-                ..
-            },
-        ) => code == "InvalidBucketName",
-        _ => false,
-    };
+        ) if code == "NoSuchBucket"
+    );
     if absent {
         return ProbeBucket::Absent;
     }
     ProbeBucket::Unproved(format!(
-        "a listing of the probe bucket {probe:?} answered {answer}, not 404 NoSuchBucket or 400 \
-         InvalidBucketName"
+        "a listing of the probe bucket {probe:?} answered {answer}, not 404 NoSuchBucket"
     ))
 }
 
@@ -948,8 +942,7 @@ impl<E: Endpoint> Smoke<E> {
     /// right after it, before any later probe (`DeleteBucket` among them) could hide what it did.
     /// A listing is `oracle`, the run's own fatal fact on `CreateBucket`: the endpoint refused
     /// the create and holds the bucket, which the run leaves in place and names. Anything but
-    /// `404 NoSuchBucket` or `400 InvalidBucketName` proves nothing either way, and stops the
-    /// run there.
+    /// `404 NoSuchBucket` proves nothing either way, and stops the run there.
     async fn probe_bucket_still_absent(&mut self) -> Step {
         let probe = self.probe.clone();
         match self.endpoint().probe_bucket(&probe).await {

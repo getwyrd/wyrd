@@ -2998,6 +2998,96 @@ async fn a_listing_whose_later_page_is_unreadable_reports_no_listing_at_all() {
 }
 
 #[tokio::test]
+async fn a_listing_page_that_does_not_answer_what_was_asked_is_refused() {
+    // Each page is read whole and is a well-formed `<ListBucketResult>`, but it is not the
+    // answer to the request: another bucket or prefix (a cached or misrouted page, whose
+    // emptiness proves nothing about the one asked), none named, more keys than `max-keys=2`,
+    // or keys grouped under `<CommonPrefixes>` though no delimiter was sent. Each is refused on
+    // its first page, the whole listing with it, and no second request is sent.
+    let base = listing_v2(&["list/a", "list/b"], None);
+    let grouped = base.replace(
+        "</ListBucketResult>",
+        "<CommonPrefixes><Prefix>list/x/</Prefix></CommonPrefixes></ListBucketResult>",
+    );
+    // (case, page, what the refusal names)
+    let cases: Vec<(&str, String, &str)> = vec![
+        (
+            "another-bucket",
+            base.replace(&format!("<Name>{BUCKET}</Name>"), "<Name>elsewhere</Name>"),
+            "names the bucket \"elsewhere\"",
+        ),
+        (
+            "no-name",
+            base.replace(&format!("<Name>{BUCKET}</Name>"), ""),
+            "names no <Name>",
+        ),
+        (
+            "another-prefix",
+            base.replace("<Prefix>list/</Prefix>", "<Prefix>other/</Prefix>"),
+            "names the prefix \"other/\"",
+        ),
+        (
+            "no-prefix",
+            base.replace("<Prefix>list/</Prefix>", ""),
+            "names the prefix \"\"",
+        ),
+        (
+            "more-than-max-keys",
+            listing_v2(&["list/a", "list/b", "list/c"], None),
+            "lists 3 keys; max-keys=2",
+        ),
+        ("common-prefixes", grouped, "<CommonPrefixes>"),
+    ];
+    let mut failures = Vec::new();
+    for (case, page, names) in cases {
+        let mut endpoint = Endpoint::start(vec![Script::ended(ok_with_length(
+            case,
+            page.len(),
+            page.as_bytes(),
+        ))])
+        .await;
+        let client = client(endpoint.addr, deadlines());
+        let listed = bounded(case, client.list_objects_v2("list/", 2)).await;
+        drop(client);
+        let heads = endpoint.heads().await;
+        if heads.len() != 1 {
+            failures.push(format!("{case}: {} requests sent", heads.len()));
+        }
+        match listed {
+            Err(ListingError::Page {
+                page: 1,
+                cause: NoResult::Answered(answer),
+            }) if answer.head.status == 200
+                && matches!(&answer.outcome, Outcome::Unreadable { detail, .. }
+                    if detail.contains(names)) =>
+            {
+                eprintln!("GREEN {case}: {answer}");
+            }
+            other => failures.push(format!("{case}: not refused naming {names:?}: {other:?}")),
+        }
+    }
+    // The version 1 listing is held to the same.
+    let page = listing_v1(&["list/a"]).replace("<Prefix>list/</Prefix>", "<Prefix>other/</Prefix>");
+    let mut endpoint = Endpoint::start(vec![Script::ended(ok_with_length(
+        "v1-another-prefix",
+        page.len(),
+        page.as_bytes(),
+    ))])
+    .await;
+    let client = client(endpoint.addr, deadlines());
+    let listed = bounded("v1", client.list_objects_v1("list/", 2)).await;
+    drop(client);
+    let _ = endpoint.heads().await;
+    if !matches!(&listed, Err(ListingError::Page { page: 1, cause: NoResult::Answered(answer) })
+        if matches!(&answer.outcome, Outcome::Unreadable { detail, .. }
+            if detail.contains("names the prefix")))
+    {
+        failures.push(format!("v1 another prefix: not refused: {listed:?}"));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test]
 async fn a_truncated_listing_page_that_names_nothing_to_continue_from_is_refused() {
     // Truncated, with keys, and no <NextContinuationToken>: V2 cannot continue.
     let page = listing_v2(&["list/a", "list/b"], Some("x"))

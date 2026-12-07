@@ -341,7 +341,10 @@ impl S3Client {
                 .interceptor(capture)
                 .send()
                 .await;
-            match self.page(sent, &taken, Version::V2, &mut listing).await {
+            match self
+                .page(sent, &taken, Version::V2, (prefix, page_size), &mut listing)
+                .await
+            {
                 Ok(None) => return Ok(listing),
                 Ok(next) => token = next,
                 Err(cause) => return Err(ListingError::Page { page, cause }),
@@ -381,7 +384,9 @@ impl S3Client {
             .interceptor(capture)
             .send()
             .await;
-        let next = self.page(sent, &taken, Version::V2, &mut listing).await?;
+        let next = self
+            .page(sent, &taken, Version::V2, (prefix, max_keys), &mut listing)
+            .await?;
         Ok((listing, next))
     }
 
@@ -411,7 +416,9 @@ impl S3Client {
             .interceptor(capture)
             .send()
             .await;
-        let next = self.page(sent, &taken, Version::V1, &mut listing).await?;
+        let next = self
+            .page(sent, &taken, Version::V1, (prefix, max_keys), &mut listing)
+            .await?;
         Ok((listing, next))
     }
 
@@ -441,7 +448,10 @@ impl S3Client {
                 .interceptor(capture)
                 .send()
                 .await;
-            match self.page(sent, &taken, Version::V1, &mut listing).await {
+            match self
+                .page(sent, &taken, Version::V1, (prefix, page_size), &mut listing)
+                .await
+            {
                 Ok(None) => return Ok(listing),
                 Ok(next) => marker = next,
                 Err(cause) => return Err(ListingError::Page { page, cause }),
@@ -699,6 +709,7 @@ impl S3Client {
         sent: Result<O, SdkError<E, HttpResponse>>,
         taken: &Taken,
         version: Version,
+        (prefix, max_keys): (&str, u16),
         listing: &mut Listing,
     ) -> Result<Option<String>, NoResult>
     where
@@ -706,7 +717,13 @@ impl S3Client {
     {
         let captured = self.captured(sent, taken).map_err(NoResult::NoAnswer)?;
         let (head, body) = self.read(captured).await;
-        match settle(&head, body, |body| listing_page(body, version)) {
+        // A page is read, then held to what was asked (`Page::answering`): the bucket, the
+        // prefix, and at most `max-keys` keys.
+        let read = |body: &Bytes| {
+            listing_page(body, version)
+                .and_then(|page| page.answering(&self.bucket, prefix, max_keys))
+        };
+        match settle(&head, body, read) {
             Ok(page) => {
                 listing.entries.extend(page.entries);
                 listing.pages.push(head);
