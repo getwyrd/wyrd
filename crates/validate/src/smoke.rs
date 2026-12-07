@@ -28,7 +28,8 @@
 //!   prove from a 2xx that it owns a bucket, so a name a conforming endpoint cannot hold is the
 //!   first guard; the second is a listing of that name before any write, which must answer
 //!   `404 NoSuchBucket` (an `InvalidBucketName` proves only that the listing refused the name),
-//!   or the run stops INCONCLUSIVE with nothing written. The probe bucket is recorded before the
+//!   or the run stops with nothing written: FAIL, `protocol` on `ListObjectsV2`, for a 5xx or a
+//!   2xx that is not a listing, INCONCLUSIVE otherwise. The probe bucket is recorded before the
 //!   `CreateBucket` probe and forgotten only when the same listing, right after the refused create
 //!   and before any later probe, answers so again: a listing then is `oracle` on `CreateBucket`, a
 //!   5xx or a malformed 2xx `protocol`, anything else stops the run INCONCLUSIVE, and the bucket is
@@ -409,8 +410,19 @@ async fn go(plan: Plan) -> Report {
     let mut bound = config.clone();
     bound.args.bucket.clone_from(&probe);
     let probe_client = S3Client::new(&bound);
-    if let Err(why) = probe_bucket_absent(&probe_client, &probe).await {
-        return Report::not_started(Some(selected), why);
+    match probe_bucket_absent(&probe_client, &probe).await {
+        Ok(()) => {}
+        Err(NotAbsent::Unproved(why)) => return Report::not_started(Some(selected), why),
+        Err(NotAbsent::Protocol(detail)) => {
+            return Report::failed(
+                selected,
+                matrix::Fatal {
+                    operation: Operation::ListObjectsV2,
+                    class: matrix::FailureClass::Protocol,
+                    detail,
+                },
+            )
+        }
     }
 
     let mut smoke = Smoke {
@@ -630,20 +642,32 @@ fn probe_bucket_check(
     ))
 }
 
+/// Why the probe-bucket check before any write did not let the run go on.
+enum NotAbsent {
+    /// It proves nothing either way: the run stops INCONCLUSIVE.
+    Unproved(String),
+    /// Its answer is not the defined one ([`ProbeBucket::Protocol`]): FAIL, `protocol` on the
+    /// `ListObjectsV2` it sent.
+    Protocol(String),
+}
+
 /// Whether a listing of the probe bucket shows no bucket by that name, before any write.
 /// Anything but [`ProbeBucket::Absent`] may mean a bucket by that name exists, and the run sends
 /// no bucket probe.
-async fn probe_bucket_absent(client: &S3Client, probe: &str) -> Result<(), String> {
+async fn probe_bucket_absent(client: &S3Client, probe: &str) -> Result<(), NotAbsent> {
     match probe_bucket_check(probe, client.list_objects_v2_page("", 1, None).await) {
         ProbeBucket::Absent => Ok(()),
-        ProbeBucket::Exists(why) => Err(format!(
+        ProbeBucket::Exists(why) => Err(NotAbsent::Unproved(format!(
             "{why}: a bucket by that name may exist, so no bucket probe can be sent. No write \
              was sent"
-        )),
-        ProbeBucket::Unproved(why) | ProbeBucket::Protocol(why) => Err(format!(
+        ))),
+        ProbeBucket::Unproved(why) => Err(NotAbsent::Unproved(format!(
             "{why}, so the run cannot show no bucket by that name exists, and no bucket probe \
              can be sent. No write was sent"
-        )),
+        ))),
+        ProbeBucket::Protocol(why) => Err(NotAbsent::Protocol(format!(
+            "the listing of the probe bucket before any write: {why}. No write was sent"
+        ))),
     }
 }
 
@@ -1446,7 +1470,7 @@ enum End {
     /// Stopped before any write, with nothing validated.
     NotStarted(String),
     /// Stopped before any write by a fatal fact in an answer it got (the occupied-prefix
-    /// guard's listing).
+    /// guard's listing, or the probe-bucket listing's).
     Failed(matrix::Fatal),
     /// The sweeps ran. Boxed: the rest are a line of text.
     Ran(Box<Ran>),

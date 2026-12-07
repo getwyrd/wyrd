@@ -3113,6 +3113,11 @@ async fn a_listing_page_that_does_not_answer_what_was_asked_is_refused() {
             "names <NextMarker> \"list/m\", which this listing never reads",
         ),
         (
+            "out-of-order",
+            listing_v2(&["list/b", "list/a"], None),
+            "lists \"list/a\" after \"list/b\", not in ascending order",
+        ),
+        (
             "start-after",
             listing_v2(&[], None).replace(
                 "</ListBucketResult>",
@@ -3213,6 +3218,40 @@ async fn a_listing_page_that_does_not_answer_what_was_asked_is_refused() {
         failures.push(format!("max-keys=0 asked and echoed: not read: {listed:?}"));
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test]
+async fn a_version_1_page_listing_a_key_at_or_before_its_marker_is_refused() {
+    // The second page echoes the marker it was asked from, `list/b`, and lists `list/a` and
+    // `list/c`. `list/a` is not on the first page, so every key appears once across the pages:
+    // only the order shows the endpoint did not start after the marker.
+    let first = listing_v1_page(&["list/b"], true, None);
+    let second = echoing(
+        &listing_v1_page(&["list/a", "list/c"], false, None),
+        "list/b",
+    );
+    let mut endpoint = Endpoint::start(vec![
+        Script::ended(ok_with_length("page-1", first.len(), first.as_bytes())),
+        Script::ended(ok_with_length("page-2", second.len(), second.as_bytes())),
+    ])
+    .await;
+    let client = client(endpoint.addr, deadlines());
+    let listed = bounded("ListObjects", client.list_objects_v1("list/", 2)).await;
+    drop(client);
+    let _ = endpoint.heads().await;
+    let want = "lists \"list/a\", not after the <Marker> \"list/b\" it was asked from";
+    let refused = match &listed {
+        Err(ListingError::Page {
+            page: 2,
+            cause: NoResult::Answered(answer),
+        }) => matches!(&answer.outcome,
+            Outcome::Unreadable { detail, .. } if detail.contains(want)),
+        _ => false,
+    };
+    assert!(
+        refused,
+        "a page listing a key before its marker must be refused: {listed:?}"
+    );
 }
 
 #[tokio::test]

@@ -3725,6 +3725,45 @@ async fn d_a_probe_bucket_listing_answered_200_stops_the_run_before_any_write() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d_a_probe_bucket_listing_answered_503_before_any_write_is_protocol() {
+    // A 503 to the probe-bucket listing before any write proves nothing about the bucket, so
+    // the run sends no write; it is still an answer, and not the defined one: FAIL, `protocol`
+    // on `ListObjectsV2`, not INCONCLUSIVE.
+    let run_id = "smoke-d-absence-503";
+    let gateway = start_gateway(BUILD, run_id).await;
+    let policy: Policy = Arc::new(|request: &Request| {
+        let (bucket, key) = request.target();
+        if request.operation() == Operation::ListObjectsV2 && key.is_none() && bucket != BUCKET {
+            let body = format!(
+                "{XML_DECL}<Error><Code>ServiceUnavailable</Code><Message>injected</Message>\
+                 </Error>"
+            );
+            Act::Answer(answer(
+                "503 Service Unavailable",
+                &[("Content-Type", "application/xml")],
+                body.as_bytes(),
+            ))
+        } else {
+            Act::Forward(Edit::None)
+        }
+    });
+    let relay = Relay::start(gateway.addr, policy).await;
+    let ran = smoke(&relay, run_id, &[], &[]).await;
+    let case = "(D) probe bucket listed 503 before any write";
+    ran.expect_code(EXIT_FAIL, case);
+    ran.expect_in_output(
+        "fatal: protocol on ListObjectsV2: the listing of the probe bucket before any write: ",
+        case,
+    );
+    let record = relay.exchanges();
+    let listing = position(&record, "the probe-bucket listing", |e| {
+        e.by == By::Relay && e.request.operation() == Operation::ListObjectsV2
+    });
+    assert_last(&record, listing, case);
+    assert!(relay.mutating().is_empty(), "{case}: a write was sent");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn d_a_probe_bucket_not_proved_absent_after_its_refused_create_fails_and_is_left_in_place() {
     // The gateway refuses `CreateBucket` as the row declares; the relay then answers the
     // listing of the probe bucket the run sends right after it: with a listing, as an endpoint

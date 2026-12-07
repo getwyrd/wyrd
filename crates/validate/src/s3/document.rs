@@ -201,7 +201,9 @@ impl Page {
     /// most `max_keys` (0 only when 0 was asked), and list no more rows than either; echo no
     /// `<StartAfter>` or `<Delimiter>`; echo exactly `from` as its version's cursor
     /// (`<ContinuationToken>`, or `<Marker>`, empty or absent for none) and none of the other
-    /// version's; and, a version 2 page, count in `<KeyCount>` exactly the rows it lists. A page
+    /// version's; list its keys in ascending byte order, and, a version 1 page asked
+    /// from a marker, only keys after it; and, a version 2 page, count in `<KeyCount>` exactly
+    /// the rows it lists. A page
     /// of another scope (a cached or misrouted answer: another bucket, prefix or cursor, a
     /// `max-keys=0` not asked) is no evidence about the one asked, and one whose count disagrees
     /// with its rows is missing some: either is refused, so an empty page is taken as proof that
@@ -293,6 +295,33 @@ impl Page {
             return Err(format!(
                 "the listing echoes <{element}> {echo}; {sent} was sent"
             ));
+        }
+        // S3 lists keys in ascending UTF-8 byte order, and a version 1 page asked from a marker
+        // lists only keys after it: a page that does not is not the page asked, though the keys
+        // of every page together could still look right. A key listed twice is the caller's
+        // to judge, against what it wrote, on one page as across pages.
+        if let Some(pair) = self
+            .entries
+            .windows(2)
+            .find(|pair| pair[0].key.as_bytes() > pair[1].key.as_bytes())
+        {
+            return Err(format!(
+                "the listing page lists {:?} after {:?}, not in ascending order",
+                pair[1].key, pair[0].key
+            ));
+        }
+        if let (Version::V1, Some(marker)) = (version, from) {
+            if let Some(entry) = self
+                .entries
+                .iter()
+                .find(|entry| entry.key.as_bytes() <= marker.as_bytes())
+            {
+                return Err(format!(
+                    "the listing page lists {:?}, not after the <Marker> {marker:?} it was asked \
+                     from",
+                    entry.key
+                ));
+            }
         }
         if version == Version::V2 {
             let rows = self.entries.len();
