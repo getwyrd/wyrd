@@ -16,14 +16,15 @@
 //!   `unsupported` row of `pre-0.1` with at least one pass; the relay saw each unsupported
 //!   operation answered by the gateway with the row's declared status and code, and each required
 //!   row's wire forms answered by the gateway (a PUT under the run prefix; a whole GET, 200; a
-//!   ranged GET, 206, the one-byte object's included; a GET with `If-None-Match` of the object's
-//!   `ETag`, 304, and of another strong tag, 200; a HEAD, 200; a single DELETE with no operation
-//!   query, 204, then a HEAD of that key, 404, and a GET of it, 404 `NoSuchKey`; a `POST ?delete`,
-//!   200, then the same of each key it named; both listings of the run prefix, 200), and the same
-//!   of each key a probe named, after it. Afterwards nothing is under the run prefix, and every key
-//!   outside it, in both of the test's buckets, holds the bytes it held before. A run whose every
-//!   HEAD answer states its `Content-Length` as copies of the one length (`0, 0` and `N, N` on a
-//!   line, or `N` on two lines), the forms the client frames a body by, passes too.
+//!   ranged GET, 206, the one-byte object's included; each PUT, and each probe that names a key,
+//!   after a HEAD of the key, 404; a GET with `If-None-Match` of the object's `ETag`, 304, and of
+//!   another strong tag, 200; a HEAD, 200; a single DELETE with no operation query, 204, then a
+//!   HEAD of that key, 404, and a GET of it, 404 `NoSuchKey`; a `POST ?delete`, 200, then the same
+//!   of each key it named; both listings of the run prefix, 200), and the same of each key a probe
+//!   named, after it. Afterwards nothing is under the run prefix, and every key outside it, in both
+//!   of the test's buckets, holds the bytes it held before. A run whose every HEAD answer states
+//!   its `Content-Length` as copies of the one length (`0, 0` and `N, N` on a line, or `N` on two
+//!   lines), the forms the client frames a body by, passes too.
 //! * **(B)** a wrong success fails the run (exit 4, FAIL): the relay answers `CopyObject` 200 with
 //!   a `<CopyObjectResult>` (the key it named left in place, nothing sent after it); answers
 //!   `GetBucketLocation` with a 200 head and cuts the body; flips one byte of a whole GET's body;
@@ -48,45 +49,45 @@
 //!   or no `Server` header is INCONCLUSIVE naming `--server-version`, nothing written;
 //!   `--server-version banana` is a usage error with no connection; `9.0.0` is INCONCLUSIVE
 //!   naming it, nothing written.
-//! * **(D)** it touches only what it wrote: an occupied run prefix refuses the run (exit 2,
-//!   nothing written, the planted object untouched); the run prefix's listing before any write
+//! * **(D)** it touches only what it wrote: an occupied run prefix refuses the run (exit 2, nothing
+//!   written, the planted object untouched); a key planted where the run's first object goes,
+//!   behind a guard listing the relay answers empty as a stale one would, is found by the `HEAD`
+//!   before its write, `oracle` on `HeadObject`, that `HEAD` the last request, nothing written and
+//!   the key untouched and not reported as the run's; the run prefix's listing before any write
 //!   answered 201 is `protocol` on `ListObjectsV2`, the run's first and last request, nothing
-//!   written; credentials the gateway refuses (a wrong secret, `SignatureDoesNotMatch`; an
-//!   access key id it does not hold, `InvalidAccessKeyId`) and a `--bucket` it does not hold
-//!   (`NoSuchBucket`) and a `--region` it does not serve (`AuthorizationHeaderMalformed`)
-//!   refuse the run (exit 2) naming the likely cause, the guard listing its
-//!   only request, and so do a relay's `AccessDenied` at 403 and `PermanentRedirect` at 301 to
-//!   that listing, while `RequestTimeTooSkewed` at 403, a 500, or `AccessDenied` at 301 stay
-//!   `protocol`; a bulk delete acknowledged in full and not done is `oracle` on the first
-//!   follow-up HEAD, which is the last request, with the keys left in place and named; a faked
-//!   delete (bulk or single) whose follow-up HEAD answers 404 with bytes after its head is
-//!   `protocol`, the keys still listed, never "nothing left"; a key a GET still serves after its
-//!   delete and a HEAD found it gone is `oracle` on `DeleteObject`, that GET the last request
-//!   and the key left in place; a probe key's HEAD answered 200 is
-//!   `oracle`, and answered 500 or 404 with bytes after its head is `protocol`, as a delete's
-//!   follow-up would be, that HEAD the last request and the key listed; a delete answered 500
-//!   gets no follow-up; a `<DeleteResult>` cut after the deadline, with every key then proved
-//!   deleted, is INCONCLUSIVE with nothing left; a PUT the gateway took whole and answered
-//!   `200` with its `ETag`, whose connection closes before the terminal chunk of a body that is
-//!   empty so far, is INCONCLUSIVE, the PUT the last request and its key on the gateway and
-//!   listed, while the same answer followed by bytes that are wrong (a chunk-size line that is
-//!   not hex, a chunk size past `u64`, one body byte) stays `protocol` on `PutObject`; a PUT the
-//!   relay answers `200` on its head alone, the upload unread and never stored, cannot pass
-//!   (`oracle` on the `GetObject` that reads it back, or `protocol` on the PUT had the client's
-//!   source not ended), and nothing is deleted;
-//!   a probe-bucket listing after the refused `CreateBucket` answered with a listing is `oracle`
-//!   on `CreateBucket`, and answered 503 `protocol`, that listing the last request and the
-//!   bucket left in place; the guard
-//!   listing answered with a `<CommonPrefixes>` page hiding a key is `protocol`, nothing written;
-//!   a `--run-id` too long for a key is refused with no connection, and a continuation token too
-//!   long for a URI is INCONCLUSIVE with the keys kept, never a panic;
-//!   `CreateBucket`, then `DeleteBucket`, answered 2xx by the relay is `unexpected-support`,
-//!   naming a bucket S3's rules forbid that is not `--bucket`, every test bucket intact; a
-//!   `--bucket` equal to the probe name is refused with no connection; a probe-bucket listing
-//!   answered 200, `400 InvalidRequest`, `404 NoSuchKey` or `400 InvalidBucketName` stops the run
-//!   before any write, and only `404 NoSuchBucket` lets it run; a malformed `ETag` (`*`,
-//!   `bare-etag`) on PUT and HEAD is `protocol` on `PutObject` and is never sent back; every
-//!   conditional GET answered 304 is `protocol` on the non-matching one.
+//!   written; credentials the gateway refuses (a wrong secret, `SignatureDoesNotMatch`; an access
+//!   key id it does not hold, `InvalidAccessKeyId`) and a `--bucket` it does not hold
+//!   (`NoSuchBucket`) and a `--region` it does not serve (`AuthorizationHeaderMalformed`) refuse
+//!   the run (exit 2) naming the likely cause, the guard listing its only request, and so do a
+//!   relay's `AccessDenied` at 403 and `PermanentRedirect` at 301 to that listing, while
+//!   `RequestTimeTooSkewed` at 403, a 500, or `AccessDenied` at 301 stay `protocol`; a bulk delete
+//!   acknowledged in full and not done is `oracle` on the first follow-up HEAD, which is the last
+//!   request, with the keys left in place and named; a faked delete (bulk or single) whose
+//!   follow-up HEAD answers 404 with bytes after its head is `protocol`, the keys still listed,
+//!   never "nothing left"; a key a GET still serves after its delete and a HEAD found it gone is
+//!   `oracle` on `DeleteObject`, that GET the last request and the key left in place; a probe key's
+//!   HEAD answered 200 is `oracle`, and answered 500 or 404 with bytes after its head is
+//!   `protocol`, as a delete's follow-up would be, that HEAD the last request and the key listed; a
+//!   delete answered 500 gets no follow-up; a `<DeleteResult>` cut after the deadline, with every
+//!   key then proved deleted, is INCONCLUSIVE with nothing left; a PUT the gateway took whole and
+//!   answered `200` with its `ETag`, whose connection closes before the terminal chunk of a body
+//!   that is empty so far, is INCONCLUSIVE, the PUT the last request and its key on the gateway and
+//!   listed, while the same answer followed by bytes that are wrong (a chunk-size line that is not
+//!   hex, a chunk size past `u64`, one body byte) stays `protocol` on `PutObject`; a PUT the relay
+//!   answers `200` on its head alone, the upload unread and never stored, cannot pass (`oracle` on
+//!   the `GetObject` that reads it back, or `protocol` on the PUT had the client's source not
+//!   ended), and nothing is deleted; a probe-bucket listing after the refused `CreateBucket`
+//!   answered with a listing is `oracle` on `CreateBucket`, and answered 503 `protocol`, that
+//!   listing the last request and the bucket left in place; the guard listing answered with a
+//!   `<CommonPrefixes>` page hiding a key is `protocol`, nothing written; a `--run-id` too long for
+//!   a key is refused with no connection, and a continuation token too long for a URI is
+//!   INCONCLUSIVE with the keys kept, never a panic; `CreateBucket`, then `DeleteBucket`, answered
+//!   2xx by the relay is `unexpected-support`, naming a bucket S3's rules forbid that is not
+//!   `--bucket`, every test bucket intact; a `--bucket` equal to the probe name is refused with no
+//!   connection; a probe-bucket listing answered 200, `400 InvalidRequest`, `404 NoSuchKey` or `400
+//!   InvalidBucketName` stops the run before any write, and only `404 NoSuchBucket` lets it run; a
+//!   malformed `ETag` (`*`, `bare-etag`) on PUT and HEAD is `protocol` on `PutObject` and is never
+//!   sent back; every conditional GET answered 304 is `protocol` on the non-matching one.
 //! * **(E)** scale and arguments: `--duration 2s` passes after at least 2 s; over a 7 s run the
 //!   binary's resident set does not grow with the sweeps (Linux); `--workers 3` is INCONCLUSIVE
 //!   after the echo with no connection; `--duration 7x`, `+5s` and `s` and `--scenario
@@ -1652,6 +1653,34 @@ async fn a_smoke_run_passes_against_loopback_and_leaves_nothing_but_what_was_the
     assert_gateway_answered(&record, "HEAD of a run key", 200, |e| {
         e.request.operation() == Operation::HeadObject && under_run(e)
     });
+    // Claimed: every request that could create a key under the run prefix (a PUT, a probe that
+    // names one) comes after a HEAD of that key the gateway answered 404, sent before any
+    // earlier request that names it.
+    for (i, e) in record.iter().enumerate() {
+        let creates = matches!(
+            e.request.operation(),
+            Operation::PutObject
+                | Operation::CopyObject
+                | Operation::CreateMultipartUpload
+                | Operation::UploadPart
+                | Operation::CompleteMultipartUpload
+                | Operation::AbortMultipartUpload
+                | Operation::ListParts
+        );
+        let Some(key) = e.request.key().filter(|_| creates && under_run(e)) else {
+            continue;
+        };
+        let before = record[..i]
+            .iter()
+            .find(|earlier| earlier.request.key() == Some(key));
+        assert!(
+            before.is_some_and(|first| first.request.operation() == Operation::HeadObject
+                && first.by == By::Gateway
+                && reply(first).status == 404),
+            "the first request naming {key:?} is not a HEAD of it answered 404, before its {:?}",
+            e.request.operation()
+        );
+    }
     // Proved gone after index `i`: a HEAD of `key` answered 404 by the gateway, and right after
     // it a GET of `key` answered 404 `NoSuchKey`.
     let gone_after = |i: usize, key: &str| {
@@ -1837,14 +1866,20 @@ async fn a_a_head_stating_its_length_in_copies_of_one_value_still_passes() {
         ran.expect_code(EXIT_OK, &case);
         ran.expect_in_output("smoke PASS", &case);
         assert_row_passed(&ran, Operation::HeadObject);
-        // What the client got: each object's HEAD, 200, with the copies and nothing else.
+        // What the client got: each object's HEAD once it was written (the first, before its
+        // PUT, finds nothing), 200, with the copies and nothing else.
         let record = relay.exchanges();
         for size in [0u64, 1, 4096, 65536] {
             let key = format!("{run_id}/s1/{size}");
-            let head = position(&record, "HEAD of an object the run wrote", |e| {
-                e.request.operation() == Operation::HeadObject
+            let put = position(&record, "PUT of an object", |e| {
+                e.request.operation() == Operation::PutObject
                     && e.request.key() == Some(key.as_str())
             });
+            let head = put
+                + position(&record[put..], "HEAD of an object the run wrote", |e| {
+                    e.request.operation() == Operation::HeadObject
+                        && e.request.key() == Some(key.as_str())
+                });
             let answer = reply(&record[head]);
             let lengths: Vec<String> = answer
                 .headers
@@ -2618,6 +2653,72 @@ async fn d_an_occupied_run_prefix_refuses_the_run_and_writes_nothing() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d_a_key_a_stale_guard_listing_missed_is_found_before_its_write_and_never_touched() {
+    // A key is planted where the run's first object goes; the relay answers the listing of the
+    // run prefix before any write with an empty page, scoped right, as a stale one would. The
+    // `HEAD` the run sends before it records and writes each key finds it: FAIL, `oracle` on
+    // `HeadObject`, that `HEAD` the last request, nothing sent that names the key but it, the
+    // key's bytes as planted, and the key never reported as the run's.
+    let run_id = "smoke-d-stale-guard";
+    let gateway = start_gateway(BUILD, run_id).await;
+    let planted_key = format!("{run_id}/s1/0");
+    let planted_bytes = b"someone else's".to_vec();
+    put(&direct(&gateway, BUCKET), &planted_key, &planted_bytes).await;
+    let policy: Policy = Arc::new(move |request: &Request| {
+        if prefix_guard(request) {
+            let body = format!(
+                "{XML_DECL}<ListBucketResult xmlns=\"{S3_NS}\"><Name>{BUCKET}</Name>\
+                 <Prefix>{run_id}/</Prefix><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys>\
+                 <IsTruncated>false</IsTruncated></ListBucketResult>"
+            );
+            let server = format!("wyrd/{BUILD}");
+            Act::Answer(answer(
+                "200 OK",
+                &[("Content-Type", "application/xml"), ("Server", &server)],
+                body.as_bytes(),
+            ))
+        } else {
+            Act::Forward(Edit::None)
+        }
+    });
+    let relay = Relay::start(gateway.addr, policy).await;
+    let ran = smoke(&relay, run_id, &[], &[]).await;
+    let case = "(D) a key the stale guard listing missed";
+    ran.expect_code(EXIT_FAIL, case);
+    ran.expect_in_output(
+        &format!("fatal: oracle on HeadObject: before the run wrote {planted_key:?}"),
+        case,
+    );
+    let record = relay.exchanges();
+    let head = position(&record, "the HEAD of the planted key", |e| {
+        e.request.operation() == Operation::HeadObject
+            && e.request.key() == Some(planted_key.as_str())
+    });
+    assert_eq!(
+        reply(&record[head]).status,
+        200,
+        "{case}: the gateway did not find the planted key"
+    );
+    assert_last(&record, head, case);
+    assert!(
+        relay.mutating().is_empty(),
+        "{case}: a write was sent before the run stopped"
+    );
+    assert!(
+        !ran.stdout
+            .contains(&format!("left in place: {planted_key:?}")),
+        "{case}: the planted key is reported as the run's"
+    );
+    let mut only = BTreeMap::new();
+    only.insert(planted_key, planted_bytes);
+    assert_eq!(
+        contents(&gateway, BUCKET, &format!("{run_id}/")).await,
+        Some(only),
+        "{case}: the planted object is not untouched and alone"
+    );
+}
+
 /// Whether `request` is the listing of the run prefix that comes before any write: one key, of
 /// `--bucket` (the probe-bucket listing also asks one key, of the probe bucket).
 fn prefix_guard(request: &Request) -> bool {
@@ -3146,8 +3247,16 @@ async fn probe_key_head_answered(reply: Vec<u8>, class: &str, says: &str, run_id
     let gateway = start_gateway(BUILD, run_id).await;
     let probed = format!("{run_id}/s1/probe-CopyObject");
     let target = probed.clone();
+    // Only the HEAD after the probe: the one before it, which claims the key, finds nothing.
+    let probed_yet = Arc::new(AtomicBool::new(false));
     let policy: Policy = Arc::new(move |request: &Request| {
-        if request.operation() == Operation::HeadObject && request.key() == Some(target.as_str()) {
+        if request.operation() == Operation::CopyObject && request.key() == Some(target.as_str()) {
+            probed_yet.store(true, Ordering::SeqCst);
+        }
+        if request.operation() == Operation::HeadObject
+            && request.key() == Some(target.as_str())
+            && probed_yet.load(Ordering::SeqCst)
+        {
             Act::Answer(reply.clone())
         } else {
             Act::Forward(Edit::None)

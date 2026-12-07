@@ -61,6 +61,9 @@ const PREFIX: &str = "sim-run/";
 /// A key outside the run prefix, there before the run, which it must never change.
 const OUTSIDE: &str = "elsewhere/keep";
 
+/// The bytes of a key there before the run, under its prefix, which it must never change.
+const FOREIGN_BYTES: &[u8] = b"another writer's";
+
 /// The object sizes each sweep writes: the empty object, one byte, and two that take a range.
 const SIZES: [u64; 4] = [0, 1, 17, 4096];
 
@@ -171,6 +174,9 @@ struct State {
     bucket: BTreeMap<String, (Vec<u8>, String)>,
     /// Whether the probe bucket exists.
     probe_bucket: bool,
+    /// A key under the run prefix that was there before the run and that the listing before
+    /// any write missed: not the run's, so never in its record.
+    foreign: Option<String>,
     tags: u64,
     /// The run's record, as last witnessed.
     record: BTreeSet<String>,
@@ -368,7 +374,11 @@ impl Endpoint for Sim {
         let unrecorded: Vec<String> = state
             .bucket
             .keys()
-            .filter(|key| key.starts_with(PREFIX) && !record.contains(*key))
+            .filter(|key| {
+                key.starts_with(PREFIX)
+                    && !record.contains(*key)
+                    && state.foreign.as_deref() != Some(key.as_str())
+            })
             .cloned()
             .collect();
         for key in unrecorded {
@@ -703,9 +713,29 @@ fn profile() -> &'static Profile {
 
 /// Run up to `sweeps` sweeps of the real lifecycle against a [`Sim`] faulting `fault_at`.
 fn simulate(seed: u64, sweeps: u64, fault_at: Option<(usize, u64)>) -> Outcomes {
+    simulate_with(seed, sweeps, fault_at, None)
+}
+
+/// [`simulate`], with `foreign` in the bucket before the run: a key under the run prefix the
+/// listing before any write missed.
+fn simulate_with(
+    seed: u64,
+    sweeps: u64,
+    fault_at: Option<(usize, u64)>,
+    foreign: Option<&str>,
+) -> Outcomes {
     let profile = profile();
+    let endpoint = Sim::new(profile, fault_at);
+    if let Some(key) = foreign {
+        let mut state = endpoint.state.borrow_mut();
+        state.bucket.insert(
+            key.to_owned(),
+            (FOREIGN_BYTES.to_vec(), "\"foreign\"".to_owned()),
+        );
+        state.foreign = Some(key.to_owned());
+    }
     let mut smoke = Smoke {
-        endpoint: Sim::new(profile, fault_at),
+        endpoint,
         seed: format!("sim-{seed}"),
         prefix: PREFIX.to_owned(),
         probe: super::probe_bucket("sim-run"),
@@ -942,6 +972,84 @@ fn a_put_of_a_key_not_yet_recorded_is_a_breach() {
         "{:?}",
         state.breaches
     );
+}
+
+#[test]
+fn a_key_already_there_that_the_guard_listing_missed_is_never_written_or_deleted() {
+    // Each seed puts, before the run, one key the clean run would write (an object's PUT or a
+    // probe that names it), as a stale guard listing would hide it. The run proves each key
+    // absent by a `HEAD` before it writes it: so it finds this one, writes nothing to it,
+    // deletes nothing of it, and never records it as its own. FAIL, `oracle` on `HeadObject`,
+    // or on a listing of the run prefix that lists it first.
+    let seeds = seeds().len().min(256) as u64;
+    for seed in 0..seeds {
+        let mut draws = Draws(seed ^ 0xF0E1_D2C3);
+        let sweeps = 1 + draws.below(3);
+        let clean = simulate(seed, sweeps, None);
+        let creates = |sent: &Sent| matches!(sent.kind, Kind::Put | Kind::Probe);
+        let written: Vec<String> = clean
+            .state
+            .log
+            .iter()
+            .filter(|sent| creates(sent))
+            .flat_map(|sent| sent.keys.iter().cloned())
+            .filter(|key| key.starts_with(PREFIX))
+            .collect();
+        let key = &written[draws.below(written.len() as u64) as usize];
+        let run = simulate_with(seed, sweeps, None, Some(key));
+        let state = &run.state;
+        let say = |what: &str| {
+            format!(
+                "seed {seed}, {key:?} there before the run: {what}\nreport:\n{}\nrequests: {:#?}",
+                run.report, state.log
+            )
+        };
+        assert!(
+            state.breaches.is_empty(),
+            "{}",
+            say(&format!("{:?}", state.breaches))
+        );
+        let touched = |sent: &&Sent| {
+            matches!(
+                sent.kind,
+                Kind::Put | Kind::Probe | Kind::DeleteOne | Kind::DeleteMany
+            ) && sent.keys.contains(key)
+        };
+        assert!(
+            !state.log.iter().any(|sent| touched(&sent)),
+            "{}",
+            say("a request that could write or delete it was sent")
+        );
+        assert_eq!(
+            state
+                .bucket
+                .get(key.as_str())
+                .map(|(bytes, _)| bytes.as_slice()),
+            Some(FOREIGN_BYTES),
+            "{}",
+            say("its bytes changed")
+        );
+        assert_eq!(run.status, EXIT_FAIL, "{}", say("the run did not FAIL"));
+        // Found by the `HEAD` before its write, or by a listing of the run prefix before then
+        // (a later sweep's key): either is `oracle`, and names it.
+        let found = run
+            .report
+            .contains("fatal: oracle on HeadObject: before the run wrote")
+            || run
+                .report
+                .contains("fatal: oracle on ListObjectsV2: listed")
+            || run.report.contains("fatal: oracle on ListObjects: listed");
+        assert!(
+            found && run.report.contains(&format!("{key:?}")),
+            "{}",
+            say("the report does not name what found it")
+        );
+        assert!(
+            !run.left.contains(key),
+            "{}",
+            say("it is reported as the run's")
+        );
+    }
 }
 
 #[test]
