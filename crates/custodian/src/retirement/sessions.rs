@@ -123,15 +123,21 @@
 //!
 //! Once a step **observes the session's `sidx:` range empty in this pass**, no session-scoped
 //! obligation is left (one-row reads of `retire:bytes:s:<id>:` and `retire:records:s:<id>:`), and
-//! — for a `Completed` session — the context's [`Tombstone`] says its window has passed **or** an
-//! operator authorized its expiry (`wyrd mpu expire`) and its `clock_source` is foreign to the
-//! reaper this step ran ([`Drain::clock_source`]; `0016:2211-2213`, a window no clock of this
-//! custodian can judge). The authorization stands in for the window only; every other condition
-//! here, and the drain's order — this leg before the ledger walk — are the same for it: one batch
-//! that requires the session record's exact bytes and the `mpuctl` ledger's, deletes the session
-//! record, its surviving `slot:` records and the walk's bookmark and scan position if one is
-//! left, deletes its `seggrp:<nonce>` marker when no `seg:`
-//! record names the nonce (an adopted group's marker outlives the session, `0016:674`), and puts
+//! — for a `Completed` session — the context's [`Tombstone`](super::Tombstone) says its window has
+//! passed **or** an operator authorized its expiry (`wyrd mpu expire`) and its `clock_source` is
+//! foreign to the reaper this step ran ([`Drain::clock_source`]; `0016:2211-2213`, a window no
+//! clock of this custodian can judge). The deployed input judges each session on its own
+//! `completed_at_millis`, read against the step's one clock
+//! ([`Tombstone::judge`](super::Tombstone::judge)): `now − completed_at > W_tombstone` for a
+//! session stamped under the reaper's `clock_source`. One stamped under another clock, or stamped
+//! ahead of this one by more than the clock-skew budget, is never judged and keeps its record; the
+//! reaper names it held. Its owned walk and its obligations' drain read no stamp, so they run all
+//! the same (`0016:1891-1909`). The authorization stands in for the window only; every other
+//! condition here, and the drain's order — this leg before the ledger walk — are the same for it:
+//! one batch that requires the session record's exact bytes and the `mpuctl` ledger's, deletes
+//! the session record, its surviving `slot:` records and the walk's bookmark and scan position if
+//! one is left, deletes its `seggrp:<nonce>` marker when no `seg:` record names the nonce (an
+//! adopted group's marker outlives the session, `0016:674`), and puts
 //! the ledger one session lower (`AdmissionRecord::release_one`). The session-record precondition
 //! makes it exactly-once: of two drainers that reach it, one commits, and the other's batch fails
 //! whole and finds the record gone. More `slot:` records than one page go first, in batches of
@@ -158,7 +164,7 @@ use wyrd_traits::{
 
 use super::marks::{read_arm, Arm, MARK_MAX_BYTES};
 use super::{
-    listing_past_step, ByChunk, Drain, Held, Hold, Listed, Pass, Tombstone, LISTED_PER_CHUNK,
+    listing_past_step, ByChunk, Drain, Held, Hold, Listed, Pass, Verdict, LISTED_PER_CHUNK,
     MARKS_PER_STEP,
 };
 use crate::gc::{checked_page, object_name, staged_placement};
@@ -925,9 +931,17 @@ async fn terminal(
     aborting: bool,
 ) -> Result<Ended> {
     let meta = ctx.meta;
-    if !aborting && ctx.tombstone == Tombstone::Retain && !expiry_authorized(ctx, session) {
-        // A `Completed` session inside its tombstone window: its record answers an identical
-        // Complete retry, and nothing is owed until the window passes.
+    // The tombstone term, judged on this session's own stamp, under the clock the step's reaper
+    // reads (`0016:2211`): `Completed ∧ ¬foreign ∧ now − completed_at > W_tombstone`. Its
+    // `¬foreign` conjunct and the stamp-ahead hold are the judgment's (`Tombstone::judge`); the
+    // reaper names a session this keeps for either reason, and this leg only keeps it.
+    if !aborting
+        && ctx.tombstone.judge(session, ctx.clock_source, ctx.clock) != Verdict::Elapsed
+        && !expiry_authorized(ctx, session)
+    {
+        // A `Completed` session inside its tombstone window, or one whose window no clock of this
+        // step can judge: its record answers an identical Complete retry, and nothing is owed
+        // until the window passes or an operator authorizes its expiry.
         return Ok(Ended::Stop);
     }
     pass.owed = true;
@@ -990,9 +1004,6 @@ async fn terminal(
     settle(meta, pass, key, batch, Some(slot_count)).await
 }
 
-// deferred: #1099 — the tombstone term's `¬foreign` conjunct (`0016:2211`). Nothing measures
-// `W_tombstone` yet, so the deployed loop always passes `Tombstone::Retain` and the term never
-// fires; #1099, which measures it, carries the conjunct.
 /// Whether `session` is `Completed` with an operator's expiry authorization that this step
 /// honours: the `Completed ∧ foreign ∧ authorized` term of the terminal predicate
 /// (`0016:2211-2213`; module doc, *The terminal delete*). Foreign is judged here, against the

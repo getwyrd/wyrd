@@ -997,11 +997,8 @@ impl Rig {
             fenced_at_millis: 2_000,
             clock_source: "wall",
         };
-        let publish = PublishRequest {
-            fresh_inode: inode,
-            completed_at_millis: 3_000,
-        };
-        complete_upload(&self.store.inner, id, &request, &publish)
+        let publish = PublishRequest { fresh_inode: inode };
+        complete_upload(&self.store.inner, id, &request, &publish, || 3_000)
             .await
             .expect("the Complete answers")
     }

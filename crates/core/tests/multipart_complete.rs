@@ -2908,10 +2908,10 @@ const STATED_PUBLISH_ROUNDS: u32 = 3;
 /// reason.
 const STATED_FLAT_CHUNKS: u64 = 158;
 
-/// What every leg's Complete publishes with.
+/// What every leg's Complete publishes with, beside the publication stamp's clock, which reads
+/// [`COMPLETED_AT`] unless a leg says otherwise.
 const PUBLISH: PublishRequest = PublishRequest {
     fresh_inode: FRESH_INODE,
-    completed_at_millis: COMPLETED_AT,
 };
 
 /// `len` deterministic body bytes, distinct per `seed`.
@@ -3280,6 +3280,7 @@ impl Rig {
             &self.up.id,
             &self.up.request(parts),
             &PUBLISH,
+            || COMPLETED_AT,
         )
         .await
     }
@@ -7115,6 +7116,256 @@ async fn g4_unbuilt_a_flip_that_cannot_be_built_while_a_segment_batch_is_held_se
             "every record, written once"
         );
         assert_eq!(rig.target().await, Some(PUT_INODE), "the name as bound");
+    })
+    .await;
+}
+
+// ─────────────────────────────── the publication stamp ───────────────────────────────
+
+/// `W_tombstone`, the custodian reaper's tombstone window (`wyrd_custodian`'s
+/// `reaper::W_TOMBSTONE_MILLIS`), written out: this crate's tests do not depend on the custodian.
+/// It is measured on the session clock from the publication stamp (`0016:2520`), so a stamp read
+/// before the flip's send spends part of the window before the publication exists.
+const W_TOMBSTONE: u64 = 120_000;
+
+/// An [`Interference`] on one commit of the Complete under test: it records the session clock's
+/// reading as the commit is sent, then moves that clock on by `by` before the store applies it —
+/// the time the commit takes in the store, as the session clock sees it.
+struct Takes {
+    clock: ManualClock,
+    by: u64,
+    sent_at: Mutex<Option<u64>>,
+}
+
+impl Takes {
+    fn new(clock: &ManualClock, by: u64) -> Arc<Self> {
+        Arc::new(Self {
+            clock: clock.clone(),
+            by,
+            sent_at: Mutex::new(None),
+        })
+    }
+
+    /// The script step: this, then the commit applied unchanged.
+    fn step(self: &Arc<Self>) -> OnCommit {
+        self.then(OnCommit::Pass)
+    }
+
+    /// The script step: this, then `then`.
+    fn then(self: &Arc<Self>, then: OnCommit) -> OnCommit {
+        OnCommit::Run(Interfere(self.clone()), Box::new(then))
+    }
+
+    /// The session clock's reading as the commit was sent.
+    fn sent_at(&self) -> u64 {
+        self.sent_at.lock().unwrap().expect("the commit was sent")
+    }
+}
+
+#[async_trait]
+impl Interference for Takes {
+    async fn run(&self, _store: &RedbMetadataStore) {
+        *self.sent_at.lock().unwrap() = Some(self.clock.now_millis());
+        self.clock.advance(self.by);
+    }
+}
+
+/// `rig`'s Complete of `list` through the wrapper, its session clock reading `clock`.
+async fn complete_on(
+    rig: &Rig,
+    list: &NamedParts,
+    clock: &ManualClock,
+) -> Result<CompleteOutcome, CompleteError> {
+    complete_upload(
+        &rig.up.store,
+        &rig.up.id,
+        &rig.up.request(list),
+        &PUBLISH,
+        || clock.now_millis(),
+    )
+    .await
+}
+
+/// The publication stamp `rig`'s `Completed` session record holds.
+async fn stamp_of(rig: &Rig) -> u64 {
+    let (_, session) = rig.up.session().await;
+    let SessionState::Completed { completion, .. } = session.state() else {
+        panic!("expected Completed, got {:?}", session.state());
+    };
+    completion.completed_at_millis
+}
+
+/// **A segment phase longer than `W_tombstone` does not spend the window (`0016:2520`).** A
+/// segmented publication whose fence takes a second and whose segment batch takes
+/// `W_tombstone + 1` on the session clock. The stamp the session record holds is no earlier than
+/// the clock's reading after the last segment write — it is the reading at the flip's send — the
+/// Complete answers it, and the identical retry straight after is answered `AlreadyCompleted`
+/// with that publication, sending nothing, with the whole window left. A stamp read before the
+/// segment phase would be `W_tombstone + 1` old the moment it was published: the reaper could end
+/// the tombstone before the client could retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stamp_a_segment_phase_longer_than_w_tombstone_spends_none_of_the_window() {
+    within(async {
+        let staged = staged_wide().await;
+        let rig = &staged.rig;
+        let clock = ManualClock::new(COMPLETED_AT);
+        let fence = Takes::new(&clock, 1_000);
+        let segments = Takes::new(&clock, W_TOMBSTONE + 1);
+        let flip = Takes::new(&clock, 0);
+        rig.up
+            .store
+            .script(vec![fence.step(), segments.step(), flip.step()], None);
+
+        let publication = published(complete_on(rig, &staged.list, &clock).await);
+
+        assert_eq!(
+            rig.up.store.take_commits().len(),
+            2 + SEGMENT_BATCHES,
+            "the fence, the segment batch, the flip"
+        );
+        let after_segments = segments.sent_at() + W_TOMBSTONE + 1;
+        let stamp = stamp_of(rig).await;
+        assert!(
+            stamp >= after_segments,
+            "stamped {stamp}, before the last segment write ended at {after_segments}"
+        );
+        assert_eq!(stamp, flip.sent_at(), "the reading at the flip's send");
+        assert_eq!(
+            publication.completed_at_millis, stamp,
+            "the Complete answers the recorded stamp"
+        );
+
+        let again = complete_on(rig, &staged.list, &clock).await;
+        let Ok(CompleteOutcome::AlreadyCompleted(recorded)) = again else {
+            panic!("expected AlreadyCompleted, got {again:?}");
+        };
+        assert_eq!(recorded, publication, "the recorded publication");
+        assert!(
+            rig.up.store.take_commits().is_empty(),
+            "the retry sends nothing"
+        );
+        assert_eq!(
+            (stamp + W_TOMBSTONE).checked_sub(clock.now_millis()),
+            Some(W_TOMBSTONE),
+            "the whole window is left for the retry"
+        );
+    })
+    .await;
+}
+
+/// **A flip the store holds for `D` is stamped at its send, and leaves `W_tombstone − D`.** A flat
+/// publication whose fence takes a second and whose flip the store holds for `D`, three quarters
+/// of `W_tombstone`, before it commits. The stamp is the session clock's reading immediately
+/// before the flip's send — not the one the request started at, not one after the commit — and
+/// the Complete answers it. The identical retry straight after is answered `AlreadyCompleted`
+/// with that publication, sending nothing, and the window left on the session clock is
+/// `W_tombstone − D`, no less: the flip's latency is the only part of it spent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stamp_a_delayed_flip_is_stamped_at_its_send_and_leaves_the_window_less_the_delay() {
+    within(async {
+        const DELAY: u64 = W_TOMBSTONE / 4 * 3;
+        let rig = rig().await;
+        let (list, _) = two_parts(&rig).await;
+        let clock = ManualClock::new(COMPLETED_AT);
+        let started = clock.now_millis();
+        let fence = Takes::new(&clock, 1_000);
+        let flip = Takes::new(&clock, DELAY);
+        rig.up.store.script(vec![fence.step(), flip.step()], None);
+
+        let publication = published(complete_on(&rig, &list, &clock).await);
+
+        assert_eq!(
+            rig.up.store.take_commits().len(),
+            2,
+            "the fence and the flip"
+        );
+        let stamp = stamp_of(&rig).await;
+        assert_eq!(
+            stamp,
+            flip.sent_at(),
+            "the reading immediately before the flip's send"
+        );
+        assert!(
+            stamp > started && stamp < clock.now_millis(),
+            "neither the reading the request started at ({started}) nor one after the commit \
+             ({}): {stamp}",
+            clock.now_millis()
+        );
+        assert_eq!(
+            publication.completed_at_millis, stamp,
+            "the Complete answers the recorded stamp"
+        );
+
+        let again = complete_on(&rig, &list, &clock).await;
+        let Ok(CompleteOutcome::AlreadyCompleted(recorded)) = again else {
+            panic!("expected AlreadyCompleted, got {again:?}");
+        };
+        assert_eq!(recorded, publication, "the recorded publication");
+        assert!(
+            rig.up.store.take_commits().is_empty(),
+            "the retry sends nothing"
+        );
+        assert_eq!(
+            (stamp + W_TOMBSTONE).checked_sub(clock.now_millis()),
+            Some(W_TOMBSTONE - DELAY),
+            "the window left is W_tombstone − D, no less"
+        );
+    })
+    .await;
+}
+
+/// **A flip that landed answered unknown is matched by the record it sent, its stamp the
+/// reading at its send.** A flat publication whose flip the store applies and answers
+/// `CommitUnknownResult` (either `may_still_commit`) while the session clock moves on by
+/// `W_tombstone / 4`. The read after it finds the `Completed` record the flip put — stamped at the
+/// flip's send — and the Complete answers `Published` with that publication, sending nothing
+/// after the flip. The record kept for the flip in doubt is the one built for the stamp sent; a
+/// record built for any other reading of the clock would not match what landed, and the request
+/// would answer `AlreadyCompleted` instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stamp_a_landed_flip_answered_unknown_is_matched_by_the_record_it_sent() {
+    within(async {
+        for may_still_commit in [false, true] {
+            let rig = rig().await;
+            let (list, object) = two_parts(&rig).await;
+            let clock = ManualClock::new(COMPLETED_AT);
+            let fence = Takes::new(&clock, 1_000);
+            let flip = Takes::new(&clock, W_TOMBSTONE / 4);
+            let landed = OnCommit::Unknown {
+                applied: true,
+                may_still_commit,
+            };
+            rig.up
+                .store
+                .script(vec![fence.step(), flip.then(landed)], None);
+
+            let outcome = complete_on(&rig, &list, &clock).await;
+
+            let Ok(CompleteOutcome::Published(publication)) = outcome else {
+                panic!("may_still_commit={may_still_commit}: expected Published, got {outcome:?}");
+            };
+            assert_eq!(
+                rig.up.store.take_commits().len(),
+                2,
+                "may_still_commit={may_still_commit}: the fence, the flip, and nothing after"
+            );
+            let stamp = stamp_of(&rig).await;
+            assert_eq!(
+                stamp,
+                flip.sent_at(),
+                "may_still_commit={may_still_commit}: the reading at the flip's send"
+            );
+            assert_eq!(
+                publication.completed_at_millis, stamp,
+                "may_still_commit={may_still_commit}: the Complete answers the recorded stamp"
+            );
+            let expected = Publication {
+                completed_at_millis: stamp,
+                ..fresh_publication(&list)
+            };
+            assert_eq!(publication, expected, "may_still_commit={may_still_commit}");
+            assert_eq!(rig.read(FRESH_INODE).await, object, "byte for byte");
+        }
     })
     .await;
 }

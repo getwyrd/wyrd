@@ -707,9 +707,8 @@ async fn b_rec_a_completes_published_part_records_are_drained_and_nothing_else_i
     };
     let publish = PublishRequest {
         fresh_inode: FRESH_INODE,
-        completed_at_millis: 3_000,
     };
-    let outcome = complete_upload(&store.inner, &id, &complete, &publish).await;
+    let outcome = complete_upload(&store.inner, &id, &complete, &publish, || 3_000).await;
     assert!(
         matches!(outcome, Ok(CompleteOutcome::Published(_))),
         "{outcome:?}"

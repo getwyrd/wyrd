@@ -80,9 +80,11 @@
 //! store gave them, never reinterpreted: the retry loop around a lost flip (`R_publish`,
 //! `0016:926-941`) and the re-read after an unknown result are the caller's.
 //!
-//! **Clock.** This module reads no clock. The root's `modified` is the caller's stamp,
-//! ordered after a superseded prior's by [`overwrite_modified`] (#768), which reads none
-//! either (ADR-0009).
+//! **Clock.** This module owns no clock. The root's `modified` is the caller's stamp, ordered
+//! after a superseded prior's by [`overwrite_modified`] (#768), which reads none either
+//! (ADR-0009). [`publish`] takes that stamp as a value; the crate's `publish_stamped` reads it once
+//! on the caller's own clock at the flip, after the segment phase, so a stamp that opens a window
+//! on the published record is never older than the segment phase (#1099).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -447,6 +449,107 @@ pub async fn publish(
     publication: &Publication<'_>,
 ) -> Result<CommitOutcome> {
     let prepared = prepare(publication)?;
+    if segment_phase(store, publication, &prepared).await? == CommitOutcome::Conflict {
+        return Ok(CommitOutcome::Conflict);
+    }
+    store.commit(prepared.flip).await
+}
+
+/// The publication stamp the flip is checked at before any I/O, in [`publish_stamped`]: the widest
+/// a stamp renders, so no stamp the clock can read makes the flip longer than the one checked.
+pub(crate) const WIDEST_STAMP: u64 = u64::MAX;
+
+/// A flip **stamped at the flip** (#1099): the caller's flip contribution at [`WIDEST_STAMP`],
+/// and the hook [`publish_stamped`] calls at the flip to read the stamp and build the
+/// contribution it sends.
+pub(crate) struct StampedFlip<'s> {
+    /// The caller's flip contribution stamped [`WIDEST_STAMP`]: what every refusal is decided on
+    /// before any I/O. It is checked, never sent. A contribution whose real stamp moves its
+    /// encoding past this one's is refused at the flip, after the segment phase.
+    pub widest: WriteBatch,
+    /// Read the publication stamp on the clock that owns the record the flip stamps, and return
+    /// it with the caller's contribution at that stamp: the one sent. Called **once** by a
+    /// [`publish_stamped`] that reaches its flip — after the segment phase is read back durable,
+    /// immediately before the flip is built and sent, with nothing awaited in between — and never
+    /// by one that stops before it. So the caller keeps what it built with the contribution (the
+    /// record it puts, the answer it earns) from the same construction, without building it again.
+    pub at_flip: &'s mut (dyn FnMut() -> (u64, WriteBatch) + Send),
+}
+
+/// [`publish`], with the publication stamp read **at the flip** (`0016:2520`, #1099): the root's
+/// `modified` and the caller's flip contribution carry the one reading `flip.at_flip` takes, after
+/// the segment phase is read back durable and immediately before the flip is built and sent.
+/// `publication.meta.modified` and `publication.flip_contribution` are not read: the flip is the
+/// one `flip.at_flip` builds for that reading.
+///
+/// A slow segment phase therefore never ages the stamp before it is published, and the record a
+/// stamp opens a window on (#658's `Completed` session, which `W_tombstone` is measured from)
+/// carries the instant its own publication commit was sent. The commit's own latency, from send
+/// to landing, is the one interval the stamp does not see.
+///
+/// The order is [`publish`]'s, its every refusal decided before any I/O as there — on
+/// `flip.widest`, at [`WIDEST_STAMP`], the widest a stamp encodes — and the flip built again for
+/// the stamp read and checked once more before it is sent. It is **one call over one store**: the
+/// segments it reads back durable and the flip that names them go to the same `store`, and no
+/// phase of it is a public entry of its own.
+pub(crate) async fn publish_stamped(
+    store: &impl MetadataStore,
+    publication: &Publication<'_>,
+    flip: StampedFlip<'_>,
+) -> Result<CommitOutcome> {
+    let StampedFlip { widest, at_flip } = flip;
+    let widest_meta = stamped_meta(publication.meta, WIDEST_STAMP);
+    let checked = restamped(publication, &widest_meta, widest);
+    let prepared = prepare(&checked)?;
+    if segment_phase(store, publication, &prepared).await? == CommitOutcome::Conflict {
+        return Ok(CommitOutcome::Conflict);
+    }
+    // The stamp, read now: every segment is durable and read back, and nothing is awaited between
+    // this reading and the flip's send.
+    let (stamp, contribution) = at_flip();
+    let meta = stamped_meta(publication.meta, stamp);
+    let at = restamped(publication, &meta, contribution);
+    let flip = flip_of(&at, &prepared.flip_inputs)?;
+    store.commit(flip).await
+}
+
+/// `meta` with its `modified` set to `stamp`.
+fn stamped_meta(meta: &ObjectMeta, stamp: u64) -> ObjectMeta {
+    ObjectMeta {
+        modified: Some(stamp),
+        ..meta.clone()
+    }
+}
+
+/// `p` with `meta` and `flip_contribution` in place of its own.
+fn restamped<'p>(
+    p: &Publication<'p>,
+    meta: &'p ObjectMeta,
+    flip_contribution: WriteBatch,
+) -> Publication<'p> {
+    Publication {
+        parent: p.parent,
+        name: p.name,
+        root: p.root,
+        group: p.group.clone(),
+        chunks: p.chunks,
+        meta,
+        fence_key: p.fence_key,
+        segment_contribution: p.segment_contribution,
+        resume_from: p.resume_from,
+        byte_budget: p.byte_budget,
+        ops_budget: p.ops_budget,
+        flip_contribution,
+    }
+}
+
+/// Steps 2 to 4 of [`publish`]: the group's range read, the segment batches, and the range read
+/// back durable — nothing for a flat publication. `Conflict` when a segment batch lost.
+async fn segment_phase(
+    store: &impl MetadataStore,
+    publication: &Publication<'_>,
+    prepared: &Prepared,
+) -> Result<CommitOutcome> {
     if !prepared.rows.is_empty() {
         let count = prepared.rows.len();
         let resume = publication.resume_from as usize;
@@ -461,7 +564,7 @@ pub async fn publish(
         let durable = read_group(store, &publication.group, count).await?;
         check_durable(&prepared.rows, &durable, count)?;
     }
-    store.commit(prepared.flip).await
+    Ok(CommitOutcome::Committed)
 }
 
 /// One planned segment record.
@@ -482,6 +585,19 @@ struct Prepared {
     rows: Vec<Row>,
     batches: Vec<SegmentBatch>,
     flip: WriteBatch,
+    /// What the flip was built from besides the publication, so [`publish_stamped`] builds it
+    /// again for the stamp it reads without planning the segments twice.
+    flip_inputs: FlipInputs,
+}
+
+/// The planned root and the fence track the flip is built and checked against ([`flip_of`]).
+struct FlipInputs {
+    chunk_map: ChunkMap,
+    size: u64,
+    track: Vec<Bytes>,
+    owned: Owned,
+    budget_bytes: u64,
+    budget_ops: u64,
 }
 
 /// Every refusal decidable from the inputs, and the batches they were decided on.
@@ -516,14 +632,37 @@ fn prepare(p: &Publication<'_>) -> std::result::Result<Prepared, PublicationErro
             return Err(PublicationError::FenceOffCursor { phase });
         }
     }
-    check_flip_fence(&p.flip_contribution, &owned, p.fence_key, &track)?;
-    let root = root_record(p, chunk_map, size)?;
-    let flip = flip_batch(p, &root, budget_bytes, budget_ops)?;
+    let flip_inputs = FlipInputs {
+        chunk_map,
+        size,
+        track,
+        owned,
+        budget_bytes,
+        budget_ops,
+    };
+    let flip = flip_of(p, &flip_inputs)?;
     Ok(Prepared {
         rows,
         batches,
         flip,
+        flip_inputs,
     })
+}
+
+/// The flip of `p` over `inputs`, every flip refusal checked: the contribution's fence rules
+/// ([`check_flip_fence`]), the root ([`root_record`]) and both envelopes ([`flip_batch`]).
+fn flip_of(
+    p: &Publication<'_>,
+    inputs: &FlipInputs,
+) -> std::result::Result<WriteBatch, PublicationError> {
+    check_flip_fence(
+        &p.flip_contribution,
+        &inputs.owned,
+        p.fence_key,
+        &inputs.track,
+    )?;
+    let root = root_record(p, inputs.chunk_map.clone(), inputs.size)?;
+    flip_batch(p, &root, inputs.budget_bytes, inputs.budget_ops)
 }
 
 /// The root's chunk map, the object's size, and the segment records (none for a flat map).

@@ -8633,9 +8633,8 @@ mod reaper_rows {
         };
         let publish = PublishRequest {
             fresh_inode: 0x00c0_ffee,
-            completed_at_millis: at,
         };
-        complete_upload(meta, id, &request, &publish).await
+        complete_upload(meta, id, &request, &publish, || at).await
     }
 
     /// A [`MemMeta`] that, handed the first commit putting `mpu:<id>` — the reaper's idle fence
@@ -8879,6 +8878,469 @@ mod reaper_rows {
         assert!(
             meta.value(&part_record.0).is_some(),
             "the part just committed survives"
+        );
+    }
+
+    // ---- the tombstone window: a `Completed` session's exit (`0016:2211`, `:2520`) ----
+
+    /// `W_tombstone`, the window the shipped reaper policy judges a tombstone by.
+    const W: u64 = wyrd_custodian::reaper::W_TOMBSTONE_MILLIS;
+
+    /// The admission count `meta` holds.
+    async fn counted(meta: &dyn MetadataStore) -> u64 {
+        let ledger = meta.get(MPUCTL_KEY).await.unwrap().expect("the ledger");
+        decode_admission_record(&ledger).unwrap().count()
+    }
+
+    /// The production `CompleteMultipartUpload` of `id`, naming `parts`, its session clock the
+    /// reaper's own `clock`: fenced at its reading as the request starts, and stamped by the
+    /// committer at the reading it takes.
+    async fn complete_on(
+        meta: &impl MetadataStore,
+        id: &UploadId,
+        parts: &NamedParts,
+        clock: &ManualClock,
+    ) -> std::result::Result<CompleteOutcome, CompleteError> {
+        let object = format!("{BUCKET}/{id}");
+        let request = CompleteRequest {
+            bucket: BUCKET,
+            parent: COMPLETE_PARENT,
+            object: &object,
+            parts,
+            fenced_at_millis: wyrd_testkit::Clock::now_millis(clock),
+            clock_source: WALL_CLOCK_SOURCE,
+        };
+        let publish = PublishRequest {
+            fresh_inode: 0x00c0_ffee,
+        };
+        complete_upload(meta, id, &request, &publish, || {
+            wyrd_testkit::Clock::now_millis(clock)
+        })
+        .await
+    }
+
+    /// A [`MemMeta`] whose two commits putting `mpu:<id>` — the production Complete's fence and
+    /// its flip — each take a latency the row drew, on the reaper's own clock: the clock's reading
+    /// as the commit is sent is recorded, then the clock moves on by the latency before the store
+    /// applies it. With the flip sent and not yet applied, a whole reaper pass runs at that
+    /// instant: the race between the Complete and the reaper.
+    struct InFlight {
+        inner: MemMeta,
+        id: UploadId,
+        clock: ManualClock,
+        latencies: Mutex<Vec<u64>>,
+        sent_at: Mutex<Vec<u64>>,
+        /// The session's state after the pass that ran with the flip in flight.
+        reaped_in_flight: Mutex<Option<Option<SessionState>>>,
+    }
+
+    #[async_trait]
+    impl MetadataStore for InFlight {
+        async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+            self.inner.get(key).await
+        }
+
+        async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+            self.inner.scan(prefix).await
+        }
+
+        async fn scan_page(
+            &self,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: usize,
+        ) -> Result<wyrd_traits::ScanPage> {
+            self.inner.scan_page(prefix, after, limit).await
+        }
+
+        async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+            let key = mpu_key(&self.id);
+            let latency = if batch.puts.iter().any(|(put, _)| *put == key) {
+                let mut left = self.latencies.lock().unwrap();
+                (!left.is_empty()).then(|| (left.remove(0), left.is_empty()))
+            } else {
+                None
+            };
+            if let Some((latency, flip)) = latency {
+                let sent = wyrd_testkit::Clock::now_millis(&self.clock);
+                self.sent_at.lock().unwrap().push(sent);
+                self.clock.advance(latency);
+                if flip {
+                    reap(&self.inner, &self.clock).await;
+                    let state = self
+                        .inner
+                        .get(&key)
+                        .await?
+                        .map(|value| decode_session_record(&value).unwrap().state().clone());
+                    *self.reaped_in_flight.lock().unwrap() = Some(state);
+                }
+            }
+            self.inner.commit(batch).await
+        }
+    }
+
+    /// **The Complete/reap race on the reaper's own clock** (`0016:2211`, `:2520`). A session
+    /// made by the production Create, one part committed, completed by the production Complete
+    /// whose session clock is the reaper's [`ManualClock`]. Its fence and its flip each take a
+    /// latency drawn from the seed below `W_tombstone`, and a reaper pass runs while the flip is
+    /// in flight, which leaves the session `Completing`. The publication is stamped with the
+    /// clock's reading at the flip's send. At instants drawn from the seed up to and including
+    /// the window's last tick, every reap leaves the tombstone byte for byte, the identical retry
+    /// is answered `AlreadyCompleted` with the recorded publication, and the session is still
+    /// counted; the instants are measured from the flip's send, and the recorded stamp is that
+    /// send's reading. A tick past the window, with nothing owed, the terminal delete ends it
+    /// within four passes: no record, no obligation, the slot released, the object still
+    /// published, the retry answered `NoSuchUpload`. A stamp read before the flip's send makes
+    /// the reap at the window's last tick end the tombstone early.
+    pub(super) async fn prop_tombstone_window_race(rng: &mut ChaCha8Rng) {
+        let (t0, _) = ages(rng);
+        let clock = ManualClock::new(t0);
+        let id = upload(0x9b);
+        let part_chunk = chunk(0x9b_0001, [1, 2, 3]);
+        let (inner, named) =
+            created_with_one_part(&id, t0 - HOUR, &part_chunk, t0 - HOUR / 2).await;
+        let (fence_latency, flip_latency) = (draw(rng, 1, W), draw(rng, 1, W));
+        let meta = InFlight {
+            inner,
+            id: id.clone(),
+            clock: clock.clone(),
+            latencies: Mutex::new(vec![fence_latency, flip_latency]),
+            sent_at: Mutex::new(Vec::new()),
+            reaped_in_flight: Mutex::new(None),
+        };
+        let context = format!("from {t0}: fence {fence_latency} ms, flip {flip_latency} ms");
+
+        let answered = complete_on(&meta, &id, &named, &clock).await;
+
+        let Ok(CompleteOutcome::Published(publication)) = answered else {
+            panic!("the Complete publishes: {answered:?} — {context}");
+        };
+        let sent_at = meta.sent_at.lock().unwrap().clone();
+        assert_eq!(sent_at.len(), 2, "the fence and the flip — {context}");
+        let flip_sent = sent_at[1];
+        let in_flight = meta.reaped_in_flight.lock().unwrap().take();
+        assert!(
+            matches!(in_flight, Some(Some(SessionState::Completing { .. }))),
+            "a pass with the flip in flight leaves the session Completing: {in_flight:?} — \
+             {context}"
+        );
+        let tombstone = meta
+            .inner
+            .get(&mpu_key(&id))
+            .await
+            .unwrap()
+            .expect("the tombstone");
+        let object = metadata::dirent_key(COMPLETE_PARENT, &format!("{BUCKET}/{id}"));
+
+        // The window, as the client has it, runs from the flip's send: every reap up to its last
+        // tick keeps the tombstone.
+        let now = wyrd_testkit::Clock::now_millis(&clock);
+        let mut instants: Vec<u64> = (0..4).map(|_| draw(rng, now, flip_sent + W + 1)).collect();
+        instants.push(flip_sent + W);
+        instants.sort_unstable();
+        for at in instants {
+            clock.set(at);
+            reap(&meta.inner, &clock).await;
+            let age = at - flip_sent;
+            assert_eq!(
+                meta.inner.get(&mpu_key(&id)).await.unwrap(),
+                Some(tombstone.clone()),
+                "the tombstone survives a reap {age} ms after the flip's send — {context}"
+            );
+            let retry = complete_on(&meta.inner, &id, &named, &clock).await;
+            assert!(
+                matches!(&retry, Ok(CompleteOutcome::AlreadyCompleted(recorded)) if *recorded == publication),
+                "the identical retry {age} ms after the flip's send is answered from the \
+                 tombstone: {retry:?} — {context}"
+            );
+            assert_eq!(counted(&meta.inner).await, 1, "still counted — {context}");
+        }
+        let stamp = match decode_session_record(&tombstone).unwrap().state() {
+            SessionState::Completed { completion, .. } => completion.completed_at_millis,
+            other => panic!("a Completed session, found {other:?} — {context}"),
+        };
+        assert_eq!(
+            stamp, flip_sent,
+            "stamped at the flip's send, on the reaper's clock — {context}"
+        );
+        assert_eq!(publication.completed_at_millis, stamp, "{context}");
+
+        clock.set(stamp + W + 1);
+        for _ in 0..4 {
+            if meta.inner.get(&mpu_key(&id)).await.unwrap().is_none() {
+                break;
+            }
+            reap(&meta.inner, &clock).await;
+        }
+        assert_eq!(
+            meta.inner.get(&mpu_key(&id)).await.unwrap(),
+            None,
+            "a tick past the window, owing nothing, the tombstone ends — {context}"
+        );
+        for mode in RetireMode::ALL {
+            assert!(
+                meta.inner
+                    .scan(&retire_session_range(mode, &id))
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "nothing owed — {context}"
+            );
+        }
+        assert_eq!(
+            counted(&meta.inner).await,
+            0,
+            "the slot released once — {context}"
+        );
+        assert!(
+            meta.inner.get(&object).await.unwrap().is_some(),
+            "the object stays published — {context}"
+        );
+        let retry = complete_on(&meta.inner, &id, &named, &clock).await;
+        assert!(
+            matches!(retry, Ok(CompleteOutcome::Refused(Refusal::NoSuchUpload))),
+            "past the window the retry is refused: {retry:?} — {context}"
+        );
+    }
+
+    /// The tombstone the terminal-delete rows end, and the peer counted beside it.
+    fn terminal_ids() -> (UploadId, UploadId) {
+        (upload(0x9c), upload(0x9d))
+    }
+
+    /// A wall-clocked `Completed@4` session of `id`, its publication stamped `stamp`, in the
+    /// codec's own spelling.
+    fn completed_at(id: &UploadId, stamp: u64) -> (Vec<u8>, Bytes) {
+        let json = format!(
+            "{{\"parent\":42,\"object\":\"bucket/{id}\",\"created_at_millis\":{},\
+             \"clock_source\":\"wall\",\"segment_nonce\":\"{id}\",\"epoch\":4,\"attempts\":1,\
+             \"state\":{{\"kind\":\"Completed\",\"completion\":{{\"inode\":7,\"version\":1,\
+             \"etag\":\"{}-1\",\"completed_at_millis\":{stamp},\"complete_fingerprint\":\"{}\"}}}}}}",
+            stamp - HOUR,
+            "ab".repeat(32),
+            "cd".repeat(32)
+        );
+        (mpu_key(id), canonical!(SessionRecord, json))
+    }
+
+    /// What the terminal-delete rows seed at the reaper's instant `now`: the tombstone a tick past
+    /// its window, owing nothing, holding the slot of a part request its Complete overtook; the
+    /// peer, inside its window; and `mpuctl` counting both.
+    fn terminal_records(now: u64) -> Vec<(Vec<u8>, Bytes)> {
+        let (id, peer) = terminal_ids();
+        vec![
+            ledger(2),
+            completed_at(&id, now - W - 1),
+            slot(&id, 2, now - DAY, now - DAY + LEASE),
+            completed_at(&peer, now),
+        ]
+    }
+
+    /// A store over `inner` whose `at`-th call is the process's crash: that call never returns
+    /// (a commit there reaches the store first when `lands`, and its answer is lost), and the
+    /// pass is dropped with it. No call may follow it.
+    struct Crash<'a> {
+        inner: &'a MemMeta,
+        at: usize,
+        lands: bool,
+        calls: std::sync::atomic::AtomicUsize,
+        crashed: AtomicBool,
+    }
+
+    impl<'a> Crash<'a> {
+        fn new(inner: &'a MemMeta, at: usize, lands: bool) -> Self {
+            Self {
+                inner,
+                at,
+                lands,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                crashed: AtomicBool::new(false),
+            }
+        }
+
+        /// Enter one call: whether it is the crash point.
+        fn enter(&self) -> bool {
+            assert!(
+                !self.crashed.load(Ordering::SeqCst),
+                "no I/O after the crash point (call {})",
+                self.at
+            );
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let crash = call == self.at;
+            self.crashed.store(crash, Ordering::SeqCst);
+            crash
+        }
+    }
+
+    #[async_trait]
+    impl MetadataStore for Crash<'_> {
+        async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+            if self.enter() {
+                return std::future::pending().await;
+            }
+            self.inner.get(key).await
+        }
+
+        async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+            if self.enter() {
+                return std::future::pending().await;
+            }
+            self.inner.scan(prefix).await
+        }
+
+        async fn scan_page(
+            &self,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: usize,
+        ) -> Result<wyrd_traits::ScanPage> {
+            if self.enter() {
+                return std::future::pending().await;
+            }
+            self.inner.scan_page(prefix, after, limit).await
+        }
+
+        async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+            if self.enter() {
+                if self.lands {
+                    self.inner.commit(batch).await?;
+                }
+                return std::future::pending().await;
+            }
+            self.inner.commit(batch).await
+        }
+    }
+
+    /// Where a crashed pass left the tombstone.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Ended {
+        /// The tombstone and its slot as seeded, both sessions counted.
+        Not,
+        /// The tombstone and its slot gone, exactly one slot released.
+        Whole,
+    }
+
+    /// The calls one uncrashed pass makes over [`terminal_records`].
+    async fn terminal_calls(now: u64) -> usize {
+        let inner = MemMeta::default();
+        inner.kv.lock().unwrap().extend(terminal_records(now));
+        let counting = Crash::new(&inner, usize::MAX, false);
+        reap(&counting, &ManualClock::new(now)).await;
+        counting.calls.load(Ordering::SeqCst)
+    }
+
+    /// Seed [`terminal_records`], crash a reaper pass at its `at`-th store call, and judge the
+    /// store: the tombstone as seeded or wholly ended, never a third state; the peer always as
+    /// seeded. Then drain to convergence: the tombstone gone and the count one lower than seeded,
+    /// exactly, and a further pass changes neither.
+    pub(super) async fn terminal_crash_at(now: u64, at: usize, lands: bool) -> Ended {
+        let (id, peer) = terminal_ids();
+        let seeded = terminal_records(now);
+        let inner = MemMeta::default();
+        inner.kv.lock().unwrap().extend(seeded.clone());
+        let clock = ManualClock::new(now);
+        let crash = Crash::new(&inner, at, lands);
+
+        let cut = madsim::time::timeout(Duration::from_secs(1), reap(&crash, &clock)).await;
+
+        let context = format!("crashed at call {at} (lands: {lands}): {cut:?}");
+        assert_eq!(
+            cut.is_err(),
+            crash.crashed.load(Ordering::SeqCst),
+            "a pass ends only uncrashed — {context}"
+        );
+        let peer_seeded = seeded[3].clone();
+        assert_eq!(
+            inner.get(&peer_seeded.0).await.unwrap(),
+            Some(peer_seeded.1.clone()),
+            "the peer is as seeded — {context}"
+        );
+        let record = inner.get(&mpu_key(&id)).await.unwrap();
+        let slots = inner.scan(&slot_range(&id)).await.unwrap();
+        let count = counted(&inner).await;
+        let ended = if record.as_ref() == Some(&seeded[1].1) {
+            assert_eq!(
+                (slots, count),
+                (vec![seeded[2].clone()], 2),
+                "the tombstone as seeded keeps its slot and its count — {context}"
+            );
+            Ended::Not
+        } else {
+            assert_eq!(
+                (record, slots, count),
+                (None, Vec::new(), 1),
+                "the tombstone is as seeded or wholly ended — {context}"
+            );
+            Ended::Whole
+        };
+
+        for _ in 0..4 {
+            reap(&inner, &clock).await;
+        }
+        for pass in ["converged", "converged, one pass on"] {
+            assert_eq!(
+                (
+                    inner.get(&mpu_key(&id)).await.unwrap(),
+                    inner.scan(&slot_range(&id)).await.unwrap(),
+                    counted(&inner).await
+                ),
+                (None, Vec::new(), 1),
+                "{pass}: the tombstone ended, the true count — {context}"
+            );
+            assert_eq!(
+                inner.get(&mpu_key(&peer)).await.unwrap(),
+                Some(peer_seeded.1.clone()),
+                "{pass}: the peer is as seeded — {context}"
+            );
+            reap(&inner, &clock).await;
+        }
+        ended
+    }
+
+    /// **The campaign row:** a reaper pass over a tombstone past its window crashed at a store
+    /// call drawn from the seed, its commit landing or not.
+    pub(super) async fn prop_tombstone_terminal_crash_never_strands(rng: &mut ChaCha8Rng) {
+        let (now, _) = ages(rng);
+        let calls = terminal_calls(now).await;
+        let at = draw(rng, 1, calls as u64 + 1) as usize;
+        terminal_crash_at(now, at, rng.next_u32() % 2 == 1).await;
+    }
+
+    /// **Every step of the terminal delete is crashed.** A crash at each store call of the pass,
+    /// its commit lost and landed, is judged and converged. The sweep must see the tombstone left
+    /// as seeded and wholly ended, flip between the two exactly once for each commit fate, and
+    /// find the terminal delete's own commit: a call where the lost commit leaves the tombstone
+    /// and the landed one ends it.
+    pub(super) async fn prop_tombstone_terminal_crash_reaches_both_sides() {
+        let now = 40 * DAY;
+        let calls = terminal_calls(now).await;
+        assert!(calls >= 2, "a pass reads before it deletes: {calls} calls");
+        let mut seen = Vec::new();
+        for lands in [false, true] {
+            let ended: Vec<Ended> = {
+                let mut ended = Vec::new();
+                for at in 1..=calls {
+                    ended.push(terminal_crash_at(now, at, lands).await);
+                }
+                ended
+            };
+            let flips = ended.windows(2).filter(|w| w[0] != w[1]).count();
+            assert_eq!(flips, 1, "lands: {lands}: {ended:?}");
+            assert_eq!(
+                ended.first(),
+                Some(&Ended::Not),
+                "lands: {lands}: {ended:?}"
+            );
+            assert_eq!(
+                ended.last(),
+                Some(&Ended::Whole),
+                "lands: {lands}: {ended:?}"
+            );
+            seen.push(ended);
+        }
+        assert!(
+            (0..calls).any(|at| seen[0][at] == Ended::Not && seen[1][at] == Ended::Whole),
+            "no crash fell at the terminal delete's own commit: {seen:?}"
         );
     }
 }
@@ -10387,6 +10849,24 @@ dst_campaign_test! {
 dst_campaign_test! {
     async fn reaper_complete_race_both_interleavings() {
         reaper_rows::prop_complete_race(&mut rand_seed()).await;
+    }
+}
+
+dst_campaign_test! {
+    async fn reaper_tombstone_window_race_on_the_reapers_clock() {
+        reaper_rows::prop_tombstone_window_race(&mut rand_seed()).await;
+    }
+}
+
+dst_campaign_test! {
+    async fn reaper_tombstone_terminal_crash_never_strands() {
+        reaper_rows::prop_tombstone_terminal_crash_never_strands(&mut rand_seed()).await;
+    }
+}
+
+dst_campaign_test! {
+    async fn reaper_tombstone_terminal_crash_reaches_both_sides() {
+        reaper_rows::prop_tombstone_terminal_crash_reaches_both_sides().await;
     }
 }
 

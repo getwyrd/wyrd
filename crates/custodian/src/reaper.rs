@@ -53,7 +53,18 @@
 //!    left to the retirement leg, which reads no session timestamp and walks, drains and deletes
 //!    it as any other. A foreign-clocked **`Open`** session has no exit but an operator's
 //!    (`0016:1986-2000`, #633), so it is **held** — named and counted, the pass
-//!    [`Reconciled::Blocked`] — never reported as nothing to reap.
+//!    [`Reconciled::Blocked`] — never reported as nothing to reap. So is a foreign-clocked
+//!    **`Completed`** session: its tombstone window is measured from its own
+//!    `completed_at_millis`, which no clock of this reaper judges, so its record and slot stay
+//!    until an operator authorizes its expiry (`0016:1905-1908`, #1019) — while its owned walk
+//!    and its obligations still drain, since neither reads a stamp.
+//!
+//!    Per `Completed` session, **the tombstone window** (`0016:2211`): judged by the one
+//!    comparison the retirement leg's terminal delete also decides by ([`Tombstone::judge`]), on
+//!    the session's own stamp, this pass's clock and its `clock_source`. The leg deletes a session
+//!    past `W_tombstone` once nothing is owed for it; the pass names what it keeps for a reason no
+//!    window ends — a foreign clock, above, or a `completed_at_millis` ahead of this clock by more
+//!    than [`DELTA_CLOCK_MILLIS`] — as held.
 //! 4. Per owned `Open` session, the two arms (`0016:1910-1915`):
 //!    * **(ii) the residency ceiling**: `now - created_at > W_session` fences, whatever the
 //!      session's liveness, with **no** slot preconditions (`0016:1888-1890`) — the administrative
@@ -168,10 +179,9 @@
 //!
 //! # Not here
 //!
-//! The `Completing` exits, the tombstone window and the `G_orphan`/`B_ops` calibration are
-//! 625.3's; [`ReaperPolicy`] is where their windows go, and [`ReaperPolicy::tombstone`] is the
-//! one input the retirement leg already reads from it. The deployment shapes beyond the fleet
-//! loop and the one-shot are 625.2's.
+//! The `Completing` exits and the `G_orphan`/`B_ops` calibration are 625.3's; [`ReaperPolicy`] is
+//! where their windows go, beside [`ReaperPolicy::tombstone`], the input the retirement leg reads
+//! from it. The deployment shapes beyond the fleet loop and the one-shot are 625.2's.
 
 use std::slice;
 
@@ -187,7 +197,7 @@ use wyrd_traits::{classify, CommitOutcome, ErrorClass, MetadataStore, Result, Wr
 
 use crate::gc::{checked_page, object_name, DELTA_CLOCK_MILLIS};
 use crate::reconciliation::Reconciled;
-use crate::retirement::{Tombstone, LEDGER_KEY_MAX_LEN};
+use crate::retirement::{Tombstone, Verdict, LEDGER_KEY_MAX_LEN};
 
 /// One day, in milliseconds.
 const DAY_MILLIS: u64 = 24 * 60 * 60 * 1_000;
@@ -205,10 +215,46 @@ pub const W_OPEN_MILLIS: u64 = 7 * DAY_MILLIS;
 /// Bounded `≥ 21 days` (#625's scope), checked below.
 pub const W_SESSION_MILLIS: u64 = 30 * DAY_MILLIS;
 
+/// `W_tombstone` — how long a `Completed` session keeps its record, so an identical Complete retry
+/// answers `AlreadyCompleted` with the recorded ETag rather than `NoSuchUpload` (`0016:899-910`,
+/// `:965-969`): **two minutes**. Past it, and once nothing is owed for the session — its
+/// `retire:` obligations drained and its owned `sidx:` range walked empty — the retirement leg
+/// deletes the record and releases its `mpuctl` slot (`0016:574`, `:2211`). Kept below
+/// [`W_OPEN_MILLIS`], checked below.
+///
+/// **When it starts.** At the session's `completed_at_millis`, the stamp the publication commit
+/// itself carries: Complete reads it on the session's clock after its last segment write,
+/// immediately before it sends the flip (`wyrd_core::multipart::complete`, `0016:2520`). Nothing
+/// is awaited between that reading and the send, but the flip's own commit latency — from send
+/// to landing — comes off the client's window, and no deadline the store trait imposes bounds it
+/// at 0016's five-second transaction envelope (`0016:622`). What bounds a commit that lands is
+/// each backend's own deadline: TiKV's whole commit runs under `WYRD_TIKV_OPERATION_TIMEOUT_MS`
+/// (50 s by default), FoundationDB's under `WYRD_FDB_TRANSACTION_TIMEOUT_MS` (10 s by default; a
+/// transaction older than 5 s fails as not committed), and redb's is local I/O with none. So with
+/// the defaults a client keeps at least 70 s of the window on TiKV. **A deadline configured at or
+/// above `W_tombstone` leaves no retry window**: a flip that lands that late is past it on
+/// landing. A commit past its deadline answers an unknown outcome, and a recovery read that
+/// lands after the window is 0016's registered X33 (`0016:2572`). The reaper adds no margin
+/// beyond 0016's predicate.
+///
+/// **The throughput ceiling.** A tombstone is counted by admission (`0016:965-969`), so a
+/// completed upload holds its slot for at least `W_tombstone`, plus up to one loop interval
+/// before the pass that finds it past the window (`--interval-secs`, 30 s by default), plus the
+/// drain of what it owes once that drain runs longer than the window (its `{parts}` obligations
+/// and owned residue; a pass's session leg runs before its ledger walk, so an obligation drained
+/// in one pass lets the record go in the next). With the defaults and a drain that finishes inside
+/// the window that is 150 s, so the shipped [`wyrd_core::multipart::MAX_SESSIONS`] (46) bounds
+/// sustained completions at about 46 per 150 s — some 18 a minute — before Create answers
+/// `503 SlowDown`, and lower by however long each upload stays `Open`.
+pub const W_TOMBSTONE_MILLIS: u64 = 2 * 60 * 1_000;
+
 const _: () = assert!(W_OPEN_MILLIS <= 7 * DAY_MILLIS);
 const _: () = assert!(W_SESSION_MILLIS >= 21 * DAY_MILLIS);
 // The idle arm is the earlier exit; a ceiling below it would make the idle arm dead code.
 const _: () = assert!(W_OPEN_MILLIS < W_SESSION_MILLIS);
+// A tombstone answers retries for minutes; it never outlives the idle window an `Open` session
+// gets (the round-1 sign-off's bound).
+const _: () = assert!(W_TOMBSTONE_MILLIS < W_OPEN_MILLIS);
 
 /// The most sessions one pass judges, every listed session counted whatever becomes of it — so a
 /// listing of sessions that cannot be judged costs a pass exactly what a listing of judgeable
@@ -301,9 +347,11 @@ pub struct ReaperPolicy {
     /// whose first Create installed a different profile is refused until the deployment that
     /// chose it gives the custodian the same one.
     pub profile: Budget,
-    /// Whether a `Completed` session's tombstone window has passed — the input the retirement
-    /// leg's terminal delete reads ([`Tombstone`]). [`Tombstone::Retain`] until `W_tombstone` is
-    /// measured (625.3 flips it here).
+    /// The tombstone input the retirement leg's terminal delete reads for a `Completed` session
+    /// ([`Tombstone`]): `W_tombstone` by default ([`Tombstone::Window`] of
+    /// [`W_TOMBSTONE_MILLIS`]), judged per session on the context's clock and `clock_source`
+    /// ([`ReaperContext::clock`], [`ReaperContext::clock_source`]) — the policy holds the window,
+    /// never a clock's name.
     pub tombstone: Tombstone,
 }
 
@@ -313,14 +361,16 @@ impl Default for ReaperPolicy {
             w_open_millis: W_OPEN_MILLIS,
             w_session_millis: W_SESSION_MILLIS,
             profile: Budget::shipped(),
-            tombstone: Tombstone::Retain,
+            tombstone: Tombstone::Window(W_TOMBSTONE_MILLIS),
         }
     }
 }
 
 impl ReaperPolicy {
     /// The tombstone input the retirement leg reads for a `Completed` session — routed through
-    /// the policy so the window that decides it lives beside the reaper's other windows.
+    /// the policy so the window that decides it lives beside the reaper's other windows. The
+    /// deployed loop hands it to its reconstruction context, and the operator one-shot's
+    /// record-only leg reads it from here.
     pub const fn tombstone(&self) -> Tombstone {
         self.tombstone
     }
@@ -820,12 +870,22 @@ async fn visit(ctx: &ReaperContext<'_>, pass: &mut Pass, key: &[u8], value: &[u8
         }
     };
     let open = matches!(record.state(), SessionState::Open {});
+    let foreign = record.clock_source() != ctx.clock_source;
     // The guard FIRST, from the session record (`0016:1957-1964`), before any of the session's
     // stamps or leases is read. It suppresses the judgments only: a foreign-clocked session past
     // `Open` is the retirement leg's, which reads no session timestamp (X71/X82).
-    if record.clock_source() != ctx.clock_source {
+    if foreign {
         pass.foreign += 1;
         emit_foreign(key, record.clock_source(), ctx.clock_source);
+    }
+    // A `Completed` session's one judgment is its tombstone window, which the retirement leg's
+    // terminal delete decides by the same comparison (`Tombstone::judge`, the guard first). Here
+    // the pass only names what that judgment keeps for a reason no window will end.
+    if matches!(record.state(), SessionState::Completed { .. }) {
+        tombstone(ctx, pass, key, &record);
+        return Ok(());
+    }
+    if foreign {
         if open {
             // Neither window may judge it, so only an operator can end it (`0016:1986-2000`,
             // #633): held, so the pass never reports it as nothing to reap.
@@ -843,8 +903,9 @@ async fn visit(ctx: &ReaperContext<'_>, pass: &mut Pass, key: &[u8], value: &[u8
         return Ok(());
     }
     // deferred: #1017 — the `Completing` judgments (the `W_completing` rollback and the over-age
-    // `Completing → Aborting` edge, `0016:2190-2199`). Every state past `Open` is the retirement
-    // leg's from here: it walks, drains and deletes `Aborting` and `Completed` sessions itself.
+    // `Completing → Aborting` edge, `0016:2190-2199`). Every other state past `Open` is the
+    // retirement leg's from here: it walks, drains and deletes `Aborting` and `Completed` sessions
+    // itself.
     if !open {
         return Ok(());
     }
@@ -909,6 +970,40 @@ async fn visit(ctx: &ReaperContext<'_>, pass: &mut Pass, key: &[u8], value: &[u8
             hold(pass, key, "sidx-range-unjudgeable", &detail);
             Ok(())
         }
+    }
+}
+
+/// Name a `Completed` session the tombstone judgment keeps for a reason no window ends
+/// ([`Tombstone::judge`], under [`ReaperPolicy::tombstone`] and this pass's clock and
+/// `clock_source`): stamped under a clock this reaper does not read, or ahead of its clock by more
+/// than the clock-skew budget. Either is **held** — named on every pass and counted, the pass
+/// [`Reconciled::Blocked`] — never reported as nothing to do: the record and its admission slot
+/// stay, and a foreign one's only exit is an operator's expiry (`wyrd mpu expire`, `0016:1905`).
+/// A foreign session that already carries that authorization is not held: the terminal delete
+/// ends it once nothing is owed. What the session owes still drains either way — its owned walk
+/// and its obligations read no stamp (`0016:1891-1909`).
+fn tombstone(ctx: &ReaperContext<'_>, pass: &mut Pass, key: &[u8], record: &SessionRecord) {
+    match ctx
+        .policy
+        .tombstone
+        .judge(record, Some(ctx.clock_source), ctx.clock)
+    {
+        Verdict::Foreign if !record.is_expiry_authorized() => hold(
+            pass,
+            key,
+            "foreign-clock",
+            &format!(
+                "a Completed session stamped under clock_source {:?}, which this reaper does not \
+                 read: W_tombstone is never judged for it, so its record and admission slot stay \
+                 while its residue and obligations drain, and only an operator expiry \
+                 (`wyrd mpu expire`) ends it",
+                record.clock_source()
+            ),
+        ),
+        Verdict::Ahead { stamp, now } => {
+            stamp_ahead(pass, key, "completed_at_millis", stamp, now);
+        }
+        Verdict::Foreign | Verdict::Inside | Verdict::Elapsed => {}
     }
 }
 

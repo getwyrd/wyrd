@@ -277,7 +277,7 @@
 //!
 //! # Runtime-free (ADR-0009), and one clock per session
 //!
-//! Core reads no clock, draws no randomness and never sleeps here. The fence stamp
+//! Core owns no clock, draws no randomness and never sleeps here. The fence stamp
 //! `fenced_at_millis` arrives in the [`CompleteRequest`], with the `clock_source` that names its
 //! clock. That stamp belongs to the session's residency lifecycle: the reaper measures
 //! `W_completing` from it (`0016:1005-1009`) under the clock the session record names, so a
@@ -287,14 +287,20 @@
 //! for the same session lifecycle, and is never sent once a read found that the reaper may have
 //! rolled a fence with that stamp back (*Unknown outcomes*).
 //!
-//! The publication stamp ([`PublishRequest::completed_at_millis`]) is read by the caller on that
-//! same clock, the session's, which the fence has just checked is the request's: the
-//! `Completed` session's `completed_at_millis` is a session-scoped stamp, so it must be
-//! (`0016:1966-1976`). It is one reading, and it stamps both records the flip publishes: that
-//! field and the root's ADR-0047 `modified`. The session's `clock_source` is the publishing
-//! gateway's wall clock (`0016:1955-1958`), the clock `modified` is read on for any other
-//! publication, so the flip mixes no clocks. The inode a free name is published under
-//! ([`PublishRequest::fresh_inode`]) is the caller's too.
+//! The publication stamp is read on that same clock, the session's, which the fence has just
+//! checked is the request's: the `Completed` session's `completed_at_millis` is a session-scoped
+//! stamp, so it must be (`0016:1966-1976`). The caller hands [`complete_upload`] the clock, never
+//! a reading, and each flip reads it **once, at the flip**: after the round's last segment write
+//! is read back durable, immediately before the flip is sent, with nothing awaited in between
+//! (`staged_publication::publish_stamped`; the tombstone row of 0016's clock table, `0016:2520`).
+//! That stamp is where the reaper measures `W_tombstone` from (`0016:2211`), so a slow segment
+//! phase never spends the client's retry window before the tombstone exists; only the flip's own
+//! commit latency, from send to landing, comes off it (`wyrd_custodian::reaper::W_TOMBSTONE_MILLIS`
+//! names the backend deadlines that bound it). It is one reading, and it stamps both records the
+//! flip publishes: that field and the root's ADR-0047 `modified`. The session's `clock_source` is
+//! the publishing gateway's wall clock (`0016:1955-1958`), the clock `modified` is read on for any
+//! other publication, so the flip mixes no clocks. The inode a free name is published under
+//! ([`PublishRequest::fresh_inode`]) is the caller's.
 //!
 //! Production calls nothing here yet: the S3 verb that will is #670.
 
@@ -1459,8 +1465,8 @@ fn moved(
     }
 }
 
-/// What publication needs beyond the fence's [`CompleteRequest`]. Every field is the caller's:
-/// core mints no inode id and reads no clock.
+/// What publication needs beyond the fence's [`CompleteRequest`] and the session's clock. Every
+/// field is the caller's: core mints no inode id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublishRequest {
     /// The inode a flip that finds the target name free creates, minted by the caller as for any
@@ -1468,10 +1474,6 @@ pub struct PublishRequest {
     /// bound supersedes the inode the dirent names and does not use this one. A flip that lost
     /// wrote nothing, so every flip of one request may offer it again.
     pub fresh_inode: InodeId,
-    /// The publication stamp, in milliseconds of the clock [`CompleteRequest::clock_source`]
-    /// names: the `Completed` session's `completed_at_millis`, and the root's `modified` before
-    /// [`metadata::overwrite_modified`] orders it after a prior's (module doc, *Runtime-free*).
-    pub completed_at_millis: u64,
 }
 
 /// **`CompleteMultipartUpload`** (#658): fence the session as [`fence_complete`] does, then
@@ -1513,24 +1515,37 @@ pub struct PublishRequest {
 ///
 /// **Not cancel-safe once a commit is sent**, as [`fence_complete`] is not: a fence, a segment
 /// batch or a flip left unanswered by a dropped future is the reaper's to settle.
+///
+/// # The publication stamp
+///
+/// `clock` is the session's clock, the one [`CompleteRequest::clock_source`] names and the fence
+/// checks is the session's. Each flip reads it once, after its round's last segment write and
+/// immediately before the flip is sent (`staged_publication::publish_stamped`): that reading is
+/// the `Completed` session's `completed_at_millis`, which `W_tombstone` is measured from, and the
+/// root's `modified` (module doc, *Runtime-free*). A round that stops before its flip never reads
+/// it.
 pub async fn complete_upload(
     store: &impl MetadataStore,
     upload_id: &UploadId,
     request: &CompleteRequest<'_>,
     publish: &PublishRequest,
+    mut clock: impl FnMut() -> u64 + Send,
 ) -> Result<CompleteOutcome, CompleteError> {
     match fence_complete(store, upload_id, request).await? {
         FenceOutcome::Answered(outcome) => Ok(outcome),
-        FenceOutcome::Held(fence) => publish_held(store, &fence, request.bucket, publish).await,
+        FenceOutcome::Held(fence) => {
+            publish_held(store, &fence, request.bucket, publish, &mut clock).await
+        }
     }
 }
 
-/// Publish what `fence` holds (module doc, *Publication*).
+/// Publish what `fence` holds (module doc, *Publication*), each flip stamped on `clock`.
 async fn publish_held(
     store: &impl MetadataStore,
     fence: &HeldFence,
     bucket: &str,
     publish: &PublishRequest,
+    clock: &mut (dyn FnMut() -> u64 + Send),
 ) -> Result<CompleteOutcome, CompleteError> {
     let session_key = mpu_key(&fence.upload_id);
     let bucket_key = metadata::bucket_key(bucket);
@@ -1555,10 +1570,12 @@ async fn publish_held(
         Ok(target) => target,
         Err(cause) => return give_up(store, &mut own, cause, Some(&fingerprint)).await,
     };
+    // `modified` is the flip's stamp, which the committer reads at the flip
+    // (`staged_publication::publish_stamped`); it is not read from here.
     let meta = ObjectMeta {
         etag: Some(etag.to_string()),
         content_type: placed.session.content_type().map(str::to_owned),
-        modified: Some(publish.completed_at_millis),
+        modified: None,
     };
     // Each segment batch's contribution: the session at the cursor the batch starts from, moved
     // to the count it leaves durable (`0016:613-620`, `:662`). A cursor past the decode bound has
@@ -1578,9 +1595,18 @@ async fn publish_held(
     // them has found that flip landed.
     let mut unknown_flips: Vec<(Bytes, Publication)> = Vec::new();
     let mut rounds = 0u32;
+    let identity = (etag, fingerprint);
     loop {
         rounds += 1;
-        let flip = match plan.flip(fence, &bucket_key, &target, publish, (etag, fingerprint)) {
+        // Every refusal of a flip is the target's or the session's, never its stamp's: decided
+        // here, at the widest stamp the committer checks it at too. The flip sent is built again,
+        // once, for the stamp the committer reads at the flip.
+        let flip_at = |stamp| plan.flip(fence, &bucket_key, &target, publish, stamp, identity);
+        let Flip {
+            root,
+            contribution: widest,
+            ..
+        } = match flip_at(staged_publication::WIDEST_STAMP) {
             Ok(flip) => flip,
             Err(cause) => {
                 let why = ReleaseFor::Fault(cause);
@@ -1592,7 +1618,7 @@ async fn publish_held(
         let publication = staged_publication::Publication {
             parent,
             name,
-            root: flip.root,
+            root,
             group: placed.group.clone(),
             chunks: &plan.chunks,
             meta: &meta,
@@ -1601,11 +1627,39 @@ async fn publish_held(
             resume_from: own.cursor,
             byte_budget: None,
             ops_budget: None,
-            flip_contribution: flip.contribution,
+            // Not read: the committer sends the flip `at_flip` builds for the stamp it reads.
+            flip_contribution: WriteBatch::new(),
         };
-        match staged_publication::publish(store, &publication).await {
+        // The flip this round sent, kept from the one construction that built what was sent: the
+        // `Completed` record it puts and the publication it earns. `None` while no flip was sent.
+        let mut sent_flip: Option<(Bytes, Publication)> = None;
+        let sent = {
+            let mut at_flip = || {
+                let at = clock();
+                match flip_at(at) {
+                    Ok(flip) => {
+                        sent_flip = Some((flip.completed, flip.publication));
+                        (at, flip.contribution)
+                    }
+                    // The widest stamp's flip was built above, and nothing a flip refuses depends
+                    // on its stamp. An empty contribution pins no fence, so the committer refuses
+                    // it before sending anything.
+                    Err(_) => (at, WriteBatch::new()),
+                }
+            };
+            let stamped = staged_publication::StampedFlip {
+                widest,
+                at_flip: &mut at_flip,
+            };
+            staged_publication::publish_stamped(store, &publication, stamped).await
+        };
+        match sent {
             Ok(CommitOutcome::Committed) => {
-                return Ok(CompleteOutcome::Published(flip.publication))
+                if let Some((_, publication)) = sent_flip {
+                    return Ok(CompleteOutcome::Published(publication));
+                }
+                // No flip was sent, so this was not the flip landing: what the store holds says
+                // what became of the round, as for one that lost (below).
             }
             Ok(CommitOutcome::Conflict) => {}
             Err(failure) => {
@@ -1620,7 +1674,11 @@ async fn publish_held(
                         DoubtfulCommit::Flip { epoch }
                     };
                     doubt.observe(commit, unknown, None);
-                    unknown_flips.push((flip.completed, flip.publication));
+                    // Only a flip that was sent can be the one in doubt; a round whose outcome is
+                    // unknown before its stamp was read sent none.
+                    if let Some(flip) = sent_flip {
+                        unknown_flips.push(flip);
+                    }
                 } else {
                     // Refused before anything was written, or a round the store refused for good:
                     // no other round, and one release unless a batch of this Complete may still
@@ -1797,15 +1855,16 @@ impl FlipPlan {
     /// The flip onto `target`: version 1 under [`PublishRequest::fresh_inode`] for a free name, or
     /// the prior's version + 1 for a bound one, recomputed from the prior read for this flip
     /// (`0016:926-941`); the session required at the cursor the segment phase leaves and put at
-    /// `Completed` recording that publication; the bucket marker validated behind the fence
-    /// pinned; and each obligation under `require_absent`, the part-set ones as validation
-    /// measured them ([`HeldFence`]).
+    /// `Completed` recording that publication, stamped `completed_at_millis`; the bucket marker
+    /// validated behind the fence pinned; and each obligation under `require_absent`, the part-set
+    /// ones as validation measured them ([`HeldFence`]). Nothing it refuses depends on the stamp.
     fn flip<'a>(
         &self,
         fence: &HeldFence,
         bucket_key: &[u8],
         target: &'a Target,
         publish: &PublishRequest,
+        completed_at_millis: u64,
         identity: (MultipartEtag, Digest),
     ) -> Result<Flip<'a>, Stop> {
         let (etag, fingerprint) = identity;
@@ -1831,7 +1890,7 @@ impl FlipPlan {
             inode,
             version,
             etag,
-            completed_at_millis: publish.completed_at_millis,
+            completed_at_millis,
             complete_fingerprint: fingerprint,
         };
         let publication = Publication::of(&completion);

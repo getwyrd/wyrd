@@ -188,14 +188,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use wyrd_core::metadata::{self, seg_key, seg_range_prefix, SegmentGroup, MAX_VALUE_BYTES};
 use wyrd_core::multipart::{
     decode_retire_obligation, part_key, psum_key, PartNumber, PartScope, RetireComponent,
-    RetireCursor, RetireMode, RetirePayload, RetireToken, UploadId, MAX_BATCH_BYTES, MAX_BATCH_OPS,
+    RetireCursor, RetireMode, RetirePayload, RetireToken, SessionRecord, SessionState, UploadId,
+    MAX_BATCH_BYTES, MAX_BATCH_OPS,
 };
 use wyrd_testkit::Clock;
 use wyrd_traits::{
     ChunkId, ChunkStore, CommitOutcome, DServerId, FragmentId, MetadataStore, Result, WriteBatch,
 };
 
-use crate::gc::{checked_page, object_name};
+use crate::gc::{checked_page, object_name, DELTA_CLOCK_MILLIS};
 use crate::reconciliation::Reconciled;
 use crate::reconstruction::ReconstructionContext;
 
@@ -386,18 +387,99 @@ impl Hold {
 /// Whether a `Completed` session's **tombstone window** has passed — the input the terminal
 /// session delete reads for a `Completed` session (`0016:574`): deleting its record early would
 /// turn an identical Complete retry from `AlreadyCompleted` into `NoSuchUpload`
-/// (`wyrd_core::multipart::complete_answer`). Who measures the window is #625's (`W_tombstone`);
-/// until it lands the deployed loop passes [`Self::Retain`], and a `Completed` session keeps its
-/// record and its `mpuctl` slot once its obligations and residue drain — unless an operator
-/// authorized its expiry and its clock is foreign to the step's reaper, which this input does not
-/// decide ([`sessions`], *The terminal delete*). An `Aborting` session reads no tombstone input.
+/// (`wyrd_core::multipart::complete_answer`). The deployed loop and the operator one-shot pass
+/// [`Self::Window`] with `W_tombstone` ([`crate::reaper::W_TOMBSTONE_MILLIS`], through
+/// [`crate::ReaperPolicy::tombstone`]), so each `Completed` session is judged on its own stamp.
+/// An operator's expiry authorization of a session whose clock is foreign to the step's reaper is
+/// not this input's to decide ([`sessions`], *The terminal delete*). An `Aborting` session reads no
+/// tombstone input.
+///
+/// [`Self::Retain`] and [`Self::Elapsed`] judge no session: each says the same of every
+/// `Completed` session a pass reads, whatever its stamp or its clock. They are what a test or a
+/// library caller asks for when the window is not what it exercises.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tombstone {
-    /// The window has not passed, or nothing measures it: keep every `Completed` session record.
+    /// Keep every `Completed` session record.
     Retain,
     /// The window has passed for every `Completed` session this pass reads: one whose obligations
     /// and owned residue are gone is deleted as an `Aborting` one is.
     Elapsed,
+    /// `W_tombstone`, in milliseconds, **judged per session** (`0016:2211`): a `Completed` session
+    /// stamped under the clock the step's reaper reads is past its window once
+    /// `now - completed_at_millis > W_tombstone`, `now` read from the step's one clock. A session
+    /// stamped under any other clock is never judged, and neither is one whose stamp is ahead of
+    /// that clock by more than the clock-skew budget ([`Tombstone::judge`]).
+    Window(u64),
+}
+
+/// What the tombstone input says of one `Completed` session ([`Tombstone::judge`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// Keep the record: the input is [`Tombstone::Retain`], or the window has not passed. A retry
+    /// with the recorded fingerprint still answers `AlreadyCompleted`.
+    Inside,
+    /// The window has passed: the record goes once nothing is owed for it.
+    Elapsed,
+    /// The session was stamped under a clock the step's reaper does not read — or the step ran
+    /// no reaper, so no clock is its own. The window is measured from a stamp no clock of this
+    /// custodian can judge, so it is never judged (`0016:1891-1909`, `:2211-2213`): the record
+    /// stays until an operator authorizes its expiry.
+    Foreign,
+    /// `completed_at_millis` is ahead of the reading `now` by more than the clock-skew budget
+    /// ([`crate::gc::DELTA_CLOCK_MILLIS`]): no clock within that budget of this one wrote it by
+    /// then, so it is not judged, and the record stays (`0016:1966-1975`, the #557 class).
+    Ahead {
+        /// The session's `completed_at_millis`.
+        stamp: u64,
+        /// The reading it was judged against.
+        now: u64,
+    },
+}
+
+impl Tombstone {
+    /// **The one tombstone judgment** (`0016:2211`): what this input says of `session`, for the
+    /// reaper whose clock identity is `ours` reading `clock`. The reaper names a session it holds
+    /// by it ([`crate::reaper`]) and the terminal delete decides by it ([`sessions`]), so the two
+    /// never disagree on what the window is.
+    ///
+    /// For [`Self::Window`] the clock guard comes **first**: a session whose `clock_source` is not
+    /// `ours` is [`Verdict::Foreign`] before its stamp is read, and the clock is read only for a
+    /// session the guard admits. The window is strict, as 0016 states it: a session exactly
+    /// `W_tombstone` old is still [`Verdict::Inside`].
+    ///
+    /// **The clock** (ADR-0009): `clock` is the step's one source — the deployed loop's
+    /// `LoopClock`, the deployment wall clock that stamps `completed_at_millis` — and `ours` is
+    /// its `clock_source` spelling ([`crate::ReaperContext::clock_source`]). Nothing here names a
+    /// clock of its own, so a context reading another clock judges under that clock's name.
+    ///
+    /// A session that is not `Completed` has no tombstone window: [`Verdict::Inside`].
+    pub(crate) fn judge(
+        self,
+        session: &SessionRecord,
+        ours: Option<&str>,
+        clock: &(dyn Clock + Sync),
+    ) -> Verdict {
+        let SessionState::Completed { completion, .. } = session.state() else {
+            return Verdict::Inside;
+        };
+        let window = match self {
+            Self::Retain => return Verdict::Inside,
+            Self::Elapsed => return Verdict::Elapsed,
+            Self::Window(window) => window,
+        };
+        if ours.is_none_or(|ours| session.clock_source() != ours) {
+            return Verdict::Foreign;
+        }
+        let stamp = completion.completed_at_millis;
+        let now = clock.now_millis();
+        if stamp > now.saturating_add(DELTA_CLOCK_MILLIS) {
+            Verdict::Ahead { stamp, now }
+        } else if now.saturating_sub(stamp) > window {
+            Verdict::Elapsed
+        } else {
+            Verdict::Inside
+        }
+    }
 }
 
 /// What a step needs to retire an untrusted record **by chunk id**: the pass's fleet, to list,

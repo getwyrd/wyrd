@@ -153,9 +153,9 @@ pub struct ReconstructionContext<'a> {
     pub operator_fleet_size: usize,
     /// Whether a `Completed` multipart session's tombstone window has passed
     /// ([`crate::retirement::Tombstone`]): the input the retirement leg's terminal session delete
-    /// reads for a `Completed` session (`0016:574`). The deployed loop passes
-    /// [`Tombstone::Retain`](crate::retirement::Tombstone::Retain) until `W_tombstone` is measured
-    /// (#625).
+    /// reads for a `Completed` session (`0016:574`). The deployed loop passes the reaper policy's
+    /// ([`crate::ReaperPolicy::tombstone`]): `W_tombstone`, judged per session on [`Self::clock`]
+    /// under the `clock_source` of the reaper the step runs.
     pub tombstone: crate::retirement::Tombstone,
 }
 
