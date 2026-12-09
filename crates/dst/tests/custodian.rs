@@ -5138,6 +5138,824 @@ async fn prop_staged_replace_reaches_every_point_of_the_fence() {
     assert!(adopted && not_adopted, "the sweep is stuck in one outcome");
 }
 
+// ---- property 17b: an in-place staged re-place leaves no mark on a named position (#1175) ----
+//
+// Property 17 re-places fragment 2 on a server the part record does not name. When the server the
+// part record names for a lost fragment is still up and still the selector's pick, the staged
+// re-place rebuilds it IN PLACE, and the movers' rule applies (`crates/custodian/src/premark.rs`,
+// the staged re-place's module doc): a position the part record already names is never marked.
+// The move's batch deletes whatever mark the position held — under its exact bytes and the
+// batch's pins — writes none, and is committed before any write all the same. A pre-mark there
+// would outlive a move that ends without adopting, and once the part is published and a later
+// Complete supersedes the object (writing no mark of its own), GC would judge the fragment by
+// that old stamp and reclaim it inside the superseded generation's reader grace (C-1,
+// `docs/principles.md` §5).
+//
+// The per-case legs in `crates/custodian/tests/staged_in_place_marks.rs` stop the move at
+// scripted instants. Here the part's chunk loses fragment 2 from server 2, which stays up, so
+// every re-place of it is in place; the seed picks a stale mark planted on that position first
+// (none, a legacy one, another move's structured one) and how the move ends — a production
+// Complete, run by a genuinely concurrent task, publishing the part at an instant the seed picks
+// while reconstruction passes run back to back over the simulated-TiKV model, or a store fault
+// on the adoption commit followed by a production Complete. After every pass, and at the instant
+// each in-place write is stored, no position the placement names holds any mark — but the
+// planted one, while no in-place batch has cleared it. Then the run goes on to the end of the
+// gap: the records drain retires the part's records, the clock moves past twice the grace, a
+// second production Complete supersedes the object, GC inside the supersede's grace reclaims no
+// fragment of the superseded generation, and once reconstruction's drain has marked it, GC
+// reclaims each fragment only past its drain mark's grace. The coverage leg proves the fence
+// lands before the batch, between the batch and the write, between the write and the adoption,
+// and after the adoption, over every kind of stale mark.
+mod in_place_rows {
+    use super::reaper_rows::{OneIdentity, BUCKET, COMPLETE_PARENT, MARKER};
+    use super::*;
+    use wyrd_core::metadata::{
+        decode_orphan_mark, encode_orphan_mark, orphan_key, OrphanMark, SegmentNonce,
+    };
+    use wyrd_core::multipart::complete::{
+        complete_upload, CompleteRequest, NamedParts, PublishRequest,
+    };
+    use wyrd_core::multipart::create::{create_session, CreateRequest};
+    use wyrd_core::multipart::{
+        psum_key, psum_range, Budget, CompleteOutcome, CreateOutcome, Digest, PartRecord,
+        PartSummary, WALL_CLOCK_SOURCE,
+    };
+
+    /// Decode `json` as the record type and re-encode it: the canonical bytes the decoders need.
+    macro_rules! canonical {
+        ($record:ty, $json:expr) => {{
+            let value: $record = metadata::decode($json.as_bytes()).expect("a legal record");
+            metadata::encode(&value)
+        }};
+    }
+
+    /// The upload whose committed part is rebuilt in place, and the one that supersedes it.
+    const UPLOAD: &str = "11751175117511751175117511751175";
+    const SUPERSEDER: &str = "11752175117521751175217511752175";
+    /// The object both uploads publish: the second Complete supersedes the first.
+    const OBJECT: &str = "bucket/in-place";
+    /// The part's one RS(2,1) chunk, on servers 0, 1 and 2 (domains A, B and C). Fragment 2 is
+    /// lost from server 2, which stays up: of the free domains C and D, C sorts first, so the
+    /// fragment is rebuilt on the server the part record already names for it.
+    const PLACEMENT: [DServerId; 3] = [0, 1, 2];
+    /// The fragment rebuilt in place.
+    const IN_PLACE: u16 = 2;
+    /// The superseding upload's chunk. No fragment of it is ever written: the run only needs its
+    /// Complete to supersede the object.
+    const SUPERSEDING_CHUNK: ChunkId = 0x8142;
+    /// The inodes the two Completes publish.
+    const PUBLISHED: InodeId = 0x0011_7501;
+    const SUPERSEDING: InodeId = 0x0011_7502;
+    /// The orphan grace every GC step here honours: wider than the write window, so a clock moved
+    /// past it is past every write's deadline too.
+    const GRACE: u64 = 60_000;
+    const _: () = assert!(GRACE > wyrd_custodian::gc::W_WRITE_MILLIS);
+    /// How far into the run the Complete is drawn, in whole simulated milliseconds, each landing
+    /// offset by half a millisecond so it never ties with a pass's step. The Complete reads the
+    /// session and its parts before its fence commit, and an in-place pass reads the vacated
+    /// position's mark, the destination's drain key and its mark, batches, writes and adopts, so
+    /// the span reaches from a fence before the pass's batch to one after its adoption; the
+    /// coverage leg proves the four landings between.
+    const SPAN: u32 = 32;
+    /// The most passes one phase of a run makes before it gives up.
+    const MAX_PASSES: usize = 64;
+
+    /// A mark left on the in-place position before the run.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) enum Stale {
+        /// No mark.
+        Clean,
+        /// The legacy shape: a bare stamp.
+        Legacy,
+        /// Another move's structured pre-mark of the chunk, under its own event.
+        AnotherMove,
+    }
+
+    /// How the in-place move ends.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) enum End {
+        /// A production Complete publishing the part lands this far into the run, racing the
+        /// passes.
+        Complete { delay_micros: u64 },
+        /// The first adoption commit fails with a store fault, applying nothing; a production
+        /// Complete then publishes the part.
+        Fault,
+    }
+
+    fn upload(id: &str) -> UploadId {
+        UploadId::new(id).expect("32 lowercase-hex characters")
+    }
+
+    fn part_one() -> PartNumber {
+        PartNumber::new(1).expect("a part number in range")
+    }
+
+    /// Every position the chunk's placement names.
+    fn named() -> impl Iterator<Item = (DServerId, FragmentId)> {
+        PLACEMENT
+            .iter()
+            .enumerate()
+            .map(|(index, &dserver)| (dserver, replace_fragment(index as u16)))
+    }
+
+    fn in_place_key() -> Vec<u8> {
+        orphan_key(PLACEMENT[usize::from(IN_PLACE)], replace_fragment(IN_PLACE))
+    }
+
+    /// The stale mark `stale` plants, if any, stamped well before the run.
+    fn planted(stale: Stale, now: u64) -> Option<Bytes> {
+        match stale {
+            Stale::Clean => None,
+            Stale::Legacy => Some(encode_orphan_mark(&OrphanMark::legacy(1_000))),
+            Stale::AnotherMove => {
+                let at = now.saturating_sub(5_000);
+                let event = format!("replace:{}:{at}", chunk_hex(REPLACE_CHUNK));
+                Some(encode_orphan_mark(
+                    &OrphanMark::structured(at, event).expect("a legal event"),
+                ))
+            }
+        }
+    }
+
+    /// The digest both part records carry, as the Complete names it.
+    fn digest() -> Digest {
+        let mut digest = [0u8; 32];
+        digest[31] = 1;
+        Digest::from_bytes(digest)
+    }
+
+    /// A recording tap over the simulated-TiKV store, as property 17's: every call is forwarded,
+    /// network hops included, and the staged re-place's two batches and the Complete's fence are
+    /// logged as they are answered. The re-place's batches are told apart by their shape — both
+    /// pin the session and the part record and write neither the session nor (but the adoption)
+    /// the part record — since an in-place batch writes no pre-mark to be recognised by. Instance
+    /// state only (ADR-0035).
+    struct Tap {
+        inner: SimTikvMetadataStore,
+        log: ReplaceLog,
+        session_key: Vec<u8>,
+        part_key: Vec<u8>,
+        /// Answer the first adoption with a store fault, applying nothing.
+        fault_adoption: AtomicBool,
+    }
+
+    #[async_trait]
+    impl MetadataStore for Tap {
+        async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+            self.inner.get(key).await
+        }
+
+        async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+            self.inner.scan(prefix).await
+        }
+
+        async fn scan_page(
+            &self,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: usize,
+        ) -> Result<wyrd_traits::ScanPage> {
+            self.inner.scan_page(prefix, after, limit).await
+        }
+
+        async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+            let pins = |key: &[u8]| batch.preconditions.iter().any(|pin| pin.key == key);
+            let puts = |key: &[u8]| batch.puts.iter().any(|(k, _)| k.as_slice() == key);
+            let fence = puts(&self.session_key);
+            let staged = pins(&self.session_key) && pins(&self.part_key) && !fence;
+            let adoption = staged && puts(&self.part_key);
+            let premark = staged && !adoption && pins(&in_place_key());
+            if adoption && self.fault_adoption.swap(false, Ordering::Relaxed) {
+                return Err("injected store fault on the in-place adoption's commit".into());
+            }
+            let outcome = self.inner.commit(batch).await?;
+            let mut log = self.log.lock().unwrap();
+            if premark {
+                log.push(ReplaceEvent::PreMark(outcome));
+            }
+            if adoption {
+                log.push(ReplaceEvent::Adopt(outcome));
+            }
+            if fence && outcome == CommitOutcome::Committed {
+                log.push(ReplaceEvent::Fenced);
+            }
+            Ok(outcome)
+        }
+    }
+
+    /// One D server as a pass's fleet reaches it: property 17's deadline-enforcing hop, which
+    /// also reads the in-place position's mark once a write of the in-place fragment is stored
+    /// on the server the placement names for it, before the write is answered — so before the
+    /// move's adoption, and before any drain of the pass runs.
+    struct Observed<'a> {
+        id: DServerId,
+        hop: DeadlineDServer<'a>,
+        meta: &'a Tap,
+        at_write: &'a Mutex<Vec<Option<Bytes>>>,
+    }
+
+    #[async_trait]
+    impl ChunkStore for Observed<'_> {
+        async fn put_fragment(
+            &self,
+            id: FragmentId,
+            fragment: Bytes,
+            deadline_millis: Option<u64>,
+        ) -> Result<()> {
+            let answered = self.hop.put_fragment(id, fragment, deadline_millis).await;
+            let in_place = id == replace_fragment(IN_PLACE)
+                && self.id == PLACEMENT[usize::from(IN_PLACE)]
+                && self.hop.inner.get_fragment(id).await?.is_some();
+            if in_place {
+                let mark = self.meta.inner.get(&in_place_key()).await?;
+                self.at_write.lock().unwrap().push(mark);
+            }
+            answered
+        }
+
+        async fn get_fragment(&self, id: FragmentId) -> Result<Option<Bytes>> {
+            self.hop.get_fragment(id).await
+        }
+
+        async fn list_fragments(&self) -> Result<Vec<FragmentId>> {
+            self.hop.list_fragments().await
+        }
+
+        async fn delete_fragment(&self, id: FragmentId) -> Result<()> {
+            self.hop.delete_fragment(id).await
+        }
+
+        async fn health(&self) -> Result<Health> {
+            Ok(Health::Healthy)
+        }
+    }
+
+    /// A session of [`OBJECT`] made by the production Create.
+    async fn create(meta: &Tap, id: &UploadId, nonce: &str) {
+        let request = CreateRequest {
+            bucket: BUCKET,
+            parent: COMPLETE_PARENT,
+            object: OBJECT,
+            content_type: None,
+            created_at_millis: sim_now_millis(),
+            clock_source: WALL_CLOCK_SOURCE,
+        };
+        let nonce = SegmentNonce::new(nonce).expect("32 lowercase-hex characters");
+        let outcome = create_session(
+            meta,
+            &Budget::shipped(),
+            &request,
+            &mut OneIdentity(Some((id.clone(), nonce))),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, CreateOutcome::Created { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    /// Part 1 of `id`, committed over `chunk`: its `part:` and `psum:` records, planted as the
+    /// part commit writes them.
+    async fn commit_part(meta: &Tap, id: &UploadId, chunk: &ChunkRef) {
+        let chunks = String::from_utf8(metadata::encode(&vec![chunk.clone()]).to_vec()).unwrap();
+        let (len, at, digest) = (chunk.len, sim_now_millis(), "0".repeat(63) + "1");
+        let part = format!(
+            "{{\"chunks\":{chunks},\"len\":{len},\"digest\":\"{digest}\",\
+             \"committed_at_millis\":{at},\"session_epoch\":0}}"
+        );
+        let summary = format!(
+            "{{\"chunks\":1,\"len\":{len},\"digest\":\"{digest}\",\"committed_at_millis\":{at}}}"
+        );
+        let planted = WriteBatch::new()
+            .put(part_key(id, part_one()), canonical!(PartRecord, part))
+            .put(psum_key(id, part_one()), canonical!(PartSummary, summary));
+        assert_eq!(
+            meta.inner.commit(planted).await.unwrap(),
+            CommitOutcome::Committed
+        );
+    }
+
+    /// The production `CompleteMultipartUpload` of `id`'s part 1, publishing [`OBJECT`] under
+    /// `inode`, on the simulated wall clock. A lost lock race against an in-flight re-place batch
+    /// pinning the session is retried after a hop, as a client would; bounded, so a Complete
+    /// that could never publish fails the run.
+    async fn complete(meta: &Tap, id: &UploadId, inode: InodeId) {
+        let parts = NamedParts::new(vec![(part_one(), digest())]).unwrap();
+        let mut last = None;
+        for _ in 0..MAX_PASSES {
+            let request = CompleteRequest {
+                bucket: BUCKET,
+                parent: COMPLETE_PARENT,
+                object: OBJECT,
+                parts: &parts,
+                fenced_at_millis: sim_now_millis(),
+                clock_source: WALL_CLOCK_SOURCE,
+            };
+            let publish = PublishRequest { fresh_inode: inode };
+            let outcome = complete_upload(meta, id, &request, &publish, sim_now_millis).await;
+            if matches!(outcome, Ok(CompleteOutcome::Published(_))) {
+                return;
+            }
+            last = Some(format!("{outcome:?}"));
+            madsim::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("the Complete never published: {last:?}");
+    }
+
+    /// The servers and the fenced zone every step of a run goes through.
+    struct Steps<'a> {
+        meta: &'a Tap,
+        /// The fleet a reconstruction pass reaches, through [`Observed`].
+        fleet: &'a [(DServerId, &'a dyn ChunkStore)],
+        /// The same D servers as GC reaches them.
+        gc_fleet: &'a [(DServerId, &'a dyn ChunkStore)],
+        topology: &'a Topology,
+        zone: &'a FencedZone,
+        custodian: &'a Custodian,
+    }
+
+    impl Steps<'_> {
+        /// One fenced reconstruction step — its retirement leg after reconstruction, as the
+        /// deployed loop runs it with no reaper — on the simulated wall clock, the one source its
+        /// context's clock and its `now_millis` share (ADR-0009).
+        async fn repair(&self) -> std::result::Result<Reconciled, wyrd_custodian::ReconcileError> {
+            self.meta.log.lock().unwrap().push(ReplaceEvent::Pass);
+            let ctx = ReconstructionContext {
+                meta: self.meta,
+                fleet: self.fleet,
+                topology: self.topology,
+                unreachable: &[],
+                clock: &wyrd_testkit::SystemClock,
+                staged_write_window_millis: wyrd_custodian::gc::W_WRITE_MILLIS,
+                operator_fleet_size: self.fleet.len(),
+                tombstone: wyrd_custodian::Tombstone::Retain,
+            };
+            reconcile_step(
+                self.zone,
+                self.custodian,
+                None,
+                None,
+                Some(&ctx),
+                None,
+                None,
+                sim_now_millis(),
+            )
+            .await
+        }
+
+        /// One fenced GC-only step, as the deployed loop builds it: no drain runs.
+        async fn gc(&self) -> Reconciled {
+            let ctx = GcContext {
+                meta: self.meta,
+                fleet: self.gc_fleet,
+                grace_window_millis: GRACE,
+                expired_pending: ExpiredPendingPolicy::Defer,
+            };
+            reconcile_step(
+                self.zone,
+                self.custodian,
+                Some(&ctx),
+                None,
+                None,
+                None,
+                None,
+                sim_now_millis(),
+            )
+            .await
+            .expect("a GC step never fails")
+        }
+    }
+
+    /// Sleep until the simulated wall clock reads `at`, if it does not yet.
+    async fn sleep_until(at: u64) {
+        let now = sim_now_millis();
+        if now < at {
+            madsim::time::sleep(Duration::from_millis(at - now)).await;
+        }
+    }
+
+    /// Whether the D server the placement names for `fragment` still holds it.
+    async fn held(d: &[MemDServer; 4], (dserver, fragment): (DServerId, FragmentId)) -> bool {
+        d[dserver as usize]
+            .get_fragment(fragment)
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    /// Where one run's fence landed, and what the in-place writes saw.
+    pub(super) struct InPlaceRun {
+        race: ReplaceRun,
+        /// The in-place position's mark at each in-place write, read once its bytes were stored.
+        at_write: Vec<Option<Bytes>>,
+    }
+
+    /// The movers' rule over the store as it stands: no position the placement names holds a
+    /// mark, but the `planted` one on the in-place position while no in-place batch has cleared
+    /// it — and every fragment of the chunk on a D server sits where the placement names it, so
+    /// the run's re-places were all in place.
+    async fn assert_named_positions_unmarked(
+        meta: &Tap,
+        d: &[MemDServer; 4],
+        planted: Option<&Bytes>,
+        at_write: &Mutex<Vec<Option<Bytes>>>,
+        when: &str,
+    ) {
+        let events = meta.log.lock().unwrap().clone();
+        let cleared = events.contains(&ReplaceEvent::PreMark(CommitOutcome::Committed));
+        for (dserver, fragment) in named() {
+            let Some(mark) = meta
+                .inner
+                .get(&orphan_key(dserver, fragment))
+                .await
+                .unwrap()
+            else {
+                continue;
+            };
+            let stale = fragment.index == IN_PLACE && !cleared && Some(&mark) == planted;
+            assert!(
+                stale,
+                "{when}: fragment {} on server {dserver}, a position the placement names, is \
+                 marked {:?}: {events:?}",
+                fragment.index,
+                decode_orphan_mark(&mark)
+            );
+        }
+        let seen = at_write.lock().unwrap().clone();
+        assert!(
+            seen.iter().all(Option::is_none),
+            "{when}: an in-place write landed under a mark on its own position {seen:?}: \
+             {events:?}"
+        );
+        for (id, server) in d.iter().enumerate() {
+            for fragment in server.list_fragments().await.unwrap() {
+                if fragment.chunk != REPLACE_CHUNK {
+                    continue;
+                }
+                assert_eq!(
+                    PLACEMENT.get(usize::from(fragment.index)),
+                    Some(&(id as DServerId)),
+                    "{when}: fragment {} was written to server {id}, not in place: {events:?}",
+                    fragment.index
+                );
+            }
+        }
+    }
+
+    /// One run: the part's chunk on [`PLACEMENT`] loses its in-place fragment, `stale` planted on
+    /// that position, and reconstruction passes run back to back until the move ends as `end`
+    /// says and the store has settled; then the superseded-generation gap, end to end. Asserts
+    /// the movers' rule after every pass and at every in-place write, and that no fragment of the
+    /// superseded generation goes inside a reader's grace.
+    pub(super) async fn in_place_replace(stale: Stale, end: End) -> InPlaceRun {
+        let d = servers();
+        let log: ReplaceLog = Arc::new(Mutex::new(Vec::new()));
+        let id = upload(UPLOAD);
+        let meta = Arc::new(Tap {
+            inner: SimTikvMetadataStore::new(),
+            log: Arc::clone(&log),
+            session_key: mpu_key(&id),
+            part_key: part_key(&id, part_one()),
+            fault_adoption: AtomicBool::new(matches!(end, End::Fault)),
+        });
+        let bucket = WriteBatch::new().put(metadata::bucket_key(BUCKET), MARKER);
+        assert_eq!(
+            meta.inner.commit(bucket).await.unwrap(),
+            CommitOutcome::Committed
+        );
+        create(&meta, &id, "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a").await;
+        let scheme = EcScheme::ReedSolomon {
+            k: K as u8,
+            m: M as u8,
+        };
+        let chunk = ChunkRef {
+            id: REPLACE_CHUNK,
+            scheme,
+            len: REPLACE_DATA.len() as u64,
+            placement: PLACEMENT.to_vec(),
+        };
+        commit_part(&meta, &id, &chunk).await;
+        // Fragments 0 and 1 on their servers; fragment 2 is gone from server 2, which stays up.
+        let shards = wyrd_core::erasure::encode(K, M, REPLACE_DATA).expect("RS(2,1) encodes");
+        for index in [0_u16, 1] {
+            let bytes = write::encode_ec_fragment(
+                REPLACE_CHUNK,
+                index,
+                K as u8,
+                M as u8,
+                &shards[usize::from(index)],
+            );
+            d[PLACEMENT[usize::from(index)] as usize]
+                .put_fragment(replace_fragment(index), bytes, None)
+                .await
+                .unwrap();
+        }
+        let started = sim_now_millis();
+        let planted = planted(stale, started);
+        if let Some(planted) = &planted {
+            let plant = WriteBatch::new().put(in_place_key(), planted.clone());
+            assert_eq!(
+                meta.inner.commit(plant).await.unwrap(),
+                CommitOutcome::Committed
+            );
+        }
+        repair::enqueue_repair(&*meta, REPLACE_CHUNK, "scrub")
+            .await
+            .unwrap();
+
+        // The run starts here: what the fixture wrote above is not the race.
+        log.lock().unwrap().clear();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let completer = match end {
+            End::Complete { delay_micros } => Some(madsim::task::spawn({
+                let (meta, done, id) = (Arc::clone(&meta), Arc::clone(&done), id.clone());
+                async move {
+                    madsim::time::sleep(Duration::from_micros(delay_micros)).await;
+                    complete(&meta, &id, PUBLISHED).await;
+                    done.store(true, Ordering::Relaxed);
+                }
+            })),
+            End::Fault => None,
+        };
+
+        let coord = MemCoordination::new();
+        let (zone, custodian) = elect(&coord, "zone-staged-in-place").await;
+        let at_write: Mutex<Vec<Option<Bytes>>> = Mutex::default();
+        let observed: Vec<Observed<'_>> = d
+            .iter()
+            .enumerate()
+            .map(|(id, inner)| Observed {
+                id: id as DServerId,
+                hop: DeadlineDServer {
+                    inner,
+                    log: Arc::clone(&log),
+                },
+                meta: &meta,
+                at_write: &at_write,
+            })
+            .collect();
+        let fleet: Vec<(DServerId, &dyn ChunkStore)> = observed
+            .iter()
+            .map(|server| (server.id, server as &dyn ChunkStore))
+            .collect();
+        let gc_fleet: Vec<(DServerId, &dyn ChunkStore)> = d
+            .iter()
+            .enumerate()
+            .map(|(id, server)| (id as DServerId, server as &dyn ChunkStore))
+            .collect();
+        let topology = four_domains();
+        let steps = Steps {
+            meta: &meta,
+            fleet: &fleet,
+            gc_fleet: &gc_fleet,
+            topology: &topology,
+            zone: &zone,
+            custodian: &custodian,
+        };
+        let what = format!("{stale:?}, {end:?}");
+
+        // THE RACE: passes back to back until the part is published, and one more after it, so a
+        // pass reads the store the move and the Complete left.
+        let mut passes = 0;
+        loop {
+            let finished = done.load(Ordering::Relaxed);
+            let outcome = steps.repair().await;
+            passes += 1;
+            let faulted = matches!(end, End::Fault)
+                && !meta.fault_adoption.load(Ordering::Relaxed)
+                && !finished;
+            if faulted {
+                assert!(
+                    outcome.is_err(),
+                    "{what}: a store fault on the adoption must fail the pass: {outcome:?}"
+                );
+                complete(&meta, &id, PUBLISHED).await;
+                done.store(true, Ordering::Relaxed);
+            } else {
+                assert!(
+                    outcome.is_ok(),
+                    "{what}: reconstruction pass {passes} failed: {:?}",
+                    outcome.err()
+                );
+            }
+            let when = format!("{what}, pass {passes}");
+            assert_named_positions_unmarked(&meta, &d, planted.as_ref(), &at_write, &when).await;
+            if finished {
+                break;
+            }
+            assert!(passes < MAX_PASSES, "{what}: the move never ended");
+        }
+        if let Some(completer) = completer {
+            completer.await.expect("the Complete ran to completion");
+        }
+        let race = replace_run(&log.lock().unwrap());
+
+        // SETTLE: passes until the published chunk is whole, its obligation drained, and the
+        // records drain has retired the part's `part:`/`psum:` records.
+        let owed = || async {
+            repair::queued_repairs(&*meta)
+                .await
+                .unwrap()
+                .contains(&REPLACE_CHUNK)
+        };
+        let retired = || async {
+            meta.inner.scan(&part_range(&id)).await.unwrap().is_empty()
+                && meta.inner.scan(&psum_range(&id)).await.unwrap().is_empty()
+        };
+        for _ in 0..MAX_PASSES {
+            if !owed().await && retired().await {
+                break;
+            }
+            let outcome = steps.repair().await;
+            passes += 1;
+            assert!(outcome.is_ok(), "{what}: settling pass failed: {outcome:?}");
+            let when = format!("{what}, settling pass {passes}");
+            assert_named_positions_unmarked(&meta, &d, planted.as_ref(), &at_write, &when).await;
+        }
+        assert!(!owed().await, "{what}: the obligation never drained");
+        assert!(
+            retired().await,
+            "{what}: the part's records were never retired"
+        );
+        for (dserver, fragment) in named() {
+            let bytes = d[dserver as usize].get_fragment(fragment).await.unwrap();
+            assert!(
+                bytes.is_some_and(|bytes| repair::fragment_intact(&bytes, fragment, scheme)),
+                "{what}: the published chunk is not whole on server {dserver}"
+            );
+            assert_eq!(
+                meta.inner
+                    .get(&orphan_key(dserver, fragment))
+                    .await
+                    .unwrap(),
+                None,
+                "{what}: fragment {} on server {dserver}, which the published object names, is \
+                 marked",
+                fragment.index
+            );
+        }
+
+        // SUPERSEDE, past twice the grace: a production Complete of a second upload republishes
+        // the object, writing no mark and installing the superseded generation's obligation.
+        sleep_until(started + 2 * GRACE + 1).await;
+        let superseder = upload(SUPERSEDER);
+        create(&meta, &superseder, "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b").await;
+        let next = ChunkRef {
+            id: SUPERSEDING_CHUNK,
+            ..chunk.clone()
+        };
+        commit_part(&meta, &superseder, &next).await;
+        complete(&meta, &superseder, SUPERSEDING).await;
+        let generations = meta.inner.scan(b"retire:bytes:g:").await.unwrap();
+        assert_eq!(
+            generations.len(),
+            1,
+            "{what}: the superseded generation's obligation"
+        );
+        let (obligation, value) = generations.into_iter().next().unwrap();
+        let (_, token, _) = decode_retire_obligation(&obligation, &value).unwrap();
+        let event = token.to_string();
+
+        // GC inside the supersede's grace, before any drain has marked the superseded
+        // generation, reclaims none of it.
+        for _ in 0..2 {
+            steps.gc().await;
+        }
+        for position in named() {
+            assert!(
+                held(&d, position).await,
+                "{what}: GC reclaimed {position:?} inside the supersede's grace, before the drain \
+                 marked it"
+            );
+        }
+
+        // The drain marks the superseded generation; GC reclaims each fragment only past its
+        // drain mark's grace.
+        for _ in 0..MAX_PASSES {
+            if meta.inner.get(&obligation).await.unwrap().is_none() {
+                break;
+            }
+            let outcome = steps.repair().await;
+            assert!(outcome.is_ok(), "{what}: draining pass failed: {outcome:?}");
+        }
+        assert_eq!(
+            meta.inner.get(&obligation).await.unwrap(),
+            None,
+            "{what}: the superseded generation's obligation never drained"
+        );
+        let mut stamps = Vec::new();
+        for (dserver, fragment) in named() {
+            let stored = meta
+                .inner
+                .get(&orphan_key(dserver, fragment))
+                .await
+                .unwrap();
+            let stored = stored.unwrap_or_else(|| {
+                panic!("{what}: server {dserver}'s position is unmarked after the drain")
+            });
+            let mark = decode_orphan_mark(&stored).unwrap();
+            assert_eq!(mark.event(), Some(event.as_str()), "{what}: {dserver}");
+            stamps.push(mark.orphaned_at_millis());
+        }
+        let earliest = *stamps.iter().min().unwrap();
+        let latest = *stamps.iter().max().unwrap();
+        // Well inside the earliest drain mark's grace: GC's own steps take simulated time too.
+        sleep_until(earliest + GRACE - 1_000).await;
+        for _ in 0..2 {
+            steps.gc().await;
+        }
+        for position in named() {
+            assert!(
+                held(&d, position).await,
+                "{what}: GC reclaimed {position:?} inside its drain mark's grace"
+            );
+        }
+        sleep_until(latest + GRACE + 1).await;
+        for _ in 0..6 {
+            if steps.gc().await != Reconciled::Changed {
+                break;
+            }
+        }
+        for position in named() {
+            assert!(
+                !held(&d, position).await,
+                "{what}: {position:?} survived its drain mark's grace"
+            );
+        }
+
+        let at_write = at_write.into_inner().unwrap();
+        InPlaceRun { race, at_write }
+    }
+
+    /// The campaign leg: the seed picks the stale mark, how the move ends and, for a racing
+    /// Complete, where it lands — so 50 seeds sweep the schedule space around the in-place move.
+    pub(super) async fn prop_in_place_replace_leaves_no_mark(rng: &mut ChaCha8Rng) {
+        let stale = [Stale::Clean, Stale::Legacy, Stale::AnotherMove][rng.next_u32() as usize % 3];
+        let end = match rng.next_u32() % 4 {
+            0 => End::Fault,
+            _ => End::Complete {
+                delay_micros: u64::from(rng.next_u32() % (SPAN + 1)) * 1_000 + 500,
+            },
+        };
+        in_place_replace(stale, end).await;
+    }
+
+    /// **Every landing is genuinely REACHED, over every stale mark.** Walks the Complete across
+    /// the whole span for each kind of stale mark, and runs the store fault for each, asserting
+    /// the movers' rule and the reader grace in every run; then asserts that the fence landed
+    /// before the in-place batch in some run, between the batch and the write in another, between
+    /// the write and the adoption in another and after the adoption in another, for each kind —
+    /// that some run adopted and some did not, and that the in-place write was observed in runs
+    /// whose adoption was lost. Without it, a span that drifted away from the move (or a fixture
+    /// that stopped re-placing in place) would leave the campaign green with nothing behind it.
+    pub(super) async fn prop_in_place_replace_reaches_every_point() {
+        for stale in [Stale::Clean, Stale::Legacy, Stale::AnotherMove] {
+            let (mut before, mut batch_to_write, mut write_to_adoption, mut after) =
+                (false, false, false, false);
+            let (mut adopted, mut not_adopted) = (false, false);
+            for delay in 0..=u64::from(SPAN) {
+                let delay_micros = delay * 1_000 + 500;
+                let run = in_place_replace(stale, End::Complete { delay_micros }).await;
+                before |= run.race.before_the_premark;
+                batch_to_write |= run.race.between_premark_and_write;
+                write_to_adoption |=
+                    run.race.between_write_and_adoption && !run.at_write.is_empty();
+                after |= run.race.after_the_adoption;
+                adopted |= run.race.adopted;
+                not_adopted |= !run.race.adopted;
+            }
+            assert!(
+                before,
+                "{stale:?}: no landing fenced the session before the in-place batch"
+            );
+            assert!(
+                batch_to_write,
+                "{stale:?}: no landing fenced the session between the in-place batch and the write"
+            );
+            assert!(
+                write_to_adoption,
+                "{stale:?}: no landing fenced the session between the in-place write and the \
+                 adoption — the interleaving that left the pre-mark behind was never exercised"
+            );
+            assert!(
+                after,
+                "{stale:?}: no landing fenced the session after the adoption"
+            );
+            assert!(
+                adopted && not_adopted,
+                "{stale:?}: the sweep is stuck in one outcome"
+            );
+            let faulted = in_place_replace(stale, End::Fault).await;
+            assert!(
+                !faulted.race.adopted && !faulted.at_write.is_empty(),
+                "{stale:?}: the store fault did not stop an in-place move after its write"
+            );
+        }
+    }
+}
+
 // ---- property 18: the post-restore session fence races a concurrent session writer (#843) ----
 //
 // `reconcile_after_restore` ends by fencing every `Open` or `Completing` upload session the
@@ -10769,6 +11587,18 @@ dst_campaign_test! {
 }
 
 dst_campaign_test! {
+    async fn staged_in_place_replace_leaves_no_mark_on_a_named_position() {
+        in_place_rows::prop_in_place_replace_leaves_no_mark(&mut rand_seed()).await;
+    }
+}
+
+dst_campaign_test! {
+    async fn staged_in_place_replace_reaches_every_point_of_the_fence() {
+        in_place_rows::prop_in_place_replace_reaches_every_point().await;
+    }
+}
+
+dst_campaign_test! {
     async fn restore_fence_never_shares_the_epoch_with_a_session_writer() {
         prop_restore_fence_never_shares_the_epoch(&mut rand_seed()).await;
     }
@@ -11003,6 +11833,7 @@ dst_replay_test! {
             prop_gc_fragment_less_sweep_never_deletes_a_restamped_mark(&mut rng).await;
             prop_gc_sweep_judges_an_ambiguous_commit_as_one_batch(&mut rng).await;
             prop_staged_replace_under_the_fence_strands_nothing(&mut rng).await;
+            in_place_rows::prop_in_place_replace_leaves_no_mark(&mut rng).await;
             prop_restore_fence_never_shares_the_epoch(&mut rng).await;
             prop_restore_fence_settles_an_ambiguous_commit(&mut rng).await;
             prop_drain_repoint_versus_supersede_is_all_or_nothing(&mut rng).await;
