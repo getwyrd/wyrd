@@ -2377,8 +2377,9 @@ async fn a_chunk_two_parts_name_is_repaired_against_the_first() {
 }
 
 /// **(In place)** A fragment lost from a server that is still up, and still the selector's pick for
-/// it, is rebuilt in place: the pre-mark goes on the fragment's own position, the adoption consumes
-/// it and marks nothing vacated, and the part record — naming the same server — keeps its bytes.
+/// it, is rebuilt in place: no pre-mark goes on the fragment's own position, which the part record
+/// never stops naming (`staged_in_place_marks.rs` pins that), the adoption marks nothing vacated,
+/// and the part record — naming the same server — keeps its bytes.
 #[tokio::test]
 async fn a_fragment_lost_from_a_live_server_is_rebuilt_in_place() {
     capture_audit();
@@ -2402,7 +2403,7 @@ async fn a_fragment_lost_from_a_live_server_is_rebuilt_in_place() {
     );
     assert!(
         fx.mark(2, 2).is_none(),
-        "the pre-mark is consumed and nothing is marked vacated"
+        "the position the part record names carries no mark, and nothing is marked vacated"
     );
     assert!(!fx.queued(), "the obligation must drain");
     assert_eq!(

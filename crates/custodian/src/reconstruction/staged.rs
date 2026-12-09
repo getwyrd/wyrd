@@ -16,32 +16,61 @@
 //! pre-mark: require(mpu == Open@E) ∧ require(part == prior) ∧ each P_new's mark as read
 //!           ∧ require_absent(desired:dserver:<S_new>)
 //!           ──► orphan:<P_new> = { t, event }        t: the context clock, read now; FRESH
+//!               — except a P_new the part record already names (a fragment rebuilt in place):
+//!               delete orphan:<P_new>, and mark nothing there
 //! gate:     the move's writes are authorized together, once, only while the clock reads
 //!           earlier than t + W_repoint
 //! write:    every put_fragment(P_new, rebuilt shard, deadline = t + W_write) sent at once;
 //!           the D server refuses each at or after its deadline
 //! adopt:    require(mpu == Open@E) ∧ require(part == prior) ∧ require(orphan:<P_new> == pre-mark)
-//!           ∧ require_absent(desired:dserver:<S_new>) ∧ each vacated P_old's mark as read
+//!           (none for a P_new in place) ∧ require_absent(desired:dserver:<S_new>)
+//!           ∧ each vacated P_old's mark as read
 //!           ──► part: P_old → P_new, delete orphan:<P_new>, orphan:<P_old> = t',
 //!               delete repair:<chunk>
 //! ```
 //!
+//! **A position the part record already names is never marked** — the rule the committed movers
+//! keep (`crate::premark`'s module doc, whose reasoning holds here unchanged). A fragment rebuilt in
+//! place is written to a position that never stops being named while the move runs, so there is
+//! nothing for a pre-mark to evidence. A pre-mark there would outlive its move whenever the move
+//! ends without adopting — a Complete fencing it, a store fault or a stopped custodian at the
+//! adoption, a write the D server answered may-have-landed — and the next pass, finding the chunk
+//! whole, drains the obligation without touching it; once the part is published and a later
+//! Complete supersedes the object, writing no mark of its own, GC would reclaim the fragment on
+//! that old stamp before the retirement drain marked it (C-1, `docs/principles.md` §5). So the
+//! pre-mark batch deletes whatever mark the position holds instead — under its exact bytes and
+//! the batch's pins, so only while the position is still named — and writes none. It is
+//! committed all the same, before any write: its stamp, at which the session was still `Open@E`
+//! and the part record still named the position, anchors the write gate and the deadline. Nothing
+//! marks a position the part record names without moving a record those pins cover (a fence
+//! rewrites the session, a re-upload the part record, and the drain each installs marks only
+//! after), so the position is still unmarked when the adoption lands.
+//!
+//! deferred: #1100 — the exception is an unreference whose mark is stamped before the in-place
+//! batch and commits after it. On this path that is a competing re-place of the same fragment
+//! whose adoption was built before the batch: it marks the position it vacates under a stamp it
+//! read before, and pins nothing this batch moves. GC may then retire that mark before this move's
+//! write lands, leaving the fragment written in place unreferenced and unmarked: bytes GC keeps
+//! for ever, never bytes lost — as on the committed path (`crate::premark`).
+//!
 //! **No outcome strands a fragment.** Every fragment the re-place writes is, at every instant,
-//! either named by the part record or covered by its pre-mark: the pre-mark is durable before the
-//! write is sent, and only the batch that adopts the fragment deletes it. So:
+//! either named by the part record or covered by its pre-mark — the #1100 case above aside: the
+//! pre-mark is durable before the write is sent, and only the batch that adopts the fragment
+//! deletes it. So:
 //!
 //! - a fence before the pre-mark — a Complete, an Abort or a reaper moving the session out of
 //!   `Open@E`, or a writer replacing the part record — makes the pre-mark batch lose, and nothing
 //!   is written at all;
 //! - a fence after it makes the adoption lose (X29, `0016:888`): the part record is left
-//!   byte-identical, the pre-mark stands over whatever was written, so GC reclaims it after
-//!   grace, and the obligation stays queued. A repair blocked by a Complete is retried once the
-//!   chunk is published (`0016:825`);
+//!   byte-identical, the pre-mark stands over whatever was written to a new position, so GC
+//!   reclaims it after grace, and the obligation stays queued — while a fragment rebuilt in place
+//!   stays named, under no mark, or is marked by the fence's own drain. A repair blocked by a
+//!   Complete is retried once the chunk is published (`0016:825`);
 //! - GC recording its decision to reclaim a pre-mark (`reclaiming`, `crate::gc`,
 //!   `0016:1312-1336`) makes the adoption lose on the pre-mark's exact bytes, whatever the
 //!   adoption's latency;
 //! - a write the D server refuses, or whose landing it cannot certify, adopts nothing, and
-//!   whatever landed is under the pre-mark;
+//!   whatever landed is under the pre-mark, or on a position the part record still names;
 //! - and the adoption is the one batch that removes the obligation, so the obligation goes only
 //!   once the repair is durable.
 //!
@@ -173,6 +202,14 @@ struct Destination {
     /// The mark at the position the move vacates — the part record's current placement for
     /// this index — as the assessment read it.
     vacated: VacatedMark,
+}
+
+impl Destination {
+    /// Whether the fragment is rebuilt on the server `placement` — the part record's, as read —
+    /// already names for it: its position stays named, so it is neither vacated nor ever marked.
+    fn in_place(&self, placement: &[DServerId]) -> bool {
+        placement.get(self.index) == Some(&self.dserver)
+    }
 }
 
 /// The `orphan:` mark at a position the move vacates, as read.
@@ -452,18 +489,20 @@ async fn position(
 }
 
 /// Re-place `plan`'s missing fragment(s) of a committed part's chunk: rebuild, pre-mark each
-/// destination, authorize every write at once under the `W_repoint` gate and send them together
-/// under the deadline, and adopt in one commit pinned to the session, the part record, each
-/// pre-mark and each destination's drain key — the sequence, and why no outcome strands a
-/// fragment, is this module's own doc.
+/// destination the part record does not already name (and clear the mark from each one it does),
+/// authorize every write at once under the `W_repoint` gate and send them together under the
+/// deadline, and adopt in one commit pinned to the session, the part record, each pre-mark and
+/// each destination's drain key — the sequence, and why no outcome strands a fragment or leaves a
+/// mark on a position the part record names, is this module's own doc.
 ///
 /// [`RepairOutcome::Aborted`] when the move stopped before it could adopt anything and is simply
-/// started again next pass — a pre-mark that lost its precondition, a pre-mark `W_repoint` old
-/// before a write was authorized, a write the D server refused past its deadline or could not
+/// started again next pass — a pre-mark batch that lost its precondition, a pre-mark `W_repoint`
+/// old before a write was authorized, a write the D server refused past its deadline or could not
 /// certify; [`RepairOutcome::Conflict`] when the adoption lost, which the pass does not certify
 /// over, as for a committed repair; [`RepairOutcome::Refused`] when the repointed part record
 /// would cross the value ceiling. A store fault fails the pass, as on the committed path; every
-/// pre-mark already written covers whatever landed.
+/// pre-mark already written covers whatever landed on a new position, and a fragment rebuilt in
+/// place lands on a position the part record still names, under no mark.
 pub(super) async fn repair(
     ctx: &ReconstructionContext<'_>,
     stores: &HashMap<DServerId, &dyn ChunkStore>,
@@ -507,10 +546,15 @@ pub(super) async fn repair(
     }
 
     // PRE-MARK every destination, durably, before any write is sent: from here on a fragment the
-    // move writes is covered by evidence GC acts on, whichever way the adoption goes. Stamped from
-    // the context's clock as the batch is built, under this move's own event, FRESH whatever mark
-    // was there before — and pinned to the session, the part record and each destination's drain
-    // key, so a fence or a drain that already landed writes nothing at all.
+    // move writes is covered by evidence GC acts on, or sits on a position the part record still
+    // names, whichever way the adoption goes. Stamped from the context's clock as the batch is
+    // built, under this move's own event, FRESH whatever mark was there before — and pinned to the
+    // session, the part record and each destination's drain key, so a fence or a drain that
+    // already landed writes nothing at all. A destination the part record already names (a
+    // fragment rebuilt in place) gets no pre-mark: the batch deletes whatever mark it holds, under
+    // that mark's exact bytes, and writes none (the module doc says why). The batch is committed
+    // even when it marks nothing, before any write: its stamp, at which every pin still held,
+    // anchors the write gate and the deadline.
     let stamp = ctx.clock.now_millis();
     let premark = encode_orphan_mark(&OrphanMark::structured(stamp, move_event(chunk, stamp))?);
     let mut batch = WriteBatch::new()
@@ -521,8 +565,15 @@ pub(super) async fn repair(
         batch = match &dest.mark {
             DestinationMark::Absent => batch.require_absent(key.clone()),
             DestinationMark::Stamped(current) => batch.require(key.clone(), current.clone()),
+        };
+        batch = match (&dest.mark, dest.in_place(&plan.placement)) {
+            (_, false) => batch.put(key, premark.clone()),
+            // Rebuilt in place: the position stays named, so a mark there is stale — deleted,
+            // and none is written. deferred: #1100 — an unreference whose mark is stamped before
+            // this batch and commits after it can leave the write unmarked (the module doc).
+            (DestinationMark::Stamped(_), true) => batch.delete(key),
+            (DestinationMark::Absent, true) => batch,
         }
-        .put(key, premark.clone())
         .require_absent(desired_key(dest.dserver));
     }
     if ctx.meta.commit(batch).await? == CommitOutcome::Conflict {
@@ -586,7 +637,8 @@ pub(super) async fn repair(
     // position marked, the obligation drained. It lands only while the session is still `Open`
     // at the epoch this pass read, the part record is still the one it read, every pre-mark still
     // holds the exact bytes written above (GC swaps a mark to `reclaiming` before it deletes
-    // anything), and no drain has been recorded on a destination since it was chosen.
+    // anything), and no drain has been recorded on a destination since it was chosen. A
+    // destination rebuilt in place carries no pre-mark, so it has none to consume.
     //
     // The vacated position is marked when it stops being named, stamped from the same clock. The
     // mark is the legacy shape the committed path's repair leaves on a vacated position
@@ -604,16 +656,15 @@ pub(super) async fn repair(
         adopt = adopt.delete(repair::repair_key(chunk));
     }
     for dest in &target.destinations {
-        let key = orphan_key(dest.dserver, fragment(chunk, dest.index));
-        adopt = adopt
-            .require(key.clone(), premark.clone())
-            .delete(key)
-            .require_absent(desired_key(dest.dserver));
-        let vacated = plan.placement[dest.index];
-        if vacated == dest.dserver {
-            // Rebuilt in place: the position stays named, so nothing is vacated.
+        adopt = adopt.require_absent(desired_key(dest.dserver));
+        if dest.in_place(&plan.placement) {
+            // Rebuilt in place: the position stays named, so nothing is vacated, and it carries
+            // no pre-mark to consume.
             continue;
         }
+        let key = orphan_key(dest.dserver, fragment(chunk, dest.index));
+        adopt = adopt.require(key.clone(), premark.clone()).delete(key);
+        let vacated = plan.placement[dest.index];
         let key = orphan_key(vacated, fragment(chunk, dest.index));
         adopt = match &dest.vacated {
             VacatedMark::Absent => adopt
@@ -627,8 +678,9 @@ pub(super) async fn repair(
     }
     Ok(match ctx.meta.commit(adopt).await? {
         CommitOutcome::Committed => RepairOutcome::Committed,
-        // Lost: nothing was adopted and the obligation stays queued. Each written fragment stays
-        // under its pre-mark, which GC reclaims after grace.
+        // Lost: nothing was adopted and the obligation stays queued. Each fragment written to a
+        // new position stays under its pre-mark, which GC reclaims after grace; one rebuilt in
+        // place stays on a position the part record still names, under no mark.
         CommitOutcome::Conflict => RepairOutcome::Conflict,
     })
 }
