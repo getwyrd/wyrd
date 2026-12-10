@@ -431,6 +431,16 @@ pub async fn mark_orphaned(
 /// A store fault ends the pass with its error, after the key deletes it had queued for
 /// fragments already deleted are committed, best effort ([`Cleanup::finish_after_fault`]).
 pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Reconciled> {
+    // The orphan-identity gate, read once, before anything else this pass reads: whether a mark
+    // may be judged by its own event at all. Until a cleanup lap has proved that every mark names
+    // the event that last unreferenced its fragment, and one grace window has passed since, a
+    // stale mark is indistinguishable from a current one — a multipart Complete supersedes a prior
+    // generation without writing a mark, so a stale mark on one of its fragments would be judged by
+    // its old stamp and reclaimed inside the grace a reader of that generation relies on
+    // (`crate::orphan_identity`, `0016:1228-1282`). Closed, it holds every `Stamped` and
+    // `reclaiming` mark ([`Sweep::judge`]).
+    let gate_open =
+        crate::orphan_identity::gate_open(ctx.meta, now_millis, ctx.grace_window_millis).await?;
     // The staged protection class, read FIRST: every fragment a multipart upload's committed
     // parts and in-flight owned staging entries name. Never reclaimed either — and read before the
     // committed reference set below because a publication moves a chunk's protection from its
@@ -510,6 +520,8 @@ pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Re
         listed: HashSet::new(),
         marks_swept: false,
         lost_sweep: false,
+        gate_open,
+        gate_held: false,
     };
     if let Err(fault) = sweep.run(&mut cleanup).await {
         // The sweep may already have deleted fragments whose key deletes are still queued: commit
@@ -545,10 +557,11 @@ pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Re
             Reconciled::Blocked
         } else if sweep.changed || sweep.marks_swept {
             Reconciled::Changed
-        } else if window.is_partial() || sweep.lost_intent || sweep.lost_sweep {
+        } else if window.is_partial() || sweep.lost_intent || sweep.lost_sweep || sweep.gate_held {
             // Nothing reclaimed or swept, and something this pass did not read: more of the ledger
             // beyond its window, or a mark that changed after its window read it. Not a
-            // certification; the next pass reads both.
+            // certification; the next pass reads both. So is a mark held only by the closed
+            // orphan-identity gate: its reclamation is due, and waits on the cleanup, not on time.
             Reconciled::Partial
         } else {
             Reconciled::Satisfied
@@ -589,6 +602,12 @@ struct Sweep<'p, 'a> {
     marks_swept: bool,
     /// Whether a sweep lost its precondition to a mark a fresh read then found still present.
     lost_sweep: bool,
+    /// Whether the orphan-identity gate was open when this pass began
+    /// ([`crate::orphan_identity::gate_open`]). Closed, no mark is judged by its own event.
+    gate_open: bool,
+    /// Whether the closed gate held a mark that would otherwise have been due: a `reclaiming` one,
+    /// or one past its grace window ([`Self::gate_hold`]).
+    gate_held: bool,
 }
 
 /// A reclaim a pass has judged and not yet recorded: the fragment, the store holding it, and its
@@ -682,6 +701,14 @@ impl<'p, 'a> Sweep<'p, 'a> {
 
         let window = self.window;
         match window.mark_of(dserver, frag) {
+            // THE ORPHAN-IDENTITY GATE (`crate::orphan_identity`). Closed, a mark is not evidence
+            // of which event last unreferenced its fragment, so no mark licenses a reclaim: a
+            // `reclaiming` one is not resumed and a stamped one past its grace is not judged
+            // further — each is held as one inside its grace window is, and counted, so the pass
+            // does not certify a store whose reclamation waits on the cleanup. A stamped mark
+            // inside its grace is held by its grace first, as before; an unmarked or unreadable
+            // position is not the gate's business.
+            Some(ReadMark::Reclaiming(_)) if !self.gate_open => self.gate_hold(dserver, frag),
             Some(ReadMark::Reclaiming(_)) => {
                 // Reclamation already decided and recorded by an earlier pass that did not finish
                 // it: resume, with no second grace test — the window elapsed once, and the swap
@@ -699,6 +726,8 @@ impl<'p, 'a> Sweep<'p, 'a> {
                 {
                     emit_skip(dserver, frag, "within-grace");
                     self.held(frag.chunk);
+                } else if !self.gate_open {
+                    self.gate_hold(dserver, frag);
                 } else if self.retirement_draining(mark).await? {
                     emit_skip(dserver, frag, "draining-retirement");
                     self.held(frag.chunk);
@@ -741,6 +770,12 @@ impl<'p, 'a> Sweep<'p, 'a> {
                 // No mark, so nothing to record first: the bytes go as they always have (#557,
                 // #490 own this arm's order), and no ledger key is deleted — the window found none
                 // at this position, and a key it did not read is not one to destroy.
+                //
+                // deferred: #1085 — this arm is not behind the orphan-identity gate. A mark the
+                // orphan-identity cleanup drops (`crate::orphan_identity`) leaves its fragment
+                // unmarked until the retirement drain marks it, as its unmarked siblings of the same
+                // superseded generation already are; under the opt-in `Reclaim` policy an expired
+                // `pending:` entry on its chunk reaches it here.
                 store.delete_fragment(frag).await?;
                 emit_reclaim(dserver, frag, "expired-lease");
                 self.reclaimed(frag.chunk);
@@ -750,6 +785,14 @@ impl<'p, 'a> Sweep<'p, 'a> {
             None => self.held(frag.chunk),
         }
         Ok(())
+    }
+
+    /// Hold a marked fragment the closed orphan-identity gate keeps: named on the audit seam under
+    /// its own reason, kept as any held fragment is, and counted so the pass answers `Partial`.
+    fn gate_hold(&mut self, dserver: DServerId, frag: FragmentId) {
+        emit_skip(dserver, frag, "orphan-identity-unproven");
+        self.gate_held = true;
+        self.held(frag.chunk);
     }
 
     /// Whether `mark` names a retirement that is still draining: its event spells a retirement

@@ -10,6 +10,7 @@
 
 use crate::gc::{self, GcContext};
 use crate::leadership::{Custodian, FenceError, FencedZone};
+use crate::orphan_identity;
 use crate::reaper::{self, Reaped, ReaperContext};
 use crate::rebalance::{self, RebalanceContext};
 use crate::reconstruction::{self, ReconstructionContext};
@@ -118,16 +119,23 @@ impl std::error::Error for ReconcileError {}
 /// **scrub loop** ([`scrub::reconcile`], `0005:262-267`), `reconstruction` runs the
 /// **reconstruction loop** ([`reconstruction::reconcile`], `0005:269-286`) and, after it, the
 /// **retirement leg** ([`retirement`]: the teardown of multipart sessions that have left `Open`,
-/// `0016:672-674`, then the `retire:` ledger's drain, `0016:668`), `reaper` runs the
+/// `0016:672-674`, then the `retire:` ledger's drain, `0016:668`) and then the **orphan-identity
+/// cleanup** ([`orphan_identity`], #1083), `reaper` runs the
 /// **multipart reaper** ([`reaper`]: it fences abandoned and over-age `Open` sessions to
 /// `Aborting`, `0016:1796-2277`) before that retirement leg, so a session it fences is drained
 /// in the same step — and with no `reconstruction` input it runs the retirement leg itself,
 /// **record-only** (no fleet: nothing is retired by chunk id), the shape the operator one-shot
 /// takes (`wyrd custodian --reap-abandoned-uploads`). When the reaper's budget-profile check
 /// refuses — before its pass, or at the check it makes again as the pass's last read, just before
-/// the retirement leg — the step runs no retirement leg at all and is [`Reconciled::Blocked`]. A
-/// reconstruction error does not cost the reaper and the retirement leg their turn: they run, and
-/// the step then returns that error.
+/// the retirement leg — the step is [`Reconciled::Blocked`] and runs neither the session leg nor
+/// any `retire:bytes:` step, so no session record, slot, staging entry or `orphan:` mark changes
+/// by it. What a refused step still runs depends on its input. With the `reconstruction` input it
+/// runs the **records drain alone** ([`retirement::drain_records_alone`]: the `retire:records:`
+/// obligations, whose steps need nothing the profile sizes) and the cleanup, so a refusal that
+/// recurs never keeps GC's orphan-identity gate shut. With no `reconstruction` input it runs
+/// nothing more and writes nothing, as the one-shot always has. A reconstruction error does not
+/// cost the reaper, the retirement leg and the cleanup their turn: they run, and the step then
+/// returns that error.
 /// `rebalance`
 /// runs the **rebalance loop** — drain/decommission evacuation ([`rebalance::reconcile`],
 /// `0005:297-303`) — and all `None` exercises the fence alone (no maintenance inputs
@@ -185,21 +193,60 @@ pub async fn reconcile_step(
         // The leg judges a `Completed` session's clock against the reaper's own `clock_source`
         // (an operator's expiry authorization ends only a session foreign to it); a step with no
         // reaper establishes no foreignness, so it honours no authorization.
+        //
+        // A reaper REFUSAL stops what the stored budget profile sizes — the session leg and every
+        // `retire:bytes:` step, whose walks build staged references — and nothing else of the
+        // leg: the `retire:records:` obligations still drain, alone
+        // (`retirement::drain_records_alone`). A records step is sized by the store's batch limits
+        // only, reads neither `mpuctl` nor a session record, writes no mark, and deletes only
+        // records whose bytes something else still protects, so no profile is needed to run it —
+        // and it must run: the cleanup below blocks on a published upload's leftover `part:`
+        // record for as long as that record names a marked position, this drain is that record's
+        // only remover, and until the cleanup certifies GC reclaims no marked fragment anywhere.
+        // A refusal that held it would hold the gate shut through that record (#1083, D4). The
+        // step still answers `Blocked` for the refusal. A reaper FAULT is not a refusal: it ends
+        // this leg with its error, as it always has, and the next step's reaper tries again.
         let retired = async {
-            if reap(reaper, &mut outcome).await? {
-                outcome = outcome.least_certified(
-                    retirement::reconcile(ctx, reaper.map(|reaper| reaper.clock_source))
-                        .await
-                        .map_err(ReconcileError::Store)?,
-                );
-            }
+            let retired = if reap(reaper, &mut outcome).await? {
+                retirement::reconcile(ctx, reaper.map(|reaper| reaper.clock_source)).await
+            } else {
+                retirement::drain_records_alone(ctx.meta).await
+            };
+            outcome = outcome.least_certified(retired.map_err(ReconcileError::Store)?);
             Ok(())
         }
         .await;
-        outcome = outcome.least_certified(reconstruction_first(repaired, retired)?);
+        // The orphan-identity cleanup (`crate::orphan_identity`, #1083): on the reconstruction
+        // input for the reason the retirement leg is — it runs every interval, while GC waits for
+        // the whole fleet — and after it, whatever the reaper answered and whatever either leg
+        // returned, so a record the drain retired this step no longer blocks this step's lap. The
+        // cleanup keeps one window's evidence and holds nothing the profile sizes, and until it
+        // certifies GC reclaims no marked fragment at all, so a refusal that recurs must not pin
+        // the gate shut. Never on the no-fleet arm below: that arm is the operator's record-only
+        // one-shot, which must not hold a lap position or write the marker GC trusts. Its own
+        // fault is returned after reconstruction's and the retirement leg's, and costs neither of
+        // them anything.
+        //
+        // deferred: #660 — seeded Tier-0 DST of the cleanup's conditional drops and its
+        // certification. #1083's brief keeps seeded DST out of scope; the races are driven
+        // deterministically at each read and commit boundary in
+        // `tests/orphan_identity_cleanup.rs` (R1–R3, T2, D3) and `orphan_identity::tests` (K2,
+        // T2).
+        let cleaned = async {
+            let cleaned = orphan_identity::reconcile(ctx, now_millis)
+                .await
+                .map_err(ReconcileError::Store)?;
+            outcome = outcome.least_certified(cleaned);
+            Ok(())
+        }
+        .await;
+        outcome = outcome.least_certified(reconstruction_first(repaired, [retired, cleaned])?);
     } else if let Some(reaper) = reaper {
         // No fleet: the reaper, then the retirement leg record-only, from the reaper's own store,
-        // clock, tombstone input and clock identity (the operator one-shot).
+        // clock, tombstone input and clock identity (the operator one-shot). A refusal here runs
+        // nothing more — not the records drain the fleet arm runs alone, and no cleanup: GC does
+        // not run without a fleet, so no gate waits on either, and the one-shot's refusal leaves
+        // the store exactly as it found it.
         if reap(Some(reaper), &mut outcome).await? {
             outcome = outcome.least_certified(
                 retirement::reconcile_record_only(
@@ -223,40 +270,43 @@ pub async fn reconcile_step(
     Ok(outcome)
 }
 
-/// What a step's reconstruction pass answered, joined with whether the reaper and the retirement
-/// leg after it failed. Reconstruction's own error comes first — it is the error the step
-/// returned before those legs ran on every answer — then theirs. When both failed, the second is
-/// named on the audit seam rather than lost.
-fn reconstruction_first(
+/// What a step's reconstruction pass answered, joined with whether the legs after it failed: the
+/// reaper and the retirement leg, then the orphan-identity cleanup. Reconstruction's own error comes
+/// first — it is the error the step returned before those legs ran on every answer — then theirs,
+/// in the order they ran. Every error after the one returned is named on the audit seam rather
+/// than lost.
+fn reconstruction_first<const N: usize>(
     repaired: Result<Reconciled, ReconcileError>,
-    retired: Result<(), ReconcileError>,
+    after: [Result<(), ReconcileError>; N],
 ) -> Result<Reconciled, ReconcileError> {
-    match (repaired, retired) {
-        (Ok(repaired), Ok(())) => Ok(repaired),
-        (Err(fault), Ok(())) | (Ok(_), Err(fault)) => Err(fault),
-        (Err(fault), Err(also)) => {
-            tracing::warn!(
-                target: "wyrd.custodian.reconcile",
-                error = %also,
-                "the reaper or the retirement leg also failed this step; the reconstruction \
-                 error is the one returned",
-            );
-            Err(fault)
-        }
+    let mut later = after.into_iter().filter_map(Result::err);
+    let answer = match repaired {
+        Ok(repaired) => later.next().map_or(Ok(repaired), Err),
+        Err(fault) => Err(fault),
+    };
+    for also in later {
+        tracing::warn!(
+            target: "wyrd.custodian.reconcile",
+            error = %also,
+            "a leg after reconstruction also failed this step; the first error is the one returned",
+        );
     }
+    answer
 }
 
 /// Run the multipart reaper when the step carries one, joining what it answers into `outcome`,
-/// and answer whether the retirement leg may run after it.
+/// and answer whether the **whole** retirement leg may run after it.
 ///
 /// It may not when the reaper's profile check refused ([`Reaped::Refused`]): the stored budget
 /// profile is not the one this custodian is sized for — or it is unknown: the ledger does not
-/// decode, or is absent while sessions exist — and the leg's walks build the staged references
-/// that profile sizes, so the leg writes nothing that step, which is
+/// decode, or is absent while sessions exist — and the session leg's and the marking mode's walks
+/// build the staged references that profile sizes, so neither runs that step, which is
 /// [`Reconciled::Blocked`]. The reaper makes that check again as its pass's last read, so the leg
 /// is never authorized by a ledger read before the reaper's pass ran — a first Create that installs
 /// another profile while the pass runs refuses the step as a stored mismatch does (the reaper's
 /// module doc, step 5, states what that last read cannot see).
+/// What a refused step runs instead is the caller's: on the reconstruction input, the records
+/// drain alone, which builds no staged reference; with no fleet, nothing ([`reconcile_step`]).
 /// The loops that read no multipart record — reconstruction before it, rebalance after — run as
 /// they would. A session the reaper only *held* is one session's, not the store's: the leg still
 /// runs, and drains every session the reaper never had to judge (a foreign-clocked one's teardown

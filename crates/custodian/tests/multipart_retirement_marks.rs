@@ -53,6 +53,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::stream;
+use futures_util::FutureExt;
 use tracing::field::{Field, Visit};
 use tracing::instrument::WithSubscriber;
 use tracing::Dispatch;
@@ -78,6 +79,7 @@ use wyrd_core::multipart::{
 };
 use wyrd_core::placement::Topology;
 use wyrd_custodian::gc::W_WRITE_MILLIS;
+use wyrd_custodian::orphan_identity::{Marker, MARKER_KEY};
 use wyrd_custodian::{
     reconcile_after_restore, reconcile_step, Custodian, ExpiredPendingPolicy, FencedZone,
     GcContext, ReconcileError, Reconciled, ReconstructionContext, RestoreReport,
@@ -218,6 +220,25 @@ struct Install {
     at: Arc<AtomicU64>,
 }
 
+/// A real in-memory backend born holding the orphan-identity cleanup's completion marker (#1083),
+/// certified at instant 0 under no restore fence. Each leg here predates that gate and judges marks
+/// by their own event, as a store whose cleanup lap has certified, and whose clock has run one grace
+/// window since, does: a stamped mark is due only at `stamp + grace >= grace`, and by then this
+/// marker's gate is open. With it valid the cleanup leg of a step reads two keys and nothing else.
+fn certified_backend() -> RedbMetadataStore {
+    let backend = RedbMetadataStore::in_memory().unwrap();
+    let marker = Marker::new(None, 0).expect("generation none is a marker's");
+    let batch = WriteBatch::new().put(MARKER_KEY.to_vec(), marker.encode());
+    // redb's commit never suspends, so one poll runs it to the end.
+    let landed = backend
+        .commit(batch)
+        .now_or_never()
+        .expect("an in-memory redb commit completes on its first poll")
+        .unwrap();
+    assert_eq!(landed, CommitOutcome::Committed);
+    backend
+}
+
 /// `RedbMetadataStore` behind a wrapper that records every batch sent, in order, and can run one
 /// [`Install`] at the reconstruction loop's read of the repair queue.
 struct Store {
@@ -229,7 +250,7 @@ struct Store {
 impl Store {
     fn new() -> Self {
         Self {
-            inner: RedbMetadataStore::in_memory().unwrap(),
+            inner: certified_backend(),
             sent: Mutex::new(Vec::new()),
             install: Mutex::new(None),
         }

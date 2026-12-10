@@ -62,6 +62,7 @@ use wyrd_core::metadata::{self, orphan_key, ChunkRef, EcScheme, InodeRecord, Ino
 use wyrd_core::multipart::{
     decode_retire_obligation, retire_key, AttemptId, PartNumber, RetireMode, RetireToken, UploadId,
 };
+use wyrd_custodian::orphan_identity::{Marker, MARKER_KEY};
 use wyrd_custodian::{
     mark_orphaned, reconcile_after_restore, reconcile_step, Custodian, ExpiredPendingPolicy,
     FencedZone, GcContext, ReconcileError, Reconciled, RestoreReport,
@@ -186,10 +187,20 @@ struct Meta {
     gets: Mutex<Vec<Vec<u8>>>,
 }
 
+/// The orphan-identity cleanup's completion marker (#1083), certified at instant 0 under no restore
+/// fence — what every store here is born holding. Each leg predates that gate and judges marks by
+/// their own event, as a store whose cleanup lap has certified, and whose clock has run one grace
+/// window since, does: a stamped mark is due only at `stamp + grace >= grace`, and by then this
+/// marker's gate is open.
+fn certified() -> (Vec<u8>, Bytes) {
+    let marker = Marker::new(None, 0).expect("generation none is a marker's");
+    (MARKER_KEY.to_vec(), Bytes::from(marker.encode()))
+}
+
 impl Meta {
     fn new(log: &Log) -> Self {
         Self {
-            kv: Mutex::default(),
+            kv: Mutex::new(BTreeMap::from([certified()])),
             log: log.clone(),
             faults: Mutex::default(),
             scans: Mutex::default(),

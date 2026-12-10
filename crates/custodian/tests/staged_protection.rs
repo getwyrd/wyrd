@@ -78,13 +78,15 @@ use wyrd_core::metadata::{
     InodeRecord, InodeState,
 };
 use wyrd_core::multipart::{
-    decode_owned_entry, decode_part_record, decode_session_record, mpu_key, parse_mpu_key,
-    parse_part_key, parse_sidx_key, part_key, part_range, sidx_key, sidx_range, OwnedEntry,
-    PartNumber, StagedPlacement, UploadId, MPU_PREFIX, PART_PREFIX, SIDX_PREFIX,
+    decode_fence_generation, decode_owned_entry, decode_part_record, decode_session_record,
+    mpu_key, parse_mpu_key, parse_part_key, parse_sidx_key, part_key, part_range, sidx_key,
+    sidx_range, OwnedEntry, PartNumber, StagedPlacement, UploadId, MPUFENCE_KEY, MPU_PREFIX,
+    PART_PREFIX, SIDX_PREFIX,
 };
 use wyrd_core::placement::Topology;
 use wyrd_core::repair::{enqueue_repair, repair_key};
 use wyrd_core::write::encode_ec_fragment;
+use wyrd_custodian::orphan_identity::{Marker, MARKER_KEY};
 use wyrd_custodian::{
     mark_orphaned, reconcile_after_restore, reconcile_step, set_lifecycle, Custodian,
     DServerLifecycle, ExpiredPendingPolicy, FencedZone, GcContext, ReconcileError, Reconciled,
@@ -176,6 +178,16 @@ struct Meta {
     hooks: Mutex<Vec<Hook>>,
 }
 
+/// The orphan-identity cleanup's completion marker (#1083), certified at instant 0 under no restore
+/// fence — what every store here is born holding. Each leg predates that gate and judges marks by
+/// their own event, as a store whose cleanup lap has certified, and whose clock has run one grace
+/// window since, does: a stamped mark is due only at `stamp + grace >= grace`, and by then this
+/// marker's gate is open.
+fn certified() -> (Vec<u8>, Bytes) {
+    let marker = Marker::new(None, 0).expect("generation none is a marker's");
+    (MARKER_KEY.to_vec(), Bytes::from(marker.encode()))
+}
+
 impl Meta {
     fn new() -> Self {
         Self::with_cap(SCAN_CAP)
@@ -183,7 +195,7 @@ impl Meta {
 
     fn with_cap(cap: usize) -> Self {
         Self {
-            kv: Mutex::new(BTreeMap::new()),
+            kv: Mutex::new(BTreeMap::from([certified()])),
             cap,
             reads: Mutex::new(Vec::new()),
             faults: Mutex::new(Vec::new()),
@@ -523,6 +535,13 @@ async fn gc_pass(
 }
 
 /// One post-restore pass at [`NOW`].
+///
+/// The pass opens a new restore-fence generation as its first write, whatever it then answers, so
+/// the store's orphan-identity marker (#1083) no longer names the current generation and GC judges
+/// no mark by its stamp. These legs are about GC's staged protection, not that cleanup — and some
+/// seed the damage that would rightly keep a real lap from certifying — so the marker a lap would
+/// write is put in place here: under the generation the pass opened, certified at [`NOW`], which
+/// opens GC's gate from `NOW + GRACE`, the earliest a real lap could open it.
 async fn restore_pass(meta: &Meta, d: &[Disk; 4]) -> Result<RestoreReport> {
     let fleet = fleet(d);
     let ctx = GcContext {
@@ -531,7 +550,15 @@ async fn restore_pass(meta: &Meta, d: &[Disk; 4]) -> Result<RestoreReport> {
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Defer,
     };
-    reconcile_after_restore(&ctx, NOW).await
+    let report = reconcile_after_restore(&ctx, NOW).await;
+    let fence = meta.kv.lock().unwrap().get(MPUFENCE_KEY).map(|value| {
+        decode_fence_generation(value)
+            .expect("the pass's own fence")
+            .generation()
+    });
+    let marker = Marker::new(fence, NOW).expect("a fence generation is at least 1");
+    meta.seed(MARKER_KEY, marker.encode());
+    report
 }
 
 /// Servers `0`..`3`, each its own failure domain (`A`..`D`), so a repair has somewhere to put a
@@ -2106,7 +2133,8 @@ async fn a_store_fault_under_a_staged_read_fails_both_passes(
     );
 
     meta.heal();
-    let outcome = gc_pass(&meta, &d, NOW)
+    // One grace window past the post-restore marker's certification (`restore_pass`).
+    let outcome = gc_pass(&meta, &d, NOW + GRACE)
         .await
         .expect("the healed store runs a clean GC pass");
     for (dserver, frag) in healthy.staged {

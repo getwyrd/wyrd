@@ -32,6 +32,14 @@ wyrd-testkit.workspace = true
 # through the same runtime-agnostic `join_all` the write path's fan-out uses
 # (`wyrd_core::write`): polled on the calling task, no task spawned, deterministic under madsim.
 futures-util.workspace = true
+# The orphan-identity cleanup reads each committed root through the shared resolver over a
+# read-only `MetadataStore` view that remembers what it handed out (`orphan_identity`,
+# `Observed`), so a drop can require the exact bytes its verdict rests on: implementing the seam
+# takes the seam's own `async_trait` and its value type, `Bytes` — the two crates `wyrd-traits`
+# already builds on, so the dependency graph is unchanged. The GC loop's in-process tests use
+# them for their in-memory trait stores too.
+async-trait.workspace = true
+bytes.workspace = true
 
 [dev-dependencies]
 # The telemetry read-back tests install the metrics bridge on a `tracing` subscriber
@@ -42,10 +50,6 @@ tracing-subscriber.workspace = true
 # (a test/dev composition may name a concrete — ADR-0010).
 wyrd-coordination-mem.workspace = true
 tokio.workspace = true
-# In-memory trait stores for the GC loop's in-process test (the loop is proven over
-# the `MetadataStore`/`ChunkStore` seams, backend-agnostic).
-async-trait.workspace = true
-bytes.workspace = true
 # The scrub loop's test injects a bit-flip into a real v1 fragment to prove the
 # checksum verify is load-bearing; it builds the fragment with the on-disk-format
 # writer. Test-only — the scrub loop itself borrows `core`'s verify and gains no

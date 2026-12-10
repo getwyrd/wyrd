@@ -17,10 +17,16 @@
 //!    `mpuctl` profile is compared with the custodian's own ([`ReaperPolicy::profile`]). A
 //!    mismatch, or a ledger that will not decode, **refuses the pass** before it reads a session:
 //!    an operator signal saying it refused before acting, no fence, no write, and a refusal
-//!    (`Reaped::Refused`), on which the step runs no retirement leg either, so no multipart
-//!    record is written that step. The fence is one batch that cannot be split, sized by the
-//!    admitting profile (`MAX_INFLIGHT_PARTS` slot pins), and the drain builds the staged
-//!    references that profile sizes, so a custodian sized for another profile acts on neither.
+//!    (`Reaped::Refused`), on which the step runs neither the session leg nor any `retire:bytes:`
+//!    step, so no session record, slot, staging entry or `orphan:` mark is written that step. The
+//!    fence is one batch that cannot be split, sized by the admitting profile
+//!    (`MAX_INFLIGHT_PARTS` slot pins), and the session leg and the marking drain build the
+//!    staged references that profile sizes, so a custodian sized for another profile acts on
+//!    none of them. The one thing a refused step **with a fleet** still drains is the
+//!    `retire:records:` obligations (`crate::retirement`, *The records drain alone*): a records
+//!    step is sized by the store's batch limits, reads neither the ledger nor a session, and
+//!    deletes only `part:`, `psum:` and `seg:` records whose bytes something else still protects.
+//!    With no fleet — the operator one-shot — a refused step writes nothing at all.
 //!    **No ledger** means nothing was admitted when it was read (`0016:348`): no session existed
 //!    then, so the pass judges none — a session listed after that read was created after it,
 //!    under a profile this pass never checked, and the next pass judges it under its ledger. If
@@ -28,7 +34,8 @@
 //!    session — or could not be read — the step is refused as for a ledger that will not decode:
 //!    every Create writes the ledger in the batch that installs its session, so the ledger is
 //!    lost and the profile those sessions were admitted under is unknown. A refusal is the
-//!    store's, not one session's, so no retirement leg runs that step either.
+//!    store's, not one session's, so it stops the session leg and the marking drain for every
+//!    session that step, as above.
 //! 2. `scan("mpu:")`, in pages, in id order, from where the last pass stopped
 //!    ([`REAPER_CURSOR_KEY`]): at most [`SESSIONS_PER_PASS`] sessions a pass, and the next pass
 //!    goes on after the last one judged, back to the head once a pass reaches the end. A stored
@@ -455,7 +462,9 @@ pub(crate) enum Reaped {
     /// and nothing was written; at the second, the pass's own fences and its listing position were
     /// committed under the profile the first check matched — its tallies are emitted, and the
     /// signal counts those fences — and under an absent ledger nothing was written at all. Either
-    /// way the step reports [`Reconciled::Blocked`] and runs **no** retirement leg after it.
+    /// way the step reports [`Reconciled::Blocked`] and runs neither the session leg nor a
+    /// marking step after it; with a fleet it still drains the `retire:records:` obligations, and
+    /// with none it runs nothing more (module doc, step 1).
     Refused,
     /// The pass ran, and answered this. A session it held does not stop the retirement leg: a
     /// hold is one session's, the refusal above is the store's.
@@ -582,7 +591,7 @@ async fn still_admitted(ctx: &ReaperContext<'_>, pass: &Pass) -> Result<bool> {
         // The first read matched and the pass judged under it. No writer deletes the ledger — a
         // Create and the terminal delete both put it — so one gone by the last read is lost, and
         // the profile the sessions still listed were admitted under is unknown again: refused, as
-        // for a ledger absent from the start beside a session, so no retirement leg runs.
+        // for a ledger absent from the start beside a session, so the step is refused the same way.
         None if again == AdmissionProfile::Absent => {
             "mpuctl matched at the start of the pass and is absent at its last read: no writer \
              deletes it, so the ledger is lost and the profile its sessions were admitted under \

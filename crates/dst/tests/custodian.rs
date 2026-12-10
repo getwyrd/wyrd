@@ -78,6 +78,7 @@ use wyrd_core::read::{read_object, read_object_from};
 use wyrd_core::repair;
 use wyrd_core::write;
 use wyrd_core::write::write_new_object_placed;
+use wyrd_custodian::orphan_identity::{Marker, MARKER_KEY};
 use wyrd_custodian::{
     mark_orphaned, reconcile_after_restore, reconcile_step, Custodian, ExpiredPendingPolicy,
     FencedZone, GcContext, Reconciled, ReconstructionContext, ScrubContext,
@@ -152,6 +153,20 @@ impl MetadataStore for MemMeta {
         }
         Ok(CommitOutcome::Committed)
     }
+}
+
+/// Open the orphan-identity gate (#1083) on `meta` as a cleanup that certified at instant 0, before
+/// any restore, leaves it: GC judges a mark by its own event from one grace window on, which no
+/// mark stamped at or after instant 0 reaches earlier anyway. The properties that call this are
+/// about GC's judgement once the gate is open; the gate itself, and the cleanup that opens it, are
+/// proven in `crates/custodian/tests/orphan_identity_cleanup.rs`.
+async fn open_the_gate(meta: &dyn MetadataStore) {
+    let marker = Marker::new(None, 0).expect("no restore generation");
+    let mut batch = WriteBatch::new();
+    batch
+        .puts
+        .push((MARKER_KEY.to_vec(), Bytes::from(marker.encode())));
+    assert_eq!(meta.commit(batch).await.unwrap(), CommitOutcome::Committed);
 }
 
 /// A **crash-injecting** metadata store wrapping a [`MemMeta`]: while *armed*, it drops
@@ -978,6 +993,7 @@ async fn commit_reference(meta: &MemMeta, dserver: DServerId) {
 
 async fn prop_gc_reclaims_only_true_orphans(rng: &mut ChaCha8Rng) {
     let meta = MemMeta::default();
+    open_the_gate(&meta).await;
     let d = servers();
 
     // Seed-vary the clock so the timing invariants are exercised across the sweep while
@@ -1701,6 +1717,7 @@ async fn prop_gc_over_a_segmented_map_never_reclaims_it_and_never_over_certifies
     let d = servers();
     let fleet = fleet_of(&d);
     let meta = MemMeta::default();
+    open_the_gate(&meta).await;
     let data: Vec<u8> = (0..32u16).map(|i| i as u8).collect();
     let group = seed_segmented(&meta, &fleet, &data).await;
 
@@ -2482,6 +2499,7 @@ async fn gc_walk_under_a_concurrent_unlink(
         inner: SimTikvMetadataStore::new().with_scan_cap(page_cap),
         events: Mutex::new(Vec::new()),
     });
+    open_the_gate(&meta.inner).await;
 
     // The live object, referenced for the whole run — and a stale mark on its fragment, long past
     // grace, so only the reference keeps it.
@@ -2957,6 +2975,7 @@ async fn staged_handoffs_under(driver: Driver, gaps: [u64; 3]) -> HandoffLanding
         inner: SimTikvMetadataStore::new(),
         events: Mutex::new(Vec::new()),
     });
+    open_the_gate(&meta.inner).await;
     let upload = UploadId::new(HANDOFF_UPLOAD).expect("32 lowercase-hex characters");
     let part = PartNumber::new(1).expect("a part number in range");
     let fragment = frag_of(HANDOFF_CHUNK);
@@ -3525,6 +3544,7 @@ async fn adoption_races_gc(premark: PreMark, delay_millis: u64) -> AdoptRun {
         inner: SimTikvMetadataStore::new(),
         log: Arc::clone(&log),
     });
+    open_the_gate(&meta.inner).await;
     let chunk = frag_of(ADOPT_CHUNK);
     let stray = frag_of(ADOPT_STRAY);
 
@@ -7985,6 +8005,7 @@ async fn drain_races_gc(lag: i64) -> bool {
         lag,
         rendezvous: Mutex::new(Rendezvous::default()),
     });
+    open_the_gate(&meta.inner).await;
     let frag = frag_of(RACE_CHUNK);
     d[1].put_fragment(frag, Bytes::from_static(b"retired"), None)
         .await
