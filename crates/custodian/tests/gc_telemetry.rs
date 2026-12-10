@@ -23,6 +23,7 @@ use tracing::instrument::WithSubscriber;
 use tracing_subscriber::prelude::*;
 use wyrd_coordination_mem::MemCoordination;
 use wyrd_core::metadata::{self, ChunkRef, EcScheme, InodeId, InodeRecord, InodeState};
+use wyrd_custodian::orphan_identity::{Marker, MARKER_KEY};
 use wyrd_custodian::{
     mark_orphaned, reconcile_step, Custodian, DurabilityTelemetry, ExpiredPendingPolicy,
     ExporterConfig, FencedZone, GcContext, Reconciled,
@@ -35,9 +36,26 @@ use wyrd_traits::{
 // ---- in-memory trait stores (backend-agnostic; the loop is proven over the seams) ----
 
 /// A trivial in-memory metadata store.
-#[derive(Default)]
 struct MemMeta {
     kv: Mutex<HashMap<Vec<u8>, Bytes>>,
+}
+
+impl Default for MemMeta {
+    fn default() -> Self {
+        Self {
+            kv: Mutex::new(HashMap::from([certified()])),
+        }
+    }
+}
+
+/// The orphan-identity cleanup's completion marker (#1083), certified at instant 0 under no restore
+/// fence — what every store here is born holding. Each leg predates that gate and judges marks by
+/// their own event, as a store whose cleanup lap has certified, and whose clock has run one grace
+/// window since, does: a stamped mark is due only at `stamp + grace >= grace`, and by then this
+/// marker's gate is open.
+fn certified() -> (Vec<u8>, Bytes) {
+    let marker = Marker::new(None, 0).expect("generation none is a marker's");
+    (MARKER_KEY.to_vec(), Bytes::from(marker.encode()))
 }
 
 #[async_trait]

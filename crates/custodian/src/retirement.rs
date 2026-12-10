@@ -27,7 +27,10 @@
 //! but the multipart reaper's ([`crate::reaper`]), it runs the leg **record-only**
 //! ([`reconcile_record_only`]): the operator one-shot `wyrd custodian --reap-abandoned-uploads`,
 //! which has no fleet, so a record that could only be retired by chunk id is held for a pass that
-//! has one. One pass of the ledger walk
+//! has one. When the reaper's profile check **refuses** on the reconstruction input, the step runs
+//! the **records drain alone** ([`drain_records_alone`], *The records drain alone* below): the
+//! ledger walk over the `retire:records:` obligations, with no session leg and no `retire:bytes:`
+//! step. One pass of the ledger walk
 //! (the session leg before it has bounds of its own, [`sessions`]):
 //!
 //! * visits at most [`VISITS_PER_PASS`] obligations, read in pages of [`LEDGER_PAGE`]; every
@@ -53,6 +56,34 @@
 //! costs at most a lap. It is **not** the obligation's own drain cursor, which `0016:612-619`
 //! puts inside the obligation ([`wyrd_core::multipart::RetireCursor`]); it says only which
 //! obligation the next pass looks at first.
+//!
+//! # The records drain alone: [`RECORDS_CURSOR_KEY`]
+//!
+//! A reaper that refuses a step (`crate::reaper`, *The profile check*) stops what the stored
+//! budget profile sizes: its own fence, the session leg's terminal delete and owned walk, and the
+//! marking mode's session walks, which build staged references (`0016:2063-2072`). A **records**
+//! step is none of those. It is sized by the store's batch limits alone ([`Budget::for_step`]);
+//! a `{parts}` step derives its deletes from the payload's own part-number set without a read, a
+//! `{seg}` step reads one batch-bounded page; neither reads `mpuctl` or a session record; it
+//! writes no mark, and the records it deletes are ones whose bytes something else still protects.
+//! So on a refused step with a fleet the walk still runs over the `retire:records:` range, and
+//! over nothing else ([`drain_records_alone`]): a published upload's leftover `part:` and `psum:`
+//! records never outlive a refusal, which matters because GC's orphan-identity cleanup
+//! (`crate::orphan_identity`) cannot certify while a leftover `part:` record still names a marked
+//! position, and until it certifies GC reclaims no marked fragment at all.
+//!
+//! That walk reads the `retire:records:` prefix only, under the same per-pass budgets as the whole
+//! walk, and keeps a position of its own, [`RECORDS_CURSOR_KEY`], never [`LEDGER_CURSOR_KEY`]. So
+//! neither walk can starve the other: each position is moved only by its own walk, the whole
+//! walk's lap is exactly what it is with no refusal ever, and the records walk's lap is over the
+//! records obligations alone — however many `retire:bytes:` obligations a long refusal lets pile
+//! up ahead of them in key order, it reads none of them. Every `retire:records:` obligation
+//! present for a whole lap of refused steps is visited once in that lap. Its position is a
+//! position, never evidence, as the whole walk's is: both walks drain a records obligation by the
+//! same step, under `require(retire:… == prior)`, so a stale position costs at most a lap. It
+//! answers [`Reconciled::Blocked`] or [`Reconciled::Changed`] as the whole walk does and otherwise
+//! [`Reconciled::Partial`], never [`Reconciled::Satisfied`]: it read only part of the ledger. The
+//! operator one-shot and the loop with no fleet do not run it: a refusal there writes nothing.
 //!
 //! # One step
 //!
@@ -189,7 +220,7 @@ use wyrd_core::metadata::{self, seg_key, seg_range_prefix, SegmentGroup, MAX_VAL
 use wyrd_core::multipart::{
     decode_retire_obligation, part_key, psum_key, PartNumber, PartScope, RetireComponent,
     RetireCursor, RetireMode, RetirePayload, RetireToken, SessionRecord, SessionState, UploadId,
-    MAX_BATCH_BYTES, MAX_BATCH_OPS,
+    MAX_BATCH_BYTES, MAX_BATCH_OPS, RETIRE_RECORDS_PREFIX,
 };
 use wyrd_testkit::Clock;
 use wyrd_traits::{
@@ -208,6 +239,17 @@ const RETIRE_PREFIX: &[u8] = b"retire:";
 /// the next pass reads after, or empty to start at the head of the ledger (as does an absent
 /// record). Outside `retire:`, so the walk never reads its own bookmark (module doc).
 pub const LEDGER_CURSOR_KEY: &[u8] = b"custodian:retire-cursor";
+
+/// Where the **records drain alone** resumes ([`drain_records_alone`]): the last `retire:records:`
+/// key a refused step's walk visited, or empty to start at the head of that range (as does an
+/// absent record). A position of its own, so a refused step never moves [`LEDGER_CURSOR_KEY`] and
+/// the whole walk never moves this one (module doc, *The records drain alone*).
+///
+/// Written only by [`drain_records_alone`], a blind put when the position moved, and never
+/// deleted: once the walk reaches the end of the range it holds the empty value. Under the
+/// `custodian:` prefix beside [`LEDGER_CURSOR_KEY`], outside `retire:`, `inode:`, `pending:` and
+/// `orphan:`, so neither ledger walk nor any reference-set scan reads it (ADR-0046 decision 1).
+pub const RECORDS_CURSOR_KEY: &[u8] = b"custodian:retire-records-cursor";
 
 /// The most obligations one pass visits. Every obligation read counts as a visit, whatever
 /// becomes of it, so a ledger of obligations that cannot progress costs a pass exactly what a
@@ -686,24 +728,66 @@ async fn run(ctx: &Drain<'_>, by_chunk: &ByChunk<'_>) -> Result<Reconciled> {
     // The session leg first (module doc, *The session leg, first*): what it answers joins the
     // ledger walk's, the least certified of the two.
     let sessions = sessions::reconcile(ctx, by_chunk).await?;
-    let ledger = walk_ledger(ctx, by_chunk).await?;
+    let whole = Walk::Whole {
+        clock: ctx.clock,
+        by_chunk,
+    };
+    let ledger = walk_ledger(ctx.meta, whole).await?;
     Ok(sessions.least_certified(ledger))
 }
 
-/// One pass of the `retire:` ledger walk, within the bounds the module doc states.
-async fn walk_ledger(ctx: &Drain<'_>, by_chunk: &ByChunk<'_>) -> Result<Reconciled> {
-    let meta = ctx.meta;
-    let stored = meta
-        .get(LEDGER_CURSOR_KEY)
-        .await?
-        .map(|value| value.to_vec());
+/// **The records drain alone** — what [`crate::reconcile_step`] runs on the reconstruction input
+/// in place of the leg when the reaper's profile check refused: one pass of the ledger walk over
+/// the `retire:records:` obligations, and nothing else. No session leg, no `retire:bytes:` step,
+/// no fleet, no clock: a records step stamps nothing and reads nothing the stored budget profile
+/// sizes (module doc, *The records drain alone*). Bounded as the whole walk is, from a position of
+/// its own ([`RECORDS_CURSOR_KEY`]). It never answers [`Reconciled::Satisfied`].
+pub(crate) async fn drain_records_alone(meta: &dyn MetadataStore) -> Result<Reconciled> {
+    walk_ledger(meta, Walk::RecordsAlone).await
+}
+
+/// Which obligations one pass of the ledger walk drains, and what it needs to drain them.
+#[derive(Clone, Copy)]
+enum Walk<'c> {
+    /// Every obligation, in the mode its key names — the leg's own walk: the clock a marking step
+    /// stamps from, and what a step needs to retire a record by chunk id.
+    Whole {
+        clock: &'c (dyn Clock + Sync),
+        by_chunk: &'c ByChunk<'c>,
+    },
+    /// The `retire:records:` obligations only ([`drain_records_alone`]). It carries no clock and
+    /// no fleet, so a marking step cannot be planned from it.
+    RecordsAlone,
+}
+
+impl Walk<'_> {
+    /// The range this walk reads, the record its position is kept in, and the page's name on the
+    /// audit seam.
+    const fn range(&self) -> (&'static [u8], &'static [u8], &'static str) {
+        match self {
+            Self::Whole { .. } => (RETIRE_PREFIX, LEDGER_CURSOR_KEY, "retire-ledger"),
+            Self::RecordsAlone => (
+                RETIRE_RECORDS_PREFIX,
+                RECORDS_CURSOR_KEY,
+                "retire-records-ledger",
+            ),
+        }
+    }
+}
+
+/// One pass of the `retire:` ledger walk, within the bounds the module doc states: over the whole
+/// ledger, or over its `retire:records:` range alone ([`Walk`]).
+async fn walk_ledger(meta: &dyn MetadataStore, walk: Walk<'_>) -> Result<Reconciled> {
+    let (prefix, cursor_key, page_name) = walk.range();
+    let stored = meta.get(cursor_key).await?.map(|value| value.to_vec());
     let start = match stored.as_deref() {
         None | Some([]) => None,
-        Some(key) if key.starts_with(RETIRE_PREFIX) && key.len() <= LEDGER_KEY_MAX_LEN => {
+        // A position outside this walk's own range is not one it wrote: read as the head.
+        Some(key) if key.starts_with(prefix) && key.len() <= LEDGER_KEY_MAX_LEN => {
             Some(key.to_vec())
         }
         Some(key) => {
-            emit_unusable_cursor(&object_name(key), key.len());
+            emit_unusable_cursor(&object_name(cursor_key), &object_name(key), key.len());
             None
         }
     };
@@ -724,14 +808,8 @@ async fn walk_ledger(ctx: &Drain<'_>, by_chunk: &ByChunk<'_>) -> Result<Reconcil
         // Never more than the visits left, and `checked_page` refuses a longer page, so the visit
         // counter cannot run out inside a page.
         let limit = pass.visits_left.min(LEDGER_PAGE);
-        let (page, next) = checked_page(
-            meta,
-            RETIRE_PREFIX,
-            "retire-ledger",
-            position.as_deref(),
-            limit,
-        )
-        .await?;
+        let (page, next) =
+            checked_page(meta, prefix, page_name, position.as_deref(), limit).await?;
         for (key, value) in page {
             if pass.steps_left == 0 {
                 // The steps are spent: the walk stops before this obligation rather than passing
@@ -739,7 +817,7 @@ async fn walk_ledger(ctx: &Drain<'_>, by_chunk: &ByChunk<'_>) -> Result<Reconcil
                 break 'walk;
             }
             pass.visits_left -= 1;
-            visit(meta, ctx.clock, by_chunk, &mut pass, &key, value.to_vec()).await?;
+            visit(meta, walk, &mut pass, &key, value.to_vec()).await?;
             position = Some(key);
         }
         if next.is_none() {
@@ -761,15 +839,16 @@ async fn walk_ledger(ctx: &Drain<'_>, by_chunk: &ByChunk<'_>) -> Result<Reconcil
         Some(stored) => *stored == resume,
     };
     if !unchanged {
-        meta.commit(WriteBatch::new().put(LEDGER_CURSOR_KEY, resume))
+        meta.commit(WriteBatch::new().put(cursor_key, resume))
             .await?;
     }
 
     // Certify only what this pass saw: the whole ledger, head to end, owing nothing. A pass that
     // resumed part-way did not read the obligations before its start this pass — earlier passes
     // may have left them half drained — and one that read an obligation it did not finish knows
-    // work is left.
-    let saw_whole_ledger = from_head && reached_end;
+    // work is left. The records drain alone read one range of the ledger, never the whole of it,
+    // so it certifies nothing however empty that range was.
+    let saw_whole_ledger = from_head && reached_end && matches!(walk, Walk::Whole { .. });
     Ok(if pass.held {
         Reconciled::Blocked
     } else if pass.changed {
@@ -783,13 +862,13 @@ async fn walk_ledger(ctx: &Drain<'_>, by_chunk: &ByChunk<'_>) -> Result<Reconcil
 
 /// Visit one obligation read from the ledger as (`key`, `value`): drain it a step in the mode its
 /// key names if the pass has a step left, or hold it if it cannot be. A marking step reads its
-/// stamp from `clock` here, once its obligation's bytes are in hand — the ledger page's, or the
-/// re-read's after a lost precondition — so the stamp is never older than the obligation it
-/// evidences.
+/// stamp from the walk's clock here, once its obligation's bytes are in hand — the ledger page's,
+/// or the re-read's after a lost precondition — so the stamp is never older than the obligation it
+/// evidences. The records drain alone plans no marking step: a `retire:bytes:` obligation it met
+/// would be passed by, owed and unchanged, with no step spent.
 async fn visit(
     meta: &dyn MetadataStore,
-    clock: &(dyn Clock + Sync),
-    by_chunk: &ByChunk<'_>,
+    walk: Walk<'_>,
     pass: &mut Pass,
     key: &[u8],
     value: Vec<u8>,
@@ -804,6 +883,14 @@ async fn visit(
             }
         };
         pass.owed = true;
+        // What a marking step needs, which only the whole walk carries. The records drain alone
+        // reads the `retire:records:` range, where no key names this mode; were one met all the
+        // same, it is passed by here — before a step is spent on it — and never planned.
+        let marking = match (mode, walk) {
+            (RetireMode::Records, _) => None,
+            (RetireMode::Bytes, Walk::Whole { clock, by_chunk }) => Some((clock, by_chunk)),
+            (RetireMode::Bytes, Walk::RecordsAlone) => return Ok(()),
+        };
         if pass.steps_left == 0 {
             // Only after a lost precondition (the walk visits nothing once the steps are spent):
             // the obligation is still here and still owed, so the pass answers `Partial` for it
@@ -811,12 +898,12 @@ async fn visit(
             return Ok(());
         }
         pass.steps_left -= 1;
-        let planned = match mode {
-            RetireMode::Records => match plan(meta, key, &prior, &token, &payload).await? {
+        let planned = match marking {
+            None => match plan(meta, key, &prior, &token, &payload).await? {
                 Ok(step) => Planned::Step(step),
                 Err((reason, detail)) => Planned::Held(Held::of(reason, detail)),
             },
-            RetireMode::Bytes => {
+            Some((clock, by_chunk)) => {
                 // The stamp this step's marks carry: the loop's one clock (ADR-0009), read now —
                 // after this step read its obligation — never the pass's `now_millis`, which was
                 // read before reconstruction ran and could predate an obligation installed since.
@@ -1207,15 +1294,18 @@ fn emit_wait(key: &[u8], reason: &'static str) {
     );
 }
 
-/// Name a resume point the walk cannot use: not a `retire:` key, or longer than any key a backend
-/// accepts. The walk restarts from the head and rewrites it.
-fn emit_unusable_cursor(cursor: &str, len: usize) {
+/// Name a resume point a walk cannot use: not a key of the range it reads, or longer than any key
+/// a backend accepts. The walk restarts from the head of its range and rewrites it. `record` is
+/// the position record that held it — the whole walk's, or the records drain's own.
+fn emit_unusable_cursor(record: &str, cursor: &str, len: usize) {
     tracing::warn!(
         target: "wyrd.custodian.retirement.audit",
         action = "unusable-retire-cursor",
+        record = %record,
         cursor = %cursor,
         len,
         "the retirement drain could not resume from the persisted ledger position (not a \
-         bounded retire: key); restarting from the head and rewriting it — operator signal",
+         bounded key of the range it walks); restarting from the head and rewriting it — \
+         operator signal",
     );
 }
