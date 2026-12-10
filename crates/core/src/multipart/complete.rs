@@ -168,6 +168,15 @@
 //! session's, and its `modified` the publication stamp ordered after the prior's
 //! ([`metadata::overwrite_modified`], which the committer applies).
 //!
+//! Each read of a bound target also proves the `{generation}` obligation it would install names
+//! everything the prior named, in a form the drain can finish — every `seg:` record the prior's
+//! table expects, and for every chunk a placement the drain accepts — the proof a routed
+//! `metadata::unlink` or overwrite makes (`metadata::UnretirableGeneration`). A prior that fails
+//! it stops the request ([`Stop::Unretirable`]): nothing is published and no obligation is
+//! installed, and the fence is released as for any fault behind it, from the cursor the session
+//! holds. An obligation over such a prior would drain across the missing record, or be held for
+//! good on the placement, while the root that exposed the damage was gone.
+//!
 //! A round that answers `Conflict` (its flip lost, or one of its segment batches did) is judged
 //! from what the store then holds, in this order:
 //!
@@ -704,6 +713,11 @@ pub enum Stop {
     /// The publish target's dirent, or the inode it names, is absent where it must be present or
     /// is not a record that decodes.
     Target(BoxError),
+    /// The publish target's prior cannot be retired: a `seg:` record its table names is missing
+    /// or damaged, or a chunk's placement is one the retirement drain cannot mark from, so the
+    /// `{generation}` obligation the flip would install would not name everything the prior
+    /// named. A damaged record, never a request to answer.
+    Unretirable(metadata::UnretirableGeneration),
     /// The staged-publication committer refused the publication (a value over the ceiling, a
     /// batch over its envelope, a version with no successor, more segments than one root may
     /// name), before writing anything or, for a `seg:` range it read back, before the batch that
@@ -807,6 +821,9 @@ impl fmt::Display for Stop {
                  fence froze"
             ),
             Self::Target(torn) => write!(f, "the publish target is not readable: {torn}"),
+            Self::Unretirable(refused) => {
+                write!(f, "the publish target's prior cannot be retired: {refused}")
+            }
             Self::Publication(refused) => {
                 write!(f, "the committer refused the publication: {refused}")
             }
@@ -821,6 +838,7 @@ impl std::error::Error for CompleteError {
             Self::Stopped(stopped) => match &stopped.cause {
                 Stop::Record(torn) => Some(torn),
                 Stop::Store(fault) | Stop::Target(fault) => Some(fault.as_ref()),
+                Stop::Unretirable(refused) => Some(refused),
                 Stop::Publication(refused) => Some(refused),
                 Stop::FenceRoundsSpent { .. }
                 | Stop::ReleaseRoundsSpent { .. }
@@ -1931,7 +1949,10 @@ enum Target {
     Bound { id: InodeId, prior: InodeRecord },
 }
 
-/// Read the dirent `parent`/`name` and, when it is bound, the inode it names.
+/// Read the dirent `parent`/`name` and, when it is bound, the inode it names, and prove the prior
+/// that inode holds retirable ([`metadata::prove_retirable`], [`Stop::Unretirable`]). A segmented
+/// prior found retired under that proof is returned as read: the flip requires its exact bytes,
+/// so the round loses and the target is read again.
 async fn read_target(
     store: &impl MetadataStore,
     parent: InodeId,
@@ -1955,6 +1976,14 @@ async fn read_target(
         ))));
     };
     let prior = metadata::decode(&inode).map_err(Stop::Target)?;
+    metadata::prove_retirable(store, "complete", id, &prior)
+        .await
+        .map_err(
+            |fault| match fault.downcast::<metadata::UnretirableGeneration>() {
+                Ok(refused) => Stop::Unretirable(*refused),
+                Err(fault) => Stop::Store(fault),
+            },
+        )?;
     Ok(Target::Bound { id, prior })
 }
 

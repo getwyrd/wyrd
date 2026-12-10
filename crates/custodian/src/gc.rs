@@ -41,7 +41,20 @@
 //! is finished with no second grace test; and a mark whose event names a retirement still
 //! draining (`retire:bytes:<event>`, one keyed read) is not reclaimed until that drain is done
 //! (`0016:1226-1247`). The bytes behind an expired `pending:` lease carry no mark, and are
-//! reclaimed as before.
+//! reclaimed as before — except while a `retire:bytes:` obligation is present (below).
+//!
+//! **No expired-lease reclaim while a retirement is owed** (proposal 0016 decision 4 rule 1,
+//! #1085). A delete or overwrite whose removed map is retired through one obligation, and a
+//! multipart Complete superseding a prior, leave that map's fragments unreferenced and unmarked
+//! until the drain marks them, and a chunk that still holds an expired `pending:` entry (a write
+//! whose release never ran) would otherwise be reclaimed by input (1) at once, with no grace. So
+//! while any `retire:bytes:` obligation is present — one page of one row, read every pass that
+//! has expired-lease input, after the reference set and before the ledger window — input (1)
+//! reclaims nothing that pass; once none is left, the next pass reclaims as before. Nothing is
+//! remembered between passes, so an obligation held for good (a reaper's profile refusal, a drain
+//! hold an operator clears) holds expired-lease garbage exactly as long, and no longer. The cost
+//! falls only on the opt-in [`ExpiredPendingPolicy::Reclaim`]: under the deployed
+//! [`ExpiredPendingPolicy::Defer`] that garbage is never reclaimed at all.
 //!
 //! **A mark with no fragment beneath it is swept once no fragment can still land under it**
 //! (proposal 0016, `0016:1359-1408`, X87, X91, X96). The walk above reaches a mark only through a
@@ -108,7 +121,7 @@ use wyrd_core::metadata::{
 use wyrd_core::multipart::{
     decode_owned_entry, decode_part_record, parse_mpu_key, parse_part_key, parse_sidx_key,
     part_range, retire_key, sidx_range, PartRecord, RetireMode, MAX_BATCH_OPS, MAX_PART_CHUNKS,
-    MPU_PREFIX, U_REF,
+    MPU_PREFIX, RETIRE_BYTES_PREFIX, U_REF,
 };
 use wyrd_traits::{
     BoxError, ChunkId, ChunkStore, CommitOutcome, CommitUnknownResult, DServerId, FragmentId,
@@ -371,6 +384,13 @@ pub struct GcContext<'a> {
 /// Input (2) — orphaned fragments — is unaffected: an orphan record is written by the
 /// delete/repair path only AFTER the referencing commit is gone, so its fragment is
 /// unreferenced no matter whose clock stamped it.
+///
+/// Under [`Self::Reclaim`], input (1) also waits while any `retire:bytes:` obligation is present
+/// (the module doc): an unmarked fragment an obligation names is not expired-lease garbage until
+/// the drain has marked it and its grace has run. That is judged afresh every pass, so a
+/// permanently held obligation holds unrelated expired-lease garbage for as long as it is held —
+/// the operator clears the obligation's hold (the reaper's profile, or the record the drain
+/// names), and the next pass reclaims.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExpiredPendingPolicy {
     /// Reclaim expired-lease garbage. Sound only when every `pending:` stamp shares
@@ -494,6 +514,17 @@ pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Re
         ExpiredPendingPolicy::Reclaim => expired_pending_chunks(ctx.meta, now_millis).await?,
         ExpiredPendingPolicy::Defer => HashSet::new(),
     };
+    // Input (1) waits while a retirement is owed (module doc). Read after the reference set, so a
+    // removal that commits after this read left its map in that set; and before the window, so an
+    // obligation found absent here drained before the window was read, which then holds every mark
+    // the drain wrote for it (the drain marks a position before it deletes the obligation).
+    //
+    // deferred: #660 — seeded Tier-0 DST of this read order. #1085's brief keeps seeded DST out of
+    // scope; each half is driven deterministically in
+    // `crates/custodian/tests/retirement_routing.rs`, which parks a pass between two of its reads:
+    // a routed delete landing straight after this read, and a drain finishing straight after the
+    // window's.
+    let retirement_owed = !expired_pending.is_empty() && retirement_owed(ctx.meta).await?;
     // Input (2): ONE WINDOW of the orphan ledger — at most `ORPHAN_WINDOW` entries, paged from
     // where the previous pass stopped. Never the whole prefix in one `scan`: past `SCAN_CAP`
     // that read fails whole on every pass, and the pass that should shrink the ledger would be
@@ -512,6 +543,8 @@ pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Re
         staged: &staged,
         window: &window,
         expired_pending: &expired_pending,
+        retirement_owed,
+        retirement_held: false,
         intents: Vec::new(),
         changed: false,
         lost_intent: false,
@@ -557,11 +590,18 @@ pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Re
             Reconciled::Blocked
         } else if sweep.changed || sweep.marks_swept {
             Reconciled::Changed
-        } else if window.is_partial() || sweep.lost_intent || sweep.lost_sweep || sweep.gate_held {
+        } else if window.is_partial()
+            || sweep.lost_intent
+            || sweep.lost_sweep
+            || sweep.gate_held
+            || sweep.retirement_held
+        {
             // Nothing reclaimed or swept, and something this pass did not read: more of the ledger
             // beyond its window, or a mark that changed after its window read it. Not a
             // certification; the next pass reads both. So is a mark held only by the closed
             // orphan-identity gate: its reclamation is due, and waits on the cleanup, not on time.
+            // And so is expired-lease garbage held while a retirement is owed: it waits on the
+            // drain.
             Reconciled::Partial
         } else {
             Reconciled::Satisfied
@@ -579,6 +619,11 @@ struct Sweep<'p, 'a> {
     staged: &'p StagedSet,
     window: &'p OrphanWindow,
     expired_pending: &'p HashSet<ChunkId>,
+    /// Whether a `retire:bytes:` obligation was present when this pass read for one
+    /// ([`retirement_owed`]): input (1) then reclaims nothing.
+    retirement_owed: bool,
+    /// Whether that hold kept an expired-lease fragment input (1) would otherwise have reclaimed.
+    retirement_held: bool,
     /// Marks judged past their grace window whose `reclaiming` swap has not been committed yet —
     /// never more than [`CONDITIONAL_BATCH`]. Nothing is deleted for them until it has.
     intents: Vec<Intent<'a>>,
@@ -747,6 +792,18 @@ impl<'p, 'a> Sweep<'p, 'a> {
             // the fragment, with no instant a grace window could run from. Kept, on no other
             // evidence, until a human repairs it (named when the window read it).
             Some(ReadMark::Unreadable) => self.held(frag.chunk),
+            // Expired-lease input while a retirement is owed: the fragment may be one an
+            // obligation names and its drain has not marked yet — unreferenced since the removal,
+            // and unmarked until the drain reaches it — so the lease is no evidence its grace has
+            // run (module doc). Held, named, and counted so the pass answers `Partial`.
+            None if self.retirement_owed
+                && self.expired_pending.contains(&frag.chunk)
+                && window.covers_mark_of(dserver, frag) =>
+            {
+                emit_skip(dserver, frag, "retirement-owed");
+                self.retirement_held = true;
+                self.held(frag.chunk);
+            }
             None if self.expired_pending.contains(&frag.chunk)
                 && window.covers_mark_of(dserver, frag) =>
             {
@@ -760,22 +817,29 @@ impl<'p, 'a> Sweep<'p, 'a> {
                 // conservative arm below and wait for a pass that can see them.
                 //
                 // "Covered and absent" is sound although the page that covered the position may
-                // have been read a moment ago: every in-tree writer of a mark that dereferences
-                // (unlink, supersede, repoint, evacuation) writes it in the SAME commit that
-                // dereferences the fragment, and the reference set this pass gates on was read
-                // before this window was — a fragment dereferenced after that read is still
-                // protected this pass. The one writer that marks without dereferencing, the
-                // post-restore pass, never marks a fragment whose chunk holds a `pending:` entry.
+                // have been read a moment ago. Every in-tree writer that dereferences a fragment
+                // either marks it in that SAME commit (an inline unlink or supersede, a repoint,
+                // an evacuation) or, the exception, leaves it unmarked and names it in a
+                // `retire:bytes:` obligation the drain marks later (a routed unlink or
+                // supersede, a Complete supersede). The reference set this pass gates on was
+                // read before this window was, so a fragment dereferenced after that read is
+                // still protected this pass. One dereferenced before it carries its mark, unless
+                // it is the exception, and the exception is what the arm above holds while any
+                // obligation is present. An obligation found absent there was drained before
+                // this window was read, after its marks were written (the drain marks a position
+                // before it deletes the obligation), so this window sees those marks. The one
+                // writer that marks without dereferencing, the post-restore pass, never marks a
+                // fragment whose chunk holds a `pending:` entry.
                 //
                 // No mark, so nothing to record first: the bytes go as they always have (#557,
                 // #490 own this arm's order), and no ledger key is deleted — the window found none
                 // at this position, and a key it did not read is not one to destroy.
                 //
-                // deferred: #1085 — this arm is not behind the orphan-identity gate. A mark the
-                // orphan-identity cleanup drops (`crate::orphan_identity`) leaves its fragment
-                // unmarked until the retirement drain marks it, as its unmarked siblings of the same
-                // superseded generation already are; under the opt-in `Reclaim` policy an expired
-                // `pending:` entry on its chunk reaches it here.
+                // This arm is not behind the orphan-identity gate, and needs not be: the fragments
+                // a retirement leaves unmarked until its drain reaches them — a routed removal's, a
+                // Complete supersede's, and one whose mark the orphan-identity cleanup dropped
+                // (`crate::orphan_identity`) — are all named by a `retire:bytes:` obligation until
+                // then, and the arm above holds them while any is present.
                 store.delete_fragment(frag).await?;
                 emit_reclaim(dserver, frag, "expired-lease");
                 self.reclaimed(frag.chunk);
@@ -1914,6 +1978,16 @@ async fn expired_pending_chunks(
         }
     }
     Ok(set)
+}
+
+/// Whether any `retire:bytes:` obligation is present: one page of at most one row, so a pass's
+/// memory never grows with the retirement ledger (`0016:1236-1242`). Its value is not decoded —
+/// presence is the whole answer, so a record that will not decode holds input (1) all the same.
+/// The read's await is bounded as every other custodian read is, by the `MetadataStore`
+/// implementation's own network bound, and a fault fails the pass before it reclaims anything.
+async fn retirement_owed(meta: &dyn MetadataStore) -> Result<bool> {
+    let (page, _) = meta.scan_page(RETIRE_BYTES_PREFIX, None, 1).await?;
+    Ok(!page.is_empty())
 }
 
 /// What one pass's [`OrphanWindow`] read of a fragment's own mark.

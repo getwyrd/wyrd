@@ -24,20 +24,26 @@ use wyrd_traits::{
 };
 
 mod chunk_map;
+pub mod identity_marker;
 mod inode;
 mod ops;
 mod orphan;
 mod pending;
 mod resolve;
+mod retirement;
 mod segmented;
 
 pub use chunk_map::*;
+pub use identity_marker::{Marker, MARKER_KEY};
 pub use inode::*;
 pub use ops::*;
 pub use orphan::*;
 pub use pending::*;
 pub use resolve::*;
+pub use retirement::{Unretirable, UnretirableGeneration};
 pub use segmented::*;
+
+pub(crate) use retirement::prove_retirable;
 
 /// An inode identifier.
 pub type InodeId = u64;
@@ -87,7 +93,35 @@ pub const ORPHAN_PREFIX: &[u8] = b"orphan:";
 /// grace record and GC's scan can never key-format-drift — the crash-leak backstop is only
 /// real if the record a delete writes is the exact key GC reclaims (issue #364).
 pub fn orphan_key(dserver: DServerId, frag: FragmentId) -> Vec<u8> {
-    format!("orphan:{dserver}:{}:{}", frag.chunk, frag.index).into_bytes()
+    OrphanKey(dserver, frag).to_string().into_bytes()
+}
+
+/// The length of [`orphan_key`]`(dserver, frag)`, counted through the same rendering without
+/// allocating it: what a removal's budget check charges for an inline mark it has not built
+/// (`metadata/retirement.rs`, `inline_fits`).
+pub(crate) fn orphan_key_len(dserver: DServerId, frag: FragmentId) -> usize {
+    struct Count(usize);
+    impl fmt::Write for Count {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0 += s.len();
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // Infallible: `Count` never errors and `OrphanKey`'s `Display` only forwards to it.
+    let _ = fmt::write(&mut count, format_args!("{}", OrphanKey(dserver, frag)));
+    count.0
+}
+
+/// The one rendering of an orphan-ledger key, shared by [`orphan_key`] and [`orphan_key_len`]
+/// so the length a budget check charges can never drift from the key a removal writes.
+struct OrphanKey(DServerId, FragmentId);
+
+impl fmt::Display for OrphanKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(dserver, frag) = self;
+        write!(f, "orphan:{dserver}:{}:{}", frag.chunk, frag.index)
+    }
 }
 
 /// Parse an [`orphan_key`] back into its `(dserver, fragment)`, or `None` if `key` is

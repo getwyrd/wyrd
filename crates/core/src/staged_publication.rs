@@ -824,7 +824,7 @@ fn split_batches(
 /// The bytes a batch carries: every precondition's key and expected value, every put's key
 /// and value, every delete's key — the whole transaction, not just the caller's idea of its
 /// payload.
-fn batch_bytes(batch: &WriteBatch) -> u64 {
+pub(crate) fn batch_bytes(batch: &WriteBatch) -> u64 {
     let preconditions: usize = batch
         .preconditions
         .iter()
@@ -837,7 +837,7 @@ fn batch_bytes(batch: &WriteBatch) -> u64 {
 
 /// The operations a batch carries: every precondition read and every mutation, each a
 /// sequential round trip inside the transaction (`0016:630-648`).
-fn batch_ops(batch: &WriteBatch) -> u64 {
+pub(crate) fn batch_ops(batch: &WriteBatch) -> u64 {
     (batch.preconditions.len() + batch.puts.len() + batch.deletes.len()) as u64
 }
 

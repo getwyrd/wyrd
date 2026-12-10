@@ -303,9 +303,14 @@ where
     ///
     /// On an **overwrite** the prior object's fragments are superseded; they are orphaned in
     /// the *same atomic commit* that swaps the chunk map ([`write::commit_overwrite`] →
-    /// [`metadata::commit_chunk_map_superseding`]), so the custodian GC reclaims them after the
-    /// reader-safe grace window — an overwrite neither leaks the old bytes (issue #364) nor
-    /// tears a concurrent reader still streaming the prior version.
+    /// [`metadata::commit_chunk_map_superseding`]) — a grace record each, or, past one batch's
+    /// budget or for a segmented prior, one retirement obligation the custodian drains into those
+    /// records — so the custodian GC reclaims them after the reader-safe grace window — an
+    /// overwrite neither leaks the old bytes (issue #364) nor tears a concurrent reader still
+    /// streaming the prior version. A prior that cannot be retired whole (a missing segment
+    /// record, a malformed placement), or whose obligation would not fit one batch beside the
+    /// overwrite's own lease guards, is refused with [`metadata::UnretirableGeneration`] and
+    /// nothing is written.
     async fn commit_written(&self, key: &str, plan: &write::WritePlan) -> Result<()> {
         let outcome = match read::resolve(&self.meta, ROOT, key).await? {
             Some(inode_id) => {
@@ -690,13 +695,19 @@ where
     /// The removed object's chunk fragments are **not** reclaimed eagerly on the delete
     /// path. Instead [`metadata::unlink`] writes an orphan grace record for each fragment in
     /// the *same atomic batch* that unbinds the object — keyed by the **D server the chunk
-    /// map placed it on** — and the custodian GC (`crates/custodian/src/gc.rs`) reclaims the
-    /// bytes only once the **reader-safe grace window** has elapsed (proposal 0005,
-    /// `0005:288-295`). This is deliberate: an eager reclaim would delete fragments out from
+    /// map placed it on** — or, when those records would not fit one batch or the object is
+    /// segmented, one retirement obligation naming the removed version, which the custodian
+    /// drains into those records before anything is reclaimed (proposal 0016 decision 4); and
+    /// the custodian GC (`crates/custodian/src/gc.rs`) reclaims the bytes only once the
+    /// **reader-safe grace window** has elapsed (proposal 0005, `0005:288-295`), counted from
+    /// the grace record. This is deliberate: an eager reclaim would delete fragments out from
     /// under a **concurrent streaming GET** that resolved the chunk map before the DELETE,
     /// truncating its body (issue #364 carry-forward, GET-during-DELETE). Deferring to the
-    /// grace window keeps such a reader intact, and — because the orphan record is durable
-    /// the instant the object becomes unreferenced — a crash never strands the bytes either.
+    /// grace window keeps such a reader intact, and — because the grace records or the
+    /// obligation are durable the instant the object becomes unreferenced — a crash never
+    /// strands the bytes either. An object that cannot be retired whole (a missing segment
+    /// record, a malformed placement) is refused with [`metadata::UnretirableGeneration`]:
+    /// the delete fails and nothing changes.
     async fn delete_object(&self, key: &str) -> Result<bool> {
         // Bound the retry so a pathological overwrite storm cannot spin forever; a
         // genuine concurrent-delete race resolves on the first re-check.
@@ -709,9 +720,9 @@ where
                     ..
                 }) => {
                     // We won the removal. The object's fragments are now orphaned under the
-                    // grace ledger `unlink` wrote; GC reclaims them after the reader-safe
-                    // window (never eagerly here — a concurrent GET may still be streaming
-                    // them). The removal is the observable success.
+                    // grace records or the obligation `unlink` wrote; GC reclaims them after the
+                    // reader-safe window (never eagerly here — a concurrent GET may still be
+                    // streaming them). The removal is the observable success.
                     return Ok(true);
                 }
                 Some(metadata::Unlinked {

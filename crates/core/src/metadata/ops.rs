@@ -111,25 +111,42 @@ pub struct Unlinked {
 /// changed — the caller retries or treats an already-absent key as success so the
 /// *observable* DELETE is idempotent (S3's 204).
 ///
-/// This removes the **metadata** records **and**, in the *same atomic commit*, writes an
-/// **orphan grace record** ([`orphan_key`], value `orphaned_at_millis`) for every fragment
-/// the removed object placed — keyed by the **D-server the chunk map actually placed it on**
-/// ([`ChunkRef::fragments`]), the placement-aware address GC reclaims from. The fragment bytes
-/// are **not** reclaimed eagerly on the delete path: they are left under the orphan ledger for
-/// the custodian **GC** (`crates/custodian/src/gc.rs`) to reclaim once the reader-safe grace
-/// window elapses (proposal 0005, `0005:288-295`), so a concurrent reader still streaming the
-/// prior object from those fragments is never torn mid-read (a GET during a DELETE completes
-/// intact). Because the records are durable the instant the object becomes unreferenced, a
-/// crash never strands the bytes forever either. This is a *real* backstop, not the
-/// pending-ledger sweep: the **pending sweep**
-/// ([`sweep_pending`] / [`sweep_expired_leases`]) scans `pending:` lease keys only, and a
-/// committed object's fragments carry no pending entry, so without the orphan record GC would
-/// see an unreferenced-but-undeadlined fragment and conservatively keep it forever
-/// (`gc.rs:reconcile`) — the crash-leak this record closes (issue #364).
+/// This removes the **metadata** records **and**, in the *same atomic commit*, leaves evidence
+/// for every fragment the removed object placed, in one of two shapes (proposal 0016 decision 4
+/// rule 1, `0016:1079-1106`; the module `retirement`):
+///
+/// * **Inline**, while the whole batch fits one batch's budget (`MAX_BATCH_OPS` operations,
+///   `MAX_BATCH_BYTES` bytes, its preconditions and deletes counted with its marks): an
+///   **orphan grace record** ([`orphan_key`], value `orphaned_at_millis`) per fragment, keyed by
+///   the **D-server the chunk map actually placed it on** ([`ChunkRef::fragments`]), the
+///   placement-aware address GC reclaims from.
+/// * **One retirement obligation**, past that budget and for every segmented map, while the
+///   orphan-identity cleanup's [`Marker`] is valid: `retire:bytes:g:<inode>:<version>` naming
+///   the removed map, under `require_absent` and pins on the marker and the restore-fence
+///   record as read. The custodian's drain orphan-marks its fragments in bounded batches, and
+///   grace starts at that drain — later than an inline mark, never earlier (`0016:1098-1104`).
+///   Before anything is sent the removal proves the obligation names every `seg:` row the
+///   root's table expects and only placements the drain accepts, or refuses with
+///   [`UnretirableGeneration`] and writes nothing.
+///
+/// With no valid marker it does what it always did: inline marks for a flat map, however many,
+/// and [`ChunkMapError::SegmentedMapUnsupported`] for a segmented one.
+///
+/// Either way the fragment bytes are **not** reclaimed eagerly on the delete path: they are
+/// left for the custodian **GC** (`crates/custodian/src/gc.rs`) to reclaim once the reader-safe
+/// grace window elapses (proposal 0005, `0005:288-295`), so a concurrent reader still streaming
+/// the prior object from those fragments is never torn mid-read (a GET during a DELETE completes
+/// intact). Because the evidence is durable the instant the object becomes unreferenced, a crash
+/// never strands the bytes forever either. This is a *real* backstop, not the pending-ledger
+/// sweep: the **pending sweep** ([`sweep_pending`] / [`sweep_expired_leases`]) scans `pending:`
+/// lease keys only, and a committed object's fragments carry no pending entry, so without the
+/// evidence GC would see an unreferenced-but-undeadlined fragment and conservatively keep it
+/// forever (`gc.rs:reconcile`) — the crash-leak this record closes (issue #364).
 ///
 /// `orphaned_at_millis` is the caller's logical clock; GC honours the grace window relative
 /// to it. On a lost CAS ([`CommitOutcome::Conflict`]) the whole batch rolls back, so no
-/// orphan record is written for a delete that did not remove the object.
+/// orphan record or obligation is written for a delete that did not remove the object. A
+/// segmented generation found retired under the removal's own read answers `Conflict` too.
 pub async fn unlink(
     store: &impl MetadataStore,
     parent: InodeId,
@@ -156,29 +173,29 @@ pub async fn unlink(
         Some(bytes) => batch.require(inode_key, bytes),
         None => batch.require_absent(inode_key),
     };
-    // Grace-record every fragment the removed object placed, in the SAME atomic commit
-    // that unbinds it (placement-aware: keyed by the D-server the chunk map placed the
-    // fragment on, not `index`), so GC can reclaim it after a crash before the eager
-    // reclaim runs.
-    if let Some(inode) = &inode {
-        let chunks = inode
-            .chunk_map
-            .as_flat()
-            .ok_or(ChunkMapError::SegmentedMapUnsupported {
-                operation: "unlink",
-            })?;
-        for chunk in chunks {
-            for (index, dserver) in chunk.fragments() {
-                let frag = FragmentId {
-                    chunk: chunk.id,
-                    index,
-                };
-                batch = batch.put(
-                    orphan_key(dserver, frag),
-                    orphaned_at_millis.to_string().into_bytes(),
-                );
-            }
-        }
+    // Evidence for every fragment the removed object placed, in the SAME atomic commit that
+    // unbinds it: inline marks, or one retirement obligation (above).
+    if let Some(record) = &inode {
+        const OPERATION: &str = "unlink";
+        let id = dirent.inode;
+        let retirement = retirement::judge(store, OPERATION, id, record).await?;
+        let retired = retirement::retire(
+            store,
+            OPERATION,
+            id,
+            record,
+            retirement,
+            batch,
+            orphaned_at_millis,
+        )
+        .await?;
+        let Some(retired) = retired else {
+            return Ok(Some(Unlinked {
+                outcome: CommitOutcome::Conflict,
+                inode,
+            }));
+        };
+        batch = retired;
     }
     let outcome = store.commit(batch).await?;
     Ok(Some(Unlinked { outcome, inode }))
@@ -190,12 +207,11 @@ pub async fn unlink(
 /// exactly one concurrent writer wins.
 ///
 /// A **segmented** `prior` is refused rather than replaced: its chunks live in `seg:`
-/// records keyed by the prior generation's group, and this build has no resolver to
-/// enumerate them and no committer to retire them (#649/#653). Overwriting the root with
-/// a flat map would leave those records — and the fragments they name — referenced by
-/// nothing, which is the unreferenced-live-bytes failure C-1 forbids. The superseding
-/// commits below fail closed on the same shape through [`ChunkMap::as_flat`], since they
-/// must additionally orphan every fragment the prior map placed.
+/// records keyed by the prior generation's group, and a repair commit installs no obligation
+/// to retire them. Overwriting the root with a flat map would leave those records — and the
+/// fragments they name — referenced by nothing, which is the unreferenced-live-bytes failure
+/// C-1 forbids. The superseding commits below retire a segmented prior through one obligation
+/// while the orphan-identity marker is valid, and refuse it otherwise.
 pub async fn commit_chunk_map(
     store: &impl MetadataStore,
     id: InodeId,
@@ -227,12 +243,18 @@ pub async fn commit_chunk_map(
 }
 
 /// Commit a new chunk map onto an inode (an object-content **overwrite**), CAS-conditional
-/// on `prior`, **and** orphan every fragment the *prior* chunk map placed — in the *same
-/// atomic batch*. This is the overwrite counterpart of the orphan grace records [`unlink`]
-/// writes for a DELETE (issue #364, PUT-overwrite reclaim): the superseded fragments become
-/// unreferenced the instant the new map wins, so a crash *after* the CAS never strands the
-/// prior object's bytes — the custodian **GC** (`crates/custodian/src/gc.rs`) reclaims each
-/// recorded orphan once the reader-safe grace window elapses (proposal 0005, `0005:288-295`).
+/// on `prior`, **and** leave evidence for every fragment the *prior* chunk map placed — in the
+/// *same atomic batch*. This is the overwrite counterpart of the evidence [`unlink`] writes for
+/// a DELETE (issue #364, PUT-overwrite reclaim), in the same two shapes (see [`unlink`]): inline
+/// `orphan:` marks while the whole batch fits one batch's budget, else — and for every
+/// segmented prior — one `retire:bytes:g:<id>:<prior version>` obligation while the
+/// orphan-identity [`Marker`] is valid, after proving it names every `seg:` row and only
+/// placements the drain accepts ([`UnretirableGeneration`] otherwise). With no valid marker a
+/// flat prior is marked inline and a segmented one refused
+/// ([`ChunkMapError::SegmentedMapUnsupported`]), as before the routing existed. The superseded
+/// fragments become unreferenced the instant the new map wins, so a crash *after* the CAS never
+/// strands the prior object's bytes — the custodian **GC** (`crates/custodian/src/gc.rs`)
+/// reclaims each once the reader-safe grace window elapses (proposal 0005, `0005:288-295`).
 ///
 /// Reclaim is left to GC (not done eagerly) precisely so a concurrent reader still holding the
 /// prior chunk map reads its fragments intact within the grace window — the same reader-safe
@@ -242,14 +264,16 @@ pub async fn commit_chunk_map(
 /// only re-place them) is deliberately left non-orphaning — only a content overwrite
 /// supersedes the bytes.
 ///
-/// A `Conflict` (a stale writer lost the CAS) rolls the whole batch back, so no orphan record
-/// is ever written for an overwrite that did not win.
+/// A `Conflict` (a stale writer lost the CAS, or the routed batch's marker pins) rolls the
+/// whole batch back, so no orphan record or obligation is ever written for an overwrite that
+/// did not win.
 ///
 /// The new record's `modified` is ordered after the prior's by [`overwrite_modified`] (#768):
 /// `max(meta.modified, prior.modified + 1 ms)`. An overwrite whose `meta.modified` is `None`
 /// over a prior that has a time is refused with [`UnstampedOverwrite`] — a typed error, not
 /// [`CommitOutcome::Conflict`], since no retry can stamp it — and nothing is written. That
-/// refusal is judged after the segmented-prior refusal and before the batch is built.
+/// refusal is judged after the segmented prior is judged (refused, or proven) and before the
+/// batch is built.
 pub async fn commit_chunk_map_superseding(
     store: &impl MetadataStore,
     id: InodeId,
@@ -259,12 +283,8 @@ pub async fn commit_chunk_map_superseding(
     orphaned_at_millis: u64,
     meta: &ObjectMeta,
 ) -> Result<CommitOutcome> {
-    let prior_chunks = prior
-        .chunk_map
-        .as_flat()
-        .ok_or(ChunkMapError::SegmentedMapUnsupported {
-            operation: "commit_chunk_map_superseding",
-        })?;
+    const OPERATION: &str = "commit_chunk_map_superseding";
+    let retirement = retirement::judge(store, OPERATION, id, prior).await?;
     let modified = overwrite_modified(id, prior.modified, meta.modified)?;
     let next = InodeRecord {
         size,
@@ -279,22 +299,23 @@ pub async fn commit_chunk_map_superseding(
         modified,
     };
     let key = inode_key(id);
-    let mut batch = WriteBatch::new()
+    let batch = WriteBatch::new()
         .require(key.clone(), encode(prior))
         .put(key, encode(&next));
-    for chunk in prior_chunks {
-        for (index, dserver) in chunk.fragments() {
-            let frag = FragmentId {
-                chunk: chunk.id,
-                index,
-            };
-            batch = batch.put(
-                orphan_key(dserver, frag),
-                orphaned_at_millis.to_string().into_bytes(),
-            );
-        }
+    let retired = retirement::retire(
+        store,
+        OPERATION,
+        id,
+        prior,
+        retirement,
+        batch,
+        orphaned_at_millis,
+    )
+    .await?;
+    match retired {
+        Some(batch) => store.commit(batch).await,
+        None => Ok(CommitOutcome::Conflict),
     }
-    store.commit(batch).await
 }
 
 /// How far a superseded generation's `modified` may lead the publishing clock before
@@ -429,18 +450,28 @@ pub fn overwrite_modified(
 /// than publish an object over bytes the GC may reclaim.
 ///
 /// The per-chunk `require(pending_key, read-back-value)` preconditions ride in the **same**
-/// [`WriteBatch`] as the CAS and every `orphan:` record ([`live_lease_guards`]), so a sweep
+/// [`WriteBatch`] as the CAS and the prior's evidence ([`live_lease_guards`]), so a sweep
 /// that reclaims a lease between the read-back and the commit yields [`CommitOutcome::Conflict`]
-/// — never a publish, and never a stranded orphan record — and an already-absent or
-/// already-lapsed lease refuses up front with the same `Conflict`.
-/// [`commit_chunk_map_superseding`] is this with no leases to guard.
+/// — never a publish, and never a stranded orphan record or obligation — and an already-absent
+/// or already-lapsed lease refuses up front with the same `Conflict`.
+/// [`commit_chunk_map_superseding`] is this with no leases to guard, and its doc states the two
+/// shapes the prior's evidence takes. The guards count toward the batch budget that chooses
+/// between them: one `require` per new chunk can tip a prior whose marks alone would fit. They
+/// count toward the routed batch's budget too: the obligation adds four entries (the marker and
+/// fence pins, its `require_absent` and its put), and a plan whose guards leave less room than
+/// that is refused with [`UnretirableGeneration`] ([`Unretirable::OverBudget`]) and nothing is
+/// written — never sent as a batch past `MAX_BATCH_OPS`.
 ///
-/// **Shape first, lease second.** A segmented `prior` is refused *before* the leases are
-/// read, so the caller gets [`ChunkMapError::SegmentedMapUnsupported`] at every lease
-/// state. Checking the lease first would report an unresolvable shape as
-/// [`CommitOutcome::Conflict`] whenever the lease had also lapsed — and a `Conflict` is
-/// the *retry* answer (a racing writer won; re-read and try again), so a caller obeying it
-/// would spin against a shape no retry can fix, instead of failing closed for that object.
+/// **Shape first, lease second.** A segmented `prior` is judged *before* the leases are
+/// read — refused with [`ChunkMapError::SegmentedMapUnsupported`] when no valid marker is
+/// found, or with [`UnretirableGeneration`] when it is damaged — so the caller gets that
+/// typed refusal at every lease state. Checking the lease first would report an unresolvable
+/// shape as [`CommitOutcome::Conflict`] whenever the lease had also lapsed — and a `Conflict`
+/// is the *retry* answer (a racing writer won; re-read and try again), so a caller obeying it
+/// would spin against a shape no retry can fix, instead of failing closed for that object. A
+/// flat prior's placements are proven only once the batch, guards included, is known to need
+/// the obligation, so a lapsed lease over a damaged flat prior answers `Conflict` first, and
+/// the typed refusal once its leases are live.
 ///
 /// **The stamp, between the two.** The new record's `modified` is ordered after the prior's
 /// by [`overwrite_modified`] (#768): `max(meta.modified, prior.modified + 1 ms)`. An
@@ -460,12 +491,8 @@ pub async fn commit_chunk_map_superseding_leased(
     now_millis: u64,
     meta: &ObjectMeta,
 ) -> Result<CommitOutcome> {
-    let prior_chunks = prior
-        .chunk_map
-        .as_flat()
-        .ok_or(ChunkMapError::SegmentedMapUnsupported {
-            operation: "commit_chunk_map_superseding_leased",
-        })?;
+    const OPERATION: &str = "commit_chunk_map_superseding_leased";
+    let retirement = retirement::judge(store, OPERATION, id, prior).await?;
     let modified = overwrite_modified(id, prior.modified, meta.modified)?;
     let Some(guards) = live_lease_guards(store, pending_chunks, now_millis).await? else {
         return Ok(CommitOutcome::Conflict);
@@ -486,22 +513,23 @@ pub async fn commit_chunk_map_superseding_leased(
     let mut batch = WriteBatch::new()
         .require(key.clone(), encode(prior))
         .put(key, encode(&next));
-    for chunk in prior_chunks {
-        for (index, dserver) in chunk.fragments() {
-            let frag = FragmentId {
-                chunk: chunk.id,
-                index,
-            };
-            batch = batch.put(
-                orphan_key(dserver, frag),
-                orphaned_at_millis.to_string().into_bytes(),
-            );
-        }
-    }
     for (pk, pv) in guards {
         batch = batch.require(pk, pv);
     }
-    store.commit(batch).await
+    let retired = retirement::retire(
+        store,
+        OPERATION,
+        id,
+        prior,
+        retirement,
+        batch,
+        orphaned_at_millis,
+    )
+    .await?;
+    match retired {
+        Some(batch) => store.commit(batch).await,
+        None => Ok(CommitOutcome::Conflict),
+    }
 }
 
 /// Parse the inode id out of an `inode:<id>` key (the inverse of [`inode_key`]).
