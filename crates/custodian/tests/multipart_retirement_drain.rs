@@ -46,6 +46,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures_util::FutureExt;
 use tracing::field::{Field, Visit};
 use tracing::instrument::WithSubscriber;
 use tracing::Dispatch;
@@ -70,6 +71,7 @@ use wyrd_core::multipart::{
 use wyrd_core::read::read_object;
 use wyrd_core::repair::REPAIR_PREFIX;
 use wyrd_custodian::gc::W_WRITE_MILLIS;
+use wyrd_custodian::orphan_identity::{Marker, MARKER_KEY};
 use wyrd_custodian::retirement::{
     COMMITS_PER_PASS, LEDGER_CURSOR_KEY, LEDGER_PAGE, LEDGER_PAGES_PER_PASS,
     READS_PER_MARKING_STEP, READS_PER_PASS, READS_PER_STEP, STEPS_PER_PASS, VISITS_PER_PASS,
@@ -246,6 +248,25 @@ struct Contender {
     turns: usize,
 }
 
+/// A real in-memory backend born holding the orphan-identity cleanup's completion marker (#1083),
+/// certified at instant 0 under no restore fence. Each leg here predates that gate and judges marks
+/// by their own event, as a store whose cleanup lap has certified, and whose clock has run one grace
+/// window since, does: a stamped mark is due only at `stamp + grace >= grace`, and by then this
+/// marker's gate is open. With it valid the cleanup leg of a step reads two keys and nothing else.
+fn certified_backend() -> RedbMetadataStore {
+    let backend = RedbMetadataStore::in_memory().unwrap();
+    let marker = Marker::new(None, 0).expect("generation none is a marker's");
+    let batch = WriteBatch::new().put(MARKER_KEY.to_vec(), marker.encode());
+    // redb's commit never suspends, so one poll runs it to the end.
+    let landed = backend
+        .commit(batch)
+        .now_or_never()
+        .expect("an in-memory redb commit completes on its first poll")
+        .unwrap();
+    assert_eq!(landed, CommitOutcome::Committed);
+    backend
+}
+
 /// `RedbMetadataStore` behind a wrapper that logs every read and every batch, and — when
 /// `refuse_past_ceiling` — refuses, as FoundationDB does (`2103 value_too_large`), any batch
 /// putting a value past [`MAX_VALUE_BYTES`], with nothing applied.
@@ -263,7 +284,7 @@ struct Store {
 
 impl Store {
     fn new() -> Self {
-        Self::over(RedbMetadataStore::in_memory().unwrap())
+        Self::over(certified_backend())
     }
 
     fn over(inner: RedbMetadataStore) -> Self {
@@ -280,7 +301,7 @@ impl Store {
     /// A store whose pages hold at most `cap` rows, whatever a caller asks for: the page bound
     /// `scan_page` allows every backend (`with_scan_cap`), with `next` set on a full page.
     fn capped(cap: usize) -> Self {
-        Self::over(RedbMetadataStore::in_memory().unwrap().with_scan_cap(cap))
+        Self::over(certified_backend().with_scan_cap(cap))
     }
 
     fn refusing_past_ceiling() -> Self {

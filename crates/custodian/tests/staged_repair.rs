@@ -82,6 +82,7 @@ use wyrd_core::repair::{enqueue_repair, header_matches_identity, intact_shard, r
 use wyrd_core::write::encode_ec_fragment;
 use wyrd_custodian::desired_state::desired_key;
 use wyrd_custodian::gc::{W_REPOINT_MILLIS, W_WRITE_MILLIS};
+use wyrd_custodian::orphan_identity::{Marker, MARKER_KEY};
 use wyrd_custodian::{
     reconcile_step, Custodian, FencedZone, ReconcileError, Reconciled, ReconstructionContext,
 };
@@ -132,7 +133,6 @@ type Action = Box<dyn FnOnce(&Meta) + Send>;
 type Matches = Box<dyn Fn(&WriteBatch) -> bool + Send>;
 
 /// An in-memory `MetadataStore` over an ordered map, with read- and commit-triggered writers.
-#[derive(Default)]
 struct Meta {
     kv: Mutex<BTreeMap<Vec<u8>, Bytes>>,
     /// Run once, right after the first completed read (`get` of a key, or `scan` of a prefix)
@@ -140,6 +140,26 @@ struct Meta {
     after_read: Mutex<Vec<(Vec<u8>, Action)>>,
     /// Run once, right after the first committed batch the predicate matches.
     after_commit: Mutex<Vec<(Matches, Action)>>,
+}
+
+impl Default for Meta {
+    fn default() -> Self {
+        Self {
+            kv: Mutex::new(BTreeMap::from([certified()])),
+            after_read: Default::default(),
+            after_commit: Default::default(),
+        }
+    }
+}
+
+/// The orphan-identity cleanup's completion marker (#1083), certified at instant 0 under no restore
+/// fence — what every store here is born holding. Each leg predates that gate and judges marks by
+/// their own event, as a store whose cleanup lap has certified, and whose clock has run one grace
+/// window since, does: a stamped mark is due only at `stamp + grace >= grace`, and by then this
+/// marker's gate is open.
+fn certified() -> (Vec<u8>, Bytes) {
+    let marker = Marker::new(None, 0).expect("generation none is a marker's");
+    (MARKER_KEY.to_vec(), Bytes::from(marker.encode()))
 }
 
 impl Meta {

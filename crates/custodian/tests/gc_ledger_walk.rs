@@ -73,6 +73,7 @@ use tracing::instrument::WithSubscriber;
 use tracing_subscriber::prelude::*;
 use wyrd_coordination_mem::MemCoordination;
 use wyrd_core::metadata::{self, orphan_key, parse_orphan_key, PendingEntry, ORPHAN_PREFIX};
+use wyrd_custodian::orphan_identity::{Marker, MARKER_KEY};
 use wyrd_custodian::{
     mark_orphaned, reconcile_after_restore, reconcile_step, Custodian, ExpiredPendingPolicy,
     FencedZone, GcContext, ReconcileError, Reconciled, RestoreReport,
@@ -198,12 +199,32 @@ enum PageFault {
 }
 
 /// An in-memory metadata store over an ORDERED map, with a lowered cap (see the module docs).
-#[derive(Default)]
 struct LedgerMeta {
     kv: Mutex<BTreeMap<Vec<u8>, Bytes>>,
     tap: Mutex<Tap>,
     watched: Mutex<HashSet<Vec<u8>>>,
     fault: PageFault,
+}
+
+impl Default for LedgerMeta {
+    fn default() -> Self {
+        Self {
+            kv: Mutex::new(BTreeMap::from([certified()])),
+            tap: Default::default(),
+            watched: Default::default(),
+            fault: Default::default(),
+        }
+    }
+}
+
+/// The orphan-identity cleanup's completion marker (#1083), certified at instant 0 under no restore
+/// fence — what every store here is born holding. Each leg predates that gate and judges marks by
+/// their own event, as a store whose cleanup lap has certified, and whose clock has run one grace
+/// window since, does: a stamped mark is due only at `stamp + grace >= grace`, and by then this
+/// marker's gate is open.
+fn certified() -> (Vec<u8>, Bytes) {
+    let marker = Marker::new(None, 0).expect("generation none is a marker's");
+    (MARKER_KEY.to_vec(), Bytes::from(marker.encode()))
 }
 
 /// Whether a `scan` of `prefix` reaches keys under `orphan:` — a prefix of it (`""`, `"orph"`),

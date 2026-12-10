@@ -35,6 +35,7 @@ use wyrd_core::metadata::{
 use wyrd_core::placement::Topology;
 use wyrd_core::write::encode_ec_fragment;
 use wyrd_core::{erasure, repair};
+use wyrd_custodian::orphan_identity::{Marker, MARKER_KEY};
 use wyrd_custodian::{
     reconcile_step, Custodian, FencedZone, ReconcileError, Reconciled, ReconstructionContext,
 };
@@ -54,7 +55,6 @@ use Seed::{SegmentHole, Segmented, Undecodable, UnderReplicated};
 /// what the complexity property is stated over: the two reads on their SEPARATE seam methods
 /// (the committed-namespace walk uses `scan`, the resolver's bounded `seg:` range uses
 /// `scan_page`, which it can also fault).
-#[derive(Default)]
 struct MemMeta {
     kv: Mutex<BTreeMap<Vec<u8>, Bytes>>,
     /// `scan(b"inode:")` calls — readings of the committed namespace itself.
@@ -65,6 +65,27 @@ struct MemMeta {
     /// under the read the resolver performs, never under `scan(b"inode:")` itself — a fault
     /// there aborts before anything is named, the opposite of what leg 5 asserts.
     faulting: AtomicBool,
+}
+
+impl Default for MemMeta {
+    fn default() -> Self {
+        Self {
+            kv: Mutex::new(BTreeMap::from([certified()])),
+            inode_scans: Default::default(),
+            seg_pages: Default::default(),
+            faulting: Default::default(),
+        }
+    }
+}
+
+/// The orphan-identity cleanup's completion marker (#1083), certified at instant 0 under no restore
+/// fence — what every store here is born holding. Each leg predates that gate and judges marks by
+/// their own event, as a store whose cleanup lap has certified, and whose clock has run one grace
+/// window since, does: a stamped mark is due only at `stamp + grace >= grace`, and by then this
+/// marker's gate is open.
+fn certified() -> (Vec<u8>, Bytes) {
+    let marker = Marker::new(None, 0).expect("generation none is a marker's");
+    (MARKER_KEY.to_vec(), Bytes::from(marker.encode()))
 }
 
 impl MemMeta {

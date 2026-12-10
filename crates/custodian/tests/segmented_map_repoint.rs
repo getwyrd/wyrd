@@ -48,6 +48,7 @@ use wyrd_core::metadata::{
 use wyrd_core::placement::Topology;
 use wyrd_core::write::encode_ec_fragment;
 use wyrd_core::{erasure, repair};
+use wyrd_custodian::orphan_identity::{Marker, MARKER_KEY};
 use wyrd_custodian::{
     reconcile_step, Custodian, FencedZone, ReconcileError, Reconciled, ReconstructionContext,
 };
@@ -77,7 +78,6 @@ enum Race {
 type Racing = Vec<(Vec<u8>, Bytes)>;
 
 /// A `BTreeMap`-backed metadata store that can also play one racing writer.
-#[derive(Default)]
 struct MemMeta {
     kv: Mutex<BTreeMap<Vec<u8>, Bytes>>,
     /// The armed race; taken when it fires, so it races once.
@@ -85,6 +85,26 @@ struct MemMeta {
     /// Fault the next `get` of a `seg:` key (the move's own read) ONCE, with a plain backend
     /// error, never a `ChunkMapError`.
     faulting: AtomicBool,
+}
+
+impl Default for MemMeta {
+    fn default() -> Self {
+        Self {
+            kv: Mutex::new(BTreeMap::from([certified()])),
+            racing: Default::default(),
+            faulting: Default::default(),
+        }
+    }
+}
+
+/// The orphan-identity cleanup's completion marker (#1083), certified at instant 0 under no restore
+/// fence — what every store here is born holding. Each leg predates that gate and judges marks by
+/// their own event, as a store whose cleanup lap has certified, and whose clock has run one grace
+/// window since, does: a stamped mark is due only at `stamp + grace >= grace`, and by then this
+/// marker's gate is open.
+fn certified() -> (Vec<u8>, Bytes) {
+    let marker = Marker::new(None, 0).expect("generation none is a marker's");
+    (MARKER_KEY.to_vec(), Bytes::from(marker.encode()))
 }
 
 impl MemMeta {

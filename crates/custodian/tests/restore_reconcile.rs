@@ -23,10 +23,13 @@ use wyrd_coordination_mem::MemCoordination;
 use wyrd_core::metadata::{
     self, ChunkRef, EcScheme, InodeId, InodeRecord, InodeState, PendingEntry,
 };
+use wyrd_custodian::gc::W_WRITE_MILLIS;
+use wyrd_custodian::orphan_identity::{Marker, MARKER_KEY};
 use wyrd_custodian::{
     mark_orphaned, reconcile_after_restore, reconcile_step, Custodian, ExpiredPendingPolicy,
-    FencedZone, GcContext,
+    FencedZone, GcContext, Reconciled, ReconstructionContext, Tombstone, Topology,
 };
+use wyrd_testkit::ManualClock;
 use wyrd_traits::{
     ChunkId, ChunkStore, CommitOutcome, DServerId, FragmentId, Health, MetadataStore, Result,
     WriteBatch,
@@ -588,6 +591,12 @@ async fn without_the_pass_a_stranded_fragment_leaks_forever() {
 
 /// ...and the fix, end to end through the real fenced control point: run the pass, let the
 /// grace window elapse, and GC — unchanged — reclaims the bytes it previously could not touch.
+///
+/// The pass opens a new restore-fence generation as its first write, so it leaves the store with
+/// no orphan-identity marker GC can trust (#1083): GC judges no mark by its stamp until the cleanup
+/// has walked the restored ledger and certified under the new generation, and one grace window has
+/// passed since. A reconstruction step runs that lap here — the deployed loop runs one every
+/// interval — between the pass and the grace window's end.
 #[tokio::test]
 async fn after_the_pass_gc_reclaims_the_stranded_fragment() {
     let meta = MemMeta::default();
@@ -623,6 +632,48 @@ async fn after_the_pass_gc_reclaims_the_stranded_fragment() {
         d0.get_fragment(stray).await.unwrap().is_some(),
         "within the grace window GC must not reclaim: the pass supplies a DEADLINE, not a \
          licence to delete immediately"
+    );
+
+    // The cleanup lap over the restored ledger: one mark, the pass's own, named by nothing — so
+    // the lap certifies, under the generation the pass opened, at the step's instant.
+    let clock = ManualClock::new(NOW + 500);
+    let topology = Topology::default();
+    let reconstruction = ReconstructionContext {
+        meta: &meta,
+        fleet: &fleet,
+        topology: &topology,
+        unreachable: &[],
+        clock: &clock,
+        staged_write_window_millis: W_WRITE_MILLIS,
+        operator_fleet_size: fleet.len(),
+        tombstone: Tombstone::Retain,
+    };
+    assert_eq!(
+        reconcile_step(
+            &zone,
+            &leader,
+            None,
+            None,
+            Some(&reconstruction),
+            None,
+            None,
+            NOW + 500
+        )
+        .await
+        .unwrap(),
+        Reconciled::Changed,
+        "the cleanup lap certified"
+    );
+    let marker = meta
+        .get(MARKER_KEY)
+        .await
+        .unwrap()
+        .expect("the lap wrote its marker");
+    let marker = Marker::decode(&marker).expect("a marker the gate reads");
+    assert_eq!(
+        (marker.fence_generation(), marker.certified_at_millis()),
+        (Some(1), NOW + 500),
+        "certified under the generation the restore pass opened, at the step's instant"
     );
 
     // Past the grace window: the bytes GC could never touch are finally reclaimed.
