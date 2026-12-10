@@ -1317,6 +1317,23 @@ impl Rig {
         installed[0].clone()
     }
 
+    /// Damage the flat `{generation}` obligation at `key` as an older build's Complete left it
+    /// over a damaged prior: its first chunk's copied placement one D server short (`[0, 1, 2]`
+    /// to `[0, 1]`). A Complete now refuses such a prior before installing anything (#1085), so
+    /// the state is planted over a sound supersede, in the codec's own spelling.
+    async fn damage_copied_placement(&self, key: &[u8]) {
+        let installed = self.store.value(key).await.expect("the obligation");
+        let text = String::from_utf8(installed.to_vec()).unwrap();
+        let damaged = text.replacen("\"placement\":[0,1,2]}", "\"placement\":[0,1]}", 1);
+        assert_ne!(damaged, text, "a full placement to shorten: {text}");
+        let (_, _, payload) =
+            decode_retire_obligation(key, damaged.as_bytes()).expect("a valid obligation");
+        assert_eq!(md::encode(&payload), damaged.as_bytes(), "canonical");
+        self.store
+            .plant(vec![(key.to_vec(), Bytes::from(damaged))])
+            .await;
+    }
+
     async fn root(&self, inode: InodeId) -> InodeRecord {
         md::decode(&self.store.value(&md::inode_key(inode)).await.unwrap()).unwrap()
     }
@@ -3026,11 +3043,11 @@ async fn j4_a_whole_chunk_namer_blocks_never_drops() {
     assert_eq!(rig.marker().await, None);
 }
 
-/// **(J4, J5)** The whole-chunk namer is a pending obligation. A committed flat object's map
-/// carries a wrong-length placement on one chunk — damage: no writer makes one — and a production
-/// Complete supersedes it with the drain held off. The generation obligation Complete installs
-/// copies the map as it stood, so from then on nothing names that chunk's positions but an
-/// obligation whose placement cannot be trusted. A stale mark on one of them and a `reclaiming`
+/// **(J4, J5)** The whole-chunk namer is a pending obligation. A production Complete supersedes a
+/// committed flat object with the drain held off, and the generation obligation it installs
+/// carries a wrong-length placement on one chunk — damage, as an older build's Complete left it by
+/// copying a damaged map (one now refuses such a prior, #1085) — so from then on nothing names
+/// that chunk's positions but an obligation whose placement cannot be trusted. A stale mark on one of them and a `reclaiming`
 /// mark on another are **blocked**, each naming the obligation — never left as "named by nothing",
 /// which would certify the lap with the prior's unreference still pending. No marker is written;
 /// GC, far past the stale stamp's grace, reclaims nothing; and the drain, let run, marks nothing
@@ -3043,14 +3060,6 @@ async fn j4_j5_an_obligation_naming_a_chunk_whole_blocks() {
     let rig = Rig::new().await;
     let prior = rig.object("photos/j4o", 105, 10_500, 2).await;
     let at = positions(&prior);
-    let mut damaged = rig.root(105).await;
-    let ChunkMap::Flat(map) = &mut damaged.chunk_map else {
-        panic!("a flat root");
-    };
-    assert_eq!(map[0].placement.pop(), Some(2), "one D server too few");
-    rig.store
-        .plant(vec![(md::inode_key(105), md::encode(&damaged))])
-        .await;
     // On the damaged chunk: one position the short list still names, and the one it leaves out.
     let (stale, resumed) = (at[0], at[2]);
     rig.plant_mark(stale, legacy(STALE)).await;
@@ -3059,6 +3068,7 @@ async fn j4_j5_an_obligation_naming_a_chunk_whole_blocks() {
     rig.hold_drain(true);
     let superseded_at = rig.now();
     let key = rig.supersede(2, "photos/j4o", 105, 10_900).await;
+    rig.damage_copied_placement(&key).await;
     let installed = rig.store.value(&key).await.expect("the obligation");
     let (_, _, payload) = decode_retire_obligation(&key, &installed).expect("it decodes");
     let Some(RetiredMap::Flat(owed)) = payload.generation().map(|generation| generation.map())
@@ -3068,7 +3078,7 @@ async fn j4_j5_an_obligation_naming_a_chunk_whole_blocks() {
     assert_eq!(
         owed[0].placement,
         vec![0, 1],
-        "Complete copied the placement as the root held it"
+        "the copied placement, one D server short"
     );
 
     for _ in 0..2 {
@@ -3637,8 +3647,10 @@ async fn j6_own_obligation_and_another_obligation_through_a_staged_record_block(
 /// writer makes one — names every position of that chunk, the mark's included, on a D server the
 /// short list still names and on the one it leaves out. The lap names the inode and writes no
 /// marker. A production Complete then supersedes the object, and the generation obligation it
-/// installs copies the placement as it stood: now **another obligation** names the chunk whole,
-/// and the marks stay blocked, under that obligation. GC before the drain reclaims nothing, and
+/// installs carries the placement as it stood — as an older build's Complete copied it; one now
+/// refuses such a prior (#1085), so the root is made whole for the Complete and the copy damaged
+/// after: now **another obligation** names the chunk whole, and the marks stay blocked, under
+/// that obligation. GC before the drain reclaims nothing, and
 /// the marks are left byte-identical throughout.
 #[tokio::test]
 async fn j6_own_obligation_and_a_committed_whole_chunk_namer_block() {
@@ -3646,7 +3658,8 @@ async fn j6_own_obligation_and_a_committed_whole_chunk_namer_block() {
     rig.session(1, "photos/j6w-session").await;
     rig.hold_drain(true);
     let object = rig.object("photos/j6w", 144, 14_600, 1).await;
-    let mut damaged = rig.root(144).await;
+    let whole = rig.root(144).await;
+    let mut damaged = whole.clone();
     let ChunkMap::Flat(map) = &mut damaged.chunk_map else {
         panic!("a flat root");
     };
@@ -3681,7 +3694,11 @@ async fn j6_own_obligation_and_a_committed_whole_chunk_namer_block() {
     assert!(!blocked_on(&events, &own), "never its own: {events:?}");
     assert_eq!(rig.marker().await, None);
 
+    rig.store
+        .plant(vec![(md::inode_key(144), md::encode(&whole))])
+        .await;
     let generation = rig.supersede(12, "photos/j6w", 144, 14_990).await;
+    rig.damage_copied_placement(&generation).await;
     assert_eq!(rig.step().await.unwrap(), Reconciled::Blocked);
     let events = rig.audit.take();
     assert!(

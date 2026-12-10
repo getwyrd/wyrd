@@ -381,6 +381,26 @@ async fn read_segments(
     Ok(Resolution::Answer(found))
 }
 
+/// The `seg:` records of a segmented generation a writer is about to **retire** by its group,
+/// keyed by index — read and checked exactly as every resolve reads them ([`read_segments`]):
+/// one bounded range read, every segment the root's table names present, decodable and within
+/// the table's bounds, and no row past it, with each anomaly settled by one re-read of the root.
+/// `Ok(None)` when that generation was retired under the read (the root moved on, or is gone).
+///
+/// This is the completeness half of the proof a `{generation}` obligation rests on
+/// ([`prove_retirable`]): the drain walks whatever rows the range holds, so a row missing here
+/// would be one it never marks.
+pub(super) async fn read_retiring_segments(
+    store: &dyn MetadataStore,
+    root_key: &[u8],
+    map: &SegmentedMap,
+) -> Result<Option<BTreeMap<u32, SegmentRecord>>> {
+    Ok(match read_segments(store, root_key, map).await? {
+        Resolution::Answer(segments) => Some(segments),
+        Resolution::Superseded | Resolution::Gone => None,
+    })
+}
+
 /// Resolve one **snapshot's** chunk map to its ordered chunk list, or the arm saying that
 /// generation was retired under the read (decision 7(h)). A flat map resolves to a borrow
 /// of the record and reads nothing.

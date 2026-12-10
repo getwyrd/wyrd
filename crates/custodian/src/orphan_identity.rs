@@ -113,14 +113,15 @@
 //! unreferences its fragment. **Every drop is conditional**: its batch requires the mark's exact
 //! bytes, the exact bytes of every record the verdict read (the inode, the `seg:` record of the
 //! root that named the position as the resolver read it, the obligation and the `seg:` record of
-//! its group), and the lap record as the pass read it. The inline unlink and supersede delete or
-//! replace the inode and put their mark in one batch (`metadata::unlink`), so a drop and an
-//! unreference cannot both commit on the same reading.
+//! its group), and the lap record as the pass read it. An unlink or supersede deletes or replaces
+//! the inode in the batch that puts its mark or installs its obligation (`metadata::unlink`), so a
+//! drop and an unreference cannot both commit on the same reading.
 //!
-//! deferred: #1085 — the expired-lease arm (`crate::gc`, `ExpiredPendingPolicy::Reclaim`, opt-in
-//! through `--gc-expired-pending`) reclaims an unmarked, unreferenced fragment whose chunk holds an
-//! expired `pending:` entry. A dropped mark leaves its fragment unmarked until the drain marks it,
-//! where its unmarked siblings of the same superseded generation already are on `main`.
+//! A dropped mark leaves its fragment unmarked until the drain marks it, as its unmarked siblings of
+//! the same retired generation are. GC's expired-lease arm (`crate::gc`,
+//! `ExpiredPendingPolicy::Reclaim`, opt-in through `--gc-expired-pending`) reclaims nothing while a
+//! `retire:bytes:` obligation is present, so an expired `pending:` entry on its chunk does not
+//! reach it before the drain's mark and grace.
 //!
 //! deferred: #660 — seeded Tier-0 DST of this module's drops and certification; the races are
 //! driven deterministically, at each read and commit boundary, by
@@ -134,11 +135,13 @@
 //! mark, written in a commit before the one that deletes the record it owes, which is the event
 //! that unreferences the position. Every in-tree mark writer keeps that rule:
 //!
-//! - the inline unlink and supersede mark each position in the batch that stops naming it
-//!   (`wyrd_core::metadata::unlink`, `commit_chunk_map_superseding`;
-//!   `crates/core/src/metadata/ops.rs:133-185`, `:253-298`);
+//! - an unlink or supersede whose whole batch fits one batch's budget marks each position in the
+//!   batch that stops naming it (`wyrd_core::metadata::unlink`, `commit_chunk_map_superseding`);
+//!   one past it, or over a segmented map, writes no mark: it installs the generation's
+//!   `retire:bytes:g:` obligation, and only while this module's marker is valid
+//!   (`crates/core/src/metadata/retirement.rs`);
 //! - a multipart Complete's supersede writes no mark at all: it installs the generation's
-//!   `retire:bytes:g:` obligation (`crates/core/src/multipart/complete.rs:1903-1915`);
+//!   `retire:bytes:g:` obligation (`crates/core/src/multipart/complete.rs`, `FlipPlan::flip`);
 //! - the marking drain marks under its own obligation's token before the commit that deletes the
 //!   record (`crate::retirement::marks`, `crates/custodian/src/retirement/marks.rs:34-62`), and the
 //!   session leg's walk of a fenced session's owned `sidx:` entries the same way
@@ -206,6 +209,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use wyrd_core::metadata::identity_marker::{canonical, fence_text, fields, parse_fence};
 use wyrd_core::metadata::{
     self, decode_orphan_mark, orphan_key, parse_orphan_key, seg_key, seg_range_prefix,
     ChunkMapError, ChunkRef, InodeRecord, InodeState, OrphanMark, SegmentGroup, SegmentRecord,
@@ -229,17 +233,13 @@ use crate::gc::{
 use crate::reconciliation::Reconciled;
 use crate::reconstruction::ReconstructionContext;
 
-/// The **completion marker**: written once, by the pass whose lap certified, and read by every GC
-/// pass ([`gate_open`]) and every cleanup pass. Its value is a [`Marker`]: the restore-fence
-/// generation the lap ran under and the instant it certified.
-///
-/// Written only by [`reconcile`], conditioned on the fence record, the lap record and the marker
-/// itself as that pass read them; replaced only by a later certification, after a restore made it
-/// invalid or its instant was found ahead of the loop clock; never deleted. Outside `orphan:`,
-/// `inode:` and `pending:`, under the `custodian:` prefix the reaper's and the retirement walk's
-/// position records use (`crate::reaper`, `REAPER_CURSOR_KEY`), so no reference-set scan or ledger
-/// walk reads it (ADR-0046 decision 1).
-pub const MARKER_KEY: &[u8] = b"custodian:orphan-identity-marker";
+/// The **completion marker** ([`MARKER_KEY`], a [`Marker`]): written once, by the pass whose lap
+/// certified, and read by every GC pass ([`gate_open`]), every cleanup pass, and every
+/// `metadata::unlink` or superseding commit whose removed map would not fit one batch inline:
+/// those route the map through one retirement obligation only while the marker is valid. The
+/// record's key and codec live in `wyrd_core::metadata` for those writers, and are this module's
+/// re-export; [`reconcile`] is still the only writer of the record.
+pub use wyrd_core::metadata::{Marker, MARKER_KEY};
 
 /// The **lap record**: the one thing a lap keeps between passes — its position, the fence
 /// generation it began under, its incarnation, and whether it is still clean ([`Lap`]). Absent
@@ -281,57 +281,6 @@ const SEGMENT_PAGE: usize = metadata::SEGMENT_PAGE_LIMIT;
 pub const NAMED_PER_PASS: usize = 16;
 
 // ───────────────────────────── the records ─────────────────────────────
-
-/// The value under [`MARKER_KEY`]: the restore-fence generation the certifying lap ran under
-/// (`None` when no fence record existed) and the instant it certified, in the loop clock's
-/// milliseconds.
-///
-/// Stored as `fence=<generation|none> certified_at=<millis>`, decimals canonical. Decoding accepts
-/// exactly what [`Marker::encode`] writes: anything else — another spelling, a generation of 0,
-/// a field missing or added — is no marker at all, and the gate stays closed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Marker {
-    fence_generation: Option<u64>,
-    certified_at_millis: u64,
-}
-
-impl Marker {
-    /// A marker for a lap under `fence_generation` that certified at `certified_at_millis`;
-    /// `None` for generation 0, which no fence record holds.
-    pub fn new(fence_generation: Option<u64>, certified_at_millis: u64) -> Option<Self> {
-        (fence_generation != Some(0)).then_some(Self {
-            fence_generation,
-            certified_at_millis,
-        })
-    }
-
-    /// The restore-fence generation the lap ran under.
-    pub fn fence_generation(&self) -> Option<u64> {
-        self.fence_generation
-    }
-
-    /// The instant the lap certified.
-    pub fn certified_at_millis(&self) -> u64 {
-        self.certified_at_millis
-    }
-
-    /// The stored bytes.
-    pub fn encode(&self) -> Vec<u8> {
-        format!(
-            "fence={} certified_at={}",
-            fence_text(self.fence_generation),
-            self.certified_at_millis
-        )
-        .into_bytes()
-    }
-
-    /// Decode stored bytes, exactly: `None` for anything [`Self::encode`] would not write.
-    pub fn decode(value: &[u8]) -> Option<Self> {
-        let [fence, certified] = fields(value, ["fence", "certified_at"])?;
-        let marker = Self::new(parse_fence(fence)?, canonical(certified)?)?;
-        (marker.encode() == value).then_some(marker)
-    }
-}
 
 /// The value under [`LAP_KEY`]: the fence generation the lap began under, its incarnation,
 /// whether it is still clean, and the last mark it judged — stored as the position that mark
@@ -471,45 +420,6 @@ fn parse_incarnation(text: &str) -> Option<u64> {
     }
 }
 
-/// The text of a fence generation in a stored record.
-fn fence_text(generation: Option<u64>) -> String {
-    generation.map_or_else(|| "none".to_owned(), |generation| generation.to_string())
-}
-
-/// A stored fence generation: `none`, or a canonical decimal of at least 1.
-fn parse_fence(text: &str) -> Option<Option<u64>> {
-    if text == "none" {
-        return Some(None);
-    }
-    canonical::<u64>(text)
-        .filter(|&generation| generation >= 1)
-        .map(Some)
-}
-
-/// A canonical decimal: ASCII digits only — so no sign reaches `from_str` — and no leading zero
-/// but in `0` itself.
-fn canonical<T: std::str::FromStr>(text: &str) -> Option<T> {
-    let digits = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    let canonical = text == "0" || !text.starts_with('0');
-    if digits && canonical {
-        text.parse().ok()
-    } else {
-        None
-    }
-}
-
-/// The values of exactly the `name=value` fields `names`, in that order, separated by single
-/// spaces — or `None` for any other text.
-fn fields<'v, const N: usize>(value: &'v [u8], names: [&str; N]) -> Option<[&'v str; N]> {
-    let text = std::str::from_utf8(value).ok()?;
-    let mut parts = text.split(' ');
-    let mut out = [""; N];
-    for (slot, name) in out.iter_mut().zip(names) {
-        *slot = parts.next()?.strip_prefix(name)?.strip_prefix('=')?;
-    }
-    parts.next().is_none().then_some(out)
-}
-
 /// The restore-fence record as one read found it: its bytes, which a lap-state or marker write is
 /// conditioned on, and the generation they name — or why they name none.
 struct Fence {
@@ -566,11 +476,11 @@ pub(crate) async fn gate_open(
     };
     let fence = Fence::read(meta).await?;
     let current =
-        matches!(fence.generation, Ok(generation) if generation == marker.fence_generation);
+        matches!(fence.generation, Ok(generation) if generation == marker.fence_generation());
     Ok(current
         && now_millis
             >= marker
-                .certified_at_millis
+                .certified_at_millis()
                 .saturating_add(grace_window_millis))
 }
 
@@ -659,10 +569,10 @@ pub(crate) async fn run(
     if let Some(valid) = marker
         .as_deref()
         .and_then(Marker::decode)
-        .filter(|marker| marker.fence_generation == generation)
+        .filter(|marker| marker.fence_generation() == generation)
     {
         let reading = now_millis.max(clock.now_millis());
-        if !ahead_of(valid.certified_at_millis, reading) {
+        if !ahead_of(valid.certified_at_millis(), reading) {
             let mut pass = Pass::new(false);
             pass.outcome = Reconciled::Satisfied;
             return Ok(pass);
@@ -673,7 +583,7 @@ pub(crate) async fn run(
         // stop for as long as the clock had jumped. Walk again: a lap that certifies replaces the
         // marker (its commit requires these bytes), and the gate opens one grace window from then.
         // The marker stays valid meanwhile; only its instant is ahead.
-        emit_marker_ahead(valid.certified_at_millis, reading);
+        emit_marker_ahead(valid.certified_at_millis(), reading);
     }
     let stored = meta.get(LAP_KEY).await?;
     let resumed = stored.as_ref().and_then(|bytes| {
@@ -765,10 +675,8 @@ pub(crate) async fn run(
             // The clock is read here, after every class reading: the certification instant is
             // never earlier than any record the lap judged by.
             let certified_at = now_millis.max(clock.now_millis());
-            let marker_value = Marker {
-                fence_generation: generation,
-                certified_at_millis: certified_at,
-            };
+            let marker_value = Marker::new(generation, certified_at)
+                .expect("a decoded fence generation is never 0");
             let batch = require_as_read(guarded(), MARKER_KEY, marker.as_ref())
                 .put(MARKER_KEY.to_vec(), marker_value.encode())
                 .delete(LAP_KEY.to_vec());
@@ -1889,8 +1797,9 @@ fn drop_batch(drops: &[&Drop], lap: &Bytes) -> WriteBatch {
                 batch = batch.require(key.clone(), value.clone());
             }
         }
-        // deferred: #1085 — from this commit until the drain marks it, the fragment is unmarked,
-        // and the opt-in expired-lease arm (`crate::gc`) can reach it.
+        // From this commit until the drain marks it the fragment is unmarked. The opt-in
+        // expired-lease arm (`crate::gc`) does not reach it: a committed map still names it, or
+        // the obligation that does is present, and that arm reclaims nothing while one is.
         batch = batch.delete(drop.key.clone());
     }
     batch
