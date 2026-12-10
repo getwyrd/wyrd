@@ -1,0 +1,15 @@
+# CodeQL configuration for .github/workflows/codeql.yml (#1185).
+#
+# Test code is not scanned. Two Rust queries guess from names, and test fixtures keep
+# matching them: rust/cleartext-logging reads a timestamp named `certified` as a
+# certificate, and rust/hard-coded-cryptographic-value flags fixed fixtures such as a
+# test NONCE. Every match turned a PR's CodeQL check red and was dismissed by hand.
+#
+# Rust is analysed with build-mode none, so paths-ignore applies to it. Test modules
+# written inline in a source file (#[cfg(test)] mod tests { ... }) are still scanned.
+name: wyrd
+
+paths-ignore:
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*_tests.rs"
