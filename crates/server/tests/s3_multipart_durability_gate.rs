@@ -18,12 +18,11 @@
 //! gateway in the same process with no capturing subscriber could cache this test's callsites as
 //! disabled (the #214 race, `crates/custodian/tests/gc_telemetry.rs:6-13`).
 //!
-//! * **(E0)** With the variable absent, and with `false`, Create and Abort answer `503
-//!   ServiceUnavailable` with no `Retry-After`, naming the variable; PUT, GET and DELETE are
-//!   unaffected. `yes`, `1` and an empty value are refused at load: `serve_s3` returns an error
-//!   and answers nothing. With `true` the verbs serve. Absent, `false` and `true` alike, a
-//!   ListMultipartUploads still answers `501 NotImplemented` naming the operation: the gate
-//!   passes no verb the front door does not serve.
+//! * **(E0)** With the variable absent, and with `false`, Create, Abort and ListMultipartUploads
+//!   (#1193) answer `503 ServiceUnavailable` with no `Retry-After`, naming the variable; PUT, GET
+//!   and DELETE are unaffected. `yes`, `1` and an empty value are refused at load: `serve_s3`
+//!   returns an error and answers nothing. With `true` the verbs serve: the listing names the
+//!   upload Create opened.
 //! * **(E1)** While undeclared, a counter and an audit event are raised, each at its destination.
 //! * **(E2)** A second pair follows at both destinations without a restart.
 //! * **(E3)** A declared gateway, run for more than two of the alarm's intervals, raises neither.
@@ -571,8 +570,8 @@ fn decode_chunked(mut rest: &[u8]) -> std::result::Result<Vec<u8>, String> {
 
 // ---- the legs -----------------------------------------------------------------------------------
 
-/// **(E0)** On an undeclared gateway, Create and Abort are refused `503` naming the variable, and
-/// the ordinary object verbs serve as before.
+/// **(E0)** On an undeclared gateway, Create, Abort and ListMultipartUploads are refused `503`
+/// naming the variable, and the ordinary object verbs serve as before.
 async fn refused_unless_declared(served: &Served, context: &str) {
     send(served.addr, "POST", "/b/k", "uploads", b"")
         .await
@@ -592,6 +591,12 @@ async fn refused_unless_declared(served: &Served, context: &str) {
         &["AbortMultipartUpload", REAPER_DECLARATION],
         &format!("Abort with {context}"),
     );
+    send(served.addr, "GET", "/b", "uploads", b"")
+        .await
+        .expect_unavailable(
+            &["ListMultipartUploads", REAPER_DECLARATION],
+            &format!("ListMultipartUploads with {context}"),
+        );
     assert!(
         served.store.sessions().await.is_empty() && served.store.ledger().await.is_none(),
         "{context}: a refused verb writes nothing"
@@ -613,19 +618,21 @@ async fn refused_unless_declared(served: &Served, context: &str) {
     );
 }
 
-/// **(E0)** A ListMultipartUploads answers `501 NotImplemented` naming the operation, whatever the
-/// deployment declares: the gate stands only before a verb the front door serves.
-async fn list_uploads_not_implemented(served: &Served, context: &str) {
+/// **(E0)** On a declared gateway, ListMultipartUploads serves: `200`, naming `upload_id`, the
+/// upload Create opened, and no other.
+async fn list_uploads_served(served: &Served, upload_id: &str) {
     let reply = send(served.addr, "GET", "/b", "uploads", b"").await;
-    reply.expect(
-        501,
-        Some("NotImplemented"),
-        &format!("ListMultipartUploads with {context}"),
+    reply.expect(200, None, "ListMultipartUploads with the reaper declared");
+    let listing = reply.text();
+    assert_eq!(
+        listing.matches("<Upload>").count(),
+        1,
+        "one upload listed: {listing}"
     );
-    let message = reply.element("Message").unwrap_or_default();
-    assert!(
-        message.contains("ListMultipartUploads"),
-        "{context}: the 501 names the operation: {message:?}"
+    assert_eq!(
+        reply.element("UploadId").as_deref(),
+        Some(upload_id),
+        "the upload Create opened: {listing}"
     );
 }
 
@@ -680,7 +687,6 @@ async fn the_reaper_gate_refuses_alarms_and_falls_silent_once_declared() {
     std::env::remove_var(REAPER_DECLARATION);
     let mut absent = Served::start(&telemetry).await;
     refused_unless_declared(&absent, "the variable absent").await;
-    list_uploads_not_implemented(&absent, "the variable absent").await;
     eventually(
         "the undeclared gateway's first alarm, at both destinations",
         PROMPT,
@@ -713,7 +719,6 @@ async fn the_reaper_gate_refuses_alarms_and_falls_silent_once_declared() {
     std::env::set_var(REAPER_DECLARATION, "false");
     let mut off = Served::start(&telemetry).await;
     refused_unless_declared(&off, "the variable `false`").await;
-    list_uploads_not_implemented(&off, "the variable `false`").await;
     let first =
         eventually("the `false` gateway's first alarm", PROMPT, || {
             let now = undeclared();
@@ -747,10 +752,10 @@ async fn the_reaper_gate_refuses_alarms_and_falls_silent_once_declared() {
     let quiet = undeclared();
     std::env::set_var(REAPER_DECLARATION, "true");
     let declared = Served::start(&telemetry).await;
-    list_uploads_not_implemented(&declared, "the variable `true`").await;
     let created = send(declared.addr, "POST", "/b/k", "uploads", b"").await;
     created.expect(200, None, "Create with the reaper declared");
     let upload_id = created.element("UploadId").expect("an upload id");
+    list_uploads_served(&declared, &upload_id).await;
     send(
         declared.addr,
         "DELETE",

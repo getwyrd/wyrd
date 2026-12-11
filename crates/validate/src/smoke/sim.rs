@@ -1115,7 +1115,8 @@ fn the_profile_refuses_every_probe_the_simulation_answers() {
     // The simulation's right answer to a probe is its row's declared refusal; a profile whose
     // unsupported rows changed shape would make every clean run fail here first. A `supported,
     // not checked` row's probe is never sent (`Smoke::probes`), so the simulation never answers
-    // it: `CreateMultipartUpload` and `AbortMultipartUpload` since #668.
+    // it: `CreateMultipartUpload` and `AbortMultipartUpload` since #668, `ListMultipartUploads`
+    // since #1193.
     let profile = profile();
     for probe in super::probes(PREFIX, "src", &super::probe_bucket("sim-run")) {
         let operation: Operation = super::operation_of(&probe);

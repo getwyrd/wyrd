@@ -701,10 +701,10 @@ async fn ill_formed_multipart_shapes_answer_400_invalid_argument() {
 // ---- 3. well-formed multipart shapes ---------------------------------------------------------
 
 /// Each of the six operations, well-formed, answers naming it: `501 NotImplemented` for the
-/// four that #669 and #670 serve, and `503 ServiceUnavailable` for Create and Abort, which #668
-/// serves only where the deployment declares the multipart reaper, as this fixture does not. The
-/// DELETE rows are the point: a DELETE carrying an upload id, in any spelling and whatever the
-/// id, never reaches the object DELETE.
+/// three that #669 and #670 serve, and `503 ServiceUnavailable` for Create and Abort (#668) and
+/// ListMultipartUploads (#1193), served only where the deployment declares the multipart reaper,
+/// as this fixture does not. The DELETE rows are the point: a DELETE carrying an upload id, in
+/// any spelling and whatever the id, never reaches the object DELETE.
 #[tokio::test]
 async fn well_formed_multipart_shapes_answer_501_naming_the_operation() {
     let served = start().await;
@@ -713,7 +713,7 @@ async fn well_formed_multipart_shapes_answer_501_naming_the_operation() {
         case("PUT", K, "partNumber=1&uploadId=U", 501, NOT_IMPLEMENTED).naming("UploadPart"),
         case("POST", K, "uploadId=U", 501, NOT_IMPLEMENTED).naming("CompleteMultipartUpload"),
         case("GET", K, "uploadId=U", 501, NOT_IMPLEMENTED).naming("ListParts"),
-        case("GET", "/b", "uploads", 501, NOT_IMPLEMENTED).naming("ListMultipartUploads"),
+        case("GET", "/b", "uploads", 503, SERVICE_UNAVAILABLE).naming("ListMultipartUploads"),
     ];
     for id in [WELL_FORMED_ID, UNKNOWN_ID, MALFORMED_ID] {
         for key in ["uploadId", "%75ploadId"] {

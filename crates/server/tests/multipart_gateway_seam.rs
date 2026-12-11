@@ -4,14 +4,16 @@
 //! the gateway seam in neutral container/object vocabulary (ADR-0046 decision 6, ADR-0010).
 //! This slice added the seam only: the composition root answered every verb "not implemented",
 //! the S3 crate requires the trait of its gateway type, and the wire did not change. Since #668
-//! the composition root serves Create and Abort, and the S3 front door refuses both `503` unless
-//! its deployment declares the multipart reaper. What is asserted, each separately:
+//! the composition root serves Create and Abort, and since #1193 ListMultipartUploads; the S3
+//! front door refuses all three `503` unless its deployment declares the multipart reaper. What
+//! is asserted, each separately:
 //!
 //! 1. [`the_composition_root_answers_every_multipart_verb_typed`] — each of the six methods,
 //!    called on a real `wyrd_server::Gateway`, returns `Ok` carrying a typed seam answer: a value
 //!    the caller matches on, not a panic and not an untyped boxed error. Create on a bucket with
 //!    no marker answers `MultipartRefusal::NoSuchContainer` and Abort of an id that does not
-//!    parse `MultipartRefusal::NoSuchUpload` (#668); the other four `NotImplemented`.
+//!    parse `MultipartRefusal::NoSuchUpload` (#668), ListMultipartUploads of that bucket
+//!    `MultipartRefusal::NoSuchContainer` (#1193); the other three `NotImplemented`.
 //!    [`the_trait_defaults_answer_every_multipart_verb_not_implemented`] checks the six
 //!    methods of an empty `impl MultipartGateway` answer `NotImplemented`, so the trait's default
 //!    bodies (what the S3 crate's object-only test doubles rely on) answer that typed value.
@@ -20,11 +22,13 @@
 //! 2. [`the_real_gateway_meets_the_s3_crates_gateway_bound`] — a helper bounded on
 //!    `ObjectGateway + ContainerGateway + MultipartGateway` accepts the real `Gateway` and
 //!    composes `S3Gateway::new` over it; the served router, given no reaper declaration,
-//!    answers Create and Abort `503` and the other well-formed multipart forms `501`.
+//!    answers Create, Abort and ListMultipartUploads `503` and the other well-formed multipart
+//!    forms `501`.
 //! 3. [`every_multipart_form_still_answers_501_without_entering_the_seam`] — over the
 //!    in-process listener, a sentinel gateway counts every call into its seams. Each multipart
-//!    form answers its refusal (`501 NotImplemented` naming its subresource, or for Create and
-//!    Abort the reaper gate's `503`), and afterwards the multipart counter is **zero**. The
+//!    form answers its refusal (`501 NotImplemented` naming its subresource, or for Create, Abort
+//!    and ListMultipartUploads the reaper gate's `503`), and afterwards the multipart counter is
+//!    **zero**. The
 //!    status alone cannot tell "refused before the seam" from "entered the seam, got
 //!    `NotImplemented`, mapped it to `501`"; the counter can.
 //!
@@ -115,7 +119,12 @@ const MULTIPART_FORMS: [(&str, &str, &str, Refused); 6] = [
         Refused::NotImplemented("uploadId"),
     ),
     // ListMultipartUploads (bucket-scoped)
-    ("GET", "/b", "uploads", Refused::NotImplemented("uploads")),
+    (
+        "GET",
+        "/b",
+        "uploads",
+        Refused::Gated("ListMultipartUploads"),
+    ),
 ];
 
 /// How a multipart form is refused by a front door whose deployment declared no reaper.
@@ -145,8 +154,9 @@ fn real_gateway(dir: &std::path::Path) -> Backend {
 
 /// The real adapter, called directly (no front door, so no reaper gate): Create on `b`, a bucket
 /// with no marker, and Abort of `u`, an id that does not parse, answer their typed refusals
-/// (#668); the four verbs #669 and #670 serve still answer `NotImplemented`. Each call is fully
-/// qualified, as in [`assert_every_verb_not_implemented`].
+/// (#668), and so does ListMultipartUploads of `b` (#1193); the three verbs left to #669 and
+/// #670 still answer `NotImplemented`. Each call is fully qualified, as in
+/// [`assert_every_verb_not_implemented`].
 #[tokio::test]
 async fn the_composition_root_answers_every_multipart_verb_typed() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -212,7 +222,7 @@ async fn the_composition_root_answers_every_multipart_verb_typed() {
         .expect("list_multipart_uploads answers a value, not Err");
     assert_eq!(
         uploads,
-        MultipartListUploadsAnswer::Refused(MultipartRefusal::NotImplemented),
+        MultipartListUploadsAnswer::Refused(MultipartRefusal::NoSuchContainer),
         "list_multipart_uploads",
     );
 }
