@@ -1050,8 +1050,9 @@ fn invalid_request() -> ErrorCode {
     ErrorCode::Code("InvalidRequest".to_string())
 }
 
-/// What `CreateMultipartUpload` and `AbortMultipartUpload` answer here (#668): the gateway serves
-/// both only where its deployment declares the multipart reaper, and this one declares none.
+/// What `CreateMultipartUpload` and `AbortMultipartUpload` (#668) and `ListMultipartUploads`
+/// (#1193) answer here: the gateway serves each only where its deployment declares the multipart
+/// reaper, and this one declares none.
 fn service_unavailable() -> ErrorCode {
     ErrorCode::Code("ServiceUnavailable".to_string())
 }
@@ -1152,8 +1153,8 @@ fn probe_cases() -> Vec<ProbeCase> {
             "GET",
             &bucket_path,
             &[("uploads", "")],
-            501,
-            not_implemented(),
+            503,
+            service_unavailable(),
         ),
         case(
             Probe::GetBucketLocation,

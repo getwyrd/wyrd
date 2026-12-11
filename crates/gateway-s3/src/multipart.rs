@@ -1,19 +1,21 @@
 use axum::body::Body;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::Response;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use wyrd_gateway_core::{
     GatewayError, MultipartAbortAnswer, MultipartBackpressure, MultipartCreateAnswer,
-    MultipartGateway, MultipartInvalidPart, MultipartRefusal,
+    MultipartGateway, MultipartInvalidPart, MultipartListUploadsAnswer, MultipartRefusal,
 };
 use wyrd_traits::BoxError;
 
 use crate::bulk_delete::{buffer_capped, BufferError};
-use crate::dispatch::MAX_KEY_BYTES;
+use crate::dispatch::{RoutedRequest, MAX_KEY_BYTES};
 use crate::error::{error_response, gateway_error_response, xml_escape};
+use crate::multipart_listing::{list_uploads_response, ParameterRefusal, UploadsQuery};
 use crate::object::empty_response;
 use crate::request_id::RequestId;
+use crate::routing::DecodedQuery;
 use crate::{crypto, sigv4, streaming};
 use crate::{AppState, MULTIPART_REAPER_ENV};
 
@@ -99,6 +101,12 @@ enum Served<'a> {
         key: &'a str,
         upload_id: String,
     },
+    /// ListMultipartUploads, with the listing parameters it was sent, already read
+    /// ([`UploadsQuery::parse`]).
+    ListUploads {
+        bucket: &'a str,
+        asked: UploadsQuery,
+    },
 }
 
 impl Served<'_> {
@@ -107,13 +115,25 @@ impl Served<'_> {
         match self {
             Self::Create { .. } => "CreateMultipartUpload",
             Self::Abort { .. } => "AbortMultipartUpload",
+            Self::ListUploads { .. } => "ListMultipartUploads",
         }
     }
 }
 
-/// The verb `op` on `target` names, if this front door serves it; else `op` back, which is
-/// answered `501`.
-fn served(op: MultipartOp, target: MultipartTarget<'_>) -> Result<Served<'_>, MultipartOp> {
+/// Why a well-formed multipart request is not served: a verb this front door does not serve
+/// yet (`501`), or a served verb's parameters refused before the gate.
+enum Unserved {
+    NotImplemented(MultipartOp),
+    Refused(ParameterRefusal),
+}
+
+/// The verb `op` on `target` names, if this front door serves it, with the parameters it reads
+/// from `query`; else why not.
+fn served<'a>(
+    op: MultipartOp,
+    target: MultipartTarget<'a>,
+    query: &DecodedQuery,
+) -> Result<Served<'a>, Unserved> {
     match (op, target) {
         (MultipartOp::Create, MultipartTarget::Object { bucket, key }) => {
             Ok(Served::Create { bucket, key })
@@ -125,28 +145,37 @@ fn served(op: MultipartOp, target: MultipartTarget<'_>) -> Result<Served<'_>, Mu
                 upload_id,
             })
         }
-        // The classifier routes Create and Abort only on an object path (`routing.rs`,
-        // `classify_query`), so neither reaches here on the bucket route.
+        (MultipartOp::ListUploads, MultipartTarget::Bucket { bucket }) => {
+            match UploadsQuery::parse(query) {
+                Ok(asked) => Ok(Served::ListUploads { bucket, asked }),
+                Err(refused) => Err(Unserved::Refused(refused)),
+            }
+        }
+        // The classifier routes Create and Abort only on an object path, and ListUploads only
+        // on a bucket path (`routing.rs`, `classify_query`), so none reaches here on the other.
         (
             op @ (MultipartOp::Create | MultipartOp::Abort { .. }),
             MultipartTarget::Bucket { .. },
-        ) => Err(op),
-        // #669's and #670's verbs: classified and still answered `501`. Each slice moves its
-        // verb into `Served`, and so behind the reaper gate below.
+        )
+        | (op @ MultipartOp::ListUploads, MultipartTarget::Object { .. }) => {
+            Err(Unserved::NotImplemented(op))
+        }
+        // #669's and #670's other verbs: classified and still answered `501`. Each slice moves
+        // its verb into `Served`, and so behind the reaper gate below.
         (
             op @ (MultipartOp::UploadPart { .. }
             | MultipartOp::Complete { .. }
-            | MultipartOp::ListParts { .. }
-            | MultipartOp::ListUploads),
+            | MultipartOp::ListParts { .. }),
             _,
-        ) => Err(op),
+        ) => Err(Unserved::NotImplemented(op)),
     }
 }
 
 /// Answer a well-formed multipart request: the one point every multipart verb passes after
 /// classification. A verb this front door does not serve yet answers `501`. A served one is
-/// checked for what its arguments may not be (Create's key length), then passes **the reaper
-/// gate** (#668): unless the deployment declared the multipart reaper
+/// checked for what its arguments may not be (Create's key length, the listing parameters of
+/// ListMultipartUploads), then passes **the reaper gate** (#668): unless the deployment declared
+/// the multipart reaper
 /// ([`S3Config::multipart_reaper_deployed`](crate::S3Config::multipart_reaper_deployed)) it is
 /// refused `503 ServiceUnavailable` here, before any seam call. Its body is then read and checked
 /// ([`intact_body`]), and only a request that arrived whole and as signed reaches the seam.
@@ -156,17 +185,22 @@ pub(crate) async fn multipart_response<G>(
     state: &AppState<G>,
     request_id: RequestId,
     target: MultipartTarget<'_>,
-    headers: &HeaderMap,
+    request: RoutedRequest<'_>,
     op: MultipartOp,
-    payload: sigv4::PayloadHash,
-    body: Body,
 ) -> Response
 where
     G: MultipartGateway,
 {
-    let verb = match served(op, target) {
+    let RoutedRequest {
+        headers,
+        query,
+        payload,
+        body,
+    } = request;
+    let verb = match served(op, target, query) {
         Ok(verb) => verb,
-        Err(op) => return multipart_not_implemented(request_id, &op),
+        Err(Unserved::NotImplemented(op)) => return multipart_not_implemented(request_id, &op),
+        Err(Unserved::Refused(refused)) => return refused.response(request_id),
     };
     // A Create opens the upload that will publish its key, so it is held to the key limit the
     // object PUT arm applies (`MAX_KEY_BYTES`), before admission.
@@ -226,6 +260,22 @@ where
             Ok(MultipartAbortAnswer::Refused(refusal)) => refusal_response(request_id, &refusal),
             Err(err) => gateway_error_response(request_id, &err),
         },
+        // The seam answers the bucket's whole set of listed uploads, and the page is cut here
+        // (`multipart_listing`). It only reads, so a dropped request leaves nothing behind.
+        Served::ListUploads { bucket, asked } => {
+            match state.gateway.list_multipart_uploads(bucket).await {
+                Ok(MultipartListUploadsAnswer::Listed(uploads)) => {
+                    match list_uploads_response(bucket, &asked, &uploads) {
+                        Ok(listed) => listed,
+                        Err(refused) => refused.response(request_id),
+                    }
+                }
+                Ok(MultipartListUploadsAnswer::Refused(refusal)) => {
+                    refusal_response(request_id, &refusal)
+                }
+                Err(err) => gateway_error_response(request_id, &err),
+            }
+        }
     }
 }
 
@@ -353,7 +403,7 @@ pub(crate) fn initiate_response(bucket: &str, key: &str, upload_id: &str) -> Res
 
 /// `s` escaped as XML 1.0 character data, or `None` if it holds a character XML 1.0 has no
 /// place for (a C0 control other than tab, newline and carriage return, or U+FFFE / U+FFFF).
-fn xml10_text(s: &str) -> Option<String> {
+pub(crate) fn xml10_text(s: &str) -> Option<String> {
     let legal = |c: char| {
         matches!(c, '\t' | '\n' | '\r') || (c >= ' ' && c != '\u{FFFE}' && c != '\u{FFFF}')
     };

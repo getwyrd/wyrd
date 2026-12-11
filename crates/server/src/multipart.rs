@@ -1,7 +1,8 @@
 //! The composition root's multipart **session verbs** (#668): `CreateMultipartUpload` over core's
 //! Create ([`create_session`], #894) and `AbortMultipartUpload` over core's Abort
-//! ([`abort_session`], #895). [`crate::Gateway`]'s
-//! [`MultipartGateway`](wyrd_gateway_core::MultipartGateway) impl calls [`create`] and [`abort`].
+//! ([`abort_session`], #895); and `ListMultipartUploads` over the session records (#1193).
+//! [`crate::Gateway`]'s [`MultipartGateway`](wyrd_gateway_core::MultipartGateway) impl calls
+//! [`create`], [`abort`] and [`list_uploads`].
 //!
 //! # A commit once sent is never abandoned
 //!
@@ -50,6 +51,49 @@
 //! driver of the `Aborting` exit (`0016:575`). That is why the S3 front door serves these verbs only where the deployment
 //! declares the reaper (`wyrd_gateway_s3::MULTIPART_REAPER_ENV`).
 //!
+//! # ListMultipartUploads
+//!
+//! The listing only reads, so it needs no task of its own: a request dropped mid-read leaves
+//! nothing behind, and each read is bounded by the store's own deadline, as above. It reads the
+//! bucket's marker first, as a container listing does (`Gateway::list_container`), so an absent
+//! bucket answers [`MultipartRefusal::NoSuchContainer`], never an empty list. Then it reads every
+//! session in one scan of `mpu:` (`0016:350`). Session records are global, keyed by upload id
+//! alone ([`mpu_key`]), and the target lives in the record, so the bucket is a filter applied to
+//! each record, never a key range: a session is the bucket's when its parent is the root and its
+//! name is `<bucket>/<key>`, the target Create writes. Of those, it keeps the ones core's table
+//! lists ([`list_uploads_answer`]: `Open` and `Completing`, `0016:979`), sorted by key, then upload
+//! id, the order the seam promises and the wire pages by. A key or record that does not decode is
+//! an error, never skipped (ADR-0045): a listing that skipped it would name less than the bucket
+//! holds. The scan is bounded: admission holds the live sessions to the ledger's `max_sessions`,
+//! at most half of [`SCAN_CAP`](wyrd_traits::SCAN_CAP) by derivation (`knobs.rs`, `MAX_SESSIONS`),
+//! and a scan past the cap fails loud rather than truncating.
+//!
+//! An upload's `initiated` time is its session's `created_at_millis`, and the seam promises it in
+//! epoch milliseconds ([`ListedUpload::initiated`]). Only a stamp under [`WALL_CLOCK_SOURCE`] is
+//! that. [`create`] stamps every session so, but a record that decodes may name any clock (one a
+//! restore, a hand edit or a differently clocked gateway left; `0016:1957-1964`), and its stamp
+//! is then a reading of that clock: shown as a date it would be a made-up one, a logical
+//! millisecond 1,000 reading as one second into 1970. So a session this listing would name whose
+//! clock is any other fails the listing, with an error naming the upload and its clock
+//! ([`foreign_clock`]): it is never shown with that stamp and never left out. The reaper alarms
+//! on such a session every pass and never judges it, and its exit is an abort, its client's
+//! while it is `Open` or an operator's (`wyrd mpu abort`, `0016:1986-2000`), after which it is
+//! `Aborting` and no listing names it. A foreign-clocked session the listing does not name,
+//! another bucket's or one `Aborting` or `Completed`, shows no time and so fails nothing.
+//!
+//! An upload the listing names has a key, or the listing fails. The front door opens no upload on
+//! an empty key: a path that names none is the bucket's own. But [`create`] opens the upload the
+//! seam is asked for and does not refuse an empty key, and a record that decodes may target
+//! `<bucket>/` however it came to be (a restore, a hand edit). The front door pages the listing
+//! by a key and upload id marker pair, and it reads an empty key marker as no marker, as S3 does,
+//! where no key is empty. So a page that ended on such an upload would name a resume point that
+//! the next request reads as "from the start", and that request would be answered the same page
+//! again, without end. No request on the front door can abort such an upload either. So a session
+//! this listing would name whose key is empty fails the listing as a foreign clock does, with an
+//! error naming the upload and its exit, the operator's abort ([`empty_key`]): it is never listed
+//! and never left out. One the listing does not name, `Aborting` or `Completed`, is on no page
+//! and so fails nothing.
+//!
 //! # One clock (ADR-0009)
 //!
 //! A session's `created_at_millis` is the one clock reading this module makes, from the access
@@ -57,20 +101,26 @@
 //! [`WALL_CLOCK_SOURCE`]. The session's lifecycle is the reaper's to judge, and the deployed
 //! reaper reads the wall clock under that same name (`crates/server/src/custodian.rs`,
 //! `reaper_pass`); a session stamped under any other name would be foreign to it and never judged.
+//! The listing makes no clock reading of its own: it hands a session's stamp on as a wall-clock
+//! time only when the session names that same clock (*ListMultipartUploads*), and the S3 front
+//! door shows that stamp as stored, compared with no clock of its own either. So an upload's
+//! shown creation time is one reading of one clock, the same in every listing.
 
 use std::sync::Arc;
 
 use tracing::Instrument;
+use wyrd_core::metadata;
 use wyrd_core::metadata::SegmentNonce;
 use wyrd_core::multipart::abort::{abort_session, AbortError};
 use wyrd_core::multipart::create::{create_session, CreateError, CreateRequest, CreateRuntime};
 use wyrd_core::multipart::{
-    decode_session_record, mpu_key, AbortOutcome, Backpressure, Budget, CreateOutcome, InvalidPart,
-    Refusal, UploadId, WALL_CLOCK_SOURCE,
+    decode_session_record, list_uploads_answer, mpu_key, parse_mpu_key, AbortOutcome, Backpressure,
+    Budget, CreateOutcome, InvalidPart, ListUploadsAnswer, Refusal, UploadId, MPU_PREFIX,
+    WALL_CLOCK_SOURCE,
 };
 use wyrd_gateway_core::{
-    MultipartAbortAnswer, MultipartBackpressure, MultipartCreateAnswer, MultipartInvalidPart,
-    MultipartRefusal,
+    ListedUpload, MultipartAbortAnswer, MultipartBackpressure, MultipartCreateAnswer,
+    MultipartInvalidPart, MultipartListUploadsAnswer, MultipartRefusal,
 };
 use wyrd_traits::{BoxError, MetadataStore, Result};
 
@@ -158,6 +208,102 @@ where
             .instrument(tracing::Span::current()),
     );
     joined(task.await)
+}
+
+/// `ListMultipartUploads` of `container`: every session on it that core's table lists, sorted by
+/// key, then upload id (module doc, *ListMultipartUploads*). It writes nothing.
+pub(crate) async fn list_uploads<M>(meta: &M, container: &str) -> Result<MultipartListUploadsAnswer>
+where
+    M: MetadataStore,
+{
+    if meta.get(&metadata::bucket_key(container)).await?.is_none() {
+        return Ok(MultipartListUploadsAnswer::Refused(
+            MultipartRefusal::NoSuchContainer,
+        ));
+    }
+    let in_bucket = format!("{container}/");
+    let mut uploads = Vec::new();
+    for (key, value) in meta.scan(MPU_PREFIX).await? {
+        let torn = |reason: &dyn std::fmt::Display| -> BoxError {
+            format!(
+                "multipart list uploads: the session record at {} is invalid: {reason}",
+                String::from_utf8_lossy(&key)
+            )
+            .into()
+        };
+        let upload_id = parse_mpu_key(&key).map_err(|err| torn(&err))?;
+        let session = decode_session_record(&value).map_err(|err| torn(&err))?;
+        // Another bucket's session is not this listing's: a filter, never a skip of a record
+        // this listing owns.
+        if session.parent() != ROOT {
+            continue;
+        }
+        let Some(object_key) = session.object().strip_prefix(&in_bucket) else {
+            continue;
+        };
+        match list_uploads_answer(Some(session.state())) {
+            ListUploadsAnswer::Listed => {
+                // An upload on the bucket's empty key is one no page can be resumed after (module
+                // doc). Checked here, for a session this listing names: one it does not name is
+                // on no page.
+                if object_key.is_empty() {
+                    return Err(empty_key(&upload_id, session.object()));
+                }
+                // The stamp is epoch milliseconds only under the wall clock's name (module doc).
+                // Checked here, for a session this listing names, and no earlier: one it does
+                // not name shows no time.
+                if session.clock_source() != WALL_CLOCK_SOURCE {
+                    return Err(foreign_clock(
+                        &upload_id,
+                        session.object(),
+                        session.clock_source(),
+                    ));
+                }
+                uploads.push(ListedUpload {
+                    key: object_key.to_string(),
+                    upload_id: upload_id.as_str().to_string(),
+                    initiated: session.created_at_millis(),
+                });
+            }
+            ListUploadsAnswer::NotListed => {}
+        }
+    }
+    // `scan` order is the store's to choose (trait contract); the seam promises this one.
+    uploads.sort_by(|a, b| {
+        a.key
+            .cmp(&b.key)
+            .then_with(|| a.upload_id.cmp(&b.upload_id))
+    });
+    Ok(MultipartListUploadsAnswer::Listed(uploads))
+}
+
+/// Why a listing that would name upload `upload_id`, on `object`, fails: its session's creation
+/// stamp is a reading of the clock `clock_source` names, not of the wall clock, so it is no epoch
+/// time the listing can show (module doc, *ListMultipartUploads*). It names the upload, its
+/// clock and the operator's exit, for the log; the wire answers it `500 InternalError`.
+fn foreign_clock(upload_id: &UploadId, object: &str, clock_source: &str) -> BoxError {
+    format!(
+        "multipart list uploads: upload {upload_id} on {object:?} is stamped under clock source \
+         {clock_source:?}, not the wall clock ({WALL_CLOCK_SOURCE:?}), so its creation stamp is no \
+         wall-clock time and the listing that would show it is refused; an operator abort of the \
+         upload (`wyrd mpu abort --upload-id {upload_id}`) lets its bucket list again"
+    )
+    .into()
+}
+
+/// Why a listing that would name upload `upload_id` fails: its session's target `object` is the
+/// bucket's name and its `/` with no key after them, the bucket's empty key, which no page of the
+/// listing can be resumed after and no request on the front door can name (module doc,
+/// *ListMultipartUploads*). It names the upload, its target and the operator's exit, for the log;
+/// the wire answers it `500 InternalError`.
+fn empty_key(upload_id: &UploadId, object: &str) -> BoxError {
+    format!(
+        "multipart list uploads: upload {upload_id} targets {object:?}, the empty key of its \
+         bucket, which no listing page can be resumed after and no S3 request can name, so the \
+         listing that would show it is refused; an operator abort of the upload (`wyrd mpu abort \
+         --upload-id {upload_id}`) lets its bucket list again"
+    )
+    .into()
 }
 
 /// The answer of a spawned core call, or the task's own failure (a panic) as an `Err`.
