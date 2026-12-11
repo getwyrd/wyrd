@@ -11,6 +11,14 @@ use crate::streaming;
 /// cannot inject markup. The error `<Message>` can echo attacker-influenced text — e.g. a
 /// signed-header name from an unauthenticated request's `SignedHeaders` list — so escaping
 /// it closes an XML/markup-injection vector (issue #364 carry-forward: XML error escaping).
+///
+/// A carriage return goes out as the character reference `&#xD;` (#668). Written raw, every
+/// conforming parser reads it back as a line feed, alone or before one (XML 1.0 §2.11), so a key
+/// holding `\r` came back as another key in every response that names it. A reference is not
+/// normalized, so it reads back as the `\r` it stands for. No other character changes: a string
+/// with no `\r` escapes exactly as before, and a character XML 1.0 cannot carry at all (a C0
+/// control other than tab, line feed and carriage return) still passes through, since no escape
+/// makes it legal; a response that must not send one leaves the name out instead.
 pub(crate) fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -20,6 +28,7 @@ pub(crate) fn xml_escape(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            '\r' => out.push_str("&#xD;"),
             _ => out.push(c),
         }
     }
