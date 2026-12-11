@@ -5044,7 +5044,6 @@ dependencies = [
  "roxmltree",
  "sha2",
  "tokio",
- "tokio-stream",
  "tower 0.5.3",
  "tracing",
  "tracing-subscriber",
