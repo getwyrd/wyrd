@@ -21,6 +21,8 @@ The headline scenario; see `diagrams/write-path-sequence.mermaid`. Detailed step
 
 **Two linearization points, not one.** Introducing or moving a *name* (create, rename) is linearized globally by L2, so it is visible in every zone and never lost or resurrected (section 8.1); a file's *content version* is linearized at its home zone by the commit point. For a new object the global name is published only once its first content version has committed, so no reader anywhere sees a name without content. The exact interleaving is owned by the commit-protocol spec.
 
+**Before the commit: the body arrives whole (L1).** A body the client did not finish sending must never reach the commit point. An S3 `aws-chunked` body is decoded in `gateway-s3` before it crosses the gateway seam, and the decoded stream ends cleanly only once the transport has ended right after the framing (#1192). A byte after the terminating chunk is refused `400 InvalidRequest`. A transport that ends or fails short of its `Content-Length` (RFC 9112 §6.3) is refused `400 IncompleteBody`, with the transport's error kept in the logged cause chain. None of these reaches the commit point. The decode runs inside the write path's own reads and spawns no task, so the request body is dropped as soon as the write path stops reading it. The wait for the transport's end has no deadline of its own: a client that declares more than it sends and keeps its connection open is waited on, as one that stalls mid-chunk already is. The front door's request-body deadline is tracked in #1191.
+
 ## 6.2 Read path
 
 See `diagrams/read-path-sequence.mermaid`.
