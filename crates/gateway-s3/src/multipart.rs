@@ -1,8 +1,29 @@
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
+use bytes::Bytes;
+use futures_util::StreamExt;
+use wyrd_gateway_core::{
+    GatewayError, MultipartAbortAnswer, MultipartBackpressure, MultipartCreateAnswer,
+    MultipartGateway, MultipartInvalidPart, MultipartRefusal,
+};
+use wyrd_traits::BoxError;
 
-use crate::error::error_response;
+use crate::bulk_delete::{buffer_capped, BufferError};
+use crate::dispatch::MAX_KEY_BYTES;
+use crate::error::{error_response, gateway_error_response, xml_escape};
+use crate::object::empty_response;
 use crate::request_id::RequestId;
+use crate::{crypto, sigv4, streaming};
+use crate::{AppState, MULTIPART_REAPER_ENV};
+
+/// The most bytes a `CreateMultipartUpload` or `AbortMultipartUpload` request body may carry, as
+/// it arrives on the wire (#668). Neither operation has a request body in S3's API, so nothing in
+/// one is ever used; the cap bounds only what the front door holds while it checks that the body
+/// arrived whole and as signed ([`intact_body`]). It counts the raw body, `aws-chunked` framing
+/// included, so an empty body fits in every payload mode with room to spare: a signed
+/// `aws-chunked` empty body is under 100 bytes.
+pub(crate) const MAX_SESSION_BODY_BYTES: usize = 4096;
 
 /// A well-formed S3 multipart request: the operation and its parsed arguments. The upload id is
 /// the decoded value as sent: checking it is the verb's (the seam answers an id that does not
@@ -48,18 +69,163 @@ impl MultipartOp {
     }
 }
 
-/// The arm of each multipart operation: one per operation, each answering `501` until its verb
-/// lands. #668–#670 each replace their own operation's arm, passing in what that verb reads. The
-/// plain PUT arm's `x-amz-copy-source` refusal is not on this route, so the UploadPart arm must
-/// refuse that header itself, or an UploadPartCopy would store its empty body as a part.
-pub(crate) fn multipart_response(request_id: RequestId, op: MultipartOp) -> Response {
-    match &op {
-        MultipartOp::Create => multipart_not_implemented(request_id, &op),
-        MultipartOp::UploadPart { .. } => multipart_not_implemented(request_id, &op),
-        MultipartOp::Complete { .. } => multipart_not_implemented(request_id, &op),
-        MultipartOp::Abort { .. } => multipart_not_implemented(request_id, &op),
-        MultipartOp::ListParts { .. } => multipart_not_implemented(request_id, &op),
-        MultipartOp::ListUploads => multipart_not_implemented(request_id, &op),
+/// What a classified request names: a bucket alone (the bucket route), or an object in it (the
+/// object route), each decoded from the path.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum MultipartTarget<'a> {
+    /// `/{bucket}` or `/{bucket}/`.
+    Bucket { bucket: &'a str },
+    /// `/{bucket}/{key}`.
+    Object { bucket: &'a str, key: &'a str },
+}
+
+impl<'a> MultipartTarget<'a> {
+    /// The decoded bucket name, on either route.
+    pub(crate) fn bucket(&self) -> &'a str {
+        match self {
+            Self::Bucket { bucket } | Self::Object { bucket, .. } => bucket,
+        }
+    }
+}
+
+/// A multipart verb this front door serves: one whose arm calls the seam.
+enum Served<'a> {
+    Create {
+        bucket: &'a str,
+        key: &'a str,
+    },
+    Abort {
+        bucket: &'a str,
+        key: &'a str,
+        upload_id: String,
+    },
+}
+
+impl Served<'_> {
+    /// The S3 operation's name, as [`MultipartOp::name`] spells it.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "CreateMultipartUpload",
+            Self::Abort { .. } => "AbortMultipartUpload",
+        }
+    }
+}
+
+/// The verb `op` on `target` names, if this front door serves it; else `op` back, which is
+/// answered `501`.
+fn served(op: MultipartOp, target: MultipartTarget<'_>) -> Result<Served<'_>, MultipartOp> {
+    match (op, target) {
+        (MultipartOp::Create, MultipartTarget::Object { bucket, key }) => {
+            Ok(Served::Create { bucket, key })
+        }
+        (MultipartOp::Abort { upload_id }, MultipartTarget::Object { bucket, key }) => {
+            Ok(Served::Abort {
+                bucket,
+                key,
+                upload_id,
+            })
+        }
+        // The classifier routes Create and Abort only on an object path (`routing.rs`,
+        // `classify_query`), so neither reaches here on the bucket route.
+        (
+            op @ (MultipartOp::Create | MultipartOp::Abort { .. }),
+            MultipartTarget::Bucket { .. },
+        ) => Err(op),
+        // #669's and #670's verbs: classified and still answered `501`. Each slice moves its
+        // verb into `Served`, and so behind the reaper gate below.
+        (
+            op @ (MultipartOp::UploadPart { .. }
+            | MultipartOp::Complete { .. }
+            | MultipartOp::ListParts { .. }
+            | MultipartOp::ListUploads),
+            _,
+        ) => Err(op),
+    }
+}
+
+/// Answer a well-formed multipart request: the one point every multipart verb passes after
+/// classification. A verb this front door does not serve yet answers `501`. A served one is
+/// checked for what its arguments may not be (Create's key length), then passes **the reaper
+/// gate** (#668): unless the deployment declared the multipart reaper
+/// ([`S3Config::multipart_reaper_deployed`](crate::S3Config::multipart_reaper_deployed)) it is
+/// refused `503 ServiceUnavailable` here, before any seam call. Its body is then read and checked
+/// ([`intact_body`]), and only a request that arrived whole and as signed reaches the seam.
+/// The plain PUT arm's `x-amz-copy-source` refusal is not on this route, so the UploadPart arm
+/// must refuse that header itself, or an UploadPartCopy would store its empty body as a part.
+pub(crate) async fn multipart_response<G>(
+    state: &AppState<G>,
+    request_id: RequestId,
+    target: MultipartTarget<'_>,
+    headers: &HeaderMap,
+    op: MultipartOp,
+    payload: sigv4::PayloadHash,
+    body: Body,
+) -> Response
+where
+    G: MultipartGateway,
+{
+    let verb = match served(op, target) {
+        Ok(verb) => verb,
+        Err(op) => return multipart_not_implemented(request_id, &op),
+    };
+    // A Create opens the upload that will publish its key, so it is held to the key limit the
+    // object PUT arm applies (`MAX_KEY_BYTES`), before admission.
+    if let Served::Create { key, .. } = &verb {
+        if key.len() > MAX_KEY_BYTES {
+            return error_response(
+                request_id,
+                StatusCode::BAD_REQUEST,
+                "KeyTooLongError",
+                "your key is too long: an object key is at most 1024 bytes of UTF-8",
+            );
+        }
+    }
+    if !state.config.multipart_reaper_deployed {
+        return reaper_undeclared(request_id, verb.name());
+    }
+    // Nothing reaches the seam, which may commit, until the body has arrived whole and as signed.
+    if let Err(refused) = intact_body(request_id, payload, body).await {
+        return refused;
+    }
+    match verb {
+        Served::Create { bucket, key } => {
+            // The client's declared `Content-Type`, read as the object PUT arm reads it; the
+            // upload carries it to the object it publishes.
+            let content_type = headers
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .map(|value| value.to_string());
+            match state
+                .gateway
+                .create_multipart_upload(bucket, key, content_type)
+                .await
+            {
+                Ok(MultipartCreateAnswer::Created { upload_id }) => {
+                    initiate_response(bucket, key, &upload_id)
+                }
+                Ok(MultipartCreateAnswer::Refused(refusal)) => {
+                    refusal_response(request_id, &refusal)
+                }
+                Err(err) => gateway_error_response(request_id, &err),
+            }
+        }
+        Served::Abort {
+            bucket,
+            key,
+            upload_id,
+        } => match state
+            .gateway
+            .abort_multipart_upload(bucket, key, &upload_id)
+            .await
+        {
+            // The fence is durable and is the whole answer: the custodian's reaper tears the
+            // upload down afterwards (`0016:575`); this request starts nothing more.
+            Ok(MultipartAbortAnswer::Fenced | MultipartAbortAnswer::AlreadyAborting) => {
+                empty_response(StatusCode::NO_CONTENT)
+            }
+            Ok(MultipartAbortAnswer::Refused(refusal)) => refusal_response(request_id, &refusal),
+            Err(err) => gateway_error_response(request_id, &err),
+        },
     }
 }
 
@@ -76,4 +242,223 @@ fn multipart_not_implemented(request_id: RequestId, op: &MultipartOp) -> Respons
             op.name()
         ),
     )
+}
+
+/// Hold a served verb to the body its request carried, before any seam call (#668): nothing
+/// changes until the request has arrived whole and as signed, the rule bulk delete applies to its
+/// own body (`bulk_delete::delete_objects`). The body is read whole under
+/// [`MAX_SESSION_BODY_BYTES`], refused as it is read once it passes the cap, so an oversize body is
+/// never held whole. A read the transport ends in error is a torn body: fewer bytes than its
+/// `Content-Length`, or `chunked` framing that is malformed or stops before its last chunk. Then
+/// the body is checked against its payload mode, in a match with no default arm, so a new mode
+/// cannot skip the check:
+///
+/// * a signed digest must be the digest of the bytes delivered (`400 XAmzContentSHA256Mismatch`);
+/// * `UNSIGNED-PAYLOAD` leaves the bytes outside the signature by the client's choice, and these
+///   operations read none of them, so its HTTP framing, checked by the read, is its whole check;
+/// * an `aws-chunked` body is de-framed and verified by the decoder a streaming PUT uses, and its
+///   refusal answers as it does there (`400 InvalidRequest` for bad framing, `403
+///   SignatureDoesNotMatch` for a chunk signature that does not verify).
+///
+/// `Err` carries the response the request answers.
+async fn intact_body(
+    request_id: RequestId,
+    payload: sigv4::PayloadHash,
+    body: Body,
+) -> Result<(), Response> {
+    let bytes = match buffer_capped(body, MAX_SESSION_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(BufferError::TooLarge) => {
+            return Err(error_response(
+                request_id,
+                StatusCode::BAD_REQUEST,
+                "MaxMessageLengthExceeded",
+                &format!(
+                    "the request body is longer than the {MAX_SESSION_BODY_BYTES} bytes this \
+                     operation accepts"
+                ),
+            ))
+        }
+        Err(BufferError::Read(_)) => {
+            return Err(error_response(
+                request_id,
+                StatusCode::BAD_REQUEST,
+                "IncompleteBody",
+                "the request body did not arrive whole",
+            ))
+        }
+    };
+    match payload {
+        sigv4::PayloadHash::Signed(expected) => {
+            let actual = crypto::hex(&crypto::sha256(&bytes));
+            if !crypto::constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
+                let mismatch: BoxError = Box::new(GatewayError::PayloadMismatch);
+                return Err(gateway_error_response(request_id, &mismatch));
+            }
+        }
+        sigv4::PayloadHash::Unsigned => {}
+        sigv4::PayloadHash::Streaming(ctx) => {
+            let framed = futures_util::stream::iter([Ok(Bytes::from(bytes))]);
+            let mut decoded = streaming::decode(framed, ctx);
+            while let Some(chunk) = decoded.next().await {
+                if let Err(refused) = chunk {
+                    return Err(gateway_error_response(request_id, &refused));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The reaper gate's refusal: `503 ServiceUnavailable`, with no `Retry-After` (no wait ends it,
+/// only the operator's declaration does), naming the operation and the variable.
+fn reaper_undeclared(request_id: RequestId, operation: &str) -> Response {
+    error_response(
+        request_id,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "ServiceUnavailable",
+        &format!(
+            "{operation} is refused: this deployment serves multipart uploads only once it \
+             declares that a custodian runs the multipart reaper, the only exit for an abandoned \
+             upload ({MULTIPART_REAPER_ENV}=true)"
+        ),
+    )
+}
+
+/// `200` and the `InitiateMultipartUploadResult` naming the new upload, its length declared as
+/// a listing's is ([`list_response`](crate::listing::list_response)) so the access log accounts
+/// the transfer as complete. A bucket or key holding a character XML 1.0 cannot carry, which no
+/// escape makes legal, is left out of the document rather than sent malformed: the client reads
+/// the upload id, and it already knows both.
+pub(crate) fn initiate_response(bucket: &str, key: &str, upload_id: &str) -> Response {
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <InitiateMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+    );
+    if let Some(bucket) = xml10_text(bucket) {
+        xml.push_str(&format!("<Bucket>{bucket}</Bucket>"));
+    }
+    if let Some(key) = xml10_text(key) {
+        xml.push_str(&format!("<Key>{key}</Key>"));
+    }
+    xml.push_str(&format!("<UploadId>{}</UploadId>", xml_escape(upload_id)));
+    xml.push_str("</InitiateMultipartUploadResult>");
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/xml")
+        .header("content-length", xml.len().to_string())
+        .body(Body::from(xml))
+        .expect("static response is always valid")
+}
+
+/// `s` escaped as XML 1.0 character data, or `None` if it holds a character XML 1.0 has no
+/// place for (a C0 control other than tab, newline and carriage return, or U+FFFE / U+FFFF).
+fn xml10_text(s: &str) -> Option<String> {
+    let legal = |c: char| {
+        matches!(c, '\t' | '\n' | '\r') || (c >= ' ' && c != '\u{FFFE}' && c != '\u{FFFF}')
+    };
+    s.chars().all(legal).then(|| xml_escape(s))
+}
+
+/// The S3 answer to each [`MultipartRefusal`], arm for arm: no arm falls into a default, so a
+/// new one fails the build here rather than answering a wrong status.
+fn refusal_response(request_id: RequestId, refusal: &MultipartRefusal) -> Response {
+    let (status, code, message) = match refusal {
+        MultipartRefusal::NoSuchUpload => (
+            StatusCode::NOT_FOUND,
+            "NoSuchUpload",
+            "the specified multipart upload does not exist: its upload id is unknown, names \
+             another object, or the upload was completed or aborted"
+                .to_string(),
+        ),
+        MultipartRefusal::NoSuchContainer => (
+            StatusCode::NOT_FOUND,
+            "NoSuchBucket",
+            "the specified bucket does not exist".to_string(),
+        ),
+        MultipartRefusal::OperationAborted => (
+            StatusCode::CONFLICT,
+            "OperationAborted",
+            "a conflicting operation is in progress against this upload; try again".to_string(),
+        ),
+        MultipartRefusal::InvalidPart {
+            part_number,
+            reason,
+        } => match reason {
+            MultipartInvalidPart::Absent => (
+                StatusCode::BAD_REQUEST,
+                "InvalidPart",
+                format!("part {part_number} was not uploaded to this upload"),
+            ),
+            MultipartInvalidPart::DigestMismatch => (
+                StatusCode::BAD_REQUEST,
+                "InvalidPart",
+                format!("part {part_number}'s ETag is not the one its upload recorded"),
+            ),
+            MultipartInvalidPart::OutOfOrder => (
+                StatusCode::BAD_REQUEST,
+                "InvalidPartOrder",
+                format!("part {part_number} is out of order: parts must be listed in ascending order, each once"),
+            ),
+        },
+        MultipartRefusal::EntityTooLarge { chunks, limit } => (
+            StatusCode::BAD_REQUEST,
+            "EntityTooLarge",
+            format!("the upload would hold {chunks} chunks, past its limit of {limit}"),
+        ),
+        MultipartRefusal::SessionTooLarge { bytes, limit } => (
+            StatusCode::BAD_REQUEST,
+            "MetadataTooLarge",
+            format!(
+                "the upload's record would reach {bytes} bytes, past the {limit}-byte limit on \
+                 one metadata value; use a shorter key or Content-Type"
+            ),
+        ),
+        MultipartRefusal::SlowDown { pressure } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SlowDown",
+            match pressure {
+                MultipartBackpressure::SessionCap {
+                    count,
+                    max_sessions,
+                } => format!(
+                    "please reduce your request rate: {count} of the {max_sessions} multipart \
+                     uploads this deployment admits are open; complete or abort one first"
+                ),
+                MultipartBackpressure::InflightParts { max_inflight_parts } => format!(
+                    "please reduce your request rate: this upload already has \
+                     {max_inflight_parts} parts in flight"
+                ),
+                MultipartBackpressure::AdmissionContention { attempts } => format!(
+                    "please reduce your request rate: the upload was not admitted in {attempts} \
+                     contended attempts"
+                ),
+            },
+        ),
+        // No budgets in the message: they are the operator's diagnosis, raised on the gateway's
+        // own alarm, not the client's business.
+        MultipartRefusal::ProfileSkew => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ServiceUnavailable",
+            "this gateway's multipart profile differs from the one the fleet ledger records, so \
+             it admits no upload until the two agree"
+                .to_string(),
+        ),
+        MultipartRefusal::CompleteAttemptsExhausted => (
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "this upload has used all its Complete attempts; abort it".to_string(),
+        ),
+        MultipartRefusal::PartNumberOutOfRange { part_number } => (
+            StatusCode::BAD_REQUEST,
+            "InvalidArgument",
+            format!("part number {part_number} is out of range: it must be from 1 to 10000"),
+        ),
+        MultipartRefusal::NotImplemented => (
+            StatusCode::NOT_IMPLEMENTED,
+            "NotImplemented",
+            "this gateway does not serve multipart uploads".to_string(),
+        ),
+    };
+    error_response(request_id, status, code, &message)
 }

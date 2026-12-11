@@ -60,8 +60,9 @@ const _: () = assert!(
      stay under the 9 MiB oversized-body test's body",
 );
 
-/// Why buffering a bulk-delete body was refused: over the byte cap, or a broken read.
-enum BufferError {
+/// Why buffering a bulk-delete body was refused: over the byte cap, or a broken read. Also the
+/// answer of the multipart session verbs' body read (`multipart::intact_body`, #668).
+pub(crate) enum BufferError {
     /// The accumulated bytes would exceed the cap — refused AS READ, by construction (never by
     /// trusting `Content-Length`), before the whole body is resident.
     TooLarge,
@@ -72,9 +73,10 @@ enum BufferError {
 /// Buffer `body` whole into a `Vec<u8>`, refusing the moment the accumulated bytes would exceed
 /// `cap`. The cap is a hard bound on what is materialised — the read stops at the first chunk
 /// that would breach it, so an oversized body is never fully resident (issue #509, DeleteObjects
-/// buffering). Used ONLY for the small, signed bulk-delete body; the object PUT/GET paths stay
-/// streaming.
-async fn buffer_capped(body: Body, cap: usize) -> Result<Vec<u8>, BufferError> {
+/// buffering). Used ONLY for small bodies — the signed bulk-delete body, and the body of a
+/// multipart Create or Abort, which carries nothing (`multipart::intact_body`, #668); the object
+/// PUT/GET paths stay streaming.
+pub(crate) async fn buffer_capped(body: Body, cap: usize) -> Result<Vec<u8>, BufferError> {
     let mut stream = body.into_data_stream();
     let mut buf: Vec<u8> = Vec::new();
     while let Some(frame) = stream.next().await {
