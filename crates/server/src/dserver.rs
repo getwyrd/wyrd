@@ -585,8 +585,9 @@ where
 
 /// Aborts the wrapped task when dropped — ties a spawned helper's lifetime to a scope,
 /// so it cannot leak past an early return. Used for both the shutdown fan-out (whole
-/// `serve` scope) and the health serve task (Codex #587).
-struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+/// `serve` scope) and the health serve task (Codex #587), and by the S3 role for its
+/// undeclared-reaper alarm (`cli::serve_s3`, #668).
+pub(crate) struct AbortOnDrop<T>(pub(crate) tokio::task::JoinHandle<T>);
 
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
