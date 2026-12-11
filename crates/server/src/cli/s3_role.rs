@@ -37,6 +37,10 @@ pub(super) fn cmd_s3(args: &[String]) -> Result<ExitCode, BoxError> {
     // or the listener binds, never found later as a failed PUT. Absent, the gateway keeps
     // its own 1 MiB default, composed exactly as before the flag existed.
     let chunk_size = parse_s3_chunk_size(parsed.flag("chunk-size"))?;
+    // The multipart reaper declaration is a deployment property too, refused here before the
+    // listener binds when it is neither `true` nor `false`; `serve_s3` reads it again before it
+    // serves, as `serve_s3_role` re-checks the chunk size.
+    multipart_reaper_deployed()?;
 
     // Select the gateway's backends BY CONFIGURATION, exactly as every other
     // cluster-facing role does — `resolve_backend` for put/get/custodian (#255) and
@@ -340,12 +344,72 @@ fn check_s3_chunk_size(chunk_size: usize) -> Result<(), BoxError> {
     Ok(())
 }
 
+/// Read the multipart reaper declaration, [`s3::MULTIPART_REAPER_ENV`] (#668): `true` once a
+/// custodian runs the multipart reaper over the store this role serves, `false` or absent until
+/// then. Anything else (`yes`, `1`, an empty value, a value that is not UTF-8) is refused, so a
+/// typo never decides whether multipart is served.
+///
+/// Proposal 0016 makes the reaper the only exit for an abandoned upload, which otherwise holds
+/// one of the fleet's few admission slots for good, so a deployment without it is misconfigured
+/// (`0016:236-268`). Undeclared, the front door refuses every multipart verb it serves with `503
+/// ServiceUnavailable` naming the variable, and [`serve_s3`] raises a repeating alarm.
+pub(super) fn multipart_reaper_deployed() -> Result<bool, BoxError> {
+    let name = s3::MULTIPART_REAPER_ENV;
+    match std::env::var(name) {
+        Ok(value) if value == "true" => Ok(true),
+        Ok(value) if value == "false" => Ok(false),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Ok(value) => Err(format!(
+            "s3: {name}={value:?} is neither `true` nor `false`; set it to `true` only where a \
+             custodian runs the multipart reaper over this store"
+        )
+        .into()),
+        Err(std::env::VarError::NotUnicode(value)) => {
+            Err(format!("s3: {name}={value:?} is not UTF-8; it must be `true` or `false`").into())
+        }
+    }
+}
+
+/// How often a front door serving with no multipart reaper declared raises its alarm.
+const REAPER_ALARM_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The repeating alarm of a front door whose deployment has not declared the multipart reaper
+/// (#668): at once, then every [`REAPER_ALARM_INTERVAL`] for as long as it serves. Two signals in
+/// the shape of the workspace's other operator signals (`crates/custodian/src/gc.rs`,
+/// `emit_malformed`), each to its own destination: a counter into the role's metrics sink, and
+/// an audit event on the process's log. An audit event raised inside the metrics-only sink would
+/// reach no log at all. The interval is the runtime's own timer: it paces a signal and decides
+/// nothing about any record, so it belongs to no correctness lifecycle (ADR-0009).
+async fn alarm_reaper_undeclared(metrics: Option<tracing::Dispatch>) {
+    let mut every = tokio::time::interval(REAPER_ALARM_INTERVAL);
+    loop {
+        every.tick().await;
+        crate::multipart::emit_metric(metrics.as_ref(), || {
+            tracing::warn!(monotonic_counter.s3_multipart_reaper_undeclared = 1_u64);
+        });
+        tracing::warn!(
+            target: "wyrd.gateway.multipart.audit",
+            action = "reaper-undeclared",
+            variable = s3::MULTIPART_REAPER_ENV,
+            interval_secs = REAPER_ALARM_INTERVAL.as_secs(),
+            "multipart uploads are refused 503: this deployment has not declared that a \
+             custodian runs the multipart reaper, the only exit for an abandoned upload — \
+             operator signal",
+        );
+    }
+}
+
 /// Seed the gateway's shared, persisted inode allocator from persisted state (#364 durability
 /// finding 1) and serve the S3 HTTP wire surface over `listener` until it stops. Generic over the
 /// three backend seams (`M` metadata × `C` chunk plane × `Co` coordination) so every
 /// composition `cmd_s3` selects — the redb+mem+FS single-node front door, the
 /// redb+mem+gRPC-fanout cluster front door, and the tikv+etcd production composition —
 /// runs this identical serve path, differing only in the concrete backends handed in.
+///
+/// It reads the multipart reaper declaration first ([`multipart_reaper_deployed`]) and returns an
+/// error before opening or serving anything when it is neither `true` nor `false`. Undeclared,
+/// the front door refuses multipart and the repeating alarm runs until the serve ends
+/// ([`alarm_reaper_undeclared`]).
 pub async fn serve_s3<M, C, Co>(
     gateway: Arc<Gateway<M, C, Co>>,
     credentials: Vec<s3::sigv4::Credentials>,
@@ -358,6 +422,10 @@ where
     C: PlacementChunkStore + Send + Sync + 'static,
     Co: wyrd_traits::Coordination + Send + Sync + 'static,
 {
+    // The multipart reaper declaration, re-read before anything is opened or served (as
+    // `serve_s3_role` re-checks the chunk size): a value that is neither `true` nor `false`
+    // ends the role here, before a request can be answered under it.
+    let reaper_deployed = multipart_reaper_deployed()?;
     // Seed the shared, persisted `meta:next_inode` allocator above every inode already under
     // the data dir, so a RESTART over an existing store (or an in-place upgrade from a store an
     // older single-process gateway wrote with no counter) never reuses a committed inode id and
@@ -370,6 +438,17 @@ where
     // it produces (#779) — the same constant the `role started` event records, so the wire
     // and the log name one build. The composition root knows it; the wire crate does not.
     config.server_version = crate::version::BUILD_IDENTITY.to_string();
+    config.multipart_reaper_deployed = reaper_deployed;
+    // The gateway's own counter (a multipart Create refused for a profile skew) reports through
+    // the same sink as the front door's.
+    if let Some(metrics) = &metrics {
+        gateway.attach_metrics_dispatch(metrics.clone());
+    }
+    // Undeclared, the alarm repeats for exactly as long as this front door serves: the guard
+    // aborts it when the serve ends or its future is dropped.
+    let _alarm = (!reaper_deployed).then(|| {
+        crate::dserver::AbortOnDrop(tokio::spawn(alarm_reaper_undeclared(metrics.clone())))
+    });
     // The request plane's sink (observability floor, item 4 + the item-3 role wiring): the
     // front door emits its RED metrics into the role's telemetry handle. `None` leaves them on
     // the ambient subscriber -- the composition an in-process caller gets.

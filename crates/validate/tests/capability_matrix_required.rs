@@ -389,8 +389,15 @@ fn a_full_defined_run_against_pre_0_1_passes() {
     let v = verdict(&PRE_0_1, &run);
     assert_eq!(v.outcome, Outcome::Pass, "{v:?}");
     assert!(v.fatal.is_empty() && v.unproved.is_empty(), "{v:?}");
-    let every_row: Vec<Operation> = PRE_0_1.rows().iter().map(|r| r.operation).collect();
-    assert_eq!(v.proved, every_row, "{v:?}");
+    // Every row a run must prove. A `supported, not checked` row (`CreateMultipartUpload` and
+    // `AbortMultipartUpload` since #668) is listed as not covered, and a run passes without it.
+    let must_prove: Vec<Operation> = PRE_0_1
+        .rows()
+        .iter()
+        .filter(|r| !matches!(r.expected, Expected::SupportedNotChecked { .. }))
+        .map(|r| r.operation)
+        .collect();
+    assert_eq!(v.proved, must_prove, "{v:?}");
 }
 
 #[test]

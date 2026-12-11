@@ -69,9 +69,8 @@
 //!   of 40 are refused beside the `200`, after the gateway has deleted them. With a store fault
 //!   behind some of the keys, the gateway's own `<Error>` rows: 1,000 keys of 32 bytes fit with
 //!   41 of them and are refused beside the `200` with 42. A key holding a carriage return is
-//!   deleted, and its row comes back with a line feed in the carriage return's place (the
-//!   gateway writes the key raw, and XML reads a raw carriage return as a line feed), so the
-//!   requested key has no row and the row names no requested key: reported, not judged.
+//!   deleted, and its row names it exactly: the gateway escapes the carriage return (`&#xD;`,
+//!   #668), which XML reads back as itself, where a raw one would read as a line feed.
 //! * **(B)** every probe reaches the gateway through the relay, on an IP-address and on a
 //!   host-name (`localhost`) endpoint, as exactly one request of its own form (method, path, the
 //!   operation parameters it alone carries, with their values, `CopyObject`'s
@@ -611,21 +610,19 @@ async fn delete_objects_reports_every_key_deleted_and_the_keys_are_gone() {
     }
 }
 
-/// Keys XML's line-ending rule rewrites, each with what a row naming it reads as: a raw carriage
-/// return, alone or before a line feed, is one line feed (XML 1.0 §2.11). The gateway writes a
-/// row's key into its `<DeleteResult>` raw (`crates/gateway-s3/src/lib.rs`, `xml_escape`
-/// escapes the five predefined entities and nothing else), so the client reads these two back
-/// with a line feed in the carriage return's place. Fixing the gateway to escape the carriage
-/// return (`&#13;`) would make each row name its key, and this test would say so.
-const CR_KEYS: [(&str, &str); 2] = [("cr\rkey", "cr\nkey"), ("crlf\r\nkey", "crlf\nkey")];
+/// Keys XML's line-ending rule would rewrite if a response wrote them raw: a raw carriage return,
+/// alone or before a line feed, reads as one line feed (XML 1.0 §2.11). The gateway escapes the
+/// carriage return in every XML response (`xml_escape`, `&#xD;`, #668), and an escaped one reads
+/// back as itself, so each row names its key exactly.
+const CR_KEYS: [&str; 2] = ["cr\rkey", "crlf\r\nkey"];
 
 #[tokio::test]
-async fn a_key_holding_a_carriage_return_is_deleted_but_its_row_comes_back_with_a_line_feed() {
+async fn a_key_holding_a_carriage_return_is_deleted_and_its_row_names_it_exactly() {
     let gateway = start_gateway().await;
     let client = client(gateway.addr, deadlines());
-    let keys: Vec<&str> = CR_KEYS.iter().map(|&(sent, _)| sent).collect();
-    let mut read_as: Vec<&str> = CR_KEYS.iter().map(|&(_, read)| read).collect();
-    read_as.sort_unstable();
+    let keys: Vec<&str> = CR_KEYS.to_vec();
+    let mut sorted = keys.clone();
+    sorted.sort_unstable();
     for key in &keys {
         put(&client, key, key.as_bytes()).await;
     }
@@ -639,24 +636,20 @@ async fn a_key_holding_a_carriage_return_is_deleted_but_its_row_comes_back_with_
     let mut deleted: Vec<&str> = result.deleted().collect();
     deleted.sort_unstable();
     assert_eq!(
-        deleted, read_as,
-        "each row names the key with a line feed where the carriage return was: {result:?}"
+        deleted, sorted,
+        "each row names its key, carriage return and all: {result:?}"
     );
-    // What the comparison then finds, reported and not judged.
     assert_eq!(
-        result.keys_without_a_row().collect::<Vec<_>>(),
-        keys,
-        "the keys as requested have no row: {result:?}"
+        result.keys_without_a_row().count(),
+        0,
+        "every key has its row: {result:?}"
     );
-    let mut not_requested: Vec<&str> = result.rows_not_requested().map(DeleteRow::key).collect();
-    not_requested.sort_unstable();
     assert_eq!(
-        not_requested, read_as,
-        "every row names a key that was not requested: {result:?}"
+        result.rows_not_requested().count(),
+        0,
+        "every row names a requested key: {result:?}"
     );
 
-    // The gateway deleted the objects all the same: the request named the keys with the
-    // carriage return escaped, and only the answer lost it.
     for key in &keys {
         let head = bounded(key, client.head_object(key))
             .await
@@ -1057,6 +1050,12 @@ fn invalid_request() -> ErrorCode {
     ErrorCode::Code("InvalidRequest".to_string())
 }
 
+/// What `CreateMultipartUpload` and `AbortMultipartUpload` answer here (#668): the gateway serves
+/// both only where its deployment declares the multipart reaper, and this one declares none.
+fn service_unavailable() -> ErrorCode {
+    ErrorCode::Code("ServiceUnavailable".to_string())
+}
+
 /// The upload id every multipart probe names.
 const UPLOAD_ID: &str = "wyrd-validate-probe-upload";
 
@@ -1101,8 +1100,8 @@ fn probe_cases() -> Vec<ProbeCase> {
             "POST",
             &object_path,
             &[("uploads", "")],
-            501,
-            not_implemented(),
+            503,
+            service_unavailable(),
         ),
         case(
             Probe::UploadPart {
@@ -1137,8 +1136,8 @@ fn probe_cases() -> Vec<ProbeCase> {
             "DELETE",
             &object_path,
             &with_upload_id,
-            501,
-            not_implemented(),
+            503,
+            service_unavailable(),
         ),
         case(
             Probe::ListParts { key, upload_id },

@@ -23,6 +23,99 @@ fn xml_escape_neutralises_markup_injection() {
     assert_eq!(xml_escape("NoSuchKey"), "NoSuchKey");
 }
 
+/// The shared escaper's output reads back through a conforming XML 1.0 parser as the string
+/// that went in, for every string whose characters XML 1.0 can carry (#668). A raw carriage
+/// return would read back as a line feed (XML 1.0 §2.11); it is written as `&#xD;`, which reads
+/// back as itself. Every string without a carriage return escapes exactly as before: the five
+/// predefined entities and nothing else.
+#[test]
+fn xml_escape_round_trips_through_a_parser_carriage_returns_included() {
+    for text in [
+        "cr\rkey",
+        "crlf\r\nkey",
+        "\r",
+        "\r\r\n\n",
+        "lf\nkey",
+        "tab\tkey",
+        "a&b<c>\"d'e",
+        "é and 日本",
+        "",
+    ] {
+        let escaped = xml_escape(text);
+        assert!(
+            !escaped.contains('\r'),
+            "no raw carriage return goes out: {escaped:?}"
+        );
+        let document = format!("<Key>{escaped}</Key>");
+        let parsed = roxmltree::Document::parse(&document)
+            .unwrap_or_else(|e| panic!("{document:?} is not well-formed: {e}"));
+        let read = parsed.root_element().text().unwrap_or_default();
+        assert_eq!(read, text, "{text:?} read back through {document:?}");
+    }
+    assert_eq!(xml_escape("cr\rkey"), "cr&#xD;key");
+    for unchanged in [
+        "k",
+        "a&b<c>\"d'e",
+        "lf\nkey",
+        "tab\tkey",
+        "ctl\u{1}key",
+        "é",
+    ] {
+        let five_entities = unchanged
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;");
+        assert_eq!(xml_escape(unchanged), five_entities, "{unchanged:?}");
+    }
+}
+
+/// `CreateMultipartUpload`'s answer names the bucket and key it was asked for, each reading back
+/// through a conforming XML 1.0 parser as itself, carriage returns included (#668). A name
+/// holding a character XML 1.0 cannot carry at all (U+0001) is left out of the document whole,
+/// never sent raw or altered, and the document stays well-formed and still carries the upload id.
+#[tokio::test]
+async fn initiate_response_names_what_xml_can_carry_and_leaves_out_what_it_cannot() {
+    const UPLOAD_ID: &str = "0123456789abcdef0123456789abcdef";
+    async fn parsed(bucket: &str, key: &str) -> (Vec<u8>, String) {
+        let response = initiate_response(bucket, key, UPLOAD_ID);
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("the body");
+        let text = String::from_utf8(body.to_vec()).expect("UTF-8");
+        (body.to_vec(), text)
+    }
+    fn element(document: &roxmltree::Document<'_>, name: &str) -> Option<String> {
+        document
+            .root_element()
+            .children()
+            .find(|node| node.has_tag_name(("http://s3.amazonaws.com/doc/2006-03-01/", name)))
+            .map(|node| node.text().unwrap_or_default().to_string())
+    }
+
+    for key in ["k", "cr\rkey", "crlf\r\nkey", "a&b<c>"] {
+        let (bytes, text) = parsed("b", key).await;
+        assert!(!bytes.contains(&b'\r'), "no raw carriage return: {text:?}");
+        let document = roxmltree::Document::parse(&text).expect("well-formed");
+        assert_eq!(element(&document, "Bucket").as_deref(), Some("b"));
+        assert_eq!(element(&document, "Key").as_deref(), Some(key), "{text:?}");
+        assert_eq!(element(&document, "UploadId").as_deref(), Some(UPLOAD_ID));
+    }
+
+    let (bytes, text) = parsed("b", "ctl\u{1}key").await;
+    assert!(!bytes.contains(&0x01), "no U+0001 byte: {text:?}");
+    let document = roxmltree::Document::parse(&text).expect("well-formed");
+    assert_eq!(
+        element(&document, "Key"),
+        None,
+        "the key is left out: {text:?}"
+    );
+    assert_eq!(element(&document, "Bucket").as_deref(), Some("b"));
+    assert_eq!(element(&document, "UploadId").as_deref(), Some(UPLOAD_ID));
+}
+
 #[test]
 fn content_type_header_falls_back_when_the_stored_value_is_not_a_valid_header() {
     // A well-formed stored type is rendered verbatim.
