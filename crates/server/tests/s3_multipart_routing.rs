@@ -11,9 +11,9 @@
 //! point `wyrd_server::cli::serve_s3` over a real `Gateway` (redb in memory, chunks on a temp
 //! dir), with hand-signed raw requests, because an SDK will not spell these forms. Bucket `b`
 //! holds an object `k` with known bytes. Every assertion is an exact status and an exact S3
-//! error code; where a `501` must name what it refuses (an operation, a key), the `<Message>` is
-//! checked for it too. After EVERY request each seeded object must still answer HEAD `200` with
-//! the ETag its seeding PUT returned, and GET its original bytes:
+//! error code; where a `501` or `503` must name what it refuses (an operation, a key), the
+//! `<Message>` is checked for it too. After EVERY request each seeded object must still answer
+//! HEAD `200` with the ETag its seeding PUT returned, and GET its original bytes:
 //!
 //! 1. [`percent_encoded_spellings_classify_as_their_decoded_key`]
 //! 2. [`ill_formed_multipart_shapes_answer_400_invalid_argument`]
@@ -86,6 +86,9 @@ const MALFORMED_ID: &str = "zz";
 const NOT_IMPLEMENTED: &str = "NotImplemented";
 const INVALID_ARGUMENT: &str = "InvalidArgument";
 const INVALID_BUCKET_NAME: &str = "InvalidBucketName";
+/// What Create and Abort answer here (#668): this fixture declares no multipart reaper, so the
+/// gateway refuses both before any seam call, naming the operation.
+const SERVICE_UNAVAILABLE: &str = "ServiceUnavailable";
 
 type Backend = Gateway<RedbMetadataStore, FsChunkStore, MemCoordination>;
 
@@ -612,7 +615,8 @@ async fn dropping_the_fixture_stops_its_server() {
 
 /// A key is the key it signs as. On the base each of these missed the raw match: the PUT
 /// overwrote `k` (`200`), the DELETE deleted it (`204`), and the POST fell to the method table
-/// (`405`).
+/// (`405`). The DELETE and the POST are Abort and Create, refused `503` by the reaper gate
+/// (#668), naming the operation they were classified as.
 #[tokio::test]
 async fn percent_encoded_spellings_classify_as_their_decoded_key() {
     let served = start().await;
@@ -625,11 +629,11 @@ async fn percent_encoded_spellings_classify_as_their_decoded_key() {
                 "DELETE",
                 K,
                 format!("upload%49d={WELL_FORMED_ID}"),
-                501,
-                NOT_IMPLEMENTED,
+                503,
+                SERVICE_UNAVAILABLE,
             )
             .naming("AbortMultipartUpload"),
-            case("POST", K, "upload%73", 501, NOT_IMPLEMENTED).naming("CreateMultipartUpload"),
+            case("POST", K, "upload%73", 503, SERVICE_UNAVAILABLE).naming("CreateMultipartUpload"),
         ],
     )
     .await;
@@ -696,23 +700,25 @@ async fn ill_formed_multipart_shapes_answer_400_invalid_argument() {
 
 // ---- 3. well-formed multipart shapes ---------------------------------------------------------
 
-/// Each of the six operations, well-formed, answers `501 NotImplemented` naming it — unchanged
-/// on the wire until #668–#670 serve them. The DELETE rows are the point: a DELETE carrying an
-/// upload id, in any spelling and whatever the id, never reaches the object DELETE.
+/// Each of the six operations, well-formed, answers naming it: `501 NotImplemented` for the
+/// three that #669 and #670 serve, and `503 ServiceUnavailable` for Create and Abort (#668) and
+/// ListMultipartUploads (#1193), served only where the deployment declares the multipart reaper,
+/// as this fixture does not. The DELETE rows are the point: a DELETE carrying an upload id, in
+/// any spelling and whatever the id, never reaches the object DELETE.
 #[tokio::test]
 async fn well_formed_multipart_shapes_answer_501_naming_the_operation() {
     let served = start().await;
     let mut cases = vec![
-        case("POST", K, "uploads", 501, NOT_IMPLEMENTED).naming("CreateMultipartUpload"),
+        case("POST", K, "uploads", 503, SERVICE_UNAVAILABLE).naming("CreateMultipartUpload"),
         case("PUT", K, "partNumber=1&uploadId=U", 501, NOT_IMPLEMENTED).naming("UploadPart"),
         case("POST", K, "uploadId=U", 501, NOT_IMPLEMENTED).naming("CompleteMultipartUpload"),
         case("GET", K, "uploadId=U", 501, NOT_IMPLEMENTED).naming("ListParts"),
-        case("GET", "/b", "uploads", 501, NOT_IMPLEMENTED).naming("ListMultipartUploads"),
+        case("GET", "/b", "uploads", 503, SERVICE_UNAVAILABLE).naming("ListMultipartUploads"),
     ];
     for id in [WELL_FORMED_ID, UNKNOWN_ID, MALFORMED_ID] {
         for key in ["uploadId", "%75ploadId"] {
             cases.push(
-                case("DELETE", K, format!("{key}={id}"), 501, NOT_IMPLEMENTED)
+                case("DELETE", K, format!("{key}={id}"), 503, SERVICE_UNAVAILABLE)
                     .naming("AbortMultipartUpload"),
             );
         }

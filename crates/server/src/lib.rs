@@ -19,10 +19,11 @@ pub mod consistency_workload;
 pub mod custodian;
 pub mod dserver;
 pub mod logging;
+mod multipart;
 pub mod version;
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -129,7 +130,10 @@ const NODE_LEASE_TTL: Duration = Duration::from_secs(3600);
 /// backend. Generic over the three seams so the concretes are chosen by the
 /// composing binary (ADR-0010).
 pub struct Gateway<M, C, Co> {
-    meta: M,
+    // Shared ownership, wrapped inside `new` (#668): a multipart Create or Abort runs on a task
+    // of its own that may outlive the request that started it (`MultipartGateway` below), and a
+    // task that outlives `&self` cannot borrow the store. Every other path borrows it as before.
+    meta: Arc<M>,
     chunks: C,
     coord: Co,
     chunk_size: usize,
@@ -149,6 +153,11 @@ pub struct Gateway<M, C, Co> {
     // a committed id and corrupting an object (issue #364 finding 1, preserved and generalised).
     chunk_epoch: u64,
     next_chunk_seq: AtomicU64,
+    // The role's metrics sink, for the one counter this gateway raises itself: a multipart
+    // Create refused for a budget-profile skew (`multipart::alarm_profile_skew`). Set once, by
+    // `cli::serve_s3` when its role wired a sink; unset, the counter goes to the ambient
+    // subscriber, as the S3 front door's request plane does with no sink.
+    metrics: OnceLock<tracing::Dispatch>,
 }
 
 impl<M, C, Co> Gateway<M, C, Co>
@@ -162,7 +171,7 @@ where
     /// Compose a gateway over the given backends.
     pub fn new(meta: M, chunks: C, coord: Co) -> Self {
         Self {
-            meta,
+            meta: Arc::new(meta),
             chunks,
             coord,
             chunk_size: DEFAULT_CHUNK_SIZE,
@@ -170,7 +179,16 @@ where
             lease_ttl_millis: DEFAULT_LEASE_TTL_MILLIS,
             chunk_epoch: random_chunk_epoch(),
             next_chunk_seq: AtomicU64::new(0),
+            metrics: OnceLock::new(),
         }
+    }
+
+    /// Route the counter this gateway raises itself into `dispatch`, the role's metrics sink
+    /// (`wyrd_telemetry::DurabilityTelemetry::metrics_dispatch`). The first sink attached is
+    /// kept; `cli::serve_s3` attaches the one it hands the S3 front door, so both report through
+    /// one telemetry handle.
+    pub(crate) fn attach_metrics_dispatch(&self, dispatch: tracing::Dispatch) {
+        let _ = self.metrics.set(dispatch);
     }
 
     /// Seed the **shared, persisted** inode allocator from persisted state so this gateway
@@ -199,14 +217,14 @@ where
     /// each is attributed on the `wyrd.metadata.recovery.audit` seam and recovery continues,
     /// still seeding the allocator above every inode id whose bytes are on disk.
     pub async fn recover(&self) -> Result<()> {
-        let max_inode = metadata::high_water_marks(&self.meta).await?;
+        let max_inode = metadata::high_water_marks(&*self.meta).await?;
         // `saturating_add` only binds when the mark is already `u64::MAX` — an id space with
         // no successor to seed, which is the exhausted allocator rather than an unreadable
         // record, and is reachable on this tree today through an ordinary decodable record at
         // that key (the mark has always come from the key). Making the hand-out side fail
         // closed there instead of computing `id + 1` (`cli.rs:1662`) is allocator safety —
         // deferred: getwyrd/wyrd#687.
-        crate::cli::seed_next_inode_floor(&self.meta, max_inode.saturating_add(1)).await
+        crate::cli::seed_next_inode_floor(&*self.meta, max_inode.saturating_add(1)).await
     }
 
     /// Set the chunk size every object is split into before erasure coding.
@@ -260,7 +278,7 @@ where
             self.mint_chunk_id()
         })?;
         let lease_expiry = now_millis() + self.lease_ttl_millis;
-        write::intent(&self.meta, &plan, lease_expiry).await?;
+        write::intent(&*self.meta, &plan, lease_expiry).await?;
         write::write_fragments(&self.chunks, &plan).await?;
         // A buffered PUT is a content publication like any other (ADR-0047): stamp the
         // digest and the publication instant so the S3 surface serves an ETag and
@@ -312,12 +330,12 @@ where
     /// overwrite's own lease guards, is refused with [`metadata::UnretirableGeneration`] and
     /// nothing is written.
     async fn commit_written(&self, key: &str, plan: &write::WritePlan) -> Result<()> {
-        let outcome = match read::resolve(&self.meta, ROOT, key).await? {
+        let outcome = match read::resolve(&*self.meta, ROOT, key).await? {
             Some(inode_id) => {
-                let prior = read::read_inode(&self.meta, inode_id)
+                let prior = read::read_inode(&*self.meta, inode_id)
                     .await?
                     .ok_or(GatewayError::DanglingDirent)?;
-                write::commit_overwrite(&self.meta, inode_id, &prior, plan, now_millis()).await?
+                write::commit_overwrite(&*self.meta, inode_id, &prior, plan, now_millis()).await?
             }
             None => {
                 // Allocate the inode from the SHARED store's `meta:next_inode` CAS allocator,
@@ -325,13 +343,13 @@ where
                 // `cli.rs:1158`; allocator body `cli.rs:1027`) — never a per-process counter,
                 // so two active-active gateways seeded from the same baseline mint DISTINCT
                 // inodes and the create CAS resolves any dirent race cleanly (issue #477).
-                let inode_id = crate::cli::alloc_inode(&self.meta).await?;
-                write::commit_create(&self.meta, ROOT, key, inode_id, plan, now_millis()).await?
+                let inode_id = crate::cli::alloc_inode(&*self.meta).await?;
+                write::commit_create(&*self.meta, ROOT, key, inode_id, plan, now_millis()).await?
             }
         };
         match outcome {
             CommitOutcome::Committed => {
-                write::release(&self.meta, plan).await?;
+                write::release(&*self.meta, plan).await?;
                 Ok(())
             }
             CommitOutcome::Conflict => Err(GatewayError::Conflict.into()),
@@ -341,7 +359,7 @@ where
     /// S3 GET: read the object stored under `key`, or `None` if there is none.
     /// Fragment checksums are verified on the way out (never returns bad data).
     pub async fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        read::read_path(&self.meta, &self.chunks, ROOT, key).await
+        read::read_path(&*self.meta, &self.chunks, ROOT, key).await
     }
 
     /// Mint a **coordination-free** chunk id (ADR-0019). The per-gateway random
@@ -369,16 +387,24 @@ where
 /// keeps every minted id ≥ 2^127, clear of the `< 2^64` space no minter in this tree
 /// allocates from (issue #652) and of the cluster path's `(inode << 64) | seq` ids.
 ///
+/// The entropy is [`random_u64`]'s.
+fn random_chunk_epoch() -> u64 {
+    random_u64() | (1u64 << 63)
+}
+
+/// A random `u64` from OS entropy: the gateway's one source of randomness, for its chunk-id
+/// epoch and for a multipart upload's identity and admission backoff jitter
+/// (`multipart::GatewayRuntime`).
+///
 /// The entropy comes from [`std::collections::hash_map::RandomState`], which the standard
 /// library seeds from the OS RNG (the same source that keys `HashMap` against collision
 /// attacks) — so no extra crate is pulled into the gateway binary, and each construction draws
-/// a fresh key, so two gateways built in one process draw different epochs too.
-fn random_chunk_epoch() -> u64 {
+/// a fresh key, so two draws in one process differ too.
+fn random_u64() -> u64 {
     use std::hash::{BuildHasher, Hasher};
-    let raw = std::collections::hash_map::RandomState::new()
+    std::collections::hash_map::RandomState::new()
         .build_hasher()
-        .finish();
-    raw | (1u64 << 63)
+        .finish()
 }
 
 /// `Gateway` **is** an [`ObjectGateway`] — the shared gateway seam (`wyrd-gateway-core`)
@@ -422,7 +448,7 @@ where
         self.admit_single_put(declared_len)?;
         let mut hashing = HashingSource::new(DeclaredLengthSource::new(source, declared_len));
         let mut plan = write::stream_write_data(
-            &self.meta,
+            &*self.meta,
             &self.chunks,
             &mut hashing,
             self.chunk_size,
@@ -468,7 +494,7 @@ where
     /// [`ObjectRead`](wyrd_gateway_core::ObjectRead) stream so the seam names no runtime
     /// detail, and the committed object size rides alongside it for response framing.
     async fn get_object_streaming(self: Arc<Self>, key: &str) -> Result<Option<ObjectRead>> {
-        let Some((inode_id, inode)) = read::committed_inode(&self.meta, ROOT, key).await? else {
+        let Some((inode_id, inode)) = read::committed_inode(&*self.meta, ROOT, key).await? else {
             return Ok(None);
         };
         // Resolve the map through the ONE resolver every store-holding consumer shares
@@ -481,7 +507,7 @@ where
         // placement vector in it) out of the record instead of deep-copying it on the
         // primary read path (#686, restoring the #648 follow-up move of `bbdb7c5`).
         let Some(resolved) =
-            metadata::resolve_chunk_map_owned(&self.meta, &metadata::inode_key(inode_id), inode)
+            metadata::resolve_chunk_map_owned(&*self.meta, &metadata::inode_key(inode_id), inode)
                 .await?
         else {
             return Ok(None);
@@ -525,7 +551,7 @@ where
                 async move {
                     for chunk in &chunk_map {
                         let piece =
-                            read::read_chunk_verified(&this.meta, &this.chunks, chunk).await;
+                            read::read_chunk_verified(&*this.meta, &this.chunks, chunk).await;
                         let is_err = piece.is_err();
                         if tx.send(piece).await.is_err() || is_err {
                             break;
@@ -562,7 +588,7 @@ where
         key: &str,
         range: ByteRange,
     ) -> Result<Option<RangeRead>> {
-        let Some((inode_id, inode)) = read::committed_inode(&self.meta, ROOT, key).await? else {
+        let Some((inode_id, inode)) = read::committed_inode(&*self.meta, ROOT, key).await? else {
             return Ok(None);
         };
         // The ranged walk is its OWN `.chunk_map` consumer, so it resolves through the same
@@ -572,7 +598,8 @@ where
         // current root (decision 7(h)) and the framing below — size, ETag, and the 416
         // boundary — must describe the generation the bytes will actually come from.
         let Some(resolved) =
-            metadata::resolve_chunk_map(&self.meta, &metadata::inode_key(inode_id), &inode).await?
+            metadata::resolve_chunk_map(&*self.meta, &metadata::inode_key(inode_id), &inode)
+                .await?
         else {
             return Ok(None);
         };
@@ -628,7 +655,7 @@ where
             tokio::spawn(
                 async move {
                     for (chunk, skip, take) in &covering {
-                        let piece = read::read_chunk_verified(&this.meta, &this.chunks, chunk)
+                        let piece = read::read_chunk_verified(&*this.meta, &this.chunks, chunk)
                             .await
                             .map(|bytes| {
                                 // Trim the covered sub-span out of the chunk. Clamp defensively
@@ -671,7 +698,7 @@ where
     async fn head_object(&self, key: &str) -> Result<Option<ObjectMeta>> {
         // The inode id is not needed here: HEAD never resolves the chunk map (a segmented
         // root's own fields answer it), which is what keeps it one metadata round-trip.
-        let Some((_inode_id, inode)) = read::committed_inode(&self.meta, ROOT, key).await? else {
+        let Some((_inode_id, inode)) = read::committed_inode(&*self.meta, ROOT, key).await? else {
             return Ok(None);
         };
         Ok(Some(ObjectMeta {
@@ -713,7 +740,7 @@ where
         // genuine concurrent-delete race resolves on the first re-check.
         const MAX_DELETE_RETRIES: usize = 8;
         for _ in 0..MAX_DELETE_RETRIES {
-            match metadata::unlink(&self.meta, ROOT, key, now_millis()).await? {
+            match metadata::unlink(&*self.meta, ROOT, key, now_millis()).await? {
                 None => return Ok(false),
                 Some(metadata::Unlinked {
                     outcome: CommitOutcome::Committed,
@@ -729,7 +756,7 @@ where
                     outcome: CommitOutcome::Conflict,
                     ..
                 }) => {
-                    if read::resolve(&self.meta, ROOT, key).await?.is_none() {
+                    if read::resolve(&*self.meta, ROOT, key).await?.is_none() {
                         // A racing DELETE removed it first: idempotent success.
                         return Ok(false);
                     }
@@ -787,7 +814,7 @@ where
             // torn write) or still `Pending` (an in-flight streaming write not yet committed)
             // is not a listable object — skip it, matching `committed_inode`'s "only committed
             // content is readable" semantics on the GET path.
-            let Some(inode) = read::read_inode(&self.meta, dirent.inode).await? else {
+            let Some(inode) = read::read_inode(&*self.meta, dirent.inode).await? else {
                 continue;
             };
             if inode.state != metadata::InodeState::Committed {
@@ -809,9 +836,12 @@ where
 
 /// `Gateway` is also the composition root's [`MultipartGateway`] — ADR-0046 decision 6, as for
 /// [`ContainerGateway`]: multipart crosses the seam as a narrow companion trait so
-/// [`ObjectGateway`] stays object-only. Every verb answers
-/// [`MultipartRefusal::NotImplemented`] for now. Each is written out (not left to the trait's
-/// default) so the slice that wires it to `wyrd_core::multipart` replaces only its body.
+/// [`ObjectGateway`] stays object-only. Create and Abort run core's session verbs, each on a task
+/// of its own that a dropped request never cancels ([`multipart`], #668), and
+/// ListMultipartUploads lists the bucket's sessions that core's table lists (#1193); the other
+/// verbs answer [`MultipartRefusal::NotImplemented`] for now. Each is written out (not left to
+/// the trait's default) so the slice that wires it to `wyrd_core::multipart` replaces only its
+/// body.
 impl<M, C, Co> MultipartGateway for Gateway<M, C, Co>
 where
     M: MetadataStore + Send + Sync + 'static,
@@ -824,11 +854,8 @@ where
         key: &str,
         content_type: Option<String>,
     ) -> Result<MultipartCreateAnswer> {
-        // #668 replaces this body.
-        let _ = (container, key, content_type);
-        Ok(MultipartCreateAnswer::Refused(
-            MultipartRefusal::NotImplemented,
-        ))
+        let metrics = self.metrics.get().cloned();
+        multipart::create(&self.meta, metrics, container, key, content_type).await
     }
 
     async fn upload_part<S>(
@@ -870,11 +897,7 @@ where
         key: &str,
         upload_id: &str,
     ) -> Result<MultipartAbortAnswer> {
-        // #668 replaces this body.
-        let _ = (container, key, upload_id);
-        Ok(MultipartAbortAnswer::Refused(
-            MultipartRefusal::NotImplemented,
-        ))
+        multipart::abort(&self.meta, container, key, upload_id).await
     }
 
     async fn list_parts(
@@ -883,7 +906,7 @@ where
         key: &str,
         upload_id: &str,
     ) -> Result<MultipartListPartsAnswer> {
-        // #668 replaces this body.
+        // #669 replaces this body.
         let _ = (container, key, upload_id);
         Ok(MultipartListPartsAnswer::Refused(
             MultipartRefusal::NotImplemented,
@@ -891,11 +914,7 @@ where
     }
 
     async fn list_multipart_uploads(&self, container: &str) -> Result<MultipartListUploadsAnswer> {
-        // #668 replaces this body.
-        let _ = container;
-        Ok(MultipartListUploadsAnswer::Refused(
-            MultipartRefusal::NotImplemented,
-        ))
+        multipart::list_uploads(&*self.meta, container).await
     }
 }
 

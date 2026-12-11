@@ -71,6 +71,7 @@ mod dispatch;
 mod error;
 mod listing;
 mod multipart;
+mod multipart_listing;
 mod object;
 mod routing;
 
@@ -122,11 +123,26 @@ pub struct S3Config {
     /// the [`S3Config::new`] default advertises [`UNKNOWN_SERVER_VERSION`], so the header
     /// is still well-formed and makes no claim about a build it was not told.
     pub server_version: String,
+    /// Whether the deployment has declared that a custodian runs the multipart reaper over the
+    /// store this front door serves (#668). The reaper is the only exit for an abandoned upload,
+    /// so a deployment without one is misconfigured (proposal 0016, the reaper requirement):
+    /// until this is `true`, every multipart verb the front door serves is refused `503
+    /// ServiceUnavailable` naming [`MULTIPART_REAPER_ENV`], before any [`MultipartGateway`]
+    /// call. The composition root reads the declaration from that variable (ADR-0010);
+    /// [`S3Config::new`] leaves it `false`, so a front door given no declaration refuses.
+    pub multipart_reaper_deployed: bool,
 }
 
 /// The `server_version` an [`S3Config`] carries until the composition root supplies the
 /// real build identity: an honest "not told", never a fabricated version.
 pub const UNKNOWN_SERVER_VERSION: &str = "unknown";
+
+/// The environment variable a deployment declares its multipart reaper through (#668): `true`
+/// once a custodian runs the reaper over the store, `false` or absent until then. The
+/// composition root reads it into [`S3Config::multipart_reaper_deployed`]; this crate only names
+/// it, in the refusal an undeclared front door answers, so the operator reading that refusal
+/// learns the one setting that ends it.
+pub const MULTIPART_REAPER_ENV: &str = "WYRD_S3_MULTIPART_REAPER_DEPLOYED";
 
 /// The product token of the `Server` header — the one place `wyrd/` is spelled.
 const SERVER_PRODUCT: &str = "wyrd";
@@ -187,6 +203,7 @@ impl S3Config {
             service: "s3".to_string(),
             tls: None,
             server_version: UNKNOWN_SERVER_VERSION.to_string(),
+            multipart_reaper_deployed: false,
         }
     }
 }

@@ -17,7 +17,7 @@ use crate::dates::{date_header, http_date, parse_imf_fixdate, parse_rfc850_date,
 use crate::dispatch::MAX_KEY_BYTES;
 use crate::error::{classify, error_response, gateway_error_response, xml_escape};
 use crate::listing::{iso8601, render_contents};
-use crate::multipart::MultipartOp;
+use crate::multipart::{initiate_response, MultipartOp};
 use crate::object::{
     apply_object_headers, content_type_header, empty_response, etag_header, etag_matches,
     evaluate_conditionals, not_modified_response, Conditionals, Precondition,

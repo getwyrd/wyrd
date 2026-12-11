@@ -542,15 +542,26 @@ pub enum MultipartRefusal {
         /// The ceiling it crossed.
         limit: u64,
     },
+    /// The upload's own record, or a value a Complete would install for it, would cross the
+    /// value ceiling every metadata backend inherits. On a Create, the record the upload asked
+    /// for (its key and content type) could not reach every later state inside the ceiling, so
+    /// nothing was admitted.
+    SessionTooLarge {
+        /// The value that would cross the ceiling, in bytes.
+        bytes: u64,
+        /// The ceiling it crosses, in bytes.
+        limit: u64,
+    },
     /// Designed backpressure.
     SlowDown {
         /// Which ceiling engaged.
         pressure: MultipartBackpressure,
     },
     /// This process's multipart budget disagrees with the one the fleet ledger records, so it
-    /// refuses rather than defer to either. Core's arm carries both budgets; they are an
-    /// operator's diagnosis (core raises the alarm), not anything a client is answered with, so
-    /// the seam carries the arm without them.
+    /// refuses rather than defer to either. Core's arm carries both budgets and raises no alarm
+    /// of its own: the gateway that implements the seam raises it, naming both budgets, before
+    /// it answers this arm. They are an operator's diagnosis, not anything a client is answered
+    /// with, so the seam carries the arm without them.
     ProfileSkew,
     /// The upload has spent all its Complete attempts; its only exit is Abort.
     CompleteAttemptsExhausted,

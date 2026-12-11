@@ -413,8 +413,9 @@ fn url_encode_value(s: &str) -> String {
 /// Project a listing value onto the wire: under `encoding-type=url` percent-encode it
 /// ([`url_encode_value`], Delta 1) THEN XML-escape; otherwise XML-escape only. URL-encoding
 /// leaves no XML-special byte in practice, but the XML escape stays as the outer invariant
-/// (ADR-0046 XML decision) so the output is well-formed either way.
-fn project_value(s: &str, encode: bool) -> String {
+/// (ADR-0046 XML decision) so the output is well-formed either way. ListMultipartUploads projects
+/// its keys through it too (`multipart_listing`).
+pub(crate) fn project_value(s: &str, encode: bool) -> String {
     if encode {
         xml_escape(&url_encode_value(s))
     } else {

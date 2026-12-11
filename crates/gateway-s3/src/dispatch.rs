@@ -1,7 +1,8 @@
 use std::time::SystemTime;
 
+use axum::body::Body;
 use axum::extract::Request;
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use futures_util::StreamExt;
 use wyrd_gateway_core::{ContainerGateway, ContentHash, MultipartGateway, ObjectGateway};
@@ -10,7 +11,7 @@ use wyrd_traits::BoxError;
 use crate::bulk_delete::delete_objects;
 use crate::error::{error_response, gateway_error_response};
 use crate::listing::list_objects;
-use crate::multipart::multipart_response;
+use crate::multipart::{multipart_response, MultipartTarget};
 use crate::object::{empty_response, put_object_response, serve_get, serve_head};
 use crate::request_id::RequestId;
 use crate::routing::{
@@ -25,7 +26,8 @@ use crate::AppState;
 /// "Naming Amazon S3 objects"; issue #620). Measured on the DECODED key alone: never on its
 /// percent-encoded wire form, never in characters, never on the flat `bucket/key` name.
 ///
-/// Enforced ONLY where an object is CREATED (object PUT), as `400 KeyTooLongError`. No read or
+/// Enforced ONLY where an object is CREATED (object PUT, and `CreateMultipartUpload`, which opens
+/// the upload that will publish one), as `400 KeyTooLongError`. No read or
 /// delete path checks it — not single-object GET, HEAD or DELETE, and not an entry of a bulk
 /// **DeleteObjects** body — so an over-limit object that exists anyway (stored before this limit,
 /// or written outside the S3 surface by `wyrd put --key` or `Gateway::put_object`) stays exactly
@@ -87,8 +89,10 @@ where
     // The query, percent-decoded ONCE, as SigV4 just canonicalised it. Route CHOICE reads it: bulk
     // delete, the bucket listing and the object verbs all classify these keys, so every spelling
     // of the bulk-delete marker, a denylisted key or a multipart key routes as its plain spelling
-    // does (issue #667). A listing's own parameters do not read it: `list_objects` still matches
-    // them raw ([`query_param`]), so `?list%2Dtype=3` is ignored where `?list-type=3` is refused.
+    // does (issue #667). ListMultipartUploads reads its parameters from it too (#1193), so
+    // `?uploads&d%65limiter=/` is refused like `?uploads&delimiter=/`. ListObjects' own parameters
+    // do not: `list_objects` still matches them raw ([`query_param`]), so `?list%2Dtype=3` is
+    // ignored where `?list-type=3` is refused.
     let decoded = DecodedQuery::decode(&query);
 
     // Bucket-scoped dispatch, split off BEFORE the object-path guard (issue #507, ADR-0046
@@ -132,7 +136,16 @@ where
         // The keys are DECODED before matching so a percent-encoded subresource (`?%61cl`,
         // `?upload%73`) cannot dodge the fence (issue #507 adversary).
         if let Some(route) = classify_query(&method, QueryTarget::Bucket, &decoded) {
-            return query_route_response(request_id, &bucket_name, route);
+            let target = MultipartTarget::Bucket {
+                bucket: &bucket_name,
+            };
+            let request = RoutedRequest {
+                headers: &parts.headers,
+                query: &decoded,
+                payload,
+                body,
+            };
+            return query_route_response(&state, request_id, target, request, route).await;
         }
         return match method {
             Method::GET => list_objects(&state, request_id, &bucket_name, &query).await,
@@ -170,7 +183,17 @@ where
     // DELETE the object itself, all answering 2xx. The classifier reads the DECODED query, so
     // an encoded spelling (`?part%4Eumber=1`) is refused like the plain one (issue #667).
     if let Some(route) = classify_query(&method, QueryTarget::Object, &decoded) {
-        return query_route_response(request_id, &bucket_name, route);
+        let target = MultipartTarget::Object {
+            bucket: &bucket_name,
+            key: &key_name,
+        };
+        let request = RoutedRequest {
+            headers: &parts.headers,
+            query: &decoded,
+            payload,
+            body,
+        };
+        return query_route_response(&state, request_id, target, request, route).await;
     }
 
     match method {
@@ -364,8 +387,20 @@ where
 /// contain `/`. The path is split on its first LITERAL `/` and only then decoded, so `/b%2Fa/k`
 /// names the same flat object as `/b/a/k`; S3 bucket names cannot contain `/`, so the alias is
 /// refused here, before any session read, target match or core call, with the answer the object
-/// PUT arm gives it.
-fn query_route_response(request_id: RequestId, bucket: &str, route: QueryRoute) -> Response {
+/// PUT arm gives it. An ill-formed form keeps its `400` whatever the deployment declares; only a
+/// well-formed multipart request reaches [`multipart_response`], which holds the reaper gate and
+/// reads and checks the body before any seam call. No other answer here reads the body.
+async fn query_route_response<G>(
+    state: &AppState<G>,
+    request_id: RequestId,
+    target: MultipartTarget<'_>,
+    request: RoutedRequest<'_>,
+    route: QueryRoute,
+) -> Response
+where
+    G: MultipartGateway,
+{
+    let bucket = target.bucket();
     match route {
         QueryRoute::Unsupported(sub) => error_response(
             request_id,
@@ -386,8 +421,20 @@ fn query_route_response(request_id: RequestId, bucket: &str, route: QueryRoute) 
         QueryRoute::IllFormed(why) => {
             error_response(request_id, StatusCode::BAD_REQUEST, "InvalidArgument", &why)
         }
-        QueryRoute::Multipart(op) => multipart_response(request_id, op),
+        QueryRoute::Multipart(op) => {
+            multipart_response(state, request_id, target, request, op).await
+        }
     }
+}
+
+/// What a classified query route may need of its request beyond the target: the head, the query
+/// decoded once (a listing's parameters), the payload mode SigV4 verified, and the body, still
+/// unread.
+pub(crate) struct RoutedRequest<'a> {
+    pub(crate) headers: &'a HeaderMap,
+    pub(crate) query: &'a DecodedQuery,
+    pub(crate) payload: sigv4::PayloadHash,
+    pub(crate) body: Body,
 }
 
 /// `400 InvalidBucketName` for a bucket name that decoded to contain `/`, which no S3 bucket

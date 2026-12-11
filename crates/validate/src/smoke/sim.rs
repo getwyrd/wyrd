@@ -1113,14 +1113,20 @@ fn a_key_in_the_bucket_and_not_recorded_is_a_breach() {
 #[test]
 fn the_profile_refuses_every_probe_the_simulation_answers() {
     // The simulation's right answer to a probe is its row's declared refusal; a profile whose
-    // unsupported rows changed shape would make every clean run fail here first.
+    // unsupported rows changed shape would make every clean run fail here first. A `supported,
+    // not checked` row's probe is never sent (`Smoke::probes`), so the simulation never answers
+    // it: `CreateMultipartUpload` and `AbortMultipartUpload` since #668, `ListMultipartUploads`
+    // since #1193.
     let profile = profile();
     for probe in super::probes(PREFIX, "src", &super::probe_bucket("sim-run")) {
         let operation: Operation = super::operation_of(&probe);
         let row = profile.row(operation).expect("a row");
         assert!(
-            matches!(row.expected, Expected::Unsupported { .. }),
-            "{operation:?} is not unsupported in {}",
+            matches!(
+                row.expected,
+                Expected::Unsupported { .. } | Expected::SupportedNotChecked { .. }
+            ),
+            "{operation:?} is neither unsupported nor supported, not checked in {}",
             profile.name()
         );
     }
