@@ -152,14 +152,19 @@ jobs:
   mutants-full:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 30 # backstop: clear signal if a shard ever blows past budget
+    timeout-minutes: 45 # backstop: clear signal if a shard ever blows past budget
     strategy:
       fail-fast: false # one shard's miss/timeout must not cancel the others
       matrix:
-        # N=8; ~60 mutants/shard, ~5 min each. Smaller shards shrink the window in
-        # which the heaviest shard (the wyrd-server mutants) can be reclaimed/cancelled
-        # by an external runner shutdown before it finishes (issue #216).
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        # N=32. The sweep grew to ~3,000 mutants (Dec 2026: wyrd-core ~1,900, wyrd-server
+        # ~750), ~375 per shard at N=8, and every shard hit the 30-minute limit every night
+        # from late November. At N=32 a shard tests ~95 mutants: ~15-25 min at the
+        # 6-15 s per mutant seen locally, plus the build. Smaller shards also shrink the
+        # window in which the heaviest shard (the wyrd-server mutants) can be
+        # reclaimed/cancelled by an external runner shutdown before it finishes (issue
+        # #216). Re-measure and raise N when shards approach the backstop again.
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+                16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -178,7 +183,7 @@ jobs:
         with:
           tool: cargo-mutants
 
-      - name: cargo mutants (full sweep, shard ${{ matrix.shard }}/8)
+      - name: cargo mutants (full sweep, shard ${{ matrix.shard }}/32)
         continue-on-error: true
         # Run the sweep inside a memory-capped cgroup. A mutant that turns a
         # loop counter into a no-op — e.g. `i += 1` → `i *= 1`, which cargo-mutants
@@ -198,7 +203,7 @@ jobs:
             --setenv=HOME="$HOME" --setenv=PATH="$PATH" \
             --setenv=CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
             --setenv=RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
-            "$(command -v cargo)" mutants --no-shuffle --shard ${{ matrix.shard }}/8 \
+            "$(command -v cargo)" mutants --no-shuffle --shard ${{ matrix.shard }}/32 \
             --package wyrd-chunk-format \
             --package wyrd-core \
             --package wyrd-traits \
@@ -215,3 +220,67 @@ jobs:
           name: mutants-${{ github.event_name }}-shard${{ matrix.shard }}
           path: mutants.out/
           if-no-files-found: ignore
+
+  # File the sweep's surviving mutants as ONE tracker issue, updated each night rather than
+  # opened anew: a survivor is a behaviour the suite does not pin down, and without an
+  # issue the uploaded reports go unread. Shards that produced no report (cancelled,
+  # timed out) are listed, so an incomplete sweep is never read as a clean one.
+  mutants-survivors:
+    if: always() && github.event_name != 'pull_request'
+    needs: mutants-full
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Download shard reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutants-${{ github.event_name }}-shard*
+          path: reports
+
+      - name: File or update the survivors issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SHARDS: "32"
+        run: |
+          set -euo pipefail
+          missed="$(cat reports/*/missed.txt 2>/dev/null | sort -u || true)"
+          n_missed="$(printf '%s' "$missed" | grep -c . || true)"
+          absent=""
+          for i in $(seq 0 $((SHARDS - 1))); do
+            [ -f "reports/mutants-${{ github.event_name }}-shard$i/outcomes.json" ] || absent="$absent $i"
+          done
+          label="mutants-survivors"
+          gh label create "$label" --color B60205 \
+            --description "Surviving mutants from the nightly full sweep" 2>/dev/null || true
+          open="$(gh issue list --label "$label" --state open --limit 1 --json number -q '.[0].number // empty')"
+          if [ "$n_missed" -eq 0 ] && [ -z "$absent" ]; then
+            if [ -n "$open" ]; then
+              gh issue close "$open" --comment "Nightly sweep $(date -u +%F): no surviving mutants, all $SHARDS shards reported. $RUN_URL"
+            fi
+            exit 0
+          fi
+          {
+            echo "Nightly mutation sweep, $(date -u +%F): **$n_missed surviving mutant(s)**. Each is a behaviour the test suite does not pin down. Run: $RUN_URL"
+            echo
+            if [ -n "$absent" ]; then
+              echo "Incomplete: shard(s)${absent} of $SHARDS produced no report (cancelled or timed out), so their mutants are not listed."
+              echo
+            fi
+            echo '```'
+            printf '%s\n' "$missed" | head -n 400
+            echo '```'
+            if [ "$n_missed" -gt 400 ]; then echo "(first 400 of $n_missed shown; the shard reports hold the rest)"; fi
+            echo
+            echo "This issue is rewritten by each nightly run of \`mutants.yml\` and closed when a sweep finds none."
+          } > body.md
+          title="mutants: $n_missed surviving mutant(s) in the nightly sweep"
+          if [ -n "$open" ]; then
+            gh issue edit "$open" --title "$title" --body-file body.md
+          else
+            gh issue create --title "$title" --label "$label" --body-file body.md
+          fi
