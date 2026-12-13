@@ -89,8 +89,10 @@ where
     // The query, percent-decoded ONCE, as SigV4 just canonicalised it. Route CHOICE reads it: bulk
     // delete, the bucket listing and the object verbs all classify these keys, so every spelling
     // of the bulk-delete marker, a denylisted key or a multipart key routes as its plain spelling
-    // does (issue #667). A listing's own parameters do not read it: `list_objects` still matches
-    // them raw ([`query_param`]), so `?list%2Dtype=3` is ignored where `?list-type=3` is refused.
+    // does (issue #667). ListMultipartUploads reads its parameters from it too (#1193), so
+    // `?uploads&d%65limiter=/` is refused like `?uploads&delimiter=/`. ListObjects' own parameters
+    // do not: `list_objects` still matches them raw ([`query_param`]), so `?list%2Dtype=3` is
+    // ignored where `?list-type=3` is refused.
     let decoded = DecodedQuery::decode(&query);
 
     // Bucket-scoped dispatch, split off BEFORE the object-path guard (issue #507, ADR-0046
@@ -139,6 +141,7 @@ where
             };
             let request = RoutedRequest {
                 headers: &parts.headers,
+                query: &decoded,
                 payload,
                 body,
             };
@@ -186,6 +189,7 @@ where
         };
         let request = RoutedRequest {
             headers: &parts.headers,
+            query: &decoded,
             payload,
             body,
         };
@@ -418,22 +422,19 @@ where
             error_response(request_id, StatusCode::BAD_REQUEST, "InvalidArgument", &why)
         }
         QueryRoute::Multipart(op) => {
-            let RoutedRequest {
-                headers,
-                payload,
-                body,
-            } = request;
-            multipart_response(state, request_id, target, headers, op, payload, body).await
+            multipart_response(state, request_id, target, request, op).await
         }
     }
 }
 
-/// What a classified query route may need of its request beyond the target: the head, the
-/// payload mode SigV4 verified, and the body, still unread.
-struct RoutedRequest<'a> {
-    headers: &'a HeaderMap,
-    payload: sigv4::PayloadHash,
-    body: Body,
+/// What a classified query route may need of its request beyond the target: the head, the query
+/// decoded once (a listing's parameters), the payload mode SigV4 verified, and the body, still
+/// unread.
+pub(crate) struct RoutedRequest<'a> {
+    pub(crate) headers: &'a HeaderMap,
+    pub(crate) query: &'a DecodedQuery,
+    pub(crate) payload: sigv4::PayloadHash,
+    pub(crate) body: Body,
 }
 
 /// `400 InvalidBucketName` for a bucket name that decoded to contain `/`, which no S3 bucket

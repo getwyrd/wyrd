@@ -390,7 +390,8 @@ fn a_full_defined_run_against_pre_0_1_passes() {
     assert_eq!(v.outcome, Outcome::Pass, "{v:?}");
     assert!(v.fatal.is_empty() && v.unproved.is_empty(), "{v:?}");
     // Every row a run must prove. A `supported, not checked` row (`CreateMultipartUpload` and
-    // `AbortMultipartUpload` since #668) is listed as not covered, and a run passes without it.
+    // `AbortMultipartUpload` since #668, `ListMultipartUploads` since #1193) is listed as not
+    // covered, and a run passes without it.
     let must_prove: Vec<Operation> = PRE_0_1
         .rows()
         .iter()

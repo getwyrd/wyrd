@@ -719,14 +719,17 @@ async fn the_router_answers_each_query_route_and_reaches_no_write() {
     #[rustfmt::skip]
     const TABLE: &[(&str, &str, &str, u16, &str, &str)] = &[
         // An operation's `501` names its selector and the operation.
-        ("GET", "/b", "uploads", 501, NOT_IMPL, "`uploads`"),
-        ("GET", "/b", "uploads", 501, NOT_IMPL, "ListMultipartUploads"),
-        // Create and Abort are served only where the deployment declares the multipart reaper
-        // (#668). This front door declares none, so the gate refuses both `503` before the seam,
-        // naming the operation and the variable that declares it.
+        ("POST", "/b/k", "uploadId=U", 501, NOT_IMPL, "`uploadId`"),
+        ("POST", "/b/k", "uploadId=U", 501, NOT_IMPL, "CompleteMultipartUpload"),
+        // Create and Abort (#668) and ListMultipartUploads (#1193) are served only where the
+        // deployment declares the multipart reaper. This front door declares none, so the gate
+        // refuses each `503` before the seam, naming the operation and the variable that
+        // declares it.
         ("POST", "/b/k", "uploads", 503, UNAVAILABLE, "CreateMultipartUpload"),
         ("POST", "/b/k", "uploads", 503, UNAVAILABLE, "WYRD_S3_MULTIPART_REAPER_DEPLOYED"),
         ("DELETE", "/b/k", "upload%49d=U", 503, UNAVAILABLE, "AbortMultipartUpload"),
+        ("GET", "/b", "uploads", 503, UNAVAILABLE, "ListMultipartUploads"),
+        ("GET", "/b", "upload%73", 503, UNAVAILABLE, "WYRD_S3_MULTIPART_REAPER_DEPLOYED"),
         // A part-ranged read, a denylisted key beside a multipart shape, an ill-formed shape.
         ("GET", "/b/k", "partNumber=1", 501, NOT_IMPL, "by part number"),
         ("PUT", "/b/k", "partNumber=1&uploadId=U&t%61gging=1", 501, NOT_IMPL, "`tagging`"),

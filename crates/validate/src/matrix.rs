@@ -282,8 +282,8 @@ use Operation as Op;
 /// Until the first `0.1.0` release this profile describes `main` and is edited in place (0017
 /// §3; every untagged build reports `0.0.0+git.<sha>`, so no second pre-release profile could
 /// be selected). The six multipart rows move to `supported, not checked (#750)` as #508's children
-/// serve them: `CreateMultipartUpload` and `AbortMultipartUpload` with #668, the other four with
-/// #669 and #670.
+/// serve them: `CreateMultipartUpload` and `AbortMultipartUpload` with #668,
+/// `ListMultipartUploads` with #1193, the other three with #669 and #670.
 const PRE_0_1_ROWS: &[Row] = &[
     Row::required(Op::PutObject, gw!("2008 (put_object_response :3401-3404)")),
     Row::required(Op::GetObject, gw!("2017 (serve_get :2469)")),
@@ -317,9 +317,9 @@ const PRE_0_1_ROWS: &[Row] = &[
     ),
     Row::not_checked(Op::AbortMultipartUpload, 750, gw!("1842-1849 (?uploadId)")),
     nimpl(Op::ListParts, 508, gw!("1842-1849 (?uploadId)")),
-    nimpl(
+    Row::not_checked(
         Op::ListMultipartUploads,
-        508,
+        750,
         gw!("1797-1804 (bucket ?uploads)"),
     ),
     nimpl(

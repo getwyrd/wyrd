@@ -837,9 +837,11 @@ where
 /// `Gateway` is also the composition root's [`MultipartGateway`] — ADR-0046 decision 6, as for
 /// [`ContainerGateway`]: multipart crosses the seam as a narrow companion trait so
 /// [`ObjectGateway`] stays object-only. Create and Abort run core's session verbs, each on a task
-/// of its own that a dropped request never cancels ([`multipart`], #668); the other verbs answer
-/// [`MultipartRefusal::NotImplemented`] for now. Each is written out (not left to the trait's
-/// default) so the slice that wires it to `wyrd_core::multipart` replaces only its body.
+/// of its own that a dropped request never cancels ([`multipart`], #668), and
+/// ListMultipartUploads lists the bucket's sessions that core's table lists (#1193); the other
+/// verbs answer [`MultipartRefusal::NotImplemented`] for now. Each is written out (not left to
+/// the trait's default) so the slice that wires it to `wyrd_core::multipart` replaces only its
+/// body.
 impl<M, C, Co> MultipartGateway for Gateway<M, C, Co>
 where
     M: MetadataStore + Send + Sync + 'static,
@@ -912,11 +914,7 @@ where
     }
 
     async fn list_multipart_uploads(&self, container: &str) -> Result<MultipartListUploadsAnswer> {
-        // #669 replaces this body.
-        let _ = container;
-        Ok(MultipartListUploadsAnswer::Refused(
-            MultipartRefusal::NotImplemented,
-        ))
+        multipart::list_uploads(&*self.meta, container).await
     }
 }
 

@@ -301,7 +301,7 @@ fn pre_0_1_declares_exactly_todays_rows() {
         (CompleteMultipartUpload, n508),
         (AbortMultipartUpload, served),
         (ListParts, n508),
-        (ListMultipartUploads, n508),
+        (ListMultipartUploads, served),
         (GetBucketLocation, unsupported(511, 501, NIMPL)),
         (CreateBucket, invalid),
         (DeleteBucket, invalid),
@@ -309,7 +309,7 @@ fn pre_0_1_declares_exactly_todays_rows() {
         (HeadBucket, unsupported(511, 400, DeclaredCode::NoBody)),
     ];
     // Exactly these rows, in any order: `supported, not checked` only the two session verbs
-    // #668 serves.
+    // #668 serves and the upload listing #1193 serves.
     let rows = PRE_0_1.rows();
     let mut got: Vec<_> = rows.iter().map(|r| (r.operation, r.expected)).collect();
     got.sort_by_key(|(op, _)| *op);
@@ -328,7 +328,6 @@ fn pre_0_1_declares_exactly_todays_rows() {
         (UploadPart, ":1842-1849"),
         (CompleteMultipartUpload, ":1842-1849"),
         (ListParts, ":1842-1849"),
-        (ListMultipartUploads, ":1797-1804"),
         (GetBucketLocation, ":1797-1804"),
         (CreateBucket, ":1809-1815"),
         (DeleteBucket, ":1809-1815"),

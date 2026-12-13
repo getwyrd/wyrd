@@ -60,8 +60,9 @@ const UNSUPPORTED_SUBRESOURCES: &[&str] = &[
 const MULTIPART_KEYS: [&str; 3] = ["uploads", "uploadId", "partNumber"];
 
 /// A request's query string with every parameter's key and value percent-decoded **exactly
-/// once**: `dispatch` builds it after SigV4, and every route chooses by it (issue #667); a
-/// listing's own parameters are still matched raw ([`query_param`]).
+/// once**: `dispatch` builds it after SigV4, and every route chooses by it (issue #667). The
+/// multipart listings read their parameters from it too ([`DecodedQuery::values`]); ListObjects'
+/// own parameters are still matched raw ([`query_param`]).
 ///
 /// Once, because that is what SigV4 does: [`sigv4::canonical_query`](crate::sigv4::canonical_query) decodes each key and value
 /// once and re-encodes it, so the parameter the client signed is the once-decoded one. Routing
@@ -89,6 +90,16 @@ impl DecodedQuery {
     /// Every key, in query order.
     fn keys(&self) -> impl Iterator<Item = &str> {
         self.params.iter().map(|(key, _)| key.as_str())
+    }
+
+    /// The value of every occurrence of key `name`, in query order: none when it is not sent,
+    /// and the empty value for a key sent with no `=`. The multipart listings read their
+    /// parameters here, as SigV4 signed them (`multipart_listing`).
+    pub(crate) fn values<'q>(&'q self, name: &'q str) -> impl Iterator<Item = &'q str> + 'q {
+        self.params
+            .iter()
+            .filter(move |(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
     }
 
     /// The first [`UNSUPPORTED_SUBRESOURCES`] key present, if any.
