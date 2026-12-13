@@ -41,6 +41,10 @@ serde_json = { workspace = true, optional = true }
 # redb and TiKV drive — and needs a tokio runtime to host the networked store when
 # the `fdb` feature is on.
 wyrd-metadata-conformance.workspace = true
+# The batch-budget calibration (#1098) reads production's own `MAX_BATCH_OPS`,
+# `MAX_BATCH_BYTES` and `SLOWEST_OP_MILLIS` rather than copies of them. Test-only: the
+# backend itself still depends on `traits` alone (ADR-0016).
+wyrd-core.workspace = true
 # The SHARED Tier-1 fault + contention battery (#442's go/no-go gate): the scenario,
 # invariants and signal arithmetic are the IDENTICAL code TiKV is judged by (#257) — only
 # the fault mechanism (cut the master-role process; ask a survivor's `status json` whether

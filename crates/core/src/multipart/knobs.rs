@@ -223,29 +223,63 @@ const _: () = assert!(3 * MAX_VALUE_BYTES as u64 <= E_TX_BYTES - MAX_BATCH_BYTES
 pub const MAX_SEGMENT_PUT_BYTES: u64 = 64 + MAX_VALUE_BYTES as u64;
 
 /// The time one sequential in-transaction operation takes on the slowest supported backend —
-/// **assumed, not measured**. Both networked backends run a batch's preconditions and mutations
-/// one after another inside the transaction (TiKV awaits each `get_for_update`/`put`/`delete`,
-/// FDB each precondition read — `0016:630-633`), so a batch lasts its operation count times
-/// this. 5 ms is the figure `0016`'s own warning implies: ~1,000 small marks "can exceed" the
-/// five seconds (`0016:633-635`).
-const SLOWEST_OP_MILLIS: u64 = 5;
+/// **measured, and it holds only on a close network** (#1098, `0016:1475`; figures below). Both
+/// networked backends run a batch's preconditions and mutations one after another inside the
+/// transaction (TiKV awaits each `get_for_update`/`put`/`delete`, FDB each precondition read —
+/// `0016:630-633`), so a batch lasts its operation count times this. 5 ms is the figure `0016`'s
+/// own warning implies: ~1,000 small marks "can exceed" the five seconds (`0016:633-635`).
+///
+/// **The calibration** is `wyrd_metadata_conformance::calibrate_batch_budget`: two batches
+/// exactly inside [`MAX_BATCH_OPS`] and [`MAX_BATCH_BYTES`] (500 operations; 10,250 and
+/// 5,000,000 bytes), charged as the reaper's fence is, each asserted to commit within its
+/// operation count times this value, 2.5 s. `cargo xtask fdb-conformance` and `cargo xtask
+/// tikv-conformance` run it on single-node clusters. It was also run on the repo's replicated
+/// stacks, `deploy/fdb-multi-replica` (three processes, `double`) and `deploy/tikv-multi-replica`
+/// (three stores, three replicas), with a delay added to each node's outgoing traffic to stand
+/// for the network between hosts: a delay of `d` puts the client `d` from every node and two
+/// nodes `2d` apart. Slowest of five runs, operation-full / byte-full, 2026-12-13, one Linux host,
+/// FoundationDB 7.3.77, TiKV v8.5.1:
+///
+/// | Cluster | Client round trip | FoundationDB | TiKV |
+/// |---|---|---|---|
+/// | one node | loopback | 0.024 s / 0.035 s | 0.31 s / 0.45 s |
+/// | three nodes | 0.1 ms | 0.020 s / 0.040 s | 0.36 s / 0.49 s |
+/// | three nodes | 1 ms | 0.35 s / 0.31 s | 1.51 s / 1.62 s |
+/// | three nodes | 1.5 ms | — | 2.16 s / 2.28 s |
+/// | three nodes | 2 ms | 0.70 s / 0.60 s | **2.66 s** operation-full: over |
+/// | three nodes | 5 ms | 1.55 s / 1.53 s | **5.76 s** operation-full: over |
+/// | three nodes | 8 ms | 2.40 s / 2.38 s | — |
+/// | three nodes | 10 ms | **2.94 s** operation-full: over | — |
+///
+/// A TiKV batch whose keys were split over five regions, led from different stores, took as long
+/// as one in a single region (0.39 s / 0.49 s at 0.1 ms; 1.55 s / 1.63 s at 1 ms): the cost is a
+/// network round trip or more per operation, whichever regions the keys sit in.
+///
+/// **So 5 ms is not a backend constant.** It holds while the client's round trip to the cluster
+/// stays under about 8 ms on FoundationDB, and only under about 1.5 ms on TiKV; a TiKV cluster
+/// 2 ms from its client, as two availability zones can be, runs a full batch past 2.5 s.
+/// Re-valuing this constant, or bounding the network it is valid on, is #655's value set, never
+/// a calibration's side effect. `pub` so that calibration reads this value rather than a copy of
+/// it.
+pub const SLOWEST_OP_MILLIS: u64 = 5;
 
 /// The most sequential operations one transaction finishes inside its five seconds at
 /// `SLOWEST_OP_MILLIS` each: 1,000, the top of `B_ops`' range. A batch past it cannot finish at
-/// the assumed latency however often it is retried, so [`knob_clamps_hold`] refuses it.
+/// that latency however often it is retried, so [`knob_clamps_hold`] refuses it.
 const DEADLINE_OPS: u64 = E_TX_MILLIS / SLOWEST_OP_MILLIS;
 
 /// `B_ops` — the operations one batch may carry (`0016:1475`, `:640-648`): half of
 /// `DEADLINE_OPS`, i.e. 500 — the margin `0016:640-642` asks for below the deadline, kept in
-/// the value rather than the range because the latency behind `DEADLINE_OPS` is assumed. Bytes
-/// alone do not prove termination: ~1,000 small marks fit 5 MB and can still outrun 5 s (the
-/// `MARK_BATCH` precedent, `crates/custodian/src/restore.rs:103`), and a batch that always
-/// times out is stuck, not slow.
+/// the value rather than the range because the latency behind `DEADLINE_OPS` holds only on a
+/// close network ([`SLOWEST_OP_MILLIS`]). Bytes alone do not prove termination:
+/// ~1,000 small marks fit 5 MB and can still outrun 5 s (the `MARK_BATCH` precedent,
+/// `crates/custodian/src/restore.rs:103`), and a batch that always times out is stuck, not slow.
 ///
-/// **Uncalibrated.** `0016:1475` asks for it "calibrated … on the slowest supported backend";
-/// this slice has no backend to measure. **#625 consumes this constant, must replace
-/// `SLOWEST_OP_MILLIS` with a measured figure before relying on it, and must not re-derive
-/// `B_ops` anywhere else.**
+/// **Measured, not settled.** `0016:1475` asks for it "calibrated … on the slowest supported
+/// backend". #1098's calibration committed a batch of exactly this many operations inside
+/// 2.5 s on both networked backends, single-node and replicated, but past it on a replicated
+/// TiKV once its client is 2 ms away; [`SLOWEST_OP_MILLIS`] carries the figures. **#625 consumes
+/// this constant and must not re-derive `B_ops` anywhere else.**
 pub const MAX_BATCH_OPS: u32 = (DEADLINE_OPS / 2) as u32;
 
 /// The operations a part commit spends besides its owned `sidx:` deletes (`0016:659`, `:675`):
@@ -534,8 +568,8 @@ pub enum KnobClamp {
     /// `B_bytes < MAX_SEGMENT_PUT_BYTES`: a segment-write batch of `⌊B_bytes / segment put⌋ = 0`
     /// puts, and a Complete that never publishes (`0016:661`).
     BatchBytesBelowSegmentPut,
-    /// `B_ops` sequential operations outlast the transaction's five seconds at the assumed
-    /// per-operation latency (`0016:1475`): a batch that always times out.
+    /// `B_ops` sequential operations outlast the transaction's five seconds at
+    /// `SLOWEST_OP_MILLIS` per operation (`0016:1475`): a batch that always times out.
     BatchOpsAboveDeadline,
     /// A part commit — `MAX_PART_CHUNKS` owned-entry deletes plus its fixed operations — exceeds
     /// `B_ops` (`0016:1466`): an unsplittable batch that would time out on every attempt.

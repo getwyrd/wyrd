@@ -126,8 +126,9 @@ pub(crate) const LEASE_TTL_MILLIS: u64 = 60_000;
 /// producer's crashed-write garbage. A fragment stranded by a restore is the same kind of
 /// garbage on the same kind of deadline.
 ///
-/// The deployed GC pass shares this derivation exactly ([`crate::custodian::GC_GRACE_WINDOW_MILLIS`],
-/// wired by #554 — the run loop now actually reclaims). A principled bound derived from a reader
+/// The deployed GC pass (wired by #554 — the run loop now actually reclaims) shared this
+/// derivation until #1098; its grace is now `G_orphan`, which the build holds no shorter than this
+/// one (`GC_GRACE_WINDOW_MILLIS`, `custodian.rs`). A principled bound derived from a reader
 /// version-hold / maximum-read-duration mechanism is a *separate* work item: the checkout has no
 /// such mechanism yet, so no value can be *proven* reader-safe here (proposal `0005:585-586` calls
 /// the exact value "a measurement question" — the maintainer's call, flagged at sign-off). Until

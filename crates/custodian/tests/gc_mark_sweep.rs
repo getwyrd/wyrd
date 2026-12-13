@@ -13,8 +13,8 @@
 //! 10 s + 30 s + 1 s (`gc::LATE_WRITE_DEADLINE_MILLIS`). It is written as a number because this
 //! file compiles against `main`, where no such constant exists, and so that a change to it fails
 //! here instead of silently moving the bound this file pins. [`GRACE`] is the deployed grace window
-//! (`GC_GRACE_WINDOW_MILLIS` = `LEASE_TTL_MILLIS`, `crates/server/src/custodian.rs`) and [`W`] the
-//! production batch (`gc::CLEANUP_BATCH`), pinned the same way.
+//! (`GC_GRACE_WINDOW_MILLIS` = `gc::G_ORPHAN_MILLIS`, `crates/server/src/custodian.rs`) and
+//! [`W`] the production batch (`gc::CLEANUP_BATCH`), pinned the same way.
 //!
 //! Every leg runs the production `reconcile_step`, with a FRESH `GcContext` per pass, as the
 //! deployed loop builds one (`crates/server/src/custodian.rs`), over in-memory doubles built as
@@ -100,9 +100,9 @@ use wyrd_traits::{
 const D: u64 = 41_000;
 
 /// The grace window every pass runs with: the deployed one (`GC_GRACE_WINDOW_MILLIS` =
-/// `LEASE_TTL_MILLIS` = 60 s). `D` sits strictly inside it, so a mark aged `D` is still inside its
-/// grace — the reclaim of a listed fragment under it waits, while the sweep of a fragment-less one
-/// does not.
+/// `gc::G_ORPHAN_MILLIS` = 60 s, #1098). `D` sits strictly inside it, so a mark aged `D` is still
+/// inside its grace — the reclaim of a listed fragment under it waits, while the sweep of a
+/// fragment-less one does not.
 const GRACE: u64 = 60_000;
 
 /// **W**, the production blind batch (`gc::CLEANUP_BATCH`): the byte bound every GC commit keeps.

@@ -98,12 +98,14 @@ use wyrd_traits::{BoxError, ChunkStore, DServerId, MetadataStore};
 ///
 /// The system trusts TWO pending-lease timescales, not one: the CLI stamps a 60 s lease
 /// ([`crate::cli::LEASE_TTL_MILLIS`]) and the production gateway a 30 s lease
-/// (`DEFAULT_LEASE_TTL_MILLIS`, `lib.rs:49`). This reuses the LONGER of the two — the same
-/// value the shipped post-restore pass derives (`RESTORE_GRACE_WINDOW_MILLIS =
-/// LEASE_TTL_MILLIS`, `cli.rs:68-83`) — so the deployed floor is no shorter than the grace
-/// the write path already relies on for either producer. The exact deployed value is a
-/// measurement question for the maintainer (`0005:585-586`) — see the build-notes
-/// NEEDS-HUMAN sign-off item.
+/// ([`crate::DEFAULT_LEASE_TTL_MILLIS`]). The grace is never shorter than the LONGER of the
+/// two, so the deployed floor is no shorter than the grace the write path already relies on
+/// for either producer. Until #1098 the value WAS the longer TTL, so that held by
+/// construction; the value is now `G_orphan` (below), so the build holds it instead (the two
+/// asserts after this constant). Today all three are 60 s, which is also the value the
+/// post-restore pass derives (`RESTORE_GRACE_WINDOW_MILLIS = LEASE_TTL_MILLIS`, `cli.rs`). The
+/// exact deployed value is a measurement question for the maintainer (`0005:585-586`) — see
+/// the build-notes NEEDS-HUMAN sign-off item.
 ///
 /// NOTE: this window gates the ORPHAN input only (`gc.rs:136`). GC's expired-pending input
 /// treats the lease TTL itself as its grace (`gc.rs:142-144`) — a grace that is only real
@@ -112,16 +114,34 @@ use wyrd_traits::{BoxError, ChunkStore, DServerId, MetadataStore};
 /// [`ExpiredPendingPolicy::Defer`] unless the operator passes `--gc-expired-pending`
 /// (attesting the backend takes no writes); arming it by default awaits the #490
 /// lease-liveness work (#557).
-const GC_GRACE_WINDOW_MILLIS: u64 = crate::cli::LEASE_TTL_MILLIS;
+///
+/// **Its owner is `wyrd-custodian`** (#1098): this is `G_orphan`,
+/// [`wyrd_custodian::gc::G_ORPHAN_MILLIS`], proposal 0016's orphan grace knob (`0016:1478-1480`),
+/// read here rather than redefined, so the value the deployed pass honours is the one that
+/// crate's compile-time bounds and its boundary test pin. The value is unchanged: 60 s, the
+/// [`crate::cli::LEASE_TTL_MILLIS`] it was derived from before #1098.
+const GC_GRACE_WINDOW_MILLIS: u64 = wyrd_custodian::gc::G_ORPHAN_MILLIS;
+
+// The lease floor above: neither pending lease may outlive the grace. Raising either TTL past
+// `G_orphan` fails the build here, instead of leaving the deployed grace shorter than a lease
+// the write path relies on. The post-restore grace is the CLI TTL (`cli.rs`), so the first
+// assert also keeps it no longer than this one.
+const _: () = assert!(crate::cli::LEASE_TTL_MILLIS <= GC_GRACE_WINDOW_MILLIS);
+const _: () = assert!(crate::DEFAULT_LEASE_TTL_MILLIS <= GC_GRACE_WINDOW_MILLIS);
 
 // GC's fragment-less sweep deletes a mark once it is older than the late-write deadline `D`
 // (`wyrd_custodian::gc::LATE_WRITE_DEADLINE_MILLIS`), and proposal 0016 requires that deadline to
 // sit STRICTLY inside the orphan grace, `G_orphan > W_repoint + W_write + δ_clock`
-// (`0016:1386-1388`): a fragment written as late as its writer may write it then lands while its
-// mark's grace is still running, so no reclaim removes evidence a late write needs. Held here,
-// against the grace this deployed pass honours itself, so retuning either value past the other
-// fails the build.
+// (`0016:1386-1388`), and a fragment's write deadline too, `G_orphan > W_write + δ_clock`
+// (`0016:1478`): a fragment written as late as its writer may write it then lands while its
+// mark's grace is still running, so no reclaim removes evidence a late write needs.
+// `wyrd-custodian` holds both against `G_orphan`; they are held again here, against the grace this
+// deployed pass honours, so a pass that stopped reading `G_orphan` could not retune past either.
 const _: () = assert!(wyrd_custodian::gc::LATE_WRITE_DEADLINE_MILLIS < GC_GRACE_WINDOW_MILLIS);
+const _: () = assert!(
+    wyrd_custodian::gc::W_WRITE_MILLIS + wyrd_custodian::gc::DELTA_CLOCK_MILLIS
+        < GC_GRACE_WINDOW_MILLIS
+);
 
 /// The staged-write window `ReconstructionContext::staged_write_window_millis` feeds
 /// [`wyrd_custodian::reconstruction`]'s staged re-place: each destination write it sends carries
@@ -910,9 +930,9 @@ impl CustodianService {
             // sequentially (no concurrency) and GC gates every reclaim on the freshly-committed
             // reference set (`gc::referenced_fragments` never reclaims a referenced fragment), so
             // it can neither race nor reclaim a fragment reconstruction just re-placed. The grace
-            // window is DERIVED inside the role from the lease TTL ([`GC_GRACE_WINDOW_MILLIS`]) —
-            // never a magic constant — exactly as the post-restore pass derives it
-            // (`cli.rs:68-83`).
+            // window is `G_orphan` ([`GC_GRACE_WINDOW_MILLIS`]) — never a magic constant — held
+            // at compile time to be no shorter than either pending-lease TTL; the CLI's TTL is
+            // also the post-restore pass's grace (`cli.rs`).
             if fleet.len() == operator_fleet_size {
                 let gc_ctx = GcContext {
                     meta,

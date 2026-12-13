@@ -1774,3 +1774,219 @@ async fn a_reconstruction_fault_does_not_starve_the_reaper_or_the_drain() {
         "the admission slot is released"
     );
 }
+
+// ---- `G_orphan` (#1098): the grace the deployed pass reads, pinned at its boundary tick ----
+
+/// An over-age `Completing@3` upload against the manual clock at `now`, as one batch: `mpuctl`
+/// counting it under the shipped profile, the session — created 40 days before `now`, fenced an
+/// hour before — one committed part over `committed`, and the `seg:` record its attempt wrote over
+/// it.
+fn over_age_completing(id: &UploadId, committed: &ChunkRef, now: u64) -> WriteBatch {
+    let profile = Budget::shipped();
+    let stored = String::from_utf8(metadata::encode(&profile).to_vec()).unwrap();
+    let ledger = format!(
+        "{{\"count\":1,\"max_sessions\":{},\"profile\":{stored}}}",
+        profile.max_sessions()
+    );
+    let session = format!(
+        "{{\"parent\":42,\"object\":\"bucket/object\",\"created_at_millis\":{},\
+         \"clock_source\":\"wall\",\"segment_nonce\":\"{id}\",\"epoch\":3,\"attempts\":2,\
+         \"state\":{{\"kind\":\"Completing\",\"fenced_at_millis\":{},\"segments_written\":1,\
+         \"publish_target\":{{\"parent\":42,\"name\":\"bucket/object\",\"epoch\":3}}}}}}",
+        now - 40 * DAY,
+        now - 60 * 60 * 1_000
+    );
+    let chunks = String::from_utf8(metadata::encode(&vec![committed.clone()]).to_vec()).unwrap();
+    let digest = "22".repeat(32);
+    let at = now - 3 * DAY;
+    let part = format!(
+        "{{\"chunks\":{chunks},\"len\":4096,\"digest\":\"{digest}\",\
+         \"committed_at_millis\":{at},\"session_epoch\":2}}"
+    );
+    let summary = format!(
+        "{{\"chunks\":1,\"len\":4096,\"digest\":\"{digest}\",\"committed_at_millis\":{at}}}"
+    );
+    let group = metadata::SegmentGroup::new(id.as_str(), 3).unwrap();
+    let segment = metadata::SegmentRecord::new(vec![committed.clone()], 0).unwrap();
+    let one = PartNumber::new(1).unwrap();
+    WriteBatch::new()
+        .put(MPUCTL_KEY.to_vec(), canonical!(AdmissionRecord, ledger))
+        .put(mpu_key(id), canonical!(SessionRecord, session))
+        .put(part_key(id, one), canonical!(PartRecord, part))
+        .put(psum_key(id, one), canonical!(PartSummary, summary))
+        .put(
+            metadata::seg_key(&group, 0).unwrap(),
+            metadata::encode(&segment),
+        )
+}
+
+/// **`G_orphan`'s boundary tick, on the value the deployed pass reads** (#1098; `0016:1478-1480`,
+/// the clock-lifecycle row `0016:2518`). `G_orphan` is [`G_ORPHAN_MILLIS`]; this leg pins its
+/// value, 60 s, and the tick it sets. That the deployed GC pass hands GC this constant as its
+/// grace holds by construction, not by a test: `crates/server/src/custodian.rs` defines
+/// `GC_GRACE_WINDOW_MILLIS` as `G_ORPHAN_MILLIS`. The server's boundary legs
+/// (`crates/server/tests/custodian_gc.rs`, `within_grace` and `at_boundary`) pin only that the
+/// deployed loop's grace has this value; while the CLI's `LEASE_TTL_MILLIS` is also 60 s, no test
+/// can tell which of the two the loop reads. This leg also holds **both** strict bounds over the
+/// late-write deadlines: `G_orphan > W_write + δ_clock` and `G_orphan > W_repoint + W_write +
+/// δ_clock`.
+///
+/// GC's orphan-identity gate is closed until a valid marker has certified and one grace window has
+/// passed since (#1176), so the store starts with none: full passes — a deployed step, then a GC
+/// pass — until the cleanup writes the marker, then the clock moves one `G_orphan` on, and the
+/// gate is open from there. Then an over-age `Completing` upload is fenced by the reaper and its
+/// teardown drained, its committed part's fragments on the fleet: every position of the part
+/// carries a mark the drain stamped `orphaned_at` = the clock's reading. GC holds every fragment in
+/// its one pass a millisecond before `orphaned_at + G_orphan` — on the mark's own grace, the gate
+/// already open — and reclaims every one in its one pass at exactly that tick: GC's inclusive
+/// check, `now >= orphaned_at + grace`.
+#[tokio::test]
+async fn a_fence_drains_marks_reclaimable_at_exactly_g_orphan_once_the_gate_is_open() {
+    use wyrd_custodian::gc::{
+        DELTA_CLOCK_MILLIS, G_ORPHAN_MILLIS, LATE_WRITE_DEADLINE_MILLIS, W_REPOINT_MILLIS,
+    };
+    assert_eq!(
+        G_ORPHAN_MILLIS, 60_000,
+        "the deployed grace: 60 s, unchanged"
+    );
+    // Both strict bounds, at build time as `wyrd-custodian` holds them.
+    const {
+        assert!(G_ORPHAN_MILLIS > W_WRITE_MILLIS + DELTA_CLOCK_MILLIS);
+        assert!(G_ORPHAN_MILLIS > W_REPOINT_MILLIS + W_WRITE_MILLIS + DELTA_CLOCK_MILLIS);
+    };
+    assert_eq!(
+        LATE_WRITE_DEADLINE_MILLIS,
+        W_REPOINT_MILLIS + W_WRITE_MILLIS + DELTA_CLOCK_MILLIS
+    );
+
+    // No marker: the gate is shut until the cleanup certifies.
+    let meta = MemMeta {
+        kv: Mutex::new(HashMap::new()),
+    };
+    let servers: Vec<MemDServer> = (0..=3).map(|_| MemDServer::default()).collect();
+    let fleet: Vec<(DServerId, &dyn ChunkStore)> = servers
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (i as DServerId, s as &dyn ChunkStore))
+        .collect();
+    let coord = MemCoordination::new();
+    let (zone, custodian) = elect(&coord).await;
+    let gc = GcContext {
+        meta: &meta,
+        fleet: &fleet,
+        grace_window_millis: G_ORPHAN_MILLIS,
+        expired_pending: ExpiredPendingPolicy::Defer,
+    };
+    let gc_pass = |now: u64| {
+        let (zone, custodian, gc) = (&zone, &custodian, &gc);
+        async move {
+            reconcile_step(zone, custodian, Some(gc), None, None, None, None, now)
+                .await
+                .unwrap()
+        }
+    };
+    let clock = ManualClock::new(T0);
+
+    // 1. Full passes until the marker is written; then one grace window.
+    let mut certified = None;
+    for _ in 0..4 {
+        deployed_step(&meta, &fleet, &clock).await;
+        gc_pass(wyrd_testkit::Clock::now_millis(&clock)).await;
+        if let Some(marker) = meta.get(MARKER_KEY).await.unwrap() {
+            certified = Some(Marker::decode(&marker).expect("a marker the gate reads"));
+            break;
+        }
+    }
+    let certified = certified.expect("the cleanup certifies an empty ledger within four passes");
+    clock.advance(G_ORPHAN_MILLIS);
+    let fenced_at = wyrd_testkit::Clock::now_millis(&clock);
+    assert!(
+        fenced_at >= certified.certified_at_millis() + G_ORPHAN_MILLIS,
+        "the gate is open from here on"
+    );
+
+    // 2. An over-age `Completing` upload, its part's fragments on the fleet; the reaper fences it
+    //    and its teardown drains, the clock still.
+    let id = UploadId::new("b2".repeat(16)).unwrap();
+    let committed = rs21(0xB2_0001, [1, 2, 3]);
+    let seeded = over_age_completing(&id, &committed, fenced_at);
+    assert_eq!(meta.commit(seeded).await.unwrap(), CommitOutcome::Committed);
+    let marked = positions(&committed);
+    for &(dserver, at) in &marked {
+        servers[dserver as usize].put(at).await;
+    }
+    for step in 0.. {
+        if meta.get(&mpu_key(&id)).await.unwrap().is_none() {
+            break;
+        }
+        assert!(step < 4, "the upload is torn down within four steps");
+        deployed_step(&meta, &fleet, &clock).await;
+    }
+    assert!(
+        meta.scan(b"retire:").await.unwrap().is_empty(),
+        "nothing is owed"
+    );
+    for &(dserver, at) in &marked {
+        let mark = meta
+            .get(&metadata::orphan_key(dserver, at))
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("a mark on {dserver}/{at:?}"));
+        let mark = metadata::decode_orphan_mark(&mark).unwrap();
+        assert_eq!(
+            mark.orphaned_at_millis(),
+            fenced_at,
+            "stamped by the one clock"
+        );
+        assert!(!mark.is_reclaiming());
+    }
+    let present = || async {
+        let mut present = 0;
+        for &(dserver, at) in &marked {
+            if servers[dserver as usize]
+                .get_fragment(at)
+                .await
+                .unwrap()
+                .is_some()
+            {
+                present += 1;
+            }
+        }
+        present
+    };
+
+    // 3. One tick before `orphaned_at + G_orphan`: held on the mark's own grace.
+    gc_pass(fenced_at + G_ORPHAN_MILLIS - 1).await;
+    assert_eq!(
+        present().await,
+        marked.len(),
+        "nothing reclaimed a tick early"
+    );
+    for &(dserver, at) in &marked {
+        assert!(
+            meta.get(&metadata::orphan_key(dserver, at))
+                .await
+                .unwrap()
+                .is_some(),
+            "the mark on {dserver}/{at:?} stands"
+        );
+    }
+
+    // 4. At exactly `orphaned_at + G_orphan`: every fragment reclaimed, by that one pass.
+    let reclaimed = gc_pass(fenced_at + G_ORPHAN_MILLIS).await;
+    assert_eq!(reclaimed, Reconciled::Changed);
+    assert_eq!(
+        present().await,
+        0,
+        "every fragment reclaimed at the boundary tick"
+    );
+    for &(dserver, at) in &marked {
+        assert!(
+            meta.get(&metadata::orphan_key(dserver, at))
+                .await
+                .unwrap()
+                .is_none(),
+            "the mark on {dserver}/{at:?} is gone with its fragment"
+        );
+    }
+}

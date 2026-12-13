@@ -291,7 +291,9 @@ struct SessionRecordWire {
 /// [`Budget`] omit one too. The writer-side routes are the one creation route Create uses
 /// (`SessionRecord::open`, crate-private, #894), which can only mint an `Open` session, and the
 /// transitions of a record that already decoded: the teardowns ([`Self::open_teardown`],
-/// [`Self::completing_teardown`]), which change only `epoch` and `state`, the Complete fence
+/// [`Self::completing_teardown`]), which change only `epoch` and `state`, the reaper's
+/// `W_completing` rollback ([`Self::completing_rollback`], #1098), which changes only `epoch` and
+/// `state` too, the Complete fence
 /// and its release (`SessionRecord::complete_fence` and `SessionRecord::fence_released`,
 /// crate-private, #1007), which also move `attempts`, the segment cursor's move
 /// (`SessionRecord::with_segments_written`, crate-private, #1009), which changes only
@@ -554,6 +556,31 @@ impl SessionRecord {
         })
     }
 
+    /// The **`W_completing` rollback of a `Completing@E` session** (0016 D-E, `0016:568-580`,
+    /// pseudocode `0016:2197-2199`): this session back at `Open@E+1`, and the one obligation to
+    /// commit with it under `require_absent`, `retire:records:s:<upload-id>:<E>` owing
+    /// `{seg: <nonce, E>}` ([`Self::attempt_segment_group`]) — the deleter of exactly the segment
+    /// records this attempt wrote, and of no later epoch's. It is Complete's own release from a
+    /// segment cursor above 0 (`complete::OwnFence::release_batch`, `0016:664`), taken by the
+    /// reaper for a completer that is gone, and it is that release at **every** cursor, as 0016's
+    /// pseudocode spells the rollback (`0016:2197-2199`): `attempts` stays as the fence left it,
+    /// charged, and the obligation is installed. At cursor 0 that is not what Complete's own
+    /// release does — it gives the attempt back and installs nothing. A segment batch moves the
+    /// cursor in the commit that writes its records, so a cursor of 0 means the attempt wrote
+    /// none: the obligation's drain then reads one empty range, and the client is left one
+    /// Complete attempt fewer. The epoch bump is what invalidates any publication batch the
+    /// crashed completer might still land (`0016:1927-1928`).
+    ///
+    /// `upload_id` is the one the session's `mpu:` key names. `None` unless the session is
+    /// `Completing` below `u64::MAX`: every fence bumps the epoch (`0016:704-708`).
+    pub fn completing_rollback(&self, upload_id: &UploadId) -> Option<CompletingRollback> {
+        let group = self.attempt_segment_group()?;
+        Some(CompletingRollback {
+            session: self.fence_released(self.attempts)?,
+            records: RetireObligation::attempt_segments(upload_id, group),
+        })
+    }
+
     /// The **Complete fence of an `Open@E` session** (`0016:661`): this session at
     /// `Completing@E+1`, stamped `fenced_at_millis`, with no segment written yet, its publish
     /// target its own `parent` and `object` at the new epoch, and one more Complete fence spent
@@ -718,6 +745,25 @@ impl CompletingTeardown {
     }
 
     /// The `retire:records:` obligation, `{seg}`.
+    pub const fn records(&self) -> &RetireObligation {
+        &self.records
+    }
+}
+
+/// What [`SessionRecord::completing_rollback`] mints, committed together or not at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletingRollback {
+    session: SessionRecord,
+    records: RetireObligation,
+}
+
+impl CompletingRollback {
+    /// The session at `Open@E+1`, `attempts` as the fence left them.
+    pub const fn session(&self) -> &SessionRecord {
+        &self.session
+    }
+
+    /// The `retire:records:` obligation, `{seg}` for the attempt at `E`.
     pub const fn records(&self) -> &RetireObligation {
         &self.records
     }
@@ -912,6 +958,56 @@ mod open_teardown {
         );
         for state in [r#"{"kind":"Open"}"#, r#"{"kind":"Aborting"}"#, &completed] {
             assert_eq!(session(state, 3).completing_teardown(&id), None, "{state}");
+        }
+    }
+
+    /// [`SessionRecord::completing_rollback`]: only `Completing` below `u64::MAX` has one, minting
+    /// `Open@E+1` with the fence stamps dropped and `attempts` as the fence left them, and
+    /// `{seg: (nonce, E)}` decoding against its key — whatever the segment cursor says.
+    #[test]
+    fn only_a_completing_session_rolls_back_and_its_obligation_matches_its_key() {
+        let completing = |epoch: u64, written: u32| {
+            format!(
+                "{{\"kind\":\"Completing\",\"fenced_at_millis\":900,\
+                 \"segments_written\":{written},\
+                 \"publish_target\":{{\"parent\":42,\"name\":\"o\",\"epoch\":{epoch}}}}}"
+            )
+        };
+        let id = UploadId::new("ab".repeat(16)).expect("an upload id");
+        let token = RetireToken::Session {
+            upload_id: id.clone(),
+            epoch: 3,
+            part: None,
+        };
+        let group = SegmentGroup::new("0123456789abcdef0123456789abcdef", 3).expect("a group");
+        for written in [0, 2] {
+            let rollback = session(&completing(3, written), 3).completing_rollback(&id);
+            let rollback = rollback.expect("Completing@3 rolls back");
+            // `attempts` 1 as the fence left it (the test sessions carry 1): charged, not given back.
+            assert_eq!(rollback.session(), &session(r#"{"kind":"Open"}"#, 4));
+            let records = rollback.records();
+            assert_eq!(records.key(), retire_key(RetireMode::Records, &token));
+            let value = metadata::encode(records.payload());
+            let decoded = decode_retire_obligation(&records.key(), &value).expect("it decodes");
+            let payload = records.payload().clone();
+            assert_eq!(decoded, (RetireMode::Records, token.clone(), payload));
+            assert!(!records.payload().session() && records.payload().parts().is_none());
+            assert_eq!(
+                records.payload().segments(),
+                Some(&group),
+                "written {written}"
+            );
+        }
+
+        let last = session(&completing(u64::MAX, 0), u64::MAX);
+        assert_eq!(last.completing_rollback(&id), None);
+        let completed = format!(
+            "{{\"kind\":\"Completed\",\"completion\":{{\"inode\":7,\"version\":1,\"etag\":\
+             \"{0}-1\",\"completed_at_millis\":950,\"complete_fingerprint\":\"{0}\"}}}}",
+            "ab".repeat(32)
+        );
+        for state in [r#"{"kind":"Open"}"#, r#"{"kind":"Aborting"}"#, &completed] {
+            assert_eq!(session(state, 3).completing_rollback(&id), None, "{state}");
         }
     }
 }

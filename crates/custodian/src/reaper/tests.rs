@@ -13,12 +13,13 @@ use tracing_subscriber::layer::SubscriberExt;
 use wyrd_core::metadata::{self, ChunkRef, EcScheme, SegmentNonce, MAX_VALUE_BYTES};
 use wyrd_core::multipart::create::{create_session, CreateRequest, CreateRuntime};
 use wyrd_core::multipart::{
-    mpu_key, part_key, psum_key, retire_session_range, sidx_key, CreateOutcome, OwnedEntry,
-    PartNumber, PartRecord, PartSummary, Refusal, RetireMode, SlotRecord, StagedPlacement,
-    MAX_INFLIGHT_PARTS, MAX_PART_NUMBER, SLOT_INDEX_WIDTH, TOKEN_HEX_LEN, WALL_CLOCK_SOURCE,
+    decode_retire_obligation, mpu_key, part_key, psum_key, retire_key, retire_session_range,
+    sidx_key, CreateOutcome, OwnedEntry, PartNumber, PartRecord, PartScope, PartSummary, Refusal,
+    RetireMode, RetirePayload, RetireToken, SlotRecord, StagedPlacement, MAX_INFLIGHT_PARTS,
+    MAX_PART_NUMBER, SLOT_INDEX_WIDTH, TOKEN_HEX_LEN, WALL_CLOCK_SOURCE,
 };
 use wyrd_testkit::ManualClock;
-use wyrd_traits::{BoxError, ChunkId, CommitUnknownResult, ScanPage};
+use wyrd_traits::{BoxError, ChunkId, CommitUnknownResult, Precondition, ScanPage};
 
 use super::*;
 
@@ -62,6 +63,8 @@ struct Store {
     failing_ledger_read: Option<u32>,
     /// Set while an interleaved write runs: its own reads are plain ones, never counted or hooked.
     interleaving: AtomicBool,
+    /// Every batch handed to [`MetadataStore::commit`], in order, whatever became of it.
+    sent: Mutex<Vec<WriteBatch>>,
 }
 
 /// A commit whose outcome the store does not report (`wyrd_traits::CommitUnknownResult`).
@@ -228,6 +231,7 @@ impl MetadataStore for Store {
     }
 
     async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+        self.sent.lock().unwrap().push(batch.clone());
         if self.failing_commits {
             return Err(BoxError::from("an injected commit fault"));
         }
@@ -518,13 +522,17 @@ fn the_windows_and_the_default_policy_are_the_shipped_values() {
     assert_eq!(W_OPEN_MILLIS, 604_800_000);
     assert_eq!(W_SESSION_MILLIS, 2_592_000_000);
     assert_eq!(W_TOMBSTONE_MILLIS, 120_000);
+    // `W_completing`: fifteen minutes (#625's value, `0016:3084`).
+    assert_eq!(W_COMPLETING_MILLIS, 900_000);
     let policy = ReaperPolicy::default();
     assert_eq!(policy.w_open_millis, W_OPEN_MILLIS);
     assert_eq!(policy.w_session_millis, W_SESSION_MILLIS);
+    assert_eq!(policy.w_completing_millis, W_COMPLETING_MILLIS);
     assert_eq!(policy.profile, Budget::shipped());
     assert_eq!(policy.tombstone(), Tombstone::Window(W_TOMBSTONE_MILLIS));
     assert_eq!(Arm::Idle.as_str(), "idle");
     assert_eq!(Arm::Ceiling.as_str(), "residency-ceiling");
+    assert_eq!(Arm::Rollback.as_str(), "completing-rollback");
 }
 
 /// The comparison is of the whole stored profile, and a ledger that is absent or that does not
@@ -651,6 +659,7 @@ async fn each_arm_judges_at_its_boundary() {
         Pass {
             fenced_idle: 3,
             fenced_ceiling: 1,
+            rolled_back: 0,
             lost: 0,
             unknown: 0,
             held: 1,
@@ -686,6 +695,495 @@ async fn each_arm_judges_at_its_boundary() {
     assert_eq!(log.matches("reaper-session-held").count(), 1, "{log}");
     assert!(log.contains("arm=\"residency-ceiling\""), "{log}");
     assert!(log.contains("fenced an abandoned upload"), "{log}");
+}
+
+// ───────────────────────────── the `Completing` arms (#1098) ─────────────────────────────
+
+/// The `Completing` fence epoch every session below is at.
+const E: u64 = 3;
+
+/// A `Completing@E` session of `id`, created at `created`, fenced at `fenced`, under `clock`, two
+/// Complete fences spent and two segments written.
+fn completing_at(id: &UploadId, created: u64, fenced: u64, clock: &str) -> (Vec<u8>, Bytes) {
+    completing_epoch(id, created, fenced, clock, E)
+}
+
+/// [`completing_at`], at fence epoch `epoch`.
+fn completing_epoch(
+    id: &UploadId,
+    created: u64,
+    fenced: u64,
+    clock: &str,
+    epoch: u64,
+) -> (Vec<u8>, Bytes) {
+    let json = format!(
+        "{{\"parent\":42,\"object\":\"bucket/{id}\",\"created_at_millis\":{created},\
+         \"clock_source\":\"{clock}\",\"segment_nonce\":\"{id}\",\"epoch\":{epoch},\
+         \"attempts\":2,\"state\":{{\"kind\":\"Completing\",\"fenced_at_millis\":{fenced},\
+         \"segments_written\":2,\"publish_target\":{{\"parent\":42,\"name\":\"bucket/{id}\",\
+         \"epoch\":{epoch}}}}}}}"
+    );
+    (mpu_key(id), canonical!(SessionRecord, json))
+}
+
+/// A wall-clocked `Completing@E` session of `id`.
+fn completing(id: &UploadId, created: u64, fenced: u64) -> (Vec<u8>, Bytes) {
+    completing_at(id, created, fenced, WALL_CLOCK_SOURCE)
+}
+
+/// `id`'s session at `epoch` in `state` (a JSON object), two Complete fences spent, created at
+/// `created` on the wall clock: the bytes a fence of the `Completing@E` session above puts.
+fn after_fence(id: &UploadId, created: u64, epoch: u64, state: &str) -> Bytes {
+    let json = format!(
+        "{{\"parent\":42,\"object\":\"bucket/{id}\",\"created_at_millis\":{created},\
+         \"clock_source\":\"{WALL_CLOCK_SOURCE}\",\"segment_nonce\":\"{id}\",\"epoch\":{epoch},\
+         \"attempts\":2,\"state\":{state}}}"
+    );
+    canonical!(SessionRecord, json)
+}
+
+/// The `retire:` token of `id`'s attempt at [`E`].
+fn attempt_token(id: &UploadId) -> RetireToken {
+    RetireToken::Session {
+        upload_id: id.clone(),
+        epoch: E,
+        part: None,
+    }
+}
+
+/// `id`'s attempt's segment group: its own nonce (the id, in these records) at [`E`].
+fn attempt_group(id: &UploadId) -> metadata::SegmentGroup {
+    metadata::SegmentGroup::new(id.as_str(), E).expect("a group")
+}
+
+/// Every `retire:` record of `id` in `store`, decoded: its mode and payload, by key.
+fn owed(store: &Store, id: &UploadId) -> BTreeMap<Vec<u8>, (RetireMode, RetirePayload)> {
+    store
+        .snapshot()
+        .into_iter()
+        .filter(|(key, _)| {
+            key.starts_with(&retire_session_range(RetireMode::Bytes, id))
+                || key.starts_with(&retire_session_range(RetireMode::Records, id))
+        })
+        .map(|(key, value)| {
+            let (mode, _, payload) = decode_retire_obligation(&key, &value).expect("it decodes");
+            (key, (mode, payload))
+        })
+        .collect()
+}
+
+/// Assert `id` was rolled back: exactly `Open@E+1`, attempts kept, and beside it exactly one
+/// obligation, `retire:records:s:<id>:<E>` owing `{seg: <nonce, E>}` and nothing else.
+fn assert_rolled_back(store: &Store, id: &UploadId, created: u64) {
+    assert_eq!(
+        store.value(&mpu_key(id)),
+        Some(after_fence(id, created, E + 1, r#"{"kind":"Open"}"#)),
+        "{id} at exactly Open@E+1"
+    );
+    let owed = owed(store, id);
+    let key = retire_key(RetireMode::Records, &attempt_token(id));
+    assert_eq!(
+        owed.keys().collect::<Vec<_>>(),
+        [&key],
+        "{id} owes one record obligation"
+    );
+    let (_, payload) = &owed[&key];
+    assert_eq!(
+        payload.segments(),
+        Some(&attempt_group(id)),
+        "{id}: this attempt's segments"
+    );
+    assert!(
+        !payload.session() && payload.parts().is_none(),
+        "{id}: and nothing else"
+    );
+}
+
+/// Assert `id` was fenced straight to `Aborting@E+1` with both teardown obligations:
+/// `retire:bytes:s:<id>:<E>` owing `{session, all}` and `retire:records:s:<id>:<E>` owing
+/// `{seg: <nonce, E>}` — and no other.
+fn assert_fenced_to_aborting(store: &Store, id: &UploadId, created: u64) {
+    assert_eq!(
+        store.value(&mpu_key(id)),
+        Some(after_fence(id, created, E + 1, r#"{"kind":"Aborting"}"#)),
+        "{id} at exactly Aborting@E+1"
+    );
+    let owed = owed(store, id);
+    let bytes = retire_key(RetireMode::Bytes, &attempt_token(id));
+    let records = retire_key(RetireMode::Records, &attempt_token(id));
+    assert_eq!(owed.len(), 2, "{id} owes exactly two obligations: {owed:?}");
+    let (mode, payload) = &owed[&bytes];
+    assert_eq!(*mode, RetireMode::Bytes);
+    assert!(
+        payload.session() && payload.parts() == Some(&PartScope::All),
+        "{id}: {payload:?}"
+    );
+    let (mode, payload) = &owed[&records];
+    assert_eq!(*mode, RetireMode::Records);
+    assert_eq!(
+        payload.segments(),
+        Some(&attempt_group(id)),
+        "{id}: this attempt's segments"
+    );
+}
+
+/// The `Completing` arms judge at their exact and neighbouring ticks (`0016:2190-2199`). The
+/// residency ceiling is measured from `created_at_millis` and fences one millisecond past
+/// `W_session` — to `Aborting@E+1`, with both obligations — and not at it nor a millisecond before;
+/// over-age, a fence as recent as `now` does not keep the session (residency first, X79). The
+/// rollback is measured from `fenced_at_millis` and rolls a session back one millisecond past
+/// `W_completing` — to `Open@E+1`, with its attempt's `{seg}` — and not at it nor a millisecond
+/// before. A fence stamped ahead of the reaper's clock by more than `δ_clock` is held, not judged;
+/// one exactly `δ_clock` ahead is judged — but only once the ceiling has passed the session: an
+/// over-age session is fenced to `Aborting@E+1` even with its fence stamped past `δ_clock` ahead,
+/// because residency is judged before the fence's stamp is read (`0016:1919-1927`). A
+/// `created_at_millis` stamped ahead by more than `δ_clock` is held before either exit is judged,
+/// one exactly `δ_clock` ahead is judged: both carry a fence past `W_completing` (a clock set back
+/// between Create and Complete), so without the hold the first would be rolled back like the
+/// second.
+#[tokio::test]
+async fn the_completing_arms_judge_at_their_exact_and_neighbouring_ticks() {
+    let local = profile(1_500);
+    let (ceiling_before, ceiling_at, ceiling_past) = (&upload(0x40), &upload(0x41), &upload(0x42));
+    let (rollback_before, rollback_at, rollback_past) =
+        (&upload(0x43), &upload(0x44), &upload(0x45));
+    let (over_age_fresh_fence, fence_ahead, fence_skewed) =
+        (&upload(0x46), &upload(0x47), &upload(0x48));
+    let (over_age_fence_ahead, created_skewed, created_ahead) =
+        (&upload(0x49), &upload(0x4a), &upload(0x4b));
+    let young = T - 2 * DAY;
+    let fresh = T - 60_000;
+    let stale_fence = T - W_COMPLETING_MILLIS - 60_000;
+    let records = vec![
+        ledger(9, &local),
+        completing(ceiling_before, T - W_SESSION_MILLIS + 1, fresh),
+        completing(ceiling_at, T - W_SESSION_MILLIS, fresh),
+        completing(ceiling_past, T - W_SESSION_MILLIS - 1, fresh),
+        completing(rollback_before, young, T - W_COMPLETING_MILLIS + 1),
+        completing(rollback_at, young, T - W_COMPLETING_MILLIS),
+        completing(rollback_past, young, T - W_COMPLETING_MILLIS - 1),
+        completing(over_age_fresh_fence, T - 40 * DAY, T),
+        completing(fence_ahead, young, T + DELTA_CLOCK_MILLIS + 1),
+        completing(fence_skewed, young, T + DELTA_CLOCK_MILLIS),
+        completing(
+            over_age_fence_ahead,
+            T - 40 * DAY,
+            T + DELTA_CLOCK_MILLIS + 1,
+        ),
+        completing(created_skewed, T + DELTA_CLOCK_MILLIS, stale_fence),
+        completing(created_ahead, T + HOUR, stale_fence),
+    ];
+    let store = Store::seeded(records);
+    let seeded = store.snapshot();
+
+    let (pass, log) = judge(&store, &policy(local)).await;
+
+    let pass = pass.expect("the profile matches");
+    assert_eq!(
+        pass,
+        Pass {
+            fenced_idle: 0,
+            fenced_ceiling: 3,
+            rolled_back: 2,
+            lost: 0,
+            unknown: 0,
+            held: 2,
+            foreign: 0,
+            kept: 5,
+            whole: true,
+        }
+    );
+    assert_eq!(pass.outcome(), Reconciled::Blocked);
+    assert_fenced_to_aborting(&store, ceiling_past, T - W_SESSION_MILLIS - 1);
+    assert_fenced_to_aborting(&store, over_age_fresh_fence, T - 40 * DAY);
+    assert_fenced_to_aborting(&store, over_age_fence_ahead, T - 40 * DAY);
+    assert_rolled_back(&store, rollback_past, young);
+    assert_rolled_back(&store, created_skewed, T + DELTA_CLOCK_MILLIS);
+    for id in [
+        ceiling_before,
+        ceiling_at,
+        rollback_before,
+        rollback_at,
+        fence_ahead,
+        fence_skewed,
+        created_ahead,
+    ] {
+        let key = mpu_key(id);
+        assert_eq!(store.value(&key), seeded.get(&key).cloned(), "{id} kept");
+        assert!(owed(&store, id).is_empty(), "{id} owes nothing");
+    }
+    let held = |id: &UploadId, stamp: &str| {
+        log.lines().any(|line| {
+            line.contains("hold=\"stamp-ahead-of-clock\"")
+                && line.contains(&format!("mpu:{id}"))
+                && line.contains(stamp)
+        })
+    };
+    assert!(held(fence_ahead, "fenced_at_millis"), "{log}");
+    assert!(held(created_ahead, "created_at_millis"), "{log}");
+    assert_eq!(log.matches("stamp-ahead-of-clock").count(), 2, "{log}");
+    assert!(log.contains("arm=\"completing-rollback\""), "{log}");
+    assert!(log.contains("to=\"Open\""), "{log}");
+    assert!(log.contains("to=\"Aborting\""), "{log}");
+    assert!(
+        log.contains("monotonic_counter.reaper_sessions_rolled_back=2"),
+        "{log}"
+    );
+}
+
+/// Each `Completing` exit is **one** batch: `require(mpu:<id> == bytes read)`, `require_absent` on
+/// every obligation key, the session put at its next epoch, every obligation put — the restore
+/// fence's shape (`fence_batch`), with no slot pins and nothing else. The over-age edge installs
+/// both obligations in it (`0016:1924-1927`), the rollback its attempt's `{seg}` alone
+/// (`0016:2197-2199`).
+#[tokio::test]
+async fn each_completing_exit_is_one_batch_installing_its_obligations() {
+    let local = profile(1_500);
+    for (over_age, created) in [(true, T - 40 * DAY), (false, T - 2 * DAY)] {
+        let id = &upload(0x50);
+        let seeded = completing(id, created, T - HOUR);
+        let store = Store::seeded([
+            ledger(1, &local),
+            seeded.clone(),
+            slot(id, 0, T - 2 * DAY, T - DAY),
+        ]);
+
+        let (pass, _) = judge(&store, &policy(local)).await;
+
+        assert_eq!(pass.expect("judged").fenced(), 1);
+        let sent = store.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "one commit, the fence (over-age {over_age})");
+        let batch = &sent[0];
+        let bytes_key = retire_key(RetireMode::Bytes, &attempt_token(id));
+        let records_key = retire_key(RetireMode::Records, &attempt_token(id));
+        let (state, owed_keys) = if over_age {
+            (r#"{"kind":"Aborting"}"#, vec![bytes_key, records_key])
+        } else {
+            (r#"{"kind":"Open"}"#, vec![records_key])
+        };
+        let mut required = vec![Precondition {
+            key: seeded.0.clone(),
+            expected: Some(seeded.1.clone()),
+        }];
+        required.extend(owed_keys.iter().map(|key| Precondition {
+            key: key.clone(),
+            expected: None,
+        }));
+        assert_eq!(batch.preconditions, required, "over-age {over_age}");
+        let put: Vec<&Vec<u8>> = batch.puts.iter().map(|(key, _)| key).collect();
+        let mut expected_puts = vec![&seeded.0];
+        expected_puts.extend(owed_keys.iter());
+        assert_eq!(put, expected_puts, "over-age {over_age}");
+        assert_eq!(batch.puts[0].1, after_fence(id, created, E + 1, state));
+        assert!(batch.deletes.is_empty(), "over-age {over_age}");
+        if over_age {
+            assert_fenced_to_aborting(&store, id, created);
+        } else {
+            assert_rolled_back(&store, id, created);
+        }
+    }
+}
+
+/// [`plan`] mints exactly the edges its table names, each to the session's next epoch: `Open` by
+/// the idle arm or the ceiling to `Aborting` with one obligation; `Completing` by the ceiling to
+/// `Aborting` with two, or by the rollback to `Open` with one. Every other pair — an `Open`
+/// session rolled back, a `Completing` one fenced as idle, an `Aborting` or `Completed` one by any
+/// arm — has no plan, so no arm can move a session along an edge core does not define.
+#[test]
+fn plan_mints_only_the_edges_its_table_names() {
+    let id = upload(0x5a);
+    let decode = |(_, bytes): (Vec<u8>, Bytes)| decode_session_record(&bytes).expect("decodes");
+    let open = decode(session_at(&id, T, WALL_CLOCK_SOURCE, 1, "Open"));
+    let completing = decode(completing(&id, T, T));
+    let aborting = decode(session_at(&id, T, WALL_CLOCK_SOURCE, 1, "Aborting"));
+    let completed = decode(completed_at(&id, WALL_CLOCK_SOURCE, T));
+    let to = |record: &SessionRecord, arm| {
+        plan(record, &id, arm).map(|planned| {
+            (
+                state_name(planned.session.state()),
+                planned.session.epoch(),
+                planned.obligations.len(),
+            )
+        })
+    };
+
+    assert_eq!(to(&open, Arm::Idle), Some(("Aborting", 2, 1)));
+    assert_eq!(to(&open, Arm::Ceiling), Some(("Aborting", 2, 1)));
+    assert_eq!(to(&open, Arm::Rollback), None);
+    assert_eq!(to(&completing, Arm::Ceiling), Some(("Aborting", E + 1, 2)));
+    assert_eq!(to(&completing, Arm::Rollback), Some(("Open", E + 1, 1)));
+    assert_eq!(to(&completing, Arm::Idle), None);
+    for arm in [Arm::Idle, Arm::Ceiling, Arm::Rollback] {
+        assert_eq!(to(&aborting, arm), None, "Aborting, {arm:?}");
+        assert_eq!(to(&completed, arm), None, "Completed, {arm:?}");
+    }
+    // The name an operator signal gives each state.
+    assert_eq!(
+        [&open, &completing, &aborting, &completed].map(|record| state_name(record.state())),
+        ["Open", "Completing", "Aborting", "Completed"]
+    );
+}
+
+/// A foreign-clocked `Completing` session is never judged — neither past `W_completing` nor past
+/// `W_session` — and it is **held** and named, as a foreign `Open` session is: no client can end
+/// it, only an operator abort. Nothing is written for it.
+#[tokio::test]
+async fn a_foreign_completing_session_is_held_and_named_never_judged() {
+    let local = profile(1_500);
+    let (stale, over_age) = (&upload(0x51), &upload(0x52));
+    let store = Store::seeded([
+        ledger(2, &local),
+        completing_at(stale, T - 2 * DAY, T - DAY, "logical"),
+        completing_at(over_age, T - 40 * DAY, T - DAY, "logical"),
+    ]);
+    let before = store.snapshot();
+
+    let (pass, log) = judge(&store, &policy(local)).await;
+
+    let pass = pass.expect("judged");
+    assert_eq!((pass.held, pass.foreign, pass.fenced()), (2, 2, 0));
+    assert_eq!(pass.outcome(), Reconciled::Blocked);
+    assert_eq!(store.snapshot(), before, "nothing written");
+    assert!(store.sent.lock().unwrap().is_empty(), "nothing sent");
+    for id in [stale, over_age] {
+        let key = format!("mpu:{id}");
+        assert!(
+            log.lines().any(|line| line.contains("reaper-session-held")
+                && line.contains("hold=\"foreign-clock\"")
+                && line.contains(&key)
+                && line.contains("a Completing session")),
+            "{key} held for its clock:\n{log}"
+        );
+    }
+}
+
+/// A `Completing` fence that loses is classified from what the store holds, over every obligation
+/// key it required absent, as the operator abort's is: a session the completer moved between the
+/// read and the fence (a segment batch landing) is contention, judged again next pass; an
+/// obligation key present beside the unchanged session — the rollback's `{seg}`, or either of the
+/// over-age edge's two — is damage, held and named; an outcome the store could not report is
+/// counted on its own, neither fenced nor held.
+#[tokio::test]
+async fn a_lost_completing_fence_is_classified_from_the_store() {
+    let local = profile(1_500);
+    // Moved: the completer's next segment batch lands just before the rollback commits.
+    let id = &upload(0x53);
+    let seeded = completing(id, T - 2 * DAY, T - HOUR);
+    let store = Store::seeded([ledger(1, &local), seeded.clone()]);
+    let moved = {
+        let json = format!(
+            "{{\"parent\":42,\"object\":\"bucket/{id}\",\"created_at_millis\":{},\
+             \"clock_source\":\"{WALL_CLOCK_SOURCE}\",\"segment_nonce\":\"{id}\",\"epoch\":{E},\
+             \"attempts\":2,\"state\":{{\"kind\":\"Completing\",\"fenced_at_millis\":{},\
+             \"segments_written\":3,\"publish_target\":{{\"parent\":42,\"name\":\"bucket/{id}\",\
+             \"epoch\":{E}}}}}}}",
+            T - 2 * DAY,
+            T - HOUR
+        );
+        canonical!(SessionRecord, json)
+    };
+    *store.interleaved.lock().unwrap() =
+        Some(WriteBatch::new().put(seeded.0.clone(), moved.clone()));
+    let (pass, log) = judge(&store, &policy(local)).await;
+    let pass = pass.expect("judged");
+    assert_eq!((pass.lost, pass.held, pass.fenced()), (1, 0, 0), "{log}");
+    assert_eq!(pass.outcome(), Reconciled::Partial);
+    assert_eq!(
+        store.value(&seeded.0),
+        Some(moved),
+        "the completer's write stands"
+    );
+    assert!(owed(&store, id).is_empty());
+
+    // Taken: an obligation key already present beside the unchanged session.
+    for (created, mode) in [
+        (T - 2 * DAY, RetireMode::Records),
+        (T - 40 * DAY, RetireMode::Bytes),
+        (T - 40 * DAY, RetireMode::Records),
+    ] {
+        let id = &upload(0x54);
+        let taken = retire_key(mode, &attempt_token(id));
+        let store = Store::seeded([
+            ledger(1, &local),
+            completing(id, created, T - HOUR),
+            (taken.clone(), Bytes::from_static(b"{}")),
+        ]);
+        let before = store.snapshot();
+        let (pass, log) = judge(&store, &policy(local)).await;
+        let pass = pass.expect("judged");
+        assert_eq!(
+            (pass.held, pass.lost, pass.fenced()),
+            (1, 0, 0),
+            "{mode:?}: {log}"
+        );
+        assert!(log.contains("hold=\"obligation-key-taken\""), "{log}");
+        assert!(log.contains("unchanged Completing session"), "{log}");
+        assert!(log.contains(&String::from_utf8(taken).unwrap()), "{log}");
+        assert_eq!(store.snapshot(), before);
+    }
+
+    // Unknown: the rollback's commit answers an outcome the store cannot report, having landed.
+    let id = &upload(0x55);
+    let store = Store::seeded([ledger(1, &local), completing(id, T - 2 * DAY, T - HOUR)]);
+    store.unknown_at_next_commit(Unknown {
+        lands: true,
+        may_still_commit: false,
+    });
+    let (pass, log) = judge(&store, &policy(local)).await;
+    let pass = pass.expect("judged");
+    assert_eq!((pass.unknown, pass.held, pass.fenced()), (1, 0, 0), "{log}");
+    assert_eq!(pass.outcome(), Reconciled::Blocked);
+    assert!(log.contains("reaper-fence-outcome-unknown"), "{log}");
+    assert!(log.contains("arm=\"completing-rollback\""), "{log}");
+    assert_rolled_back(&store, id, T - 2 * DAY);
+}
+
+/// A `Completing` session at the last epoch has no fence: over-age or stale, it is held as
+/// `epoch-exhausted` and named, never sent a batch that could not bump it.
+#[tokio::test]
+async fn a_completing_session_at_the_last_epoch_is_held() {
+    let local = profile(1_500);
+    let (stale, over_age) = (&upload(0x56), &upload(0x57));
+    let store = Store::seeded([
+        ledger(2, &local),
+        completing_epoch(stale, T - 2 * DAY, T - HOUR, WALL_CLOCK_SOURCE, u64::MAX),
+        completing_epoch(
+            over_age,
+            T - 40 * DAY,
+            T - HOUR,
+            WALL_CLOCK_SOURCE,
+            u64::MAX,
+        ),
+    ]);
+    let before = store.snapshot();
+
+    let (pass, log) = judge(&store, &policy(local)).await;
+
+    assert_eq!(pass.expect("judged").held, 2);
+    assert_eq!(log.matches("hold=\"epoch-exhausted\"").count(), 2, "{log}");
+    assert!(log.contains("Completing at the last epoch"), "{log}");
+    assert!(store.sent.lock().unwrap().is_empty());
+    assert_eq!(store.snapshot(), before);
+}
+
+/// A profile mismatch refuses the pass before it reads a `Completing` session: a stale one and an
+/// over-age one are neither rolled back nor fenced, and nothing is sent.
+#[tokio::test]
+async fn a_refused_pass_rolls_back_and_fences_no_completing_session() {
+    let local = profile(1_500);
+    let store = Store::seeded([
+        ledger(2, &profile(3_000)),
+        completing(&upload(0x58), T - 2 * DAY, T - HOUR),
+        completing(&upload(0x59), T - 40 * DAY, T - HOUR),
+    ]);
+    let before = store.snapshot();
+
+    let (pass, log) = judge(&store, &policy(local)).await;
+
+    assert_eq!(pass, None);
+    assert!(log.contains("refused before acting"), "{log}");
+    assert!(store.sent.lock().unwrap().is_empty());
+    assert_eq!(store.snapshot(), before);
 }
 
 /// What the pass cannot judge or read, it holds — named, counted, the pass [`Reconciled::Blocked`]
@@ -1721,7 +2219,7 @@ async fn largest_fence_fits_both_batch_budgets() {
         &session_key,
         &read,
         teardown.session(),
-        slice::from_ref(teardown.obligation()),
+        std::slice::from_ref(teardown.obligation()),
     );
     let batch = pin_slots(batch, &upload, MAX_INFLIGHT_PARTS, &slots).expect("pins");
 

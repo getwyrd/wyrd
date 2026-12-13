@@ -9562,7 +9562,7 @@ mod reaper_rows {
     }
 
     /// Whether any fragment position of `chunk` carries an `orphan:` mark.
-    async fn any_marked(meta: &dyn MetadataStore, chunk: &ChunkRef) -> bool {
+    pub(super) async fn any_marked(meta: &dyn MetadataStore, chunk: &ChunkRef) -> bool {
         for (i, &dserver) in chunk.placement.iter().enumerate() {
             let at = FragmentId {
                 chunk: chunk.id,
@@ -9726,7 +9726,7 @@ mod reaper_rows {
     const W: u64 = wyrd_custodian::reaper::W_TOMBSTONE_MILLIS;
 
     /// The admission count `meta` holds.
-    async fn counted(meta: &dyn MetadataStore) -> u64 {
+    pub(super) async fn counted(meta: &dyn MetadataStore) -> u64 {
         let ledger = meta.get(MPUCTL_KEY).await.unwrap().expect("the ledger");
         decode_admission_record(&ledger).unwrap().count()
     }
@@ -10254,11 +10254,11 @@ mod operator_abort_rows {
     /// fence request's transit and its commit twice over; a cut past the abort's end lets it
     /// finish.
     const CUT_SPAN_MICROS: u64 = 8_000;
-    const CUT_STEP_MICROS: u64 = 250;
+    pub(super) const CUT_STEP_MICROS: u64 = 250;
 
     /// How long after a cut the row waits before it reads: past the two hops a sent commit has
     /// left, so whatever the abort sent has landed.
-    const LAND_MILLIS: u64 = 10;
+    pub(super) const LAND_MILLIS: u64 = 10;
 
     fn upload() -> UploadId {
         UploadId::new("0f".repeat(16)).expect("32 lowercase-hex characters")
@@ -10473,10 +10473,10 @@ mod operator_abort_rows {
     /// the store's side of the commit, so it is deliberately left running when the caller drops
     /// its handle — the fault these rows inject. Counts the commits that reached the store and
     /// those answered.
-    struct Sent {
-        inner: Arc<SimTikvMetadataStore>,
-        sent: AtomicU32,
-        answered: AtomicU32,
+    pub(super) struct Sent {
+        pub(super) inner: Arc<SimTikvMetadataStore>,
+        pub(super) sent: AtomicU32,
+        pub(super) answered: AtomicU32,
     }
 
     #[async_trait]
@@ -10735,19 +10735,19 @@ mod operator_abort_rows {
     // ---- the operator abort against a live Complete ----
 
     /// The upload the race rows create and complete.
-    fn racer() -> UploadId {
+    pub(super) fn racer() -> UploadId {
         UploadId::new("0e".repeat(16)).expect("32 lowercase-hex characters")
     }
 
     /// The segment nonce Create mints for it.
-    fn racer_nonce() -> SegmentNonce {
+    pub(super) fn racer_nonce() -> SegmentNonce {
         SegmentNonce::new("e0".repeat(16)).expect("32 lowercase-hex characters")
     }
 
     /// The group the Complete writes its segments under. The session is created at `Open@0`, so
     /// the Complete's fence puts it at `Completing@1`, and an operator abort that wins fences that
     /// to `Aborting@2`, naming `seg:<g>:1:`.
-    fn race_group() -> SegmentGroup {
+    pub(super) fn race_group() -> SegmentGroup {
         SegmentGroup::from_nonce(racer_nonce(), 1)
     }
 
@@ -10761,7 +10761,7 @@ mod operator_abort_rows {
 
     /// The stamps the race's Create and Complete carry, on the wall clock both name.
     const RACE_CREATED_AT: u64 = 1_000;
-    const RACE_COMPLETED_AT: u64 = 2_000;
+    pub(super) const RACE_COMPLETED_AT: u64 = 2_000;
 
     /// The earliest an abort starts after the Complete's fence landed. Half a millisecond off the
     /// model's grid, so no hop of the abort ties with one of the Complete; and past 1 ms, the
@@ -10777,7 +10777,7 @@ mod operator_abort_rows {
     /// [`RACE_PARTS`] parts of [`RACE_PART_CHUNKS`] one-fragment chunks planted as the part commit
     /// writes them (`part:` and `psum:` in one batch, `0016:660`), each in the codec's own
     /// spelling: the store, and the list a Complete of every part names.
-    async fn race_store() -> (Arc<SimTikvMetadataStore>, NamedParts) {
+    pub(super) async fn race_store() -> (Arc<SimTikvMetadataStore>, NamedParts) {
         let meta = Arc::new(SimTikvMetadataStore::new());
         let bucket = WriteBatch::new().put(metadata::bucket_key(BUCKET), MARKER);
         assert_eq!(meta.commit(bucket).await.unwrap(), CommitOutcome::Committed);
@@ -11441,6 +11441,816 @@ mod operator_abort_rows {
     }
 }
 
+// ---- the reaper's exits from `Completing` (#1098) ----
+
+/// The reaper's two exits from a `Completing` session (`0016:2188-2199`): a crash at every step of
+/// each, from its fence to its last drain, and the rollback's race with a live Complete's flip.
+mod completing_reaper_rows {
+    use std::sync::atomic::AtomicU32;
+
+    use super::operator_abort_rows::{
+        race_group, race_store, racer, racer_nonce, Sent, CUT_STEP_MICROS, LAND_MILLIS,
+        RACE_COMPLETED_AT,
+    };
+    use super::reaper_rows::{
+        any_marked, complete, counted, ledger, reap, BUCKET, COMPLETE_PARENT,
+    };
+    use super::*;
+    use wyrd_core::metadata::SegmentGroup;
+    use wyrd_core::multipart::{
+        psum_key, psum_range, retire_key, retire_session_range, CompleteOutcome, Digest,
+        PartSummary, Refusal, SessionState, WALL_CLOCK_SOURCE,
+    };
+    use wyrd_custodian::reaper::{W_COMPLETING_MILLIS, W_SESSION_MILLIS};
+    use wyrd_testkit::ManualClock;
+
+    const DAY: u64 = 24 * 60 * 60 * 1_000;
+    const MINUTE: u64 = 60 * 1_000;
+
+    /// The reaper's instant in the crash rows: far enough from zero that every stamp below it is
+    /// legal.
+    const NOW: u64 = 1_000 * DAY;
+
+    /// The epoch the `Completing` session is seeded at — `Open@2` fenced by a Complete. Either
+    /// exit lands at `E + 1`.
+    const E: u64 = 3;
+
+    /// The most passes the rows run to settle an exit: the rollback takes one, the ceiling's
+    /// teardown two (its terminal delete waits for the pass after its last drain).
+    const PASSES: usize = 6;
+
+    /// The reaper's two exits from `Completing`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Exit {
+        /// Created inside `W_session`, fenced more than `W_completing` ago: `Completing@3 →
+        /// Open@4` with `retire:records:s:<id>:3` `{seg: <g, 3>}`, the parts kept.
+        Rollback,
+        /// Created more than `W_session` ago, fenced a minute ago: `Completing@3 → Aborting@4`
+        /// with `retire:bytes:s:<id>:3` `{session, all}` and `retire:records:s:<id>:3`
+        /// `{seg: <g, 3>}`, then the teardown and the terminal delete.
+        Ceiling,
+    }
+
+    impl Exit {
+        const ALL: [Self; 2] = [Self::Rollback, Self::Ceiling];
+
+        /// The session's `created_at_millis` and `fenced_at_millis`: only the exit's own window
+        /// has run out at [`NOW`].
+        const fn stamps(self) -> (u64, u64) {
+            match self {
+                Self::Rollback => (NOW - DAY, NOW - W_COMPLETING_MILLIS - MINUTE),
+                Self::Ceiling => (NOW - W_SESSION_MILLIS - DAY, NOW - MINUTE),
+            }
+        }
+    }
+
+    fn upload() -> UploadId {
+        UploadId::new("1c".repeat(16)).expect("32 lowercase-hex characters")
+    }
+
+    fn nonce() -> String {
+        "c1".repeat(16)
+    }
+
+    /// The fenced attempt's segment group: the range the records obligation of either exit names.
+    fn attempt() -> SegmentGroup {
+        SegmentGroup::new(nonce(), E).expect("the attempt's group")
+    }
+
+    /// The one chunk of part 1, which the attempt's one segment names too.
+    fn part_chunk() -> ChunkRef {
+        ChunkRef {
+            id: 0x1c_0001,
+            scheme: EcScheme::None,
+            len: 4_096,
+            placement: vec![1],
+        }
+    }
+
+    /// The exit's session at `epoch` in `state`, its attempt charged, on the wall clock the
+    /// reaper reads. Checked against the codec's own spelling.
+    fn session(exit: Exit, epoch: u64, state: &str) -> Bytes {
+        let (created, _) = exit.stamps();
+        let json = format!(
+            "{{\"parent\":42,\"object\":\"o\",\"created_at_millis\":{created},\
+             \"clock_source\":\"{WALL_CLOCK_SOURCE}\",\"segment_nonce\":\"{}\",\
+             \"epoch\":{epoch},\"attempts\":1,\"state\":{state}}}",
+            nonce()
+        );
+        let record = decode_session_record(json.as_bytes()).expect("a legal session");
+        let bytes = metadata::encode(&record);
+        assert_eq!(bytes, json.as_bytes(), "fixture: the codec's own spelling");
+        bytes
+    }
+
+    /// The session as seeded: `Completing@3`, its one segment written.
+    fn seeded(exit: Exit) -> Bytes {
+        let (_, fenced) = exit.stamps();
+        let state = format!(
+            "{{\"kind\":\"Completing\",\"fenced_at_millis\":{fenced},\"segments_written\":1,\
+             \"publish_target\":{{\"parent\":42,\"name\":\"o\",\"epoch\":{E}}}}}"
+        );
+        session(exit, E, &state)
+    }
+
+    /// The session as the exit's fence leaves it, the attempt still charged.
+    fn fenced(exit: Exit) -> Bytes {
+        let state = match exit {
+            Exit::Rollback => "{\"kind\":\"Open\"}",
+            Exit::Ceiling => "{\"kind\":\"Aborting\"}",
+        };
+        session(exit, E + 1, state)
+    }
+
+    fn token() -> RetireToken {
+        RetireToken::Session {
+            upload_id: upload(),
+            epoch: E,
+            part: None,
+        }
+    }
+
+    /// The ceiling's `{session, all}` obligation.
+    fn bytes_owed() -> Vec<u8> {
+        retire_key(RetireMode::Bytes, &token())
+    }
+
+    /// Either exit's `{seg: <g, 3>}` obligation.
+    fn records_owed() -> Vec<u8> {
+        retire_key(RetireMode::Records, &token())
+    }
+
+    /// A store holding the exit's session, its part (`part:` and `psum:`), the one segment its
+    /// attempt wrote, and the admission record that counts it.
+    async fn seeded_store(exit: Exit) -> Arc<SimTikvMetadataStore> {
+        let id = upload();
+        let chunk = part_chunk();
+        let (created, _) = exit.stamps();
+        let digest = format!("{:064x}", 1);
+        let chunks = String::from_utf8(metadata::encode(&vec![chunk.clone()]).to_vec()).unwrap();
+        let json = format!(
+            "{{\"chunks\":{chunks},\"len\":4096,\"digest\":\"{digest}\",\
+             \"committed_at_millis\":{created},\"session_epoch\":2}}"
+        );
+        let part_record = metadata::encode(&decode_part_record(json.as_bytes()).expect("a part"));
+        assert_eq!(
+            part_record,
+            json.as_bytes(),
+            "fixture: the codec's own spelling"
+        );
+        let summary = PartSummary {
+            chunks: 1,
+            len: 4_096,
+            digest: Digest::from_hex(&digest).unwrap(),
+            committed_at_millis: created,
+        };
+        let segment = metadata::SegmentRecord::new(vec![chunk], 0).expect("a segment");
+        let (ledger_key, ledger_value) = ledger(1);
+        let number = PartNumber::new(1).unwrap();
+        let seed = WriteBatch::new()
+            .put(ledger_key, ledger_value)
+            .put(mpu_key(&id), seeded(exit))
+            .put(part_key(&id, number), part_record)
+            .put(psum_key(&id, number), metadata::encode(&summary))
+            .put(
+                metadata::seg_key(&attempt(), 0).expect("a segment key"),
+                metadata::encode(&segment),
+            );
+        let meta = Arc::new(SimTikvMetadataStore::new());
+        assert_eq!(
+            meta.commit(seed).await.expect("seeded"),
+            CommitOutcome::Committed
+        );
+        meta
+    }
+
+    /// How far an exit has got, read off the store. Each field only ever turns `true`.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(super) struct Progress {
+        /// The session is off its seeded bytes: the exit's fence landed.
+        fenced: bool,
+        /// The attempt's segment and the records obligation naming it are gone.
+        segments_drained: bool,
+        /// The part's records and the bytes obligation are gone (the ceiling only).
+        parts_drained: bool,
+        /// The exit is over: `Open@4` owing nothing, or the session deleted with its slot.
+        settled: bool,
+    }
+
+    impl Progress {
+        /// Whether `self` has done everything `earlier` had.
+        fn never_behind(self, earlier: Self) -> bool {
+            [
+                (self.fenced, earlier.fenced),
+                (self.segments_drained, earlier.segments_drained),
+                (self.parts_drained, earlier.parts_drained),
+                (self.settled, earlier.settled),
+            ]
+            .iter()
+            .all(|&(now, then)| now || !then)
+        }
+    }
+
+    /// Read how far `exit` has got. Panics on any state no step of the exit leaves: an obligation
+    /// it does not install, a session at bytes neither seeded nor its fence's, a segment or a part
+    /// left behind a fence with nothing owing it, a rolled-back part's chunk marked, a dropped
+    /// part's chunk not marked, an admission count other than the sessions the store holds.
+    async fn judge(meta: &dyn MetadataStore, exit: Exit, context: &str) -> Progress {
+        let id = upload();
+        let session = meta.get(&mpu_key(&id)).await.unwrap();
+        let owed = meta.scan(b"retire:").await.unwrap();
+        let segments = !meta
+            .scan(&metadata::seg_range_prefix(&attempt()))
+            .await
+            .unwrap()
+            .is_empty();
+        let parts = !meta.scan(&part_range(&id)).await.unwrap().is_empty()
+            || !meta.scan(&psum_range(&id)).await.unwrap().is_empty();
+        let marked = any_marked(meta, &part_chunk()).await;
+        assert_eq!(
+            counted(meta).await,
+            u64::from(session.is_some()),
+            "the admission count is the sessions the store holds — {context}"
+        );
+        for (key, value) in &owed {
+            let (_, _, payload) = decode_retire_obligation(key, value)
+                .unwrap_or_else(|fault| panic!("an obligation decodes ({fault}) — {context}"));
+            if *key == records_owed() {
+                assert_eq!(
+                    payload.segments(),
+                    Some(&attempt()),
+                    "the records obligation names the fenced attempt's range — {context}"
+                );
+            } else {
+                assert!(
+                    exit == Exit::Ceiling && *key == bytes_owed(),
+                    "an obligation the exit does not install: {} — {context}",
+                    String::from_utf8_lossy(key)
+                );
+                assert!(
+                    payload.session() && payload.parts() == Some(&PartScope::All),
+                    "{payload:?} — {context}"
+                );
+            }
+        }
+        let owes = |wanted: Vec<u8>| owed.iter().any(|(key, _)| *key == wanted);
+        if session.as_ref() == Some(&seeded(exit)) {
+            assert!(
+                owed.is_empty() && segments && parts && !marked,
+                "an unfenced session owes nothing and keeps everything — {context}: {owed:?}"
+            );
+            return Progress::default();
+        }
+        assert!(
+            !segments || owes(records_owed()),
+            "the attempt's segment is never left with no obligation naming it — {context}"
+        );
+        match exit {
+            Exit::Rollback => {
+                assert_eq!(
+                    session.as_ref(),
+                    Some(&fenced(exit)),
+                    "the session is as seeded or rolled back to Open@4 — {context}"
+                );
+                assert!(
+                    parts && !marked,
+                    "a rollback keeps the parts, their chunks unmarked — {context}"
+                );
+                let segments_drained = !segments && !owes(records_owed());
+                Progress {
+                    fenced: true,
+                    segments_drained,
+                    parts_drained: false,
+                    settled: segments_drained,
+                }
+            }
+            Exit::Ceiling => {
+                assert!(
+                    parts || marked,
+                    "a dropped part leaves its chunk marked — {context}"
+                );
+                let Some(session) = session else {
+                    assert!(
+                        owed.is_empty() && !segments && !parts,
+                        "a deleted session leaves nothing of its own — {context}: {owed:?}"
+                    );
+                    return Progress {
+                        fenced: true,
+                        segments_drained: true,
+                        parts_drained: true,
+                        settled: true,
+                    };
+                };
+                assert_eq!(
+                    session,
+                    fenced(exit),
+                    "the session is as seeded or fenced to Aborting@4 — {context}"
+                );
+                assert!(
+                    !parts || owes(bytes_owed()),
+                    "a part is never left behind the fence with no obligation naming it — \
+                     {context}"
+                );
+                Progress {
+                    fenced: true,
+                    segments_drained: !segments && !owes(records_owed()),
+                    parts_drained: !parts && !owes(bytes_owed()),
+                    settled: false,
+                }
+            }
+        }
+    }
+
+    /// How many passes the exit takes to settle from its seeded store, uncut, and how long those
+    /// passes take on the model's clock (microseconds), through the store a cut run uses: what a
+    /// cut is drawn across.
+    async fn uncut(exit: Exit) -> (usize, u64) {
+        let meta = seeded_store(exit).await;
+        let sent = Sent {
+            inner: Arc::clone(&meta),
+            sent: AtomicU32::new(0),
+            answered: AtomicU32::new(0),
+        };
+        let clock = ManualClock::new(NOW);
+        let mut span = Duration::ZERO;
+        for pass in 1..=PASSES {
+            let started = madsim::time::Instant::now();
+            reap(&sent, &clock).await;
+            span += started.elapsed();
+            if judge(&*meta, exit, "uncut").await.settled {
+                return (pass, u64::try_from(span.as_micros()).unwrap());
+            }
+        }
+        panic!("{exit:?}: not settled after {PASSES} uncut passes");
+    }
+
+    /// **A crash at `cut_micros`.** Seed the exit's store and run the `passes` it takes to settle,
+    /// cut at `cut_micros`: every read and commit of the reaper and its drain stops there, and
+    /// only a commit already sent goes on to land. Let it land, judge the store, then restart —
+    /// passes uncut until the exit settles — and judge where it ends: `Open@4` owing nothing with
+    /// its part and the count at 1, or the session deleted, its part's chunk marked and the count
+    /// at 0. Answers how far the cut run got, and whether a commit was sent and never answered.
+    pub(super) async fn exit_cut_at(
+        exit: Exit,
+        passes: usize,
+        cut_micros: u64,
+    ) -> (Progress, bool) {
+        let meta = seeded_store(exit).await;
+        let sent = Sent {
+            inner: Arc::clone(&meta),
+            sent: AtomicU32::new(0),
+            answered: AtomicU32::new(0),
+        };
+        let clock = ManualClock::new(NOW);
+        let run = async {
+            for _ in 0..passes {
+                reap(&sent, &clock).await;
+            }
+        };
+        let cut = madsim::time::timeout(Duration::from_micros(cut_micros), run).await;
+        madsim::time::sleep(Duration::from_millis(LAND_MILLIS)).await;
+        let late = sent.sent.load(Ordering::SeqCst) > sent.answered.load(Ordering::SeqCst);
+        let context =
+            format!(
+            "{exit:?} exit, {passes} passes cut at {cut_micros}us ({}), a commit sent and never \
+             answered: {late}",
+            if cut.is_ok() { "ran to their end" } else { "cut" }
+        );
+        let at_cut = judge(&*meta, exit, &context).await;
+        if cut.is_ok() {
+            assert!(at_cut.settled, "passes run to their end settle — {context}");
+        }
+        for _ in 0..PASSES {
+            if judge(&*meta, exit, &context).await.settled {
+                break;
+            }
+            reap(&*meta, &clock).await;
+        }
+        let end = judge(&*meta, exit, &context).await;
+        assert!(
+            end.settled && end.never_behind(at_cut),
+            "the restart settles the exit — {context}: {end:?}"
+        );
+        let id = upload();
+        match exit {
+            Exit::Rollback => {
+                assert_eq!(
+                    meta.get(&mpu_key(&id)).await.unwrap(),
+                    Some(fenced(exit)),
+                    "{context}"
+                );
+                assert_eq!(counted(&*meta).await, 1, "{context}");
+            }
+            Exit::Ceiling => {
+                assert_eq!(meta.get(&mpu_key(&id)).await.unwrap(), None, "{context}");
+                assert_eq!(counted(&*meta).await, 0, "{context}");
+            }
+        }
+        for prefix in [
+            retire_session_range(RetireMode::Bytes, &id),
+            retire_session_range(RetireMode::Records, &id),
+        ] {
+            assert!(
+                meta.scan(&prefix).await.unwrap().is_empty(),
+                "{} is drained — {context}",
+                String::from_utf8_lossy(&prefix)
+            );
+        }
+        (at_cut, late)
+    }
+
+    /// **The campaign row, one per exit:** a cut drawn from the seed, anywhere across the passes.
+    pub(super) async fn prop_completing_exit_cut_never_strands(exit: Exit, rng: &mut ChaCha8Rng) {
+        let (passes, span) = uncut(exit).await;
+        let steps = span / CUT_STEP_MICROS + 1;
+        let cut = u64::from(rng.next_u32()) % (steps + 1) * CUT_STEP_MICROS + CUT_STEP_MICROS / 2;
+        exit_cut_at(exit, passes, cut).await;
+    }
+
+    /// Every exit, for the regression replay.
+    pub(super) async fn prop_every_completing_exit_cut_never_strands(rng: &mut ChaCha8Rng) {
+        for exit in Exit::ALL {
+            prop_completing_exit_cut_never_strands(exit, rng).await;
+        }
+    }
+
+    /// **Every step of the exit is reached, per exit:** a cut at every step across the passes,
+    /// each judged and restarted. A later cut never finds less done than an earlier one, and the
+    /// sweep must find the session as seeded, fenced with its segment still owed, settled — and,
+    /// for the ceiling, fenced with its part still owed, and drained but not yet deleted — and at
+    /// least one cut between a commit's send and its answer, so a commit landing after the crash
+    /// is tried too.
+    pub(super) async fn prop_completing_exit_cut_reaches_every_step(exit: Exit) {
+        let (passes, span) = uncut(exit).await;
+        let mut seen = Vec::new();
+        let mut late = 0;
+        let mut cut = CUT_STEP_MICROS / 2;
+        while cut <= span + CUT_STEP_MICROS {
+            let (progress, landed_late) = exit_cut_at(exit, passes, cut).await;
+            seen.push((cut, progress));
+            late += usize::from(landed_late);
+            cut += CUT_STEP_MICROS;
+        }
+        // Where each run of cuts finding the same progress starts.
+        let mut steps: Vec<(u64, Progress)> = Vec::new();
+        for &(cut, progress) in &seen {
+            if steps.last().map(|&(_, last)| last) != Some(progress) {
+                steps.push((cut, progress));
+            }
+        }
+        for pair in steps.windows(2) {
+            assert!(
+                pair[1].1.never_behind(pair[0].1),
+                "{exit:?}: a later cut found less done: {steps:?}"
+            );
+        }
+        let reached = |what: &str, holds: &dyn Fn(&Progress) -> bool| {
+            assert!(
+                steps.iter().any(|(_, progress)| holds(progress)),
+                "{exit:?}: no cut {what}, over a span of {span}us: {steps:?}"
+            );
+        };
+        reached("left the session as seeded", &|p| !p.fenced);
+        reached("fell between the fence and the segment's drain", &|p| {
+            p.fenced && !p.segments_drained
+        });
+        if exit == Exit::Ceiling {
+            reached("fell between the fence and the part's drain", &|p| {
+                p.fenced && !p.parts_drained
+            });
+            reached("fell between the last drain and the delete", &|p| {
+                p.segments_drained && p.parts_drained && !p.settled
+            });
+        }
+        reached("found the exit settled", &|p| p.settled);
+        assert!(
+            late >= 1,
+            "{exit:?}: no cut fell between a commit's send and its answer: {steps:?}"
+        );
+    }
+
+    // ---- the rollback's race with a live Complete's flip ----
+
+    /// The reaper's instant in the race: past the race Complete's fence by more than
+    /// `W_completing`, and well inside `W_open` of the session's last progress, so the session
+    /// the rollback leaves `Open` is not idle.
+    const RACE_REAPER_AT: u64 = RACE_COMPLETED_AT + W_COMPLETING_MILLIS + 1;
+
+    /// Which writer of the race lands first.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum First {
+        /// The reaper reads the session and its rollback lands; the flip is offered after it.
+        Rollback,
+        /// The reaper reads the session; the flip lands; then the reaper's fence is offered.
+        Flip,
+    }
+
+    /// Records as a scan answers them: each key with its value.
+    type Records = Vec<(Vec<u8>, Bytes)>;
+
+    /// The race store the production Complete runs on. Handed the Complete's flip — the commit
+    /// that puts the target's dirent — it first runs one whole reaper pass, through
+    /// [`ReaperSide`], on a clock that finds the fence past `W_completing`: the reaper reads the
+    /// session at the cursor the Complete's segment batch moved it to, and fences from there.
+    /// Under [`First::Flip`] the flip is held, and lands as the reaper's fence commit is sent,
+    /// before it; under [`First::Rollback`] the reaper's whole pass runs and the flip is offered
+    /// after it.
+    struct Racing {
+        inner: Arc<SimTikvMetadataStore>,
+        id: UploadId,
+        first: First,
+        /// The flip, held under [`First::Flip`] until the reaper's fence is sent.
+        held: Mutex<Option<WriteBatch>>,
+        /// The session and the attempt's segments the instant the reaper's pass started.
+        read: Mutex<Option<(Bytes, Records)>>,
+        /// What the flip answered.
+        flip: Mutex<Option<CommitOutcome>>,
+        /// What the reaper's fence answered.
+        fence: Mutex<Option<CommitOutcome>>,
+    }
+
+    #[async_trait]
+    impl MetadataStore for Racing {
+        async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+            self.inner.get(key).await
+        }
+
+        async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+            self.inner.scan(prefix).await
+        }
+
+        async fn scan_page(
+            &self,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: usize,
+        ) -> Result<wyrd_traits::ScanPage> {
+            self.inner.scan_page(prefix, after, limit).await
+        }
+
+        async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+            let target = metadata::dirent_key(COMPLETE_PARENT, &format!("{BUCKET}/{}", self.id));
+            let flip = batch.puts.iter().any(|(key, _)| *key == target);
+            if !flip || self.read.lock().unwrap().is_some() {
+                return self.inner.commit(batch).await;
+            }
+            let session = self.inner.get(&mpu_key(&self.id)).await?;
+            let segments = self
+                .inner
+                .scan(&metadata::seg_range_prefix(&race_group()))
+                .await?;
+            *self.read.lock().unwrap() = Some((session.expect("the fenced session"), segments));
+            if self.first == First::Flip {
+                *self.held.lock().unwrap() = Some(batch.clone());
+            }
+            reap(&ReaperSide(self), &ManualClock::new(RACE_REAPER_AT)).await;
+            match self.first {
+                First::Flip => Ok(self
+                    .flip
+                    .lock()
+                    .unwrap()
+                    .expect("the reaper's fence was sent, and the held flip landed before it")),
+                First::Rollback => {
+                    let outcome = self.inner.commit(batch).await?;
+                    *self.flip.lock().unwrap() = Some(outcome);
+                    Ok(outcome)
+                }
+            }
+        }
+    }
+
+    /// The reaper's handle on the race store. Its first commit putting `mpu:<id>` is its fence:
+    /// under [`First::Flip`] the held flip lands first.
+    struct ReaperSide<'a>(&'a Racing);
+
+    #[async_trait]
+    impl MetadataStore for ReaperSide<'_> {
+        async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+            self.0.inner.get(key).await
+        }
+
+        async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+            self.0.inner.scan(prefix).await
+        }
+
+        async fn scan_page(
+            &self,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: usize,
+        ) -> Result<wyrd_traits::ScanPage> {
+            self.0.inner.scan_page(prefix, after, limit).await
+        }
+
+        async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+            let racing = self.0;
+            let key = mpu_key(&racing.id);
+            let fence = racing.fence.lock().unwrap().is_none()
+                && batch.puts.iter().any(|(put, _)| *put == key);
+            if !fence {
+                return racing.inner.commit(batch).await;
+            }
+            let held = racing.held.lock().unwrap().take();
+            if let Some(flip) = held {
+                let landed = racing.inner.commit(flip).await?;
+                *racing.flip.lock().unwrap() = Some(landed);
+            }
+            let outcome = racing.inner.commit(batch).await?;
+            *racing.fence.lock().unwrap() = Some(outcome);
+            Ok(outcome)
+        }
+    }
+
+    /// Every obligation under `id`'s session ranges.
+    async fn owed_by(meta: &dyn MetadataStore, id: &UploadId) -> Records {
+        let mut owed = meta
+            .scan(&retire_session_range(RetireMode::Bytes, id))
+            .await
+            .unwrap();
+        owed.extend(
+            meta.scan(&retire_session_range(RetireMode::Records, id))
+                .await
+                .unwrap(),
+        );
+        owed
+    }
+
+    /// How many sessions the store holds.
+    async fn sessions(meta: &dyn MetadataStore) -> u64 {
+        u64::try_from(meta.scan(MPU_PREFIX).await.unwrap().len()).unwrap()
+    }
+
+    /// **The Complete/rollback race, both interleavings**, over the production Create, Complete
+    /// and reaper on a multi-segment upload: the Complete fences `Open@0 → Completing@1`, lands
+    /// its segment batch under `seg:<g>:1:`, and offers its flip; a reaper whose clock finds that
+    /// fence past `W_completing` has read the session at the batch's cursor.
+    ///
+    /// * **The rollback wins:** its fence lands `Open@2`, the attempt still charged, with the
+    ///   records obligation naming `seg:<g>:1:`. The flip required `Completing@1` and loses; the
+    ///   Complete answers `OperationAborted` and publishes nothing — no other round, no fallback
+    ///   publish. The drain empties `seg:<g>:1:` and the parts stay, the count at 1. A Complete
+    ///   retried then publishes at `Completing@3`, and the passes after it leave its segments.
+    /// * **The flip wins**, landing between the reaper's read and its fence: the fence required
+    ///   the bytes the reaper read and loses. The object is published, no obligation names
+    ///   `seg:<g>:1:`, and the passes after it leave those segments with the published root.
+    pub(super) async fn completing_race(first: First) {
+        let (meta, named) = race_store().await;
+        let id = racer();
+        let group = race_group();
+        let racing = Racing {
+            inner: Arc::clone(&meta),
+            id: id.clone(),
+            first,
+            held: Mutex::new(None),
+            read: Mutex::new(None),
+            flip: Mutex::new(None),
+            fence: Mutex::new(None),
+        };
+        let answered = complete(&racing, &id, &named, RACE_COMPLETED_AT).await;
+        let (read, segments) = racing
+            .read
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the reaper ran at the Complete's flip");
+        let read = decode_session_record(&read).expect("a valid session");
+        let flip = *racing.flip.lock().unwrap();
+        let fence = *racing.fence.lock().unwrap();
+        let context = format!(
+            "{first:?} first: the reaper read {read:?}; the Complete answered {answered:?}; the \
+             flip answered {flip:?} and the reaper's fence {fence:?}"
+        );
+        assert!(
+            matches!(
+                read.state(),
+                SessionState::Completing { fenced_at_millis: RACE_COMPLETED_AT, segments_written, .. }
+                    if *segments_written >= 1
+            ) && !segments.is_empty(),
+            "the reaper read the Complete's fence past its segment batch — {context}"
+        );
+        let published_at = metadata::dirent_key(COMPLETE_PARENT, &format!("{BUCKET}/{id}"));
+        let clock = ManualClock::new(RACE_REAPER_AT);
+        let segments_of =
+            |epoch| metadata::seg_range_prefix(&SegmentGroup::from_nonce(racer_nonce(), epoch));
+        match first {
+            First::Rollback => {
+                assert_eq!(fence, Some(CommitOutcome::Committed), "{context}");
+                assert_eq!(
+                    flip,
+                    Some(CommitOutcome::Conflict),
+                    "the flip required the fence the rollback moved, and loses — {context}"
+                );
+                assert!(
+                    matches!(
+                        answered,
+                        Ok(CompleteOutcome::Refused(Refusal::OperationAborted))
+                    ),
+                    "the Complete answers its rolled-back attempt and publishes nothing — \
+                     {context}"
+                );
+                assert!(
+                    meta.get(&published_at).await.unwrap().is_none()
+                        && meta
+                            .get(&metadata::inode_key(0x00c0_ffee))
+                            .await
+                            .unwrap()
+                            .is_none(),
+                    "nothing published — {context}"
+                );
+                let rolled = meta.get(&mpu_key(&id)).await.unwrap().expect("the session");
+                let rolled = decode_session_record(&rolled).expect("a valid session");
+                assert_eq!(rolled.state(), &SessionState::Open {}, "{context}");
+                assert_eq!(rolled.epoch(), read.epoch() + 1, "{context}");
+                assert_eq!(rolled.attempts(), read.attempts(), "{context}");
+                assert_eq!(rolled.created_at_millis(), read.created_at_millis());
+                assert_eq!(rolled.segment_nonce(), read.segment_nonce());
+                for _ in 0..PASSES {
+                    if owed_by(&*meta, &id).await.is_empty() {
+                        break;
+                    }
+                    reap(&*meta, &clock).await;
+                }
+                assert!(
+                    owed_by(&*meta, &id).await.is_empty()
+                        && meta.scan(&segments_of(1)).await.unwrap().is_empty(),
+                    "the rolled-back attempt's segments drain — {context}"
+                );
+                assert_eq!(
+                    meta.scan(&part_range(&id)).await.unwrap().len(),
+                    named.as_slice().len(),
+                    "the parts stay — {context}"
+                );
+                assert_eq!(counted(&*meta).await, 1, "{context}");
+                let retried = complete(&*meta, &id, &named, RACE_REAPER_AT).await;
+                assert!(
+                    matches!(retried, Ok(CompleteOutcome::Published(_))),
+                    "a retried Complete publishes the rolled-back session: {retried:?} — \
+                     {context}"
+                );
+                let republished = meta.scan(&segments_of(3)).await.unwrap();
+                assert!(!republished.is_empty(), "{context}");
+                for _ in 0..3 {
+                    reap(&*meta, &clock).await;
+                }
+                assert_eq!(
+                    meta.scan(&segments_of(3)).await.unwrap(),
+                    republished,
+                    "the passes leave the retried attempt's published segments — {context}"
+                );
+                assert!(
+                    meta.get(&published_at).await.unwrap().is_some(),
+                    "{context}"
+                );
+            }
+            First::Flip => {
+                assert_eq!(flip, Some(CommitOutcome::Committed), "{context}");
+                assert_eq!(
+                    fence,
+                    Some(CommitOutcome::Conflict),
+                    "the reaper's fence required the bytes it read, and loses — {context}"
+                );
+                assert!(
+                    matches!(answered, Ok(CompleteOutcome::Published(_))),
+                    "the Complete publishes — {context}"
+                );
+                let state = meta
+                    .get(&mpu_key(&id))
+                    .await
+                    .unwrap()
+                    .map(|value| decode_session_record(&value).unwrap().state().clone());
+                assert!(
+                    matches!(state, None | Some(SessionState::Completed { .. })),
+                    "the session is Completed, or its tombstone already ended: {state:?} — \
+                     {context}"
+                );
+                for pass in 0..=3 {
+                    if pass > 0 {
+                        reap(&*meta, &clock).await;
+                    }
+                    let owed = meta.scan(b"retire:").await.unwrap();
+                    assert!(
+                        owed.iter().all(|(key, value)| {
+                            decode_retire_obligation(key, value).unwrap().2.segments()
+                                != Some(&group)
+                        }),
+                        "no obligation names the published attempt's segments — {context}"
+                    );
+                    assert_eq!(
+                        meta.scan(&segments_of(1)).await.unwrap(),
+                        segments,
+                        "the segments stay with the published root — {context}"
+                    );
+                    assert!(
+                        meta.get(&published_at).await.unwrap().is_some(),
+                        "{context}"
+                    );
+                    assert_eq!(counted(&*meta).await, sessions(&*meta).await, "{context}");
+                }
+            }
+        }
+    }
+}
+
 // ---- the seed sweep: each property over the run seed (madsim sweeps MADSIM_TEST_NUM) ----
 
 /// A fresh ChaCha RNG seeded from the madsim run seed, so the whole campaign — *which*
@@ -11804,6 +12614,53 @@ dst_campaign_test! {
 }
 
 dst_campaign_test! {
+    async fn reaper_completing_rollback_cut_never_strands() {
+        completing_reaper_rows::prop_completing_exit_cut_never_strands(
+            completing_reaper_rows::Exit::Rollback,
+            &mut rand_seed(),
+        )
+        .await;
+    }
+}
+
+dst_campaign_test! {
+    async fn reaper_completing_ceiling_cut_never_strands() {
+        completing_reaper_rows::prop_completing_exit_cut_never_strands(
+            completing_reaper_rows::Exit::Ceiling,
+            &mut rand_seed(),
+        )
+        .await;
+    }
+}
+
+dst_campaign_test! {
+    async fn reaper_completing_rollback_cut_reaches_every_step() {
+        completing_reaper_rows::prop_completing_exit_cut_reaches_every_step(
+            completing_reaper_rows::Exit::Rollback,
+        )
+        .await;
+    }
+}
+
+dst_campaign_test! {
+    async fn reaper_completing_ceiling_cut_reaches_every_step() {
+        completing_reaper_rows::prop_completing_exit_cut_reaches_every_step(
+            completing_reaper_rows::Exit::Ceiling,
+        )
+        .await;
+    }
+}
+
+dst_campaign_test! {
+    async fn reaper_completing_rollback_races_the_flip_both_interleavings() {
+        use completing_reaper_rows::First;
+        for first in [First::Rollback, First::Flip] {
+            completing_reaper_rows::completing_race(first).await;
+        }
+    }
+}
+
+dst_campaign_test! {
     #[ignore = "known gap, accepted at #1015's sign-off: a slot reserved and released between \
                 the reaper's reads and its idle fence is not seen (crates/custodian/src/reaper.rs, \
                 Known gap). Follow-up: the reaper's slot reserve->commit->release race, which \
@@ -11862,6 +12719,7 @@ dst_replay_test! {
             prop_retirement_restamp_races_gc_swap(&mut rng).await;
             operator_abort_rows::prop_operator_abort_every_door(&mut rng).await;
             operator_abort_rows::prop_operator_expire_cut_never_strands(&mut rng).await;
+            completing_reaper_rows::prop_every_completing_exit_cut_never_strands(&mut rng).await;
         }
     }
 }

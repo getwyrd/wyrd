@@ -1,12 +1,17 @@
-//! The **abandoned-upload reaper**, its `Open`-session half (proposal 0016 decision 6,
-//! `0016:1796-2278`; #625, slice 625.1).
+//! The **abandoned-upload reaper**: its `Open`-session arms (proposal 0016 decision 6,
+//! `0016:1796-2278`; #625, slice 625.1) and its `Completing`-session exits (`0016:2188-2199`;
+//! #1098).
 //!
 //! A multipart session whose client went silent — never aborted, never completed — keeps its
 //! staged parts protected on purpose (decision 2) and keeps its `mpuctl` admission slot, so
 //! `MAX_SESSIONS` such sessions are a permanent `503 SlowDown`. 0016 makes the reaper a hard
 //! ordering requirement for that reason (`0016:234-268`). This module **fences**: it moves an
 //! abandoned `Open@E` session to `Aborting@E+1` with its `retire:bytes:` obligation, in the one
-//! fence batch every writer of that edge commits ([`fence_batch`], #895). Everything after the
+//! fence batch every writer of that edge commits ([`fence_batch`], #895). It moves a `Completing@E`
+//! session whose completer is gone the same way, in the same one batch: back to `Open@E+1` with
+//! the `retire:records:` obligation for the `seg:` records its attempt wrote (the `W_completing`
+//! rollback), or, past the residency ceiling, to `Aborting@E+1` with both obligations of that
+//! edge. Everything after the
 //! fence — the owned `sidx:` walk, the `retire:` drain, the `orphan:` marks and the terminal
 //! delete with its one `mpuctl` decrement — is the retirement leg's ([`crate::retirement`],
 //! #659), which runs after this pass in the same [`crate::reconcile_step`].
@@ -64,7 +69,10 @@
 //!    **`Completed`** session: its tombstone window is measured from its own
 //!    `completed_at_millis`, which no clock of this reaper judges, so its record and slot stay
 //!    until an operator authorizes its expiry (`0016:1905-1908`, #1019) — while its owned walk
-//!    and its obligations still drain, since neither reads a stamp.
+//!    and its obligations still drain, since neither reads a stamp. And so is a foreign-clocked
+//!    **`Completing`** session (#1098): neither `W_session` nor `W_completing` judges it, so its
+//!    fence, its attempt's `seg:` records and its admission slot stay until an operator aborts it
+//!    (`wyrd mpu abort`, #1018).
 //!
 //!    Per `Completed` session, **the tombstone window** (`0016:2211`): judged by the one
 //!    comparison the retirement leg's terminal delete also decides by ([`Tombstone::judge`]), on
@@ -87,7 +95,33 @@
 //!      release of a slot it read, or a reservation **still standing** when the fence lands,
 //!      turns the fence into a `Conflict`, and the next pass judges again.
 //!
-//!    A fence of either arm that loses is classified from what the store then holds, by the one
+//!    Per owned `Completing` session, the two exits (`0016:2188-2199`, #1098), judged on one
+//!    clock read and no range read — the session's fence is its only evidence, and the edge pins
+//!    nothing else:
+//!    * **the residency ceiling first**: `now - created_at > W_session` fences
+//!      `Completing@E → Aborting@E+1` with `retire:bytes:s:<id>:E` `{session, all}` and
+//!      `retire:records:s:<id>:E` `{seg: <g, E>}` ([`SessionRecord::completing_teardown`]),
+//!      **whatever the fence's age**: a session over the ceiling is ended, never handed back to
+//!      its client to run for another window;
+//!    * **the `W_completing` rollback**: otherwise, a fence older than
+//!      [`ReaperPolicy::w_completing_millis`] — measured from `fenced_at_millis`, never from part
+//!      progress (`0016:1005-1009`) — fences `Completing@E → Open@E+1` with
+//!      `retire:records:s:<id>:E` `{seg: <g, E>}` ([`SessionRecord::completing_rollback`]),
+//!      keeping the parts and the attempt the Complete charged, so the client can complete again
+//!      while it has an attempt left and the upload is not idle. The rollback is not progress
+//!      (the idle arm reads `created_at`, `psum:` and `slot:` stamps only, `0016:2184-2186`), so
+//!      an upload whose last progress is already near `W_open` can be ended as idle on a later
+//!      pass. The epoch bump is what makes it safe against a completer still running: every
+//!      segment batch and flip it sends requires the `Completing@E` record, which is gone
+//!      (`0016:1927-1928`). The obligation is installed whatever `segments_written` says, as the
+//!      pseudocode spells it: at a cursor of 0 the attempt wrote no segment (a segment batch
+//!      moves the cursor in the commit that writes its records), and the drain is one empty read.
+//!
+//!    A stamp either exit judges by — `created_at`, then `fenced_at_millis` — that is ahead of the
+//!    clock by more than [`DELTA_CLOCK_MILLIS`] is held, as below. The ceiling is judged before
+//!    the fence's stamp is read, so a fence stamped ahead never keeps an over-age session.
+//!
+//!    A fence of any arm that loses is classified from what the store then holds, by the one
 //!    classifier the client Abort uses ([`lost`]): a session that moved, or a conflict no read
 //!    explains (a pinned slot), is contention, judged again next pass; an obligation key already
 //!    present beside the **unchanged** session is damage — no writer leaves one there — so the
@@ -168,6 +202,9 @@
 //! the ranges, so a part that commits while they are read is never taken for a stamp from the
 //! future.
 //!
+//! A `Completing` session's judgment reads no range, so its one clock read comes before nothing
+//! it could race.
+//!
 //! # Bounds (`0016:621-652`)
 //!
 //! A pass reads the ledger twice, the cursor once, the `mpu:` listing in pages of
@@ -176,7 +213,8 @@
 //! range (at most `MAX_INFLIGHT_PARTS` records, by key space), its `psum:` range in pages (at most
 //! `MAX_PARTS_PER_SESSION`), and, only when the session is otherwise idle, its owned `sidx:` range
 //! in pages until the first live lease (at most `MAX_INFLIGHT_PARTS × MAX_PART_CHUNKS`). A range
-//! longer than its bound is damage: the session is held, never judged on a partial read. It
+//! longer than its bound is damage: the session is held, never judged on a partial read. A
+//! `Completing` session costs no read beyond its listing entry. It
 //! commits at most one fence per session — a fence that lost costs at most three more reads, to
 //! classify it — and the cursor only when it moved. Every fence is measured against
 //! [`MAX_BATCH_OPS`] and [`MAX_BATCH_BYTES`] before it is sent and is never sent past them; it
@@ -186,18 +224,19 @@
 //!
 //! # Not here
 //!
-//! The `Completing` exits and the `G_orphan`/`B_ops` calibration are 625.3's; [`ReaperPolicy`] is
-//! where their windows go, beside [`ReaperPolicy::tombstone`], the input the retirement leg reads
-//! from it. The deployment shapes beyond the fleet loop and the one-shot are 625.2's.
-
-use std::slice;
+//! `G_orphan`, the grace an `orphan:` mark waits before GC may reclaim it, is GC's
+//! ([`crate::gc::G_ORPHAN_MILLIS`]); the measurement behind `B_ops` is the conformance suite's
+//! (`wyrd_metadata_conformance::calibrate_batch_budget`, run off-Check against each networked
+//! backend). [`ReaperPolicy`] holds the windows this module judges by, beside
+//! [`ReaperPolicy::tombstone`], the input the retirement leg reads from it. The deployment shapes
+//! beyond the fleet loop and the one-shot are 625.2's.
 
 use wyrd_core::multipart::abort::{fence_batch, lost, Lost};
 use wyrd_core::multipart::{
     decode_admission_record, decode_owned_entry, decode_part_summary, decode_session_record,
     decode_slot_record, parse_mpu_key, parse_psum_key, parse_slot_key, psum_range, sidx_range,
-    slot_key, slot_range, AdmissionRecord, Budget, SessionRecord, SessionState, SlotIndex,
-    UploadId, MAX_BATCH_BYTES, MAX_BATCH_OPS, MPUCTL_KEY, MPU_PREFIX,
+    slot_key, slot_range, AdmissionRecord, Budget, RetireObligation, SessionRecord, SessionState,
+    SlotIndex, UploadId, MAX_BATCH_BYTES, MAX_BATCH_OPS, MPUCTL_KEY, MPU_PREFIX,
 };
 use wyrd_testkit::Clock;
 use wyrd_traits::{classify, CommitOutcome, ErrorClass, MetadataStore, Result, WriteBatch};
@@ -255,8 +294,30 @@ pub const W_SESSION_MILLIS: u64 = 30 * DAY_MILLIS;
 /// `503 SlowDown`, and lower by however long each upload stays `Open`.
 pub const W_TOMBSTONE_MILLIS: u64 = 2 * 60 * 1_000;
 
+/// `W_completing` — how long a `Completing` session may stay fenced before the reaper rolls it
+/// back to `Open` (0016 D-E, `0016:1005-1009`, `:1916-1918`): **fifteen minutes**, measured from
+/// the session's own `fenced_at_millis` — the instant its Complete fence landed — **never** from
+/// part progress, which would make a healthy Complete begun long after its last part
+/// rollback-eligible at once (F16, `0016:1027`). The value is #625's (`0016:3084`), consumed here
+/// unchanged.
+///
+/// **What it bounds.** A completer that died after its fence holds the session's admission slot
+/// and the `seg:` records its attempt wrote until something takes the fence down; this window is
+/// how long that is, plus up to one pass interval (`--interval-secs`). A Complete still running
+/// past it is rolled back too, and that is **safe, never lost work**: the rollback bumps the
+/// epoch, so every segment batch and flip the completer still sends requires a session record
+/// that is gone and conflicts (`0016:1927-1928`), and the client's retry is a fresh Complete with
+/// a fresh stamp. So the window is sized for liveness alone: long enough that a live Complete —
+/// its `R_publish` rounds of segment batches, each a five-second transaction envelope — is not
+/// rolled back under it in practice, and short beside `W_open` (`0016:1916-1917`, "the separate,
+/// shorter `W_completing`"), checked below.
+pub const W_COMPLETING_MILLIS: u64 = 15 * 60 * 1_000;
+
 const _: () = assert!(W_OPEN_MILLIS <= 7 * DAY_MILLIS);
 const _: () = assert!(W_SESSION_MILLIS >= 21 * DAY_MILLIS);
+// `W_completing` is the separate, shorter window (`0016:1916-1917`): a stalled Complete is rolled
+// back long before an idle `Open` session would be reaped, and long before the ceiling.
+const _: () = assert!(W_COMPLETING_MILLIS < W_OPEN_MILLIS);
 // The idle arm is the earlier exit; a ceiling below it would make the idle arm dead code.
 const _: () = assert!(W_OPEN_MILLIS < W_SESSION_MILLIS);
 // A tombstone answers retries for minutes; it never outlives the idle window an `Open` session
@@ -348,6 +409,9 @@ pub struct ReaperPolicy {
     pub w_open_millis: u64,
     /// `W_session` ([`W_SESSION_MILLIS`]).
     pub w_session_millis: u64,
+    /// `W_completing` ([`W_COMPLETING_MILLIS`]), measured from a `Completing` session's
+    /// `fenced_at_millis` (`0016:1005-1009`).
+    pub w_completing_millis: u64,
     /// The budget profile this custodian is sized for — compared, whole, with the stored `mpuctl`
     /// profile before the pass acts and again after it ([`check_admission_profile`]). The shipped
     /// profile by default ([`Budget::shipped`]): no configuration builds another yet, so a store
@@ -367,6 +431,7 @@ impl Default for ReaperPolicy {
         Self {
             w_open_millis: W_OPEN_MILLIS,
             w_session_millis: W_SESSION_MILLIS,
+            w_completing_millis: W_COMPLETING_MILLIS,
             profile: Budget::shipped(),
             tombstone: Tombstone::Window(W_TOMBSTONE_MILLIS),
         }
@@ -474,10 +539,13 @@ pub(crate) enum Reaped {
 /// Which arm fenced a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Arm {
-    /// (i) idle abandonment, with the slot pins.
+    /// (i) idle abandonment of an `Open` session, with the slot pins: to `Aborting`.
     Idle,
-    /// (ii) the residency ceiling, without them.
+    /// (ii) the residency ceiling, without them: an `Open` or a `Completing` session to
+    /// `Aborting` (`0016:1919-1927`).
     Ceiling,
+    /// The `W_completing` rollback of a `Completing` session: back to `Open` (`0016:2197-2199`).
+    Rollback,
 }
 
 impl Arm {
@@ -485,6 +553,7 @@ impl Arm {
         match self {
             Self::Idle => "idle",
             Self::Ceiling => "residency-ceiling",
+            Self::Rollback => "completing-rollback",
         }
     }
 }
@@ -492,9 +561,12 @@ impl Arm {
 /// One pass's tallies.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Pass {
-    /// Sessions fenced by each arm.
+    /// Sessions fenced by each arm: `fenced_ceiling` counts `Open` and `Completing` sessions
+    /// alike, and `rolled_back` the `Completing` sessions the `W_completing` arm sent back to
+    /// `Open` — a fence too, a CAS that bumps the epoch (`0016:704-708`).
     fenced_idle: u64,
     fenced_ceiling: u64,
+    rolled_back: u64,
     /// Fences that lost a precondition: the evidence moved, judged again next pass.
     lost: u64,
     /// Fences whose commit came back with an outcome the store could not report: each may have
@@ -502,11 +574,11 @@ struct Pass {
     /// says the session was left in place.
     unknown: u64,
     /// Sessions held: their records or ranges cannot be judged or read, their clock is not the
-    /// reaper's while they are `Open`, or a fence's commit failed outright.
+    /// reaper's while they are `Open` or `Completing`, or a fence's commit failed outright.
     held: u64,
     /// Sessions whose clock source this reaper does not own, in any state.
     foreign: u64,
-    /// Owned `Open` sessions judged and left in place.
+    /// Owned `Open` and `Completing` sessions judged and left in place.
     kept: u64,
     /// Whether this pass ended a lap of the listing — head to end, read by this pass alone or by
     /// it and the passes before it — in which no **earlier** pass fenced, lost a fence, held or
@@ -516,9 +588,9 @@ struct Pass {
 }
 
 impl Pass {
-    /// The sessions this pass fenced, by either arm.
+    /// The sessions this pass fenced, by any arm — the `W_completing` rollback included.
     const fn fenced(&self) -> u64 {
-        self.fenced_idle + self.fenced_ceiling
+        self.fenced_idle + self.fenced_ceiling + self.rolled_back
     }
 
     /// [`Reconciled::Blocked`] when a session was held or a fence's outcome is unknown — either
@@ -894,6 +966,7 @@ async fn visit(ctx: &ReaperContext<'_>, pass: &mut Pass, key: &[u8], value: &[u8
         tombstone(ctx, pass, key, &record);
         return Ok(());
     }
+    let completing = matches!(record.state(), SessionState::Completing { .. });
     if foreign {
         if open {
             // Neither window may judge it, so only an operator can end it (`0016:1986-2000`,
@@ -908,13 +981,35 @@ async fn visit(ctx: &ReaperContext<'_>, pass: &mut Pass, key: &[u8], value: &[u8
                     record.clock_source()
                 ),
             );
+        } else if completing {
+            // Neither `W_session` nor `W_completing` may judge it (`0016:2190`, "if not foreign"),
+            // and no client can end it: a fresh Complete answers `409` and the client Abort
+            // refuses a `Completing` session. Only an operator abort does (`0016:1986-2000`) —
+            // held, as a foreign `Open` session is, never reported as nothing to reap.
+            hold(
+                pass,
+                key,
+                "foreign-clock",
+                &format!(
+                    "a Completing session stamped under clock_source {:?}, which this reaper does \
+                     not read: neither W_session nor W_completing judges it, so its fence, its \
+                     attempt's seg: records and its admission slot stay, and only an operator \
+                     abort (`wyrd mpu abort`) ends it",
+                    record.clock_source()
+                ),
+            );
         }
         return Ok(());
     }
-    // deferred: #1017 — the `Completing` judgments (the `W_completing` rollback and the over-age
-    // `Completing → Aborting` edge, `0016:2190-2199`). Every other state past `Open` is the
-    // retirement leg's from here: it walks, drains and deletes `Aborting` and `Completed` sessions
-    // itself.
+    if let SessionState::Completing {
+        fenced_at_millis, ..
+    } = record.state()
+    {
+        let fenced_at_millis = *fenced_at_millis;
+        return judge_completing(ctx, pass, key, value, &upload, &record, fenced_at_millis).await;
+    }
+    // Every other state past `Open` is the retirement leg's from here: it walks, drains and
+    // deletes `Aborting` and `Completed` sessions itself.
     if !open {
         return Ok(());
     }
@@ -933,7 +1028,7 @@ async fn visit(ctx: &ReaperContext<'_>, pass: &mut Pass, key: &[u8], value: &[u8
     }
     // Arm (ii): the administrative ceiling, regardless of liveness and with no slot pins
     // (`0016:1888-1890`). It reads no range.
-    if now.saturating_sub(record.created_at_millis()) > policy.w_session_millis {
+    if over_age(&record, now, policy) {
         return fence(ctx, pass, key, value, &upload, &record, Arm::Ceiling, &[]).await;
     }
     // Arm (i): idle abandonment.
@@ -980,6 +1075,76 @@ async fn visit(ctx: &ReaperContext<'_>, pass: &mut Pass, key: &[u8], value: &[u8
             Ok(())
         }
     }
+}
+
+/// Arm (ii), the residency ceiling (`0016:1913`, D-A): whether `record` is older than
+/// `W_session` at `now`, measured from its `created_at_millis`. The one comparison both states
+/// that carry the ceiling judge by — `Open` and `Completing` (`0016:1919-1927`).
+fn over_age(record: &SessionRecord, now: u64, policy: &ReaperPolicy) -> bool {
+    now.saturating_sub(record.created_at_millis()) > policy.w_session_millis
+}
+
+/// Judge an owned `Completing` session (`0016:1913-1932`, pseudocode `0016:2190-2199`): **the
+/// residency ceiling first**, then `W_completing`.
+///
+/// * Past `W_session` from `created_at_millis`, it takes `Completing@E → Aborting@E+1`
+///   **directly**, in one fence batch that installs both teardown obligations — `{session, all}`
+///   and `{seg: <nonce, E>}` — the restore fence's shape ([`SessionRecord::completing_teardown`],
+///   `0016:1919-1927`). Never a rollback first: that would spend another pass, re-open a session
+///   the ceiling has condemned, and make the residency promise false by up to `W_completing`
+///   (X79). Judged before the fence's age, so a session that began Complete just before its
+///   deadline is not kept for its recent fence.
+/// * Otherwise, past `W_completing` from its own `fenced_at_millis` — never from part progress
+///   (F16) — it is **rolled back** to `Open@E+1` with `{seg: <nonce, E>}`
+///   ([`SessionRecord::completing_rollback`]): only this attempt's segments, never a later
+///   epoch's.
+/// * Otherwise it is kept: its completer may still be running.
+///
+/// Both are fences: `require(mpu:<id> == bytes read)` and `require_absent` on each obligation key,
+/// in the one batch builder every writer of these edges commits ([`fence_batch`]), with no slot
+/// pins — no part commits outside `Open` (`0016:711-716`), so a `Completing` session's slots and
+/// part range cannot move under the fence, and the epoch bump invalidates any batch the completer
+/// might still send (`0016:1927-1928`).
+///
+/// A stamp the judgment reads that is ahead of the reaper's clock by more than
+/// [`DELTA_CLOCK_MILLIS`] is held, not judged, exactly as for `Open`: `created_at_millis` before
+/// the ceiling, `fenced_at_millis` — the stamp of `record`'s `Completing` state, which the caller
+/// matched — before the rollback.
+async fn judge_completing(
+    ctx: &ReaperContext<'_>,
+    pass: &mut Pass,
+    key: &[u8],
+    read: &[u8],
+    upload: &UploadId,
+    record: &SessionRecord,
+    fenced_at_millis: u64,
+) -> Result<()> {
+    let policy = ctx.policy;
+    // One read of the reaper's clock per session (module doc, *The clock*); the judgment reads no
+    // range, so there is no second.
+    let now = ctx.clock.now_millis();
+    if ahead(record.created_at_millis(), now) {
+        stamp_ahead(
+            pass,
+            key,
+            "created_at_millis",
+            record.created_at_millis(),
+            now,
+        );
+        return Ok(());
+    }
+    if over_age(record, now, policy) {
+        return fence(ctx, pass, key, read, upload, record, Arm::Ceiling, &[]).await;
+    }
+    if ahead(fenced_at_millis, now) {
+        stamp_ahead(pass, key, "fenced_at_millis", fenced_at_millis, now);
+        return Ok(());
+    }
+    if now.saturating_sub(fenced_at_millis) > policy.w_completing_millis {
+        return fence(ctx, pass, key, read, upload, record, Arm::Rollback, &[]).await;
+    }
+    pass.kept += 1;
+    Ok(())
 }
 
 /// Name a `Completed` session the tombstone judgment keeps for a reason no window ends
@@ -1239,10 +1404,52 @@ const fn within_budgets(ops: u64, bytes: u64) -> bool {
     ops <= MAX_BATCH_OPS as u64 && bytes <= MAX_BATCH_BYTES
 }
 
+/// What one fence commits: the session as it leaves it, and the obligations installed beside it
+/// under `require_absent`, in the order [`fence_batch`] requires and puts them.
+struct Planned {
+    session: SessionRecord,
+    obligations: Vec<RetireObligation>,
+}
+
+/// The fence `arm` takes `record` through — the one transition core mints for that edge, as the
+/// restore fence plans its own (`crate::restore`, `plan_fence`):
+///
+/// | State | Arm | Minted by | Obligations |
+/// |---|---|---|---|
+/// | `Open@E` | idle, ceiling | [`SessionRecord::open_teardown`] | `{session, all}` |
+/// | `Completing@E` | ceiling | [`SessionRecord::completing_teardown`] | `{session, all}`, `{seg: <nonce, E>}` |
+/// | `Completing@E` | rollback | [`SessionRecord::completing_rollback`] | `{seg: <nonce, E>}` |
+///
+/// `None` when there is none: the session is at the last epoch, which no fence can bump, or the
+/// pair is not a row of this table — no caller asks for one, and none gets a batch.
+fn plan(record: &SessionRecord, upload: &UploadId, arm: Arm) -> Option<Planned> {
+    match (record.state(), arm) {
+        (SessionState::Open {}, Arm::Idle | Arm::Ceiling) => {
+            record.open_teardown(upload).map(|teardown| Planned {
+                session: teardown.session().clone(),
+                obligations: vec![teardown.obligation().clone()],
+            })
+        }
+        (SessionState::Completing { .. }, Arm::Ceiling) => {
+            record.completing_teardown(upload).map(|teardown| Planned {
+                session: teardown.session().clone(),
+                obligations: vec![teardown.bytes().clone(), teardown.records().clone()],
+            })
+        }
+        (SessionState::Completing { .. }, Arm::Rollback) => {
+            record.completing_rollback(upload).map(|rollback| Planned {
+                session: rollback.session().clone(),
+                obligations: vec![rollback.records().clone()],
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Build the fence for `arm` and commit it once: the one teardown fence batch ([`fence_batch`],
-/// #895) — `require(mpu:<id> == bytes read)`, `require_absent` on the obligation key, the session
-/// put at `Aborting@E+1`, the `{session, all}` obligation put — and, for the idle arm, the slot
-/// pins. A batch past [`MAX_BATCH_OPS`] or [`MAX_BATCH_BYTES`] is never sent.
+/// #895) — `require(mpu:<id> == bytes read)`, `require_absent` on every obligation key, the
+/// session put at its next epoch, every obligation put ([`plan`]) — and, for the idle arm, the
+/// slot pins. A batch past [`MAX_BATCH_OPS`] or [`MAX_BATCH_BYTES`] is never sent.
 #[allow(clippy::too_many_arguments)]
 async fn fence(
     ctx: &ReaperContext<'_>,
@@ -1254,23 +1461,21 @@ async fn fence(
     arm: Arm,
     slots: &[SlotSeen],
 ) -> Result<()> {
-    let Some(teardown) = record.open_teardown(upload) else {
+    let Some(planned) = plan(record, upload, arm) else {
         hold(
             pass,
             key,
             "epoch-exhausted",
-            "the session is Open at the last epoch, so no fence can bump it",
+            &format!(
+                "the session is {} at the last epoch, so no fence can bump it",
+                state_name(record.state())
+            ),
         );
         return Ok(());
     };
-    let batch = fence_batch(
-        key,
-        read,
-        teardown.session(),
-        slice::from_ref(teardown.obligation()),
-    );
+    let batch = fence_batch(key, read, &planned.session, &planned.obligations);
     let batch = match arm {
-        Arm::Ceiling => batch,
+        Arm::Ceiling | Arm::Rollback => batch,
         Arm::Idle => {
             match pin_slots(
                 batch,
@@ -1305,32 +1510,34 @@ async fn fence(
             match arm {
                 Arm::Idle => pass.fenced_idle += 1,
                 Arm::Ceiling => pass.fenced_ceiling += 1,
+                Arm::Rollback => pass.rolled_back += 1,
             }
-            emit_fenced(key, arm, teardown.session().epoch());
+            emit_fenced(key, arm, &planned.session);
         }
         Ok(CommitOutcome::Conflict) => {
             // Classified from what the store holds, by the client Abort's own classifier
             // (module doc, step 4); a read fault here is the caller's to hold.
-            let obligation_key = teardown.obligation().key();
-            match lost(ctx.meta, key, read, &obligation_key).await? {
+            match lost_any(ctx.meta, key, read, &planned.obligations).await? {
                 // The session or a pinned slot moved after the reads: a renewal, a release, a
-                // standing reservation, a client verb. The next pass re-derives the judgment from
-                // what the store then holds (`0016:1882-1884`).
-                Lost::Moved(_) | Lost::Unexplained => {
+                // standing reservation, a client verb, a completer's segment batch or flip. The
+                // next pass re-derives the judgment from what the store then holds
+                // (`0016:1882-1884`).
+                (Lost::Moved(_) | Lost::Unexplained, _) => {
                     pass.lost += 1;
                     emit_lost(key, arm);
                 }
-                // The obligation key is taken beside the unchanged session: no writer leaves
+                // An obligation key is taken beside the unchanged session: no writer leaves
                 // that, and every later fence would lose the same way.
-                Lost::Taken => hold(
+                (Lost::Taken, obligation_key) => hold(
                     pass,
                     key,
                     "obligation-key-taken",
                     &format!(
-                        "{} is already present beside the unchanged Open session, which no \
-                         writer leaves: every fence of this session would lose on it, so it is \
-                         held rather than reported as contention",
-                        object_name(&obligation_key)
+                        "{} is already present beside the unchanged {} session, which no writer \
+                         leaves: every fence of this session would lose on it, so it is held \
+                         rather than reported as contention",
+                        object_name(&obligation_key),
+                        state_name(record.state())
                     ),
                 ),
             }
@@ -1348,6 +1555,37 @@ async fn fence(
     Ok(())
 }
 
+/// [`lost`] over every obligation key a fence required absent, in the order it required them —
+/// the operator abort's rule (`wyrd_core::multipart::abort`, `lost_any`), which that module keeps
+/// private: the first key read as [`Lost::Moved`] or [`Lost::Taken`] decides, with the key it was
+/// read at; [`Lost::Unexplained`] only when every key is.
+async fn lost_any(
+    meta: &dyn MetadataStore,
+    key: &[u8],
+    read: &[u8],
+    obligations: &[RetireObligation],
+) -> Result<(Lost, Vec<u8>)> {
+    let mut last = Vec::new();
+    for obligation in obligations {
+        let obligation_key = obligation.key();
+        match lost(meta, key, read, &obligation_key).await? {
+            Lost::Unexplained => last = obligation_key,
+            decided => return Ok((decided, obligation_key)),
+        }
+    }
+    Ok((Lost::Unexplained, last))
+}
+
+/// A session state's name, for an operator signal.
+const fn state_name(state: &SessionState) -> &'static str {
+    match state {
+        SessionState::Open {} => "Open",
+        SessionState::Completing { .. } => "Completing",
+        SessionState::Aborting {} => "Aborting",
+        SessionState::Completed { .. } => "Completed",
+    }
+}
+
 /// Name a fence whose commit came back with an outcome the store could not report, and count it
 /// — as neither a fence nor a hold. The session may already be `Aborting`, in which case the
 /// retirement leg of this step tears it down; it may be `Open` still, with the batch yet to land
@@ -1361,7 +1599,7 @@ fn fence_unknown(pass: &mut Pass, key: &[u8], arm: Arm, detail: &str) {
         arm = arm.as_str(),
         detail = %detail,
         "the store could not report whether the multipart reaper's fence of this upload landed: \
-         it may already be Aborting, or may yet become so, so it is counted neither as fenced nor \
+         it may already be past its fence, or may yet be, so it is counted neither as fenced nor \
          as left in place, and the fence is not sent again; the next pass reads which — operator \
          signal",
     );
@@ -1452,14 +1690,16 @@ fn emit_foreign(key: &[u8], source: &str, ours: &str) {
     );
 }
 
-/// Name one fence that committed.
-fn emit_fenced(key: &[u8], arm: Arm, epoch: u64) {
+/// Name one fence that committed, and the state and epoch it left the session at.
+fn emit_fenced(key: &[u8], arm: Arm, session: &SessionRecord) {
+    let to = state_name(session.state());
     tracing::info!(
         target: "wyrd.custodian.reaper",
         key = %object_name(key),
         arm = arm.as_str(),
-        epoch,
-        "the multipart reaper fenced an abandoned upload to Aborting",
+        to,
+        epoch = session.epoch(),
+        "the multipart reaper fenced an abandoned upload to {to}",
     );
 }
 
@@ -1479,6 +1719,7 @@ fn emit_pass(pass: &Pass) {
     tracing::info!(monotonic_counter.reaper_passes = 1_u64);
     tracing::info!(monotonic_counter.reaper_sessions_fenced_idle = pass.fenced_idle);
     tracing::info!(monotonic_counter.reaper_sessions_fenced_ceiling = pass.fenced_ceiling);
+    tracing::info!(monotonic_counter.reaper_sessions_rolled_back = pass.rolled_back);
     tracing::info!(monotonic_counter.reaper_fences_lost = pass.lost);
     tracing::info!(monotonic_counter.reaper_fences_unknown = pass.unknown);
     tracing::info!(monotonic_counter.reaper_sessions_kept = pass.kept);
@@ -1486,6 +1727,7 @@ fn emit_pass(pass: &Pass) {
         target: "wyrd.custodian.reaper",
         fenced_idle = pass.fenced_idle,
         fenced_ceiling = pass.fenced_ceiling,
+        rolled_back = pass.rolled_back,
         lost = pass.lost,
         unknown = pass.unknown,
         held = pass.held,

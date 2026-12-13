@@ -1573,6 +1573,530 @@ where
         .await;
 }
 
+// ---- the `B_ops` calibration (#1098): not a contract clause, and not in `run_all` ----
+
+/// The batch budget a calibration builds to and is judged by: the most operations and bytes one
+/// batch may carry, and the time one sequential in-transaction operation is taken to cost. A
+/// driver passes production's own values (`wyrd_core::multipart::{MAX_BATCH_OPS,
+/// MAX_BATCH_BYTES, SLOWEST_OP_MILLIS}`, a dev-dependency of the driver): this suite names the
+/// trait surface only (ADR-0016), so it takes them as arguments rather than depending on
+/// `wyrd-core`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchBudget {
+    /// `B_ops`: the operations one batch may carry.
+    pub max_ops: u64,
+    /// `B_bytes`: the bytes one batch may carry.
+    pub max_bytes: u64,
+    /// The time one sequential in-transaction operation is taken to cost.
+    pub slowest_op_millis: u64,
+}
+
+/// One calibration batch: what it was charged, and every timed run's wall time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchTiming {
+    /// Which batch: `operation-full` or `byte-full`.
+    pub label: &'static str,
+    /// The operations it was charged.
+    pub ops: u64,
+    /// The bytes it was charged.
+    pub bytes: u64,
+    /// Every timed run, in order.
+    pub runs: Vec<std::time::Duration>,
+}
+
+/// How many times each calibration batch is timed: the bound is judged on the slowest.
+pub const CALIBRATION_RUNS: usize = 5;
+
+/// What `batch` costs against the batch budget, charged as production charges a batch
+/// (`fence_cost`, `crates/custodian/src/reaper.rs`): every precondition, put and delete is one
+/// operation; every key, every put's value and every precondition's expected value is counted.
+/// So a guarded put is two operations.
+#[must_use]
+pub fn batch_charge(batch: &WriteBatch) -> (u64, u64) {
+    let ops = batch.preconditions.len() + batch.puts.len() + batch.deletes.len();
+    let bytes = batch
+        .preconditions
+        .iter()
+        .map(|pre| pre.key.len() + pre.expected.as_ref().map_or(0, Bytes::len))
+        .chain(
+            batch
+                .puts
+                .iter()
+                .map(|(key, value)| key.len() + value.len()),
+        )
+        .chain(batch.deletes.iter().map(Vec::len))
+        .sum::<usize>();
+    (to_u64(ops), to_u64(bytes))
+}
+
+fn to_u64(n: usize) -> u64 {
+    u64::try_from(n).expect("a batch's size fits a u64")
+}
+
+/// The `i`th calibration key.
+fn calibration_key(i: u64) -> Vec<u8> {
+    format!("calibrate/{i:06}").into_bytes()
+}
+
+/// Batch (i), **operation-full**: `max_ops / 2` puts on distinct keys with small values, each
+/// guarded by `require_absent` on its own key — `max_ops` operations in all.
+fn operation_full(budget: BatchBudget) -> WriteBatch {
+    (0..budget.max_ops / 2).fold(WriteBatch::new(), |batch, i| {
+        let key = calibration_key(i);
+        batch
+            .require_absent(key.clone())
+            .put(key, Bytes::from_static(b"calibrate"))
+    })
+}
+
+/// Batch (ii), **byte-full**: the same `max_ops` operations — `max_ops / 2` puts, each guarded on
+/// its own key — the first half of the guards `require_absent`, the rest exact-value guards on
+/// keys the returned seeding batch puts. The value bytes (every put's value and every exact
+/// guard's expected value) are spread as evenly as one byte of granularity allows over what the
+/// keys leave of `max_bytes`, so the batch is charged exactly `max_bytes`. Answers the batch and
+/// the seeding batch it needs.
+fn byte_full(budget: BatchBudget) -> (WriteBatch, WriteBatch) {
+    let puts = budget.max_ops / 2;
+    let absent = puts / 2;
+    let keys: Vec<Vec<u8>> = (0..puts).map(calibration_key).collect();
+    // Each put's key, and each guard's key.
+    let key_bytes = 2 * keys.iter().map(|key| to_u64(key.len())).sum::<u64>();
+    let slots = puts + (puts - absent);
+    let room = budget
+        .max_bytes
+        .checked_sub(key_bytes)
+        .expect("the keys alone fit the byte budget");
+    let (each, extra) = (room / slots, room % slots);
+    let len = |slot: u64| {
+        usize::try_from(each + u64::from(slot < extra)).expect("a value length fits a usize")
+    };
+    let mut batch = WriteBatch::new();
+    let mut seed = WriteBatch::new();
+    for (i, key) in (0..puts).zip(keys) {
+        if i < absent {
+            batch = batch.require_absent(key.clone());
+        } else {
+            let expected = Bytes::from(vec![b's'; len(puts + i - absent)]);
+            seed = seed.put(key.clone(), expected.clone());
+            batch = batch.require(key.clone(), expected);
+        }
+        batch = batch.put(key, Bytes::from(vec![b'v'; len(i)]));
+    }
+    (batch, seed)
+}
+
+/// **The `B_ops` calibration (#1098).** Two batches built exactly inside `budget` and charged as
+/// production charges a batch ([`batch_charge`]) — (i) operation-full, `max_ops / 2` guarded puts
+/// of small values; (ii) byte-full, the same operations with values filling `max_bytes` — each
+/// asserted in budget before any is timed. Then each is committed [`CALIBRATION_RUNS`] times, every
+/// run on a fresh store `make_store(tag)` hands back under a tag of its own (so a run's
+/// `require_absent` guards never meet an earlier run's keys), seeded first where the batch needs
+/// it, and only the commit timed. Each run must answer `Committed`, and the slowest run of each
+/// batch must take at most its operations × `slowest_op_millis`. Every measurement, and the
+/// operations and bytes each batch was charged, is printed; the timings are returned.
+///
+/// # Panics
+///
+/// When a batch is outside `budget`, a commit fails or does not answer `Committed`, or a batch's
+/// slowest run is over its bound.
+pub async fn calibrate_batch_budget<S, F, Fut>(
+    mut make_store: F,
+    budget: BatchBudget,
+) -> Vec<BatchTiming>
+where
+    S: MetadataStore,
+    F: FnMut(String) -> Fut,
+    Fut: core::future::Future<Output = S>,
+{
+    assert!(
+        budget.max_ops.is_multiple_of(2),
+        "a guarded put is two operations, so an odd budget {} cannot be filled exactly",
+        budget.max_ops
+    );
+    let (byte_full, seed) = byte_full(budget);
+    let batches = [
+        ("operation-full", operation_full(budget), WriteBatch::new()),
+        ("byte-full", byte_full, seed),
+    ];
+    for (label, batch, _) in &batches {
+        let (ops, bytes) = batch_charge(batch);
+        println!(
+            "calibration: {label} batch charged {ops} operations (budget {}) and {bytes} bytes \
+             (budget {})",
+            budget.max_ops, budget.max_bytes
+        );
+        assert_eq!(
+            ops, budget.max_ops,
+            "{label}: the batch fills the operation budget"
+        );
+        assert!(
+            bytes <= budget.max_bytes,
+            "{label}: {bytes} bytes charged, over the byte budget {}",
+            budget.max_bytes
+        );
+    }
+    let mut timings = Vec::new();
+    for (label, batch, seed) in batches {
+        let (ops, bytes) = batch_charge(&batch);
+        let bound = std::time::Duration::from_millis(ops * budget.slowest_op_millis);
+        let mut runs = Vec::new();
+        for run in 0..CALIBRATION_RUNS {
+            let store = make_store(format!("calibrate-{label}-{run}")).await;
+            if !seed.puts.is_empty() {
+                let seeded = store.commit(seed.clone()).await;
+                assert!(
+                    matches!(seeded, Ok(CommitOutcome::Committed)),
+                    "{label} run {run}: seeding the guarded keys answered {seeded:?}"
+                );
+            }
+            let started = std::time::Instant::now();
+            let outcome = store.commit(batch.clone()).await;
+            let took = started.elapsed();
+            println!(
+                "calibration: {label} run {run}: {ops} operations, {bytes} bytes, {took:?}, \
+                 answered {outcome:?}"
+            );
+            assert!(
+                matches!(outcome, Ok(CommitOutcome::Committed)),
+                "{label} run {run}: the batch commits, answered {outcome:?}"
+            );
+            runs.push(took);
+        }
+        let slowest = runs.iter().max().copied().unwrap_or_default();
+        println!(
+            "calibration: {label}: slowest of {CALIBRATION_RUNS} runs {slowest:?}, bound {bound:?} \
+             ({ops} operations x {} ms)",
+            budget.slowest_op_millis
+        );
+        assert!(
+            slowest <= bound,
+            "{label}: the slowest run took {slowest:?}, over {ops} operations x {} ms = {bound:?}",
+            budget.slowest_op_millis
+        );
+        timings.push(BatchTiming {
+            label,
+            ops,
+            bytes,
+            runs,
+        });
+    }
+    timings
+}
+
+/// **A stress experiment, not a calibration.** One operation-full batch at twice `budget`'s
+/// operations, committed once on a fresh store, for information only: it is printed as a stress
+/// experiment and asserts nothing — over its bound, or refused by the backend's own transaction
+/// limits, it says nothing about `SLOWEST_OP_MILLIS`, which only [`calibrate_batch_budget`]'s
+/// in-budget batches judge.
+pub async fn stress_batch_experiment<S, F, Fut>(mut make_store: F, budget: BatchBudget)
+where
+    S: MetadataStore,
+    F: FnMut(String) -> Fut,
+    Fut: core::future::Future<Output = S>,
+{
+    let doubled = BatchBudget {
+        max_ops: 2 * budget.max_ops,
+        ..budget
+    };
+    let batch = operation_full(doubled);
+    let (ops, bytes) = batch_charge(&batch);
+    let store = make_store("stress-experiment".to_string()).await;
+    let started = std::time::Instant::now();
+    let outcome = store.commit(batch).await;
+    let took = started.elapsed();
+    println!(
+        "STRESS EXPERIMENT (not a calibration; asserts nothing): {ops} operations, {bytes} bytes \
+         (twice the operation budget {}), {took:?}, answered {outcome:?}",
+        budget.max_ops
+    );
+}
+
+/// The calibration's two batches, built to a budget that is not production's (the drivers pass
+/// that one), are charged exactly what they must be before any backend times them.
+#[cfg(test)]
+mod calibration_tests {
+    use std::collections::BTreeMap;
+    use std::future::{ready, Ready};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use pollster::block_on;
+    use wyrd_traits::{CommitOutcome, MetadataStore, Precondition, Result, ScanPage, WriteBatch};
+
+    use super::{
+        batch_charge, byte_full, calibrate_batch_budget, calibration_key, operation_full,
+        stress_batch_experiment, BatchBudget, CALIBRATION_RUNS,
+    };
+
+    /// A budget whose bytes do not divide evenly over the value slots, so the one-byte
+    /// granularity is exercised.
+    const BUDGET: BatchBudget = BatchBudget {
+        max_ops: 40,
+        max_bytes: 10_007,
+        slowest_op_millis: 1,
+    };
+
+    #[test]
+    fn the_operation_full_batch_is_guarded_puts_filling_the_operations() {
+        let batch = operation_full(BUDGET);
+        assert_eq!(batch.puts.len(), 20);
+        assert!(batch
+            .preconditions
+            .iter()
+            .zip(&batch.puts)
+            .all(|(pre, (key, _))| pre.key == *key && pre.expected.is_none()));
+        let (ops, bytes) = batch_charge(&batch);
+        assert_eq!(ops, BUDGET.max_ops);
+        assert!(bytes <= BUDGET.max_bytes);
+    }
+
+    #[test]
+    fn the_byte_full_batch_fills_both_budgets_exactly_over_its_seed() {
+        let (batch, seed) = byte_full(BUDGET);
+        assert_eq!(batch_charge(&batch), (BUDGET.max_ops, BUDGET.max_bytes));
+        let absent = batch
+            .preconditions
+            .iter()
+            .filter(|pre| pre.expected.is_none())
+            .count();
+        assert_eq!(absent, 10, "half the guards are require_absent");
+        // Every exact guard names a key the seed puts, at the value it puts there; every
+        // require_absent guard names a key the seed leaves absent.
+        for pre in &batch.preconditions {
+            let seeded = seed.puts.iter().find(|(key, _)| *key == pre.key);
+            assert_eq!(seeded.map(|(_, value)| value), pre.expected.as_ref());
+        }
+        assert_eq!(seed.puts.len(), 10);
+        assert!(seed.preconditions.is_empty() && seed.deletes.is_empty());
+    }
+
+    // ---- the timing loop, driven over a store that honours the batch ----
+
+    /// The budget [`BUDGET`] builds to, with a bound no in-memory commit comes near: the timing
+    /// loop is judged here on what it commits, where and in what order, not on a clock.
+    const ROOMY: BatchBudget = BatchBudget {
+        slowest_op_millis: 1_000,
+        ..BUDGET
+    };
+
+    /// Every commit the stores of one calibration answered, in order: the tag the calibration
+    /// made the store under, and the batch.
+    type Log = Arc<Mutex<Vec<(String, WriteBatch)>>>;
+
+    /// A store that judges a batch's preconditions as every backend must — an exact guard by the
+    /// value its key holds, `require_absent` by its key being absent — applies it whole or not at
+    /// all, and logs it under its tag. `pause` is slept in every commit, so a run takes at least
+    /// that long.
+    struct Recorder {
+        tag: String,
+        kv: Mutex<BTreeMap<Vec<u8>, Bytes>>,
+        log: Log,
+        pause: Duration,
+    }
+
+    #[async_trait]
+    impl MetadataStore for Recorder {
+        async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+            Ok(self.kv.lock().unwrap().get(key).cloned())
+        }
+
+        async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+            Ok(self
+                .kv
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(key, _)| key.starts_with(prefix))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect())
+        }
+
+        async fn scan_page(
+            &self,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: usize,
+        ) -> Result<ScanPage> {
+            wyrd_testkit::test_double_scan_page(self, prefix, after, limit).await
+        }
+
+        async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+            std::thread::sleep(self.pause);
+            self.log
+                .lock()
+                .unwrap()
+                .push((self.tag.clone(), batch.clone()));
+            let mut kv = self.kv.lock().unwrap();
+            if !batch
+                .preconditions
+                .iter()
+                .all(|pre| kv.get(&pre.key) == pre.expected.as_ref())
+            {
+                return Ok(CommitOutcome::Conflict);
+            }
+            for key in &batch.deletes {
+                kv.remove(key);
+            }
+            kv.extend(batch.puts);
+            Ok(CommitOutcome::Committed)
+        }
+    }
+
+    /// The `make_store` a calibration is handed: every store it makes logs to `log`, sleeps
+    /// `pause` per commit, and starts holding `held` — empty for a fresh store, or a record an
+    /// earlier run left.
+    fn recorders(
+        log: &Log,
+        held: &[(Vec<u8>, Bytes)],
+        pause: Duration,
+    ) -> impl FnMut(String) -> Ready<Recorder> {
+        let (log, held) = (Arc::clone(log), held.to_vec());
+        move |tag| {
+            ready(Recorder {
+                tag,
+                kv: Mutex::new(held.iter().cloned().collect()),
+                log: Arc::clone(&log),
+                pause,
+            })
+        }
+    }
+
+    /// A batch's three lists — its preconditions, puts and deletes — by reference.
+    type Lists<'a> = (&'a [Precondition], &'a [(Vec<u8>, Bytes)], &'a [Vec<u8>]);
+
+    /// A batch's three lists, for comparing two batches (`WriteBatch` is not `PartialEq`).
+    fn lists(batch: &WriteBatch) -> Lists<'_> {
+        (&batch.preconditions, &batch.puts, &batch.deletes)
+    }
+
+    /// **The timing loop.** Each batch is committed [`CALIBRATION_RUNS`] times, every run on a
+    /// store of its own made under a tag no other run shares; the byte-full batch's exact guards
+    /// are seeded on that store by one commit before the timed one. Every run is timed and
+    /// returned with the operations and bytes the batch was charged, and nothing else is sent.
+    #[test]
+    fn each_batch_is_committed_once_per_run_on_a_store_of_its_own_seeded_first() {
+        let log = Log::default();
+
+        let timings = block_on(calibrate_batch_budget(
+            recorders(&log, &[], Duration::ZERO),
+            ROOMY,
+        ));
+
+        let (byte_full, seed) = byte_full(ROOMY);
+        let operation_full = operation_full(ROOMY);
+        assert_eq!(
+            timings
+                .iter()
+                .map(|timing| (timing.label, timing.ops, timing.bytes, timing.runs.len()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "operation-full",
+                    ROOMY.max_ops,
+                    batch_charge(&operation_full).1,
+                    CALIBRATION_RUNS
+                ),
+                (
+                    "byte-full",
+                    ROOMY.max_ops,
+                    ROOMY.max_bytes,
+                    CALIBRATION_RUNS
+                ),
+            ]
+        );
+        let mut expected = Vec::new();
+        for run in 0..CALIBRATION_RUNS {
+            expected.push((format!("calibrate-operation-full-{run}"), &operation_full));
+        }
+        for run in 0..CALIBRATION_RUNS {
+            let tag = format!("calibrate-byte-full-{run}");
+            expected.push((tag.clone(), &seed));
+            expected.push((tag, &byte_full));
+        }
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log.iter()
+                .map(|(tag, batch)| (tag.as_str(), lists(batch)))
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|(tag, batch)| (tag.as_str(), lists(batch)))
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    /// A run whose store already holds an earlier run's key answers `Conflict` on its
+    /// `require_absent` guard, and the calibration fails rather than time a batch that did not
+    /// land: why every run is handed a store of its own.
+    #[test]
+    #[should_panic(expected = "operation-full run 0: the batch commits, answered Ok(Conflict)")]
+    fn a_batch_that_does_not_commit_fails_the_calibration() {
+        let stale = [(calibration_key(0), Bytes::from_static(b"calibrate"))];
+        block_on(calibrate_batch_budget(
+            recorders(&Log::default(), &stale, Duration::ZERO),
+            ROOMY,
+        ));
+    }
+
+    /// A batch whose slowest run takes longer than its operations times `slowest_op_millis`
+    /// fails the calibration (here every commit takes a millisecond against a bound of zero).
+    #[test]
+    #[should_panic(expected = "operation-full: the slowest run took")]
+    fn a_batch_slower_than_its_bound_fails_the_calibration() {
+        let instant = BatchBudget {
+            slowest_op_millis: 0,
+            ..BUDGET
+        };
+        block_on(calibrate_batch_budget(
+            recorders(&Log::default(), &[], Duration::from_millis(1)),
+            instant,
+        ));
+    }
+
+    /// An odd operation budget cannot be filled by guarded puts of two operations each, so the
+    /// calibration refuses it before building a batch.
+    #[test]
+    #[should_panic(expected = "cannot be filled exactly")]
+    fn an_odd_operation_budget_is_refused() {
+        let odd = BatchBudget {
+            max_ops: 41,
+            ..ROOMY
+        };
+        block_on(calibrate_batch_budget(
+            recorders(&Log::default(), &[], Duration::ZERO),
+            odd,
+        ));
+    }
+
+    /// The stress experiment sends one operation-full batch at twice the operation budget, once,
+    /// on a store of its own — and asserts nothing about its answer: a `Conflict` here passes.
+    #[test]
+    fn the_stress_experiment_sends_twice_the_operations_once_and_asserts_nothing() {
+        let log = Log::default();
+        let stale = [(calibration_key(0), Bytes::from_static(b"calibrate"))];
+
+        block_on(stress_batch_experiment(
+            recorders(&log, &stale, Duration::ZERO),
+            ROOMY,
+        ));
+
+        let log = log.lock().unwrap();
+        let doubled = operation_full(BatchBudget {
+            max_ops: 2 * ROOMY.max_ops,
+            ..ROOMY
+        });
+        assert_eq!(
+            log.iter()
+                .map(|(tag, batch)| (tag.as_str(), lists(batch)))
+                .collect::<Vec<_>>(),
+            [("stress-experiment", lists(&doubled))]
+        );
+        assert_eq!(batch_charge(&doubled).0, 2 * ROOMY.max_ops);
+    }
+}
+
 /// The suite's own rendering, pinned. Every `scan_page` clause reports a failure
 /// through [`escaped`], and the keys it reports on are chosen precisely because they
 /// are **not** text (`0x7f`, `0x80`, `0xff`, a multi-byte UTF-8 sequence) — so a
