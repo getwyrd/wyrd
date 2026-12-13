@@ -115,6 +115,7 @@ Each defended attack maps to the decision that owns it.
 | Prompt injection through issue text into the triage bot (mislabel, abusive comment, spend) | the model gets no tools and no token; its answer is validated against the label sets and the priority computed by code; reasons that echo the issue, a single identifier-like token included, are withheld and markup neutralised; the work is split into two jobs: `classify` runs the model with `contents: read`, `issues: read` and `id-token: write` and only writes a plan artifact, and `apply` holds `contents: read` and `issues: write`, runs no model, checks the plan against the label set and owner table, and calls just the label, assignee and comment endpoints (the wider `issues: write` reach, editing or closing issues, needs a compromise of the `apply` job's hash-pinned code or dependencies); the Claude API token is federated, short-lived and accepted only from `main`; a workspace spending limit caps cost | ADR-0048 |
 | Multi-language client divergence (corrupt / non-atomic data) | spec-first on-disk format + conformance vectors; a Rust core with FFI is the reserved alternative to reimplementation | ADR-0002, section 8.6, 8.7 |
 | Backup that cannot restore (recursive dependency) | backups must not depend on the system they back up; the recursion bottoms out in independent storage | section 8.2 |
+| Multipart publication from a restored metadata image (an upload the image still holds published over bytes GC reclaimed after the image was taken) | the deployment order: the post-restore pass (`wyrd custodian --reconcile-after-restore`) runs and completes before any gateway is re-enabled; in depth, the S3 front door refuses every multipart verb while the restore-fence record names a pass that has not completed, and on a record it cannot read | proposal 0016, section 6.5 |
 
 ## 14.6 Abuse-case tests
 
@@ -153,6 +154,7 @@ section 13; "DST" is Tier 0, the correctness authority.
 | Consistency under partition | Jepsen against a local cluster (ADR-0015) | 1 | M2 → |
 | Supply-chain | `cargo-deny` advisory + license wall in CI | 0 | M0 |
 | Static-analysis findings | CodeQL (Rust), non-gating (planned, §14.9) | 0 | M0 → |
+| Multipart publication from a restored image | the S3 front door's restore gate: a record naming an unfinished pass, one that does not decode and a failed read of it each refuse all six multipart verbs; a complete or absent record serves them (`s3_multipart_complete`) | 0 | M4 |
 
 ## 14.8 Residual and accepted risks
 
@@ -167,6 +169,12 @@ section 13; "DST" is Tier 0, the correctness authority.
 - **Single-provider operator trust** — operators are trusted within the provider (no
   cross-operator verify-everything, ADR-0005); insider risk is bounded by the append-only
   audit log and envelope encryption (the operator cannot read a tenant's directory).
+- **Restore order is the operator's** — a restore rewinds the restore-fence record with the rest
+  of the image, so until the post-restore pass starts it reads complete or absent, as it does
+  once the pass has finished. No gateway can tell the two apart; keeping multipart off a
+  restored image rests on the deployment order (section 6.5), and the gate catches only a
+  gateway brought up while a pass runs or after one stopped short. A signal scoped to the
+  restore itself would close this; none exists today.
 - **Issue text sent to the model provider** — the triage bot sends each issue's title and
   description to Anthropic's API. The text is already public; a secret a reporter pasted is
   the residual exposure, and the bot asks for it to be rotated (ADR-0048).

@@ -399,6 +399,28 @@ async fn alarm_reaper_undeclared(metrics: Option<tracing::Dispatch>) {
     }
 }
 
+/// The S3 front door's **restore gate** over a gateway's store (#670, `s3::MultipartRestoreGate`):
+/// before every multipart verb, one read of the store's restore-fence record and nothing else
+/// (`Gateway::unfinished_restore`). The record is the post-restore pass's own
+/// (`wyrd custodian --reconcile-after-restore`): it opens a generation, not complete, before its
+/// first write, and marks it complete after its last. The gate is defence in depth: the
+/// deployment order, that pass before any gateway is re-enabled, is the guarantee
+/// (`docs/design/architecture/06-runtime-view.md`).
+struct StoreRestoreGate<M, C, Co>(Arc<Gateway<M, C, Co>>);
+
+impl<M, C, Co> s3::MultipartRestoreGate for StoreRestoreGate<M, C, Co>
+where
+    M: MetadataStore + Send + Sync + 'static,
+    C: PlacementChunkStore + Send + Sync + 'static,
+    Co: wyrd_traits::Coordination + Send + Sync + 'static,
+{
+    fn unfinished_generation(
+        &self,
+    ) -> futures_util::future::BoxFuture<'_, Result<Option<u64>, BoxError>> {
+        Box::pin(self.0.unfinished_restore())
+    }
+}
+
 /// Seed the gateway's shared, persisted inode allocator from persisted state (#364 durability
 /// finding 1) and serve the S3 HTTP wire surface over `listener` until it stops. Generic over the
 /// three backend seams (`M` metadata × `C` chunk plane × `Co` coordination) so every
@@ -409,7 +431,9 @@ async fn alarm_reaper_undeclared(metrics: Option<tracing::Dispatch>) {
 /// It reads the multipart reaper declaration first ([`multipart_reaper_deployed`]) and returns an
 /// error before opening or serving anything when it is neither `true` nor `false`. Undeclared,
 /// the front door refuses multipart and the repeating alarm runs until the serve ends
-/// ([`alarm_reaper_undeclared`]).
+/// ([`alarm_reaper_undeclared`]). Declared or not, it installs the restore gate over the
+/// gateway's store (`StoreRestoreGate`, #670), so no multipart verb is served while the store
+/// records a post-restore pass that has not completed.
 pub async fn serve_s3<M, C, Co>(
     gateway: Arc<Gateway<M, C, Co>>,
     credentials: Vec<s3::sigv4::Credentials>,
@@ -449,10 +473,12 @@ where
     let _alarm = (!reaper_deployed).then(|| {
         crate::dserver::AbortOnDrop(tokio::spawn(alarm_reaper_undeclared(metrics.clone())))
     });
+    // The restore gate (#670), over the same store the gateway serves.
+    let restore_gate = Arc::new(StoreRestoreGate(Arc::clone(&gateway)));
     // The request plane's sink (observability floor, item 4 + the item-3 role wiring): the
     // front door emits its RED metrics into the role's telemetry handle. `None` leaves them on
     // the ambient subscriber -- the composition an in-process caller gets.
-    let mut server = s3::S3Gateway::new(gateway, config);
+    let mut server = s3::S3Gateway::new(gateway, config).with_multipart_restore_gate(restore_gate);
     if let Some(metrics) = metrics {
         server = server.with_metrics_dispatch(metrics);
     }

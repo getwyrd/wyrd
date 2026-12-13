@@ -718,13 +718,14 @@ async fn the_router_answers_each_query_route_and_reaches_no_write() {
     const UNAVAILABLE: &str = "ServiceUnavailable";
     #[rustfmt::skip]
     const TABLE: &[(&str, &str, &str, u16, &str, &str)] = &[
-        // An operation's `501` names its selector and the operation.
-        ("POST", "/b/k", "uploadId=U", 501, NOT_IMPL, "`uploadId`"),
-        ("POST", "/b/k", "uploadId=U", 501, NOT_IMPL, "CompleteMultipartUpload"),
-        // Create and Abort (#668) and ListMultipartUploads (#1193) are served only where the
-        // deployment declares the multipart reaper. This front door declares none, so the gate
-        // refuses each `503` before the seam, naming the operation and the variable that
-        // declares it.
+        // A `501` names its selector. No multipart verb answers one any more (#670), so a
+        // denylisted subresource carries the check.
+        ("PUT", "/b/k", "tagging", 501, NOT_IMPL, "`tagging`"),
+        // Create and Abort (#668), ListMultipartUploads (#1193) and Complete (#670) are served
+        // only where the deployment declares the multipart reaper. This front door declares
+        // none, so the gate refuses each `503` before the seam, naming the operation and the
+        // variable that declares it.
+        ("POST", "/b/k", "uploadId=U", 503, UNAVAILABLE, "CompleteMultipartUpload"),
         ("POST", "/b/k", "uploads", 503, UNAVAILABLE, "CreateMultipartUpload"),
         ("POST", "/b/k", "uploads", 503, UNAVAILABLE, "WYRD_S3_MULTIPART_REAPER_DEPLOYED"),
         ("DELETE", "/b/k", "upload%49d=U", 503, UNAVAILABLE, "AbortMultipartUpload"),

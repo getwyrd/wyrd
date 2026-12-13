@@ -281,8 +281,8 @@ use Operation as Op;
 /// The multipart and `?location` refusals come from the subresource denylist at `:410-422`.
 /// Until the first `0.1.0` release this profile describes `main` and is edited in place (0017
 /// §3; every untagged build reports `0.0.0+git.<sha>`, so no second pre-release profile could
-/// be selected). The six multipart rows move to `supported, not checked (#750)` as #508's children
-/// serve them: `CreateMultipartUpload` and `AbortMultipartUpload` with #668,
+/// be selected). The six multipart rows moved to `supported, not checked (#750)` as #508's
+/// children served them: `CreateMultipartUpload` and `AbortMultipartUpload` with #668,
 /// `ListMultipartUploads` with #1193, `UploadPart` and `ListParts` with #1194, and
 /// `CompleteMultipartUpload` with #670.
 const PRE_0_1_ROWS: &[Row] = &[
@@ -311,9 +311,9 @@ const PRE_0_1_ROWS: &[Row] = &[
     nimpl(Op::CopyObject, 766, gw!("1865-1871 (x-amz-copy-source)")),
     Row::not_checked(Op::CreateMultipartUpload, 750, gw!("1842-1849 (?uploads)")),
     Row::not_checked(Op::UploadPart, 750, gw!("1842-1849 (?partNumber&uploadId)")),
-    nimpl(
+    Row::not_checked(
         Op::CompleteMultipartUpload,
-        508,
+        750,
         gw!("1842-1849 (?uploadId)"),
     ),
     Row::not_checked(Op::AbortMultipartUpload, 750, gw!("1842-1849 (?uploadId)")),

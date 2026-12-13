@@ -135,7 +135,8 @@ impl From<()> for DeleteRequestError {
 /// `<Delete>` document (or violates a semantic bound / the fail-closed key-extraction contract).
 /// **The load-bearing safety invariant:** this is returned BEFORE any `delete_object` call, so a
 /// rejected request authorises no deletion. `MalformedXML` is S3's own code (issue #509).
-fn malformed_xml(request_id: RequestId) -> Response {
+/// CompleteMultipartUpload answers a part list it cannot read the same way (#670).
+pub(crate) fn malformed_xml(request_id: RequestId) -> Response {
     error_response(
         request_id,
         StatusCode::BAD_REQUEST,
@@ -416,8 +417,9 @@ fn parse_delete_request(text: &str) -> Result<DeleteRequest, DeleteRequestError>
 /// which is first-text-node-only and TRUNCATES a run split by a comment/PI (`<Key>a<!--x-->c`
 /// → `.text()` = `a`, which is exactly why such a `<Key>` is rejected here). The value roxmltree
 /// yields is ALREADY XML-entity-decoded exactly once: it is the literal object key, used verbatim
-/// — NOT re-decoded, NOT percent-decoded, NOT whitespace-trimmed.
-fn char_data(node: &roxmltree::Node) -> Result<String, ()> {
+/// — NOT re-decoded, NOT percent-decoded, NOT whitespace-trimmed. CompleteMultipartUpload reads
+/// its part numbers and ETags through it too (#670).
+pub(crate) fn char_data(node: &roxmltree::Node) -> Result<String, ()> {
     let mut value = String::new();
     for child in node.children() {
         if !child.is_text() {

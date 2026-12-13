@@ -14,6 +14,7 @@ use crate::bulk_delete::{buffer_capped, BufferError};
 use crate::dispatch::{RoutedRequest, MAX_KEY_BYTES};
 use crate::error::{error_response, gateway_error_response, xml_escape};
 use crate::multipart_body::{PartBody, PART_BODY_IDLE};
+use crate::multipart_complete::{complete_response, CompleteRequest};
 use crate::multipart_listing::{
     list_parts_response, list_uploads_response, ParameterRefusal, PartsQuery, UploadsQuery,
 };
@@ -23,14 +24,16 @@ use crate::routing::DecodedQuery;
 use crate::{crypto, sigv4, streaming};
 use crate::{AppState, MULTIPART_REAPER_ENV};
 
-/// The most bytes the request body of a served multipart verb other than UploadPart may carry, as
-/// it arrives on the wire (#668): `CreateMultipartUpload`, `AbortMultipartUpload`,
+/// The most bytes the request body of a served multipart verb other than UploadPart and Complete
+/// may carry, as it arrives on the wire (#668): `CreateMultipartUpload`, `AbortMultipartUpload`,
 /// `ListMultipartUploads` and `ListParts`. None of them has a request body in S3's API, so
 /// nothing in one is ever used; the cap bounds only what the front door holds while it checks
 /// that the body arrived whole and as signed ([`intact_body`]). It counts the raw body,
 /// `aws-chunked` framing included, so an empty body fits in every payload mode with room to
 /// spare: a signed `aws-chunked` empty body is under 100 bytes. UploadPart's body is the part,
-/// streamed to the seam as it arrives and never held here ([`upload_part_response`]).
+/// streamed to the seam as it arrives and never held here ([`upload_part_response`]); Complete's
+/// is the part list it publishes, held under a cap of its own
+/// ([`MAX_COMPLETE_BODY_BYTES`](crate::multipart_complete::MAX_COMPLETE_BODY_BYTES)).
 pub(crate) const MAX_SESSION_BODY_BYTES: usize = 4096;
 
 /// A well-formed S3 multipart request: the operation and its parsed arguments. The upload id is
@@ -66,8 +69,8 @@ impl MultipartOp {
         }
     }
 
-    /// The query key that selects the operation, which its `501` names (as the denylist's
-    /// refusal named it before these keys left the list).
+    /// The query key that selects the operation, which a `501` names (as the denylist's refusal
+    /// named it before these keys left the list).
     fn selector(&self) -> &'static str {
         match self {
             Self::Create | Self::ListUploads => "uploads",
@@ -101,6 +104,9 @@ enum Served<'a> {
     /// UploadPart, whose body is the part: streamed to the seam as it arrives, never read whole
     /// here ([`upload_part_response`]).
     Part(PartRequest<'a>),
+    /// CompleteMultipartUpload, whose body is the list of parts it publishes: read whole under a
+    /// cap, held to its signature and parsed before the seam is called ([`complete_response`]).
+    Complete(CompleteRequest<'a>),
     /// A verb whose request has no body in S3's API: whatever body it carries is read whole and
     /// checked first ([`intact_body`]).
     Bodiless(Bodiless<'a>),
@@ -145,6 +151,7 @@ impl Served<'_> {
     fn name(&self) -> &'static str {
         match self {
             Self::Part(_) => "UploadPart",
+            Self::Complete(_) => "CompleteMultipartUpload",
             Self::Bodiless(Bodiless::Create { .. }) => "CreateMultipartUpload",
             Self::Bodiless(Bodiless::Abort { .. }) => "AbortMultipartUpload",
             Self::Bodiless(Bodiless::ListUploads { .. }) => "ListMultipartUploads",
@@ -153,8 +160,9 @@ impl Served<'_> {
     }
 }
 
-/// Why a well-formed multipart request is not served: a verb this front door does not serve
-/// yet (`501`), or a served verb's parameters refused before the gate.
+/// Why a well-formed multipart request is not served: an operation on a route the classifier
+/// never sends it on (`501`, kept so [`served`] stays total), or a served verb's parameters
+/// refused before the gate.
 enum Unserved {
     NotImplemented(MultipartOp),
     Refused(ParameterRefusal),
@@ -196,6 +204,13 @@ fn served<'a>(
             upload_id,
             part_number,
         })),
+        (MultipartOp::Complete { upload_id }, MultipartTarget::Object { bucket, key }) => {
+            Ok(Served::Complete(CompleteRequest {
+                bucket,
+                key,
+                upload_id,
+            }))
+        }
         (MultipartOp::ListParts { upload_id }, MultipartTarget::Object { bucket, key }) => {
             match PartsQuery::parse(query) {
                 Ok(asked) => Ok(Served::Bodiless(Bodiless::ListParts {
@@ -207,35 +222,37 @@ fn served<'a>(
                 Err(refused) => Err(Unserved::Refused(refused)),
             }
         }
-        // The classifier routes Create, Abort, UploadPart and ListParts only on an object path,
-        // and ListUploads only on a bucket path (`routing.rs`, `classify_query`), so none
-        // reaches here on the other.
+        // The classifier routes Create, Abort, UploadPart, Complete and ListParts only on an
+        // object path, and ListUploads only on a bucket path (`routing.rs`, `classify_query`), so
+        // none reaches here on the other.
         (
             op @ (MultipartOp::Create
             | MultipartOp::Abort { .. }
             | MultipartOp::UploadPart { .. }
+            | MultipartOp::Complete { .. }
             | MultipartOp::ListParts { .. }),
             MultipartTarget::Bucket { .. },
         )
         | (op @ MultipartOp::ListUploads, MultipartTarget::Object { .. }) => {
             Err(Unserved::NotImplemented(op))
         }
-        // #670's verb: classified and still answered `501`. Its slice moves it into `Served`,
-        // and so behind the reaper gate below.
-        (op @ MultipartOp::Complete { .. }, _) => Err(Unserved::NotImplemented(op)),
     }
 }
 
 /// Answer a well-formed multipart request: the one point every multipart verb passes after
-/// classification. A verb this front door does not serve yet answers `501`. A served one is
-/// checked for what its request may not be (Create's key length, the listing parameters of
-/// ListMultipartUploads and ListParts, an UploadPart that is an UploadPartCopy), then passes
-/// **the reaper gate** (#668): unless the deployment declared the multipart reaper
-/// ([`S3Config::multipart_reaper_deployed`](crate::S3Config::multipart_reaper_deployed)) it is
-/// refused `503 ServiceUnavailable` here, before any seam call. UploadPart then streams its body
-/// to the seam in its payload mode ([`upload_part_response`]). Every other verb's body is read
-/// and checked first ([`intact_body`]), and only a request that arrived whole and as signed
-/// reaches the seam.
+/// classification. Each is checked for what its request may not be (Create's key length, the
+/// listing parameters of ListMultipartUploads and ListParts, an UploadPart that is an
+/// UploadPartCopy), then passes two gates, here, before its body is read and before any seam
+/// call: **the reaper gate** (#668), which refuses it `503 ServiceUnavailable` unless the
+/// deployment declared the multipart reaper
+/// ([`S3Config::multipart_reaper_deployed`](crate::S3Config::multipart_reaper_deployed)), and
+/// **the restore gate** (#670), which refuses it `503 ServiceUnavailable` while the store records
+/// a post-restore pass that has not completed
+/// ([`MultipartRestoreGate`](crate::MultipartRestoreGate)). UploadPart then streams
+/// its body to the seam in its payload mode ([`upload_part_response`]), and Complete reads, holds
+/// to its signature and parses the part list its body is ([`complete_response`]). Every other
+/// verb's body is read and checked first ([`intact_body`]), and only a request that arrived whole
+/// and as signed reaches the seam.
 pub(crate) async fn multipart_response<G>(
     state: &AppState<G>,
     request_id: RequestId,
@@ -287,9 +304,20 @@ where
     if !state.config.multipart_reaper_deployed {
         return reaper_undeclared(request_id, verb.name());
     }
+    if let Some(gate) = &state.restore_gate {
+        match gate.unfinished_generation().await {
+            Ok(None) => {}
+            Ok(Some(generation)) => return restore_unfinished(request_id, verb.name(), generation),
+            // A record the gate cannot read refuses the verb: the gate fails closed.
+            Err(unreadable) => return gateway_error_response(request_id, &unreadable),
+        }
+    }
     let verb = match verb {
         Served::Part(part) => {
             return upload_part_response(state, request_id, part, payload, body).await
+        }
+        Served::Complete(complete) => {
+            return complete_response(state, request_id, complete, payload, body).await
         }
         Served::Bodiless(verb) => verb,
     };
@@ -560,6 +588,22 @@ fn reaper_undeclared(request_id: RequestId, operation: &str) -> Response {
     )
 }
 
+/// The restore gate's refusal (#670): `503 ServiceUnavailable`, with no `Retry-After` (the wait
+/// is the operator's pass, of no length a client can know), naming the operation, the condition
+/// and the generation the store records as unfinished.
+fn restore_unfinished(request_id: RequestId, operation: &str, generation: u64) -> Response {
+    error_response(
+        request_id,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "ServiceUnavailable",
+        &format!(
+            "{operation} is refused: this store's metadata was restored, and the post-restore \
+             pass that settles its multipart uploads (restore-fence generation {generation}) has \
+             begun and not completed; multipart uploads are served again once it has"
+        ),
+    )
+}
+
 /// `200` and the `InitiateMultipartUploadResult` naming the new upload, its length declared as
 /// a listing's is ([`list_response`](crate::listing::list_response)) so the access log accounts
 /// the transfer as complete. A bucket or key holding a character XML 1.0 cannot carry, which no
@@ -597,7 +641,7 @@ pub(crate) fn xml10_text(s: &str) -> Option<String> {
 
 /// The S3 answer to each [`MultipartRefusal`], arm for arm: no arm falls into a default, so a
 /// new one fails the build here rather than answering a wrong status.
-fn refusal_response(request_id: RequestId, refusal: &MultipartRefusal) -> Response {
+pub(crate) fn refusal_response(request_id: RequestId, refusal: &MultipartRefusal) -> Response {
     let (status, code, message) = match refusal {
         MultipartRefusal::NoSuchUpload => (
             StatusCode::NOT_FOUND,

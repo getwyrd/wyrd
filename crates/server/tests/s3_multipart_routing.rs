@@ -17,7 +17,7 @@
 //!
 //! 1. [`percent_encoded_spellings_classify_as_their_decoded_key`]
 //! 2. [`ill_formed_multipart_shapes_answer_400_invalid_argument`]
-//! 3. [`well_formed_multipart_shapes_answer_501_naming_the_operation`]
+//! 3. [`well_formed_multipart_shapes_answer_503_naming_the_operation`]
 //! 4. [`valid_non_multipart_forms_are_unaffected`]
 //! 5. [`a_denylisted_subresource_wins_in_any_spelling`]
 //! 6. [`a_bucket_alias_is_refused_on_every_multipart_route`]
@@ -700,14 +700,13 @@ async fn ill_formed_multipart_shapes_answer_400_invalid_argument() {
 
 // ---- 3. well-formed multipart shapes ---------------------------------------------------------
 
-/// Each of the six operations, well-formed, answers naming it: `501 NotImplemented` for
-/// Complete, which #670 serves, and `503 ServiceUnavailable` for Create and Abort (#668),
-/// ListMultipartUploads (#1193), and UploadPart and ListParts (#1194), served only where the
-/// deployment declares the multipart reaper, as this fixture does not. The DELETE rows are the
-/// point: a DELETE carrying an upload id, in any spelling and whatever the id, never reaches the
-/// object DELETE.
+/// Each of the six operations, well-formed, answers `503 ServiceUnavailable` naming it: Create
+/// and Abort (#668), ListMultipartUploads (#1193), UploadPart and ListParts (#1194), and Complete
+/// (#670) are served only where the deployment declares the multipart reaper, as this fixture
+/// does not. The DELETE rows are the point: a DELETE carrying an upload id, in any spelling and
+/// whatever the id, never reaches the object DELETE.
 #[tokio::test]
-async fn well_formed_multipart_shapes_answer_501_naming_the_operation() {
+async fn well_formed_multipart_shapes_answer_503_naming_the_operation() {
     let served = start().await;
     let mut cases = vec![
         case("POST", K, "uploads", 503, SERVICE_UNAVAILABLE).naming("CreateMultipartUpload"),
@@ -719,7 +718,7 @@ async fn well_formed_multipart_shapes_answer_501_naming_the_operation() {
             SERVICE_UNAVAILABLE,
         )
         .naming("UploadPart"),
-        case("POST", K, "uploadId=U", 501, NOT_IMPLEMENTED).naming("CompleteMultipartUpload"),
+        case("POST", K, "uploadId=U", 503, SERVICE_UNAVAILABLE).naming("CompleteMultipartUpload"),
         case("GET", K, "uploadId=U", 503, SERVICE_UNAVAILABLE).naming("ListParts"),
         case("GET", "/b", "uploads", 503, SERVICE_UNAVAILABLE).naming("ListMultipartUploads"),
     ];
