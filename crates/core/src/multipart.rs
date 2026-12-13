@@ -115,8 +115,8 @@
 //! (#668). Staging ([`stage::stage_part`], #932) writes `slot:` and `sidx:`, and the part
 //! commit ([`commit::commit_part`], #1027) writes `part:`, `psum:` and a per-part
 //! `retire:bytes:` `{chunks}` obligation, releasing the slot and deleting the owned entries in
-//! the same batch; neither has a production caller until the S3 `UploadPart` verb is wired
-//! (#669). The Complete fence
+//! the same batch; the S3 `UploadPart` verb calls both, through [`commit::upload_part`] (#1194).
+//! The Complete fence
 //! ([`complete::fence_complete`], #1007) writes `mpu:` only: the fence and, for a rejected
 //! request, its release. The Complete verb ([`complete::complete_upload`], #1008) adds the flat
 //! root flip: the session at `Completed`, the inode and dirent through

@@ -297,10 +297,10 @@ fn pre_0_1_declares_exactly_todays_rows() {
         (ListObjects, r),
         (CopyObject, unsupported(766, 501, NIMPL)),
         (CreateMultipartUpload, served),
-        (UploadPart, n508),
+        (UploadPart, served),
         (CompleteMultipartUpload, n508),
         (AbortMultipartUpload, served),
-        (ListParts, n508),
+        (ListParts, served),
         (ListMultipartUploads, served),
         (GetBucketLocation, unsupported(511, 501, NIMPL)),
         (CreateBucket, invalid),
@@ -309,7 +309,7 @@ fn pre_0_1_declares_exactly_todays_rows() {
         (HeadBucket, unsupported(511, 400, DeclaredCode::NoBody)),
     ];
     // Exactly these rows, in any order: `supported, not checked` only the two session verbs
-    // #668 serves and the upload listing #1193 serves.
+    // #668 serves, the upload listing #1193 serves, and the two part verbs #1194 serves.
     let rows = PRE_0_1.rows();
     let mut got: Vec<_> = rows.iter().map(|r| (r.operation, r.expected)).collect();
     got.sort_by_key(|(op, _)| *op);
@@ -325,9 +325,7 @@ fn pre_0_1_declares_exactly_todays_rows() {
     }
     let refusals = [
         (CopyObject, ":1865-1871"),
-        (UploadPart, ":1842-1849"),
         (CompleteMultipartUpload, ":1842-1849"),
-        (ListParts, ":1842-1849"),
         (GetBucketLocation, ":1797-1804"),
         (CreateBucket, ":1809-1815"),
         (DeleteBucket, ":1809-1815"),
@@ -691,7 +689,9 @@ fn head_bucket_passes_on_a_400_with_no_body_only() {
 
 #[test]
 fn any_2xx_to_an_unsupported_row_is_unexpected_support() {
-    for op in [CopyObject, UploadPart, ListBuckets, HeadBucket] {
+    // `CompleteMultipartUpload` is the multipart row pre-0.1 still declares unsupported: since
+    // #1194 serves `UploadPart`, its row is `supported, not checked`.
+    for op in [CopyObject, CompleteMultipartUpload, ListBuckets, HeadBucket] {
         // A 2xx head, whatever the body did after: nothing, cut, unreadable, a clean <Error>.
         for answer in [
             just(200),

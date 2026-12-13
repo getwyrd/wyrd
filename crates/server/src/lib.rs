@@ -130,11 +130,13 @@ const NODE_LEASE_TTL: Duration = Duration::from_secs(3600);
 /// backend. Generic over the three seams so the concretes are chosen by the
 /// composing binary (ADR-0010).
 pub struct Gateway<M, C, Co> {
-    // Shared ownership, wrapped inside `new` (#668): a multipart Create or Abort runs on a task
-    // of its own that may outlive the request that started it (`MultipartGateway` below), and a
-    // task that outlives `&self` cannot borrow the store. Every other path borrows it as before.
+    // Shared ownership, wrapped inside `new` (#668, #1194): a multipart verb that commits runs
+    // on a task of its own that may outlive the request that started it (`MultipartGateway`
+    // below), and a task that outlives `&self` cannot borrow what it writes to. Create and Abort
+    // take the metadata store; UploadPart takes the chunk store and the chunk-id minter too.
+    // Every other path borrows them as before.
     meta: Arc<M>,
-    chunks: C,
+    chunks: Arc<C>,
     coord: Co,
     chunk_size: usize,
     durability: EcScheme,
@@ -144,15 +146,15 @@ pub struct Gateway<M, C, Co> {
     // from per-process state that two processes seeded identically. Inodes come from the
     // SHARED store's `meta:next_inode` CAS allocator (`cli::alloc_inode`, the CLI cluster
     // path's scheme), so two gateways never mint the same inode. Chunk ids are
-    // **coordination-free** (ADR-0019): a per-gateway random `chunk_epoch` (the high 64 bits)
-    // makes two processes draw disjoint id ranges without any shared counter, and a per-gateway
-    // monotonic `next_chunk_seq` (the low 64 bits) never repeats within a process — so an
+    // **coordination-free** (ADR-0019): a per-gateway random epoch (the high 64 bits) makes
+    // two processes draw disjoint id ranges without any shared counter, and a per-gateway
+    // monotonic sequence (the low 64 bits) never repeats within a process — so an
     // overwrite of an existing inode mints a fresh chunk id rather than re-minting (and
     // clobbering) the prior version's. This is restart-safe by construction — a new process
     // resumes inodes from the persisted counter and draws a fresh chunk epoch, never replaying
     // a committed id and corrupting an object (issue #364 finding 1, preserved and generalised).
-    chunk_epoch: u64,
-    next_chunk_seq: AtomicU64,
+    // Both halves live in `ChunkIds`, whose clones share the sequence (#1194).
+    chunk_ids: ChunkIds,
     // The role's metrics sink, for the one counter this gateway raises itself: a multipart
     // Create refused for a budget-profile skew (`multipart::alarm_profile_skew`). Set once, by
     // `cli::serve_s3` when its role wired a sink; unset, the counter goes to the ambient
@@ -172,13 +174,12 @@ where
     pub fn new(meta: M, chunks: C, coord: Co) -> Self {
         Self {
             meta: Arc::new(meta),
-            chunks,
+            chunks: Arc::new(chunks),
             coord,
             chunk_size: DEFAULT_CHUNK_SIZE,
             durability: DEFAULT_DURABILITY,
             lease_ttl_millis: DEFAULT_LEASE_TTL_MILLIS,
-            chunk_epoch: random_chunk_epoch(),
-            next_chunk_seq: AtomicU64::new(0),
+            chunk_ids: ChunkIds::new(),
             metrics: OnceLock::new(),
         }
     }
@@ -198,7 +199,7 @@ where
     /// rejects a new-key PUT (issue #364 durability finding 1, preserved).
     ///
     /// Chunk ids need **no** recovery: they are coordination-free (a per-gateway random
-    /// [`chunk_epoch`](Self::chunk_epoch), ADR-0019), so a fresh process draws a disjoint id
+    /// epoch, `ChunkIds`, ADR-0019), so a fresh process draws a disjoint id
     /// range and can never replay a committed chunk id. A fresh store leaves the allocator at
     /// its default (next id 1), exactly as [`new`](Gateway::new) leaves it. Since #487 that
     /// has been true of *every* minter in the tree, so [`metadata::high_water_marks`] no
@@ -279,7 +280,7 @@ where
         })?;
         let lease_expiry = now_millis() + self.lease_ttl_millis;
         write::intent(&*self.meta, &plan, lease_expiry).await?;
-        write::write_fragments(&self.chunks, &plan).await?;
+        write::write_fragments(&*self.chunks, &plan).await?;
         // A buffered PUT is a content publication like any other (ADR-0047): stamp the
         // digest and the publication instant so the S3 surface serves an ETag and
         // Last-Modified for buffered writes too — and so a buffered OVERWRITE of an
@@ -359,22 +360,47 @@ where
     /// S3 GET: read the object stored under `key`, or `None` if there is none.
     /// Fragment checksums are verified on the way out (never returns bad data).
     pub async fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        read::read_path(&*self.meta, &self.chunks, ROOT, key).await
+        read::read_path(&*self.meta, &*self.chunks, ROOT, key).await
     }
 
-    /// Mint a **coordination-free** chunk id (ADR-0019). The per-gateway random
-    /// [`chunk_epoch`](Self::chunk_epoch) forms the high 64 bits, so two concurrently-active
-    /// gateways over the same fleet draw disjoint id ranges without any shared counter — neither
-    /// can write a fragment under a chunk id the other has committed or has in flight. The
-    /// monotonic [`next_chunk_seq`](Self::next_chunk_seq) forms the low 64 bits, so an id never
-    /// repeats within a process: an **overwrite** (which reuses the inode but stores a new
-    /// version's fragments) mints fresh ids rather than re-minting the prior version's. The
-    /// epoch's top bit is set, so every id is ≥ 2^127 — clear of the `< 2^64` space no minter
-    /// in this tree allocates from (which is why recovery computes no chunk-id floor at all,
-    /// issue #652) and of the cluster path's `(inode << 64) | seq` ids.
+    /// Mint a **coordination-free** chunk id (ADR-0019) from this gateway's [`ChunkIds`].
     fn mint_chunk_id(&self) -> ChunkId {
-        let seq = self.next_chunk_seq.fetch_add(1, Ordering::Relaxed);
-        (u128::from(self.chunk_epoch) << 64) | u128::from(seq)
+        self.chunk_ids.mint()
+    }
+}
+
+/// The gateway's **coordination-free** chunk-id minter (ADR-0019). The per-gateway random
+/// `epoch` ([`random_chunk_epoch`]) forms the high 64 bits, so two concurrently-active gateways
+/// over the same fleet draw disjoint id ranges without any shared counter — neither can write a
+/// fragment under a chunk id the other has committed or has in flight. The monotonic `next_seq`
+/// forms the low 64 bits, so an id never repeats within a process: an **overwrite** (which
+/// reuses the inode but stores a new version's fragments) mints fresh ids rather than
+/// re-minting the prior version's. The epoch's top bit is set, so every id is ≥ 2^127 — clear
+/// of the `< 2^64` space no minter in this tree allocates from (which is why recovery computes
+/// no chunk-id floor at all, issue #652) and of the cluster path's `(inode << 64) | seq` ids.
+///
+/// A clone shares the sequence, so a multipart part staged on a task of its own (#1194,
+/// `multipart::upload_part`) mints from the same sequence as the PUT paths, and the
+/// within-process uniqueness above still holds.
+#[derive(Clone)]
+struct ChunkIds {
+    epoch: u64,
+    next_seq: Arc<AtomicU64>,
+}
+
+impl ChunkIds {
+    /// A fresh minter: a new random epoch, its sequence at 0.
+    fn new() -> Self {
+        Self {
+            epoch: random_chunk_epoch(),
+            next_seq: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// The next chunk id: the epoch over the next sequence number.
+    fn mint(&self) -> ChunkId {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        (u128::from(self.epoch) << 64) | u128::from(seq)
     }
 }
 
@@ -449,7 +475,7 @@ where
         let mut hashing = HashingSource::new(DeclaredLengthSource::new(source, declared_len));
         let mut plan = write::stream_write_data(
             &*self.meta,
-            &self.chunks,
+            &*self.chunks,
             &mut hashing,
             self.chunk_size,
             self.durability,
@@ -551,7 +577,7 @@ where
                 async move {
                     for chunk in &chunk_map {
                         let piece =
-                            read::read_chunk_verified(&*this.meta, &this.chunks, chunk).await;
+                            read::read_chunk_verified(&*this.meta, &*this.chunks, chunk).await;
                         let is_err = piece.is_err();
                         if tx.send(piece).await.is_err() || is_err {
                             break;
@@ -655,7 +681,7 @@ where
             tokio::spawn(
                 async move {
                     for (chunk, skip, take) in &covering {
-                        let piece = read::read_chunk_verified(&*this.meta, &this.chunks, chunk)
+                        let piece = read::read_chunk_verified(&*this.meta, &*this.chunks, chunk)
                             .await
                             .map(|bytes| {
                                 // Trim the covered sub-span out of the chunk. Clamp defensively
@@ -836,12 +862,13 @@ where
 
 /// `Gateway` is also the composition root's [`MultipartGateway`] — ADR-0046 decision 6, as for
 /// [`ContainerGateway`]: multipart crosses the seam as a narrow companion trait so
-/// [`ObjectGateway`] stays object-only. Create and Abort run core's session verbs, each on a task
-/// of its own that a dropped request never cancels ([`multipart`], #668), and
-/// ListMultipartUploads lists the bucket's sessions that core's table lists (#1193); the other
-/// verbs answer [`MultipartRefusal::NotImplemented`] for now. Each is written out (not left to
-/// the trait's default) so the slice that wires it to `wyrd_core::multipart` replaces only its
-/// body.
+/// [`ObjectGateway`] stays object-only. Create and Abort run core's session verbs (#668), and
+/// UploadPart core's composed part upload (#1194), each on a task of its own that a dropped
+/// request never cancels (`multipart`). ListMultipartUploads lists the bucket's sessions that
+/// core's table lists (#1193), and ListParts the upload's committed parts (#1194). Complete
+/// answers [`MultipartRefusal::NotImplemented`] until #670 wires it. Each verb is written out
+/// (not left to the trait's default) so the slice that wires it to `wyrd_core::multipart`
+/// replaces only its body.
 impl<M, C, Co> MultipartGateway for Gateway<M, C, Co>
 where
     M: MetadataStore + Send + Sync + 'static,
@@ -870,11 +897,17 @@ where
     where
         S: futures_util::Stream<Item = Result<Bytes>> + Send + Unpin + 'static,
     {
-        // #669 replaces this body.
-        let _ = (container, key, upload_id, part_number, body, expected);
-        Ok(MultipartUploadPartAnswer::Refused(
-            MultipartRefusal::NotImplemented,
-        ))
+        let part = multipart::PartWriter {
+            meta: Arc::clone(&self.meta),
+            chunks: Arc::clone(&self.chunks),
+            chunk_ids: self.chunk_ids.clone(),
+            chunk_size: self.chunk_size,
+            scheme: self.durability,
+            lease_ttl_millis: self.lease_ttl_millis,
+            metrics: self.metrics.get().cloned(),
+        };
+        let target = multipart::Target { container, key };
+        multipart::upload_part(part, target, upload_id, part_number, body, expected).await
     }
 
     async fn complete_multipart_upload(
@@ -906,11 +939,8 @@ where
         key: &str,
         upload_id: &str,
     ) -> Result<MultipartListPartsAnswer> {
-        // #669 replaces this body.
-        let _ = (container, key, upload_id);
-        Ok(MultipartListPartsAnswer::Refused(
-            MultipartRefusal::NotImplemented,
-        ))
+        let target = multipart::Target { container, key };
+        multipart::list_parts(&*self.meta, target, upload_id).await
     }
 
     async fn list_multipart_uploads(&self, container: &str) -> Result<MultipartListUploadsAnswer> {

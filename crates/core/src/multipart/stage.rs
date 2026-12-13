@@ -14,8 +14,8 @@
 //! | renewal | `require(mpu:<id> == Open@E)`, `require(slot:<id>:<k> == prior)`, and `require(sidx:<id>:<n>:<chunk> == prior)` for every owned entry | the slot and every owned entry, each with its lease moved forward |
 //!
 //! Nothing here writes `part:` or `psum:`, releases a slot or deletes an owned entry: the part
-//! commit and its compensation are #927. No production path calls this module yet (the S3 verb is
-//! #669).
+//! commit and its compensation are #927. Its production caller is the S3 `UploadPart` verb
+//! (#1194), through [`super::commit::upload_part`].
 //!
 //! # Order, and the drain fence
 //!

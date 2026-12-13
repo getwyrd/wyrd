@@ -651,9 +651,9 @@ fn attribute_unaccounted_inode_row(action: &str, key: &[u8], detail: impl std::f
 /// `Gateway::recover` bound it to a discarded, unused name. Both halves were written by the
 /// *same* commit, `fdd34f1` (#487, 2026-07-08): before it, `mint_chunk_id` was a plain
 /// counter from 0 and `recover` genuinely consumed the floor; after it, chunk ids are
-/// `(chunk_epoch << 64) | seq` over a per-gateway random epoch whose top bit is set, so every
-/// minted id is ≥ 2^127, two processes draw disjoint ranges with no shared counter, and
-/// `next_chunk_seq` is seeded from nothing (`crates/server/src/lib.rs:246-258`, ADR-0019).
+/// `(epoch << 64) | seq` over a per-gateway random epoch whose top bit is set, so every
+/// minted id is ≥ 2^127, two processes draw disjoint ranges with no shared counter, and the
+/// sequence is seeded from nothing (`crates/server/src/lib.rs`, `ChunkIds`, ADR-0019).
 /// The cluster path never needed it either: `server::cli::chunk_id_minter` mints
 /// `(inode_id << 64) | seq` with `inode_id ≥ 1`, so every id it produces is ≥ 2^64
 /// (`crates/server/src/cli.rs:1809-1816`). Nothing in the tree mints into the `< 2^64` space

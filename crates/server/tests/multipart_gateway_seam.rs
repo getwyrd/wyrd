@@ -4,16 +4,17 @@
 //! the gateway seam in neutral container/object vocabulary (ADR-0046 decision 6, ADR-0010).
 //! This slice added the seam only: the composition root answered every verb "not implemented",
 //! the S3 crate requires the trait of its gateway type, and the wire did not change. Since #668
-//! the composition root serves Create and Abort, and since #1193 ListMultipartUploads; the S3
-//! front door refuses all three `503` unless its deployment declares the multipart reaper. What
-//! is asserted, each separately:
+//! the composition root serves Create and Abort, since #1193 ListMultipartUploads, and since
+//! #1194 UploadPart and ListParts; the S3 front door refuses all five `503` unless its
+//! deployment declares the multipart reaper. What is asserted, each separately:
 //!
 //! 1. [`the_composition_root_answers_every_multipart_verb_typed`] — each of the six methods,
 //!    called on a real `wyrd_server::Gateway`, returns `Ok` carrying a typed seam answer: a value
 //!    the caller matches on, not a panic and not an untyped boxed error. Create on a bucket with
 //!    no marker answers `MultipartRefusal::NoSuchContainer` and Abort of an id that does not
 //!    parse `MultipartRefusal::NoSuchUpload` (#668), ListMultipartUploads of that bucket
-//!    `MultipartRefusal::NoSuchContainer` (#1193); the other three `NotImplemented`.
+//!    `MultipartRefusal::NoSuchContainer` (#1193), UploadPart and ListParts of that id
+//!    `MultipartRefusal::NoSuchUpload` (#1194); Complete alone `NotImplemented` (#670).
 //!    [`the_trait_defaults_answer_every_multipart_verb_not_implemented`] checks the six
 //!    methods of an empty `impl MultipartGateway` answer `NotImplemented`, so the trait's default
 //!    bodies (what the S3 crate's object-only test doubles rely on) answer that typed value.
@@ -22,12 +23,12 @@
 //! 2. [`the_real_gateway_meets_the_s3_crates_gateway_bound`] — a helper bounded on
 //!    `ObjectGateway + ContainerGateway + MultipartGateway` accepts the real `Gateway` and
 //!    composes `S3Gateway::new` over it; the served router, given no reaper declaration,
-//!    answers Create, Abort and ListMultipartUploads `503` and the other well-formed multipart
-//!    forms `501`.
+//!    answers Create, UploadPart, Abort, ListParts and ListMultipartUploads `503` and Complete
+//!    `501`.
 //! 3. [`every_multipart_form_still_answers_501_without_entering_the_seam`] — over the
 //!    in-process listener, a sentinel gateway counts every call into its seams. Each multipart
-//!    form answers its refusal (`501 NotImplemented` naming its subresource, or for Create, Abort
-//!    and ListMultipartUploads the reaper gate's `503`), and afterwards the multipart counter is
+//!    form answers its refusal (`501 NotImplemented` naming its subresource for Complete, the
+//!    reaper gate's `503` for the five served verbs), and afterwards the multipart counter is
 //!    **zero**. The
 //!    status alone cannot tell "refused before the seam" from "entered the seam, got
 //!    `NotImplemented`, mapped it to `501`"; the counter can.
@@ -95,7 +96,7 @@ const MULTIPART_FORMS: [(&str, &str, &str, Refused); 6] = [
         "PUT",
         "/b/k",
         "partNumber=1&uploadId=u",
-        Refused::NotImplemented("partNumber"),
+        Refused::Gated("UploadPart"),
     ),
     // CompleteMultipartUpload
     (
@@ -112,12 +113,7 @@ const MULTIPART_FORMS: [(&str, &str, &str, Refused); 6] = [
         Refused::Gated("AbortMultipartUpload"),
     ),
     // ListParts
-    (
-        "GET",
-        "/b/k",
-        "uploadId=u",
-        Refused::NotImplemented("uploadId"),
-    ),
+    ("GET", "/b/k", "uploadId=u", Refused::Gated("ListParts")),
     // ListMultipartUploads (bucket-scoped)
     (
         "GET",
@@ -154,9 +150,9 @@ fn real_gateway(dir: &std::path::Path) -> Backend {
 
 /// The real adapter, called directly (no front door, so no reaper gate): Create on `b`, a bucket
 /// with no marker, and Abort of `u`, an id that does not parse, answer their typed refusals
-/// (#668), and so does ListMultipartUploads of `b` (#1193); the three verbs left to #669 and
-/// #670 still answer `NotImplemented`. Each call is fully qualified, as in
-/// [`assert_every_verb_not_implemented`].
+/// (#668), and so do ListMultipartUploads of `b` (#1193) and UploadPart and ListParts of `u`
+/// (#1194); Complete, left to #670, still answers `NotImplemented`. Each call is fully
+/// qualified, as in [`assert_every_verb_not_implemented`].
 #[tokio::test]
 async fn the_composition_root_answers_every_multipart_verb_typed() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -185,7 +181,7 @@ async fn the_composition_root_answers_every_multipart_verb_typed() {
             .expect("upload_part answers a value, not Err");
     assert_eq!(
         upload,
-        MultipartUploadPartAnswer::Refused(MultipartRefusal::NotImplemented),
+        MultipartUploadPartAnswer::Refused(MultipartRefusal::NoSuchUpload),
         "upload_part",
     );
 
@@ -213,7 +209,7 @@ async fn the_composition_root_answers_every_multipart_verb_typed() {
         .expect("list_parts answers a value, not Err");
     assert_eq!(
         parts,
-        MultipartListPartsAnswer::Refused(MultipartRefusal::NotImplemented),
+        MultipartListPartsAnswer::Refused(MultipartRefusal::NoSuchUpload),
         "list_parts",
     );
 

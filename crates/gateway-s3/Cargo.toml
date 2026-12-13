@@ -36,11 +36,14 @@ crc32c.workspace = true
 # and delete nothing; delegating the whole grammar to a vetted parser (rather than a hand-rolled
 # well-formedness pass) is what makes that invariant structural instead of a list of point checks.
 roxmltree.workspace = true
-# The runtime that hosts the listener. The aws-chunked decoder spawns no task (#1192).
+# The runtime that hosts the listener, and times an UploadPart body that sends nothing
+# (`multipart_body`). The aws-chunked decoder spawns no task (#1192).
 tokio.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# `test-util` adds the `start_paused` virtual clock, so the UploadPart body's idle bound
+# (`multipart_body`) is tested at its real 30 s without the test waiting that long.
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 # The access-line test asserts on what the subscriber ACTUALLY emitted — a capturing `fmt`
 # layer is the only way to prove a log row exists rather than assume it.
 tracing-subscriber.workspace = true
