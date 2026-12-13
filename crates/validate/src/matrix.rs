@@ -281,7 +281,9 @@ use Operation as Op;
 /// The multipart and `?location` refusals come from the subresource denylist at `:410-422`.
 /// Until the first `0.1.0` release this profile describes `main` and is edited in place (0017
 /// §3; every untagged build reports `0.0.0+git.<sha>`, so no second pre-release profile could
-/// be selected). When #508 lands the six multipart rows move to `supported, not checked (#750)`.
+/// be selected). The six multipart rows move to `supported, not checked (#750)` as #508's children
+/// serve them: `CreateMultipartUpload` and `AbortMultipartUpload` with #668, the other four with
+/// #669 and #670.
 const PRE_0_1_ROWS: &[Row] = &[
     Row::required(Op::PutObject, gw!("2008 (put_object_response :3401-3404)")),
     Row::required(Op::GetObject, gw!("2017 (serve_get :2469)")),
@@ -306,14 +308,14 @@ const PRE_0_1_ROWS: &[Row] = &[
     Row::required(Op::ListObjectsV2, gw!("1806-1808 (list-type=2 :868)")),
     Row::required(Op::ListObjects, gw!("1806-1808 (v1 shim :855)")),
     nimpl(Op::CopyObject, 766, gw!("1865-1871 (x-amz-copy-source)")),
-    nimpl(Op::CreateMultipartUpload, 508, gw!("1842-1849 (?uploads)")),
+    Row::not_checked(Op::CreateMultipartUpload, 750, gw!("1842-1849 (?uploads)")),
     nimpl(Op::UploadPart, 508, gw!("1842-1849 (?partNumber&uploadId)")),
     nimpl(
         Op::CompleteMultipartUpload,
         508,
         gw!("1842-1849 (?uploadId)"),
     ),
-    nimpl(Op::AbortMultipartUpload, 508, gw!("1842-1849 (?uploadId)")),
+    Row::not_checked(Op::AbortMultipartUpload, 750, gw!("1842-1849 (?uploadId)")),
     nimpl(Op::ListParts, 508, gw!("1842-1849 (?uploadId)")),
     nimpl(
         Op::ListMultipartUploads,

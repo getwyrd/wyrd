@@ -282,6 +282,7 @@ fn pre_0_1_declares_exactly_todays_rows() {
         code,
     };
     let (r, n508) = (Expected::Required, unsupported(508, 501, NIMPL));
+    let served = Expected::SupportedNotChecked { issue: 750 };
     let invalid = unsupported(511, 400, DeclaredCode::Code("InvalidRequest"));
     let mut want: Vec<(Operation, Expected)> = vec![
         (PutObject, r),
@@ -295,10 +296,10 @@ fn pre_0_1_declares_exactly_todays_rows() {
         (ListObjectsV2, r),
         (ListObjects, r),
         (CopyObject, unsupported(766, 501, NIMPL)),
-        (CreateMultipartUpload, n508),
+        (CreateMultipartUpload, served),
         (UploadPart, n508),
         (CompleteMultipartUpload, n508),
-        (AbortMultipartUpload, n508),
+        (AbortMultipartUpload, served),
         (ListParts, n508),
         (ListMultipartUploads, n508),
         (GetBucketLocation, unsupported(511, 501, NIMPL)),
@@ -307,7 +308,8 @@ fn pre_0_1_declares_exactly_todays_rows() {
         (ListBuckets, invalid),
         (HeadBucket, unsupported(511, 400, DeclaredCode::NoBody)),
     ];
-    // Exactly these rows, in any order: none `supported, not checked` today.
+    // Exactly these rows, in any order: `supported, not checked` only the two session verbs
+    // #668 serves.
     let rows = PRE_0_1.rows();
     let mut got: Vec<_> = rows.iter().map(|r| (r.operation, r.expected)).collect();
     got.sort_by_key(|(op, _)| *op);
@@ -323,10 +325,8 @@ fn pre_0_1_declares_exactly_todays_rows() {
     }
     let refusals = [
         (CopyObject, ":1865-1871"),
-        (CreateMultipartUpload, ":1842-1849"),
         (UploadPart, ":1842-1849"),
         (CompleteMultipartUpload, ":1842-1849"),
-        (AbortMultipartUpload, ":1842-1849"),
         (ListParts, ":1842-1849"),
         (ListMultipartUploads, ":1797-1804"),
         (GetBucketLocation, ":1797-1804"),
