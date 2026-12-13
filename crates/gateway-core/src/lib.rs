@@ -279,6 +279,21 @@ pub enum GatewayError {
         /// The object length the PUT declared.
         declared: u64,
     },
+    /// A multipart upload's records are stamped under a clock other than the one the
+    /// implementer stamps under, so a part of it is refused before anything is written
+    /// (#1194). Every writer of a time stamp into an upload must share the upload's clock, or
+    /// the reaper that judges the upload by that clock would read a stamp of another one
+    /// (proposal 0016, *The clock lifecycle and its owner*). No change to the request clears
+    /// it, and only an operator can (the implementer raises an alarm naming both clocks), so a
+    /// wire layer answers it as a service fault: `503`, as proposal 0016 asks.
+    ForeignClock {
+        /// The upload the request named.
+        upload_id: String,
+        /// The clock source the upload's records name.
+        upload_clock: String,
+        /// The clock source the implementer stamps under.
+        gateway_clock: String,
+    },
 }
 
 impl std::fmt::Display for GatewayError {
@@ -296,6 +311,15 @@ impl std::fmt::Display for GatewayError {
             GatewayError::LengthMismatch { declared } => write!(
                 f,
                 "body length does not match the declared object length of {declared} bytes"
+            ),
+            GatewayError::ForeignClock {
+                upload_id,
+                upload_clock,
+                gateway_clock,
+            } => write!(
+                f,
+                "upload {upload_id} is stamped under clock source {upload_clock:?}, not this \
+                 gateway's {gateway_clock:?}, so no part of it is written here"
             ),
         }
     }
@@ -731,7 +755,9 @@ impl NamedParts {
 /// answer type. `Err` means what it means on
 /// [`put_object_streaming`](ObjectGateway::put_object_streaming): the store failed, the body
 /// stream failed, or (for [`upload_part`](Self::upload_part) only) the body failed its
-/// [`ContentHash`] check as [`GatewayError::PayloadMismatch`]. It is never a protocol outcome.
+/// [`ContentHash`] check as [`GatewayError::PayloadMismatch`], or the upload is stamped under
+/// another clock than the implementer's, as [`GatewayError::ForeignClock`]. It is never a
+/// protocol outcome.
 ///
 /// **Arguments arrive unvalidated.** The upload id is a `&str` and the part number a `u32`;
 /// validating them is the implementer's. An upload id that does not parse answers
@@ -771,7 +797,9 @@ pub trait MultipartGateway: Send + Sync + 'static {
     /// ever holding the whole part in memory (the seam's streaming invariant, as on
     /// [`put_object_streaming`](ObjectGateway::put_object_streaming)). `expected` is the
     /// payload-integrity check, verified before the part commits; a body that fails it is
-    /// `Err(`[`GatewayError::PayloadMismatch`]`)`.
+    /// `Err(`[`GatewayError::PayloadMismatch`]`)`. An upload stamped under another clock than
+    /// the implementer's takes no part: `Err(`[`GatewayError::ForeignClock`]`)`, before
+    /// anything is written.
     fn upload_part<S>(
         &self,
         container: &str,
@@ -846,7 +874,7 @@ pub trait MultipartGateway: Send + Sync + 'static {
 
 #[cfg(test)]
 mod tests {
-    use super::NamedParts;
+    use super::{GatewayError, NamedParts};
 
     #[test]
     fn named_parts_refuses_an_empty_list() {
@@ -860,5 +888,20 @@ mod tests {
         let named = NamedParts::new(sent.clone()).expect("a non-empty list is accepted");
         assert_eq!(named.as_slice(), sent.as_slice());
         assert_eq!(named.into_vec(), sent);
+    }
+
+    /// The log line of a foreign-clock refusal is the operator's diagnosis: it names the upload
+    /// and both clocks.
+    #[test]
+    fn a_foreign_clock_names_the_upload_and_both_clocks() {
+        let refused = GatewayError::ForeignClock {
+            upload_id: "0123abcd".to_string(),
+            upload_clock: "logical".to_string(),
+            gateway_clock: "wall".to_string(),
+        }
+        .to_string();
+        for named in ["0123abcd", "\"logical\"", "\"wall\""] {
+            assert!(refused.contains(named), "{named} in {refused:?}");
+        }
     }
 }

@@ -4,27 +4,33 @@ use axum::response::Response;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use wyrd_gateway_core::{
-    GatewayError, MultipartAbortAnswer, MultipartBackpressure, MultipartCreateAnswer,
-    MultipartGateway, MultipartInvalidPart, MultipartListUploadsAnswer, MultipartRefusal,
+    ContentHash, GatewayError, MultipartAbortAnswer, MultipartBackpressure, MultipartCreateAnswer,
+    MultipartGateway, MultipartInvalidPart, MultipartListPartsAnswer, MultipartListUploadsAnswer,
+    MultipartRefusal, MultipartUploadPartAnswer,
 };
 use wyrd_traits::BoxError;
 
 use crate::bulk_delete::{buffer_capped, BufferError};
 use crate::dispatch::{RoutedRequest, MAX_KEY_BYTES};
 use crate::error::{error_response, gateway_error_response, xml_escape};
-use crate::multipart_listing::{list_uploads_response, ParameterRefusal, UploadsQuery};
-use crate::object::empty_response;
+use crate::multipart_body::{PartBody, PART_BODY_IDLE};
+use crate::multipart_listing::{
+    list_parts_response, list_uploads_response, ParameterRefusal, PartsQuery, UploadsQuery,
+};
+use crate::object::{empty_response, put_object_response};
 use crate::request_id::RequestId;
 use crate::routing::DecodedQuery;
 use crate::{crypto, sigv4, streaming};
 use crate::{AppState, MULTIPART_REAPER_ENV};
 
-/// The most bytes a `CreateMultipartUpload` or `AbortMultipartUpload` request body may carry, as
-/// it arrives on the wire (#668). Neither operation has a request body in S3's API, so nothing in
-/// one is ever used; the cap bounds only what the front door holds while it checks that the body
-/// arrived whole and as signed ([`intact_body`]). It counts the raw body, `aws-chunked` framing
-/// included, so an empty body fits in every payload mode with room to spare: a signed
-/// `aws-chunked` empty body is under 100 bytes.
+/// The most bytes the request body of a served multipart verb other than UploadPart may carry, as
+/// it arrives on the wire (#668): `CreateMultipartUpload`, `AbortMultipartUpload`,
+/// `ListMultipartUploads` and `ListParts`. None of them has a request body in S3's API, so
+/// nothing in one is ever used; the cap bounds only what the front door holds while it checks
+/// that the body arrived whole and as signed ([`intact_body`]). It counts the raw body,
+/// `aws-chunked` framing included, so an empty body fits in every payload mode with room to
+/// spare: a signed `aws-chunked` empty body is under 100 bytes. UploadPart's body is the part,
+/// streamed to the seam as it arrives and never held here ([`upload_part_response`]).
 pub(crate) const MAX_SESSION_BODY_BYTES: usize = 4096;
 
 /// A well-formed S3 multipart request: the operation and its parsed arguments. The upload id is
@@ -92,6 +98,24 @@ impl<'a> MultipartTarget<'a> {
 
 /// A multipart verb this front door serves: one whose arm calls the seam.
 enum Served<'a> {
+    /// UploadPart, whose body is the part: streamed to the seam as it arrives, never read whole
+    /// here ([`upload_part_response`]).
+    Part(PartRequest<'a>),
+    /// A verb whose request has no body in S3's API: whatever body it carries is read whole and
+    /// checked first ([`intact_body`]).
+    Bodiless(Bodiless<'a>),
+}
+
+/// What an UploadPart names: the object, the upload and the part number, each as sent.
+struct PartRequest<'a> {
+    bucket: &'a str,
+    key: &'a str,
+    upload_id: String,
+    part_number: u32,
+}
+
+/// The served verbs whose request has no body in S3's API.
+enum Bodiless<'a> {
     Create {
         bucket: &'a str,
         key: &'a str,
@@ -107,15 +131,24 @@ enum Served<'a> {
         bucket: &'a str,
         asked: UploadsQuery,
     },
+    /// ListParts, with the listing parameters it was sent, already read ([`PartsQuery::parse`]).
+    ListParts {
+        bucket: &'a str,
+        key: &'a str,
+        upload_id: String,
+        asked: PartsQuery,
+    },
 }
 
 impl Served<'_> {
     /// The S3 operation's name, as [`MultipartOp::name`] spells it.
     fn name(&self) -> &'static str {
         match self {
-            Self::Create { .. } => "CreateMultipartUpload",
-            Self::Abort { .. } => "AbortMultipartUpload",
-            Self::ListUploads { .. } => "ListMultipartUploads",
+            Self::Part(_) => "UploadPart",
+            Self::Bodiless(Bodiless::Create { .. }) => "CreateMultipartUpload",
+            Self::Bodiless(Bodiless::Abort { .. }) => "AbortMultipartUpload",
+            Self::Bodiless(Bodiless::ListUploads { .. }) => "ListMultipartUploads",
+            Self::Bodiless(Bodiless::ListParts { .. }) => "ListParts",
         }
     }
 }
@@ -136,51 +169,73 @@ fn served<'a>(
 ) -> Result<Served<'a>, Unserved> {
     match (op, target) {
         (MultipartOp::Create, MultipartTarget::Object { bucket, key }) => {
-            Ok(Served::Create { bucket, key })
+            Ok(Served::Bodiless(Bodiless::Create { bucket, key }))
         }
         (MultipartOp::Abort { upload_id }, MultipartTarget::Object { bucket, key }) => {
-            Ok(Served::Abort {
+            Ok(Served::Bodiless(Bodiless::Abort {
                 bucket,
                 key,
                 upload_id,
-            })
+            }))
         }
         (MultipartOp::ListUploads, MultipartTarget::Bucket { bucket }) => {
             match UploadsQuery::parse(query) {
-                Ok(asked) => Ok(Served::ListUploads { bucket, asked }),
+                Ok(asked) => Ok(Served::Bodiless(Bodiless::ListUploads { bucket, asked })),
                 Err(refused) => Err(Unserved::Refused(refused)),
             }
         }
-        // The classifier routes Create and Abort only on an object path, and ListUploads only
-        // on a bucket path (`routing.rs`, `classify_query`), so none reaches here on the other.
         (
-            op @ (MultipartOp::Create | MultipartOp::Abort { .. }),
+            MultipartOp::UploadPart {
+                upload_id,
+                part_number,
+            },
+            MultipartTarget::Object { bucket, key },
+        ) => Ok(Served::Part(PartRequest {
+            bucket,
+            key,
+            upload_id,
+            part_number,
+        })),
+        (MultipartOp::ListParts { upload_id }, MultipartTarget::Object { bucket, key }) => {
+            match PartsQuery::parse(query) {
+                Ok(asked) => Ok(Served::Bodiless(Bodiless::ListParts {
+                    bucket,
+                    key,
+                    upload_id,
+                    asked,
+                })),
+                Err(refused) => Err(Unserved::Refused(refused)),
+            }
+        }
+        // The classifier routes Create, Abort, UploadPart and ListParts only on an object path,
+        // and ListUploads only on a bucket path (`routing.rs`, `classify_query`), so none
+        // reaches here on the other.
+        (
+            op @ (MultipartOp::Create
+            | MultipartOp::Abort { .. }
+            | MultipartOp::UploadPart { .. }
+            | MultipartOp::ListParts { .. }),
             MultipartTarget::Bucket { .. },
         )
         | (op @ MultipartOp::ListUploads, MultipartTarget::Object { .. }) => {
             Err(Unserved::NotImplemented(op))
         }
-        // #669's and #670's other verbs: classified and still answered `501`. Each slice moves
-        // its verb into `Served`, and so behind the reaper gate below.
-        (
-            op @ (MultipartOp::UploadPart { .. }
-            | MultipartOp::Complete { .. }
-            | MultipartOp::ListParts { .. }),
-            _,
-        ) => Err(Unserved::NotImplemented(op)),
+        // #670's verb: classified and still answered `501`. Its slice moves it into `Served`,
+        // and so behind the reaper gate below.
+        (op @ MultipartOp::Complete { .. }, _) => Err(Unserved::NotImplemented(op)),
     }
 }
 
 /// Answer a well-formed multipart request: the one point every multipart verb passes after
 /// classification. A verb this front door does not serve yet answers `501`. A served one is
-/// checked for what its arguments may not be (Create's key length, the listing parameters of
-/// ListMultipartUploads), then passes **the reaper gate** (#668): unless the deployment declared
-/// the multipart reaper
+/// checked for what its request may not be (Create's key length, the listing parameters of
+/// ListMultipartUploads and ListParts, an UploadPart that is an UploadPartCopy), then passes
+/// **the reaper gate** (#668): unless the deployment declared the multipart reaper
 /// ([`S3Config::multipart_reaper_deployed`](crate::S3Config::multipart_reaper_deployed)) it is
-/// refused `503 ServiceUnavailable` here, before any seam call. Its body is then read and checked
-/// ([`intact_body`]), and only a request that arrived whole and as signed reaches the seam.
-/// The plain PUT arm's `x-amz-copy-source` refusal is not on this route, so the UploadPart arm
-/// must refuse that header itself, or an UploadPartCopy would store its empty body as a part.
+/// refused `503 ServiceUnavailable` here, before any seam call. UploadPart then streams its body
+/// to the seam in its payload mode ([`upload_part_response`]). Every other verb's body is read
+/// and checked first ([`intact_body`]), and only a request that arrived whole and as signed
+/// reaches the seam.
 pub(crate) async fn multipart_response<G>(
     state: &AppState<G>,
     request_id: RequestId,
@@ -202,10 +257,10 @@ where
         Err(Unserved::NotImplemented(op)) => return multipart_not_implemented(request_id, &op),
         Err(Unserved::Refused(refused)) => return refused.response(request_id),
     };
-    // A Create opens the upload that will publish its key, so it is held to the key limit the
-    // object PUT arm applies (`MAX_KEY_BYTES`), before admission.
-    if let Served::Create { key, .. } = &verb {
-        if key.len() > MAX_KEY_BYTES {
+    match &verb {
+        // A Create opens the upload that will publish its key, so it is held to the key limit
+        // the object PUT arm applies (`MAX_KEY_BYTES`), before admission.
+        Served::Bodiless(Bodiless::Create { key, .. }) if key.len() > MAX_KEY_BYTES => {
             return error_response(
                 request_id,
                 StatusCode::BAD_REQUEST,
@@ -213,16 +268,41 @@ where
                 "your key is too long: an object key is at most 1024 bytes of UTF-8",
             );
         }
+        // `x-amz-copy-source` makes an UploadPart an UploadPartCopy: its part is a range of
+        // another object, and its body is empty. Served as an UploadPart it would store that
+        // empty body as the part, so it is refused here, before the gate, before any body byte
+        // is read and before the seam stages anything, as the object PUT arm refuses CopyObject
+        // (`dispatch.rs`). The header need not be signed for this to apply, so it is read
+        // straight off the request.
+        Served::Part(_) if headers.contains_key("x-amz-copy-source") => {
+            return error_response(
+                request_id,
+                StatusCode::NOT_IMPLEMENTED,
+                "NotImplemented",
+                "UploadPartCopy (UploadPart with x-amz-copy-source) is not implemented",
+            );
+        }
+        _ => {}
     }
     if !state.config.multipart_reaper_deployed {
         return reaper_undeclared(request_id, verb.name());
     }
+    let verb = match verb {
+        Served::Part(part) => {
+            return upload_part_response(state, request_id, part, payload, body).await
+        }
+        Served::Bodiless(verb) => verb,
+    };
     // Nothing reaches the seam, which may commit, until the body has arrived whole and as signed.
+    // This read waits on the client with no deadline, for ListParts and ListMultipartUploads as
+    // for Create and Abort. A request-body deadline for every route but UploadPart, which has
+    // its own (`PartBody`), is #1191's.
+    // deferred: #1191
     if let Err(refused) = intact_body(request_id, payload, body).await {
         return refused;
     }
     match verb {
-        Served::Create { bucket, key } => {
+        Bodiless::Create { bucket, key } => {
             // The client's declared `Content-Type`, read as the object PUT arm reads it; the
             // upload carries it to the object it publishes.
             let content_type = headers
@@ -243,7 +323,7 @@ where
                 Err(err) => gateway_error_response(request_id, &err),
             }
         }
-        Served::Abort {
+        Bodiless::Abort {
             bucket,
             key,
             upload_id,
@@ -262,7 +342,7 @@ where
         },
         // The seam answers the bucket's whole set of listed uploads, and the page is cut here
         // (`multipart_listing`). It only reads, so a dropped request leaves nothing behind.
-        Served::ListUploads { bucket, asked } => {
+        Bodiless::ListUploads { bucket, asked } => {
             match state.gateway.list_multipart_uploads(bucket).await {
                 Ok(MultipartListUploadsAnswer::Listed(uploads)) => {
                     match list_uploads_response(bucket, &asked, &uploads) {
@@ -276,6 +356,111 @@ where
                 Err(err) => gateway_error_response(request_id, &err),
             }
         }
+        // The seam answers the upload's whole part set, and the page is cut here
+        // (`multipart_listing`). It only reads, so a dropped request leaves nothing behind.
+        Bodiless::ListParts {
+            bucket,
+            key,
+            upload_id,
+            asked,
+        } => match state.gateway.list_parts(bucket, key, &upload_id).await {
+            Ok(MultipartListPartsAnswer::Listed(parts)) => {
+                list_parts_response(bucket, key, &upload_id, &asked, &parts)
+            }
+            Ok(MultipartListPartsAnswer::Refused(refusal)) => {
+                refusal_response(request_id, &refusal)
+            }
+            Err(err) => gateway_error_response(request_id, &err),
+        },
+    }
+}
+
+/// UploadPart's arm, past the gate: the body streamed to the seam as it arrives, in the payload
+/// mode SigV4 verified, as the object PUT arm streams a PUT's (`dispatch.rs`). Whatever the mode,
+/// the raw body is first held to the transport's rules ([`PartBody`]): a client that sends
+/// nothing for [`PART_BODY_IDLE`] answers `400 RequestTimeout`, and a transport that fails `400
+/// IncompleteBody`, neither with a part committed or replaced.
+///
+/// * a signed digest goes to the seam as [`ContentHash::Expected`], which holds the body to it
+///   before the part commits, so a body that is not the one signed answers `400
+///   XAmzContentSHA256Mismatch` with no part committed or replaced;
+/// * an `aws-chunked` body is de-framed and verified chunk by chunk as it streams, by the decoder
+///   a streaming PUT uses, its refusals answered as on a PUT (`403 SignatureDoesNotMatch`, `400
+///   InvalidRequest`), and it ends only where its framing ends and its transport ends with it
+///   (#1192), so the part is the de-framed bytes and nothing else;
+/// * `UNSIGNED-PAYLOAD` is the client's choice to leave the bytes unsigned: they go to the seam
+///   [`ContentHash::Unverified`].
+///
+/// A committed part answers `200` with its ETag, quoted, as a PUT answers.
+async fn upload_part_response<G>(
+    state: &AppState<G>,
+    request_id: RequestId,
+    part: PartRequest<'_>,
+    payload: sigv4::PayloadHash,
+    body: Body,
+) -> Response
+where
+    G: MultipartGateway,
+{
+    let PartRequest {
+        bucket,
+        key,
+        upload_id,
+        part_number,
+    } = part;
+    // The raw request-body byte stream (never buffered whole), held to the transport's rules
+    // before anything de-frames or stages it.
+    let raw = PartBody::new(
+        Box::pin(
+            body.into_data_stream()
+                .map(|item| item.map_err(|e| Box::new(e) as BoxError)),
+        ),
+        PART_BODY_IDLE,
+    );
+    let gateway = &state.gateway;
+    let answer = match payload {
+        sigv4::PayloadHash::Streaming(ctx) => {
+            let decoded = streaming::decode(raw, ctx);
+            gateway
+                .upload_part(
+                    bucket,
+                    key,
+                    &upload_id,
+                    part_number,
+                    decoded,
+                    ContentHash::Unverified,
+                )
+                .await
+        }
+        sigv4::PayloadHash::Signed(hex) => {
+            gateway
+                .upload_part(
+                    bucket,
+                    key,
+                    &upload_id,
+                    part_number,
+                    raw,
+                    ContentHash::Expected(hex),
+                )
+                .await
+        }
+        sigv4::PayloadHash::Unsigned => {
+            gateway
+                .upload_part(
+                    bucket,
+                    key,
+                    &upload_id,
+                    part_number,
+                    raw,
+                    ContentHash::Unverified,
+                )
+                .await
+        }
+    };
+    match answer {
+        Ok(MultipartUploadPartAnswer::Committed { etag, .. }) => put_object_response(&etag),
+        Ok(MultipartUploadPartAnswer::Refused(refusal)) => refusal_response(request_id, &refusal),
+        Err(err) => gateway_error_response(request_id, &err),
     }
 }
 

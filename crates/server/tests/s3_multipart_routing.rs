@@ -700,19 +700,27 @@ async fn ill_formed_multipart_shapes_answer_400_invalid_argument() {
 
 // ---- 3. well-formed multipart shapes ---------------------------------------------------------
 
-/// Each of the six operations, well-formed, answers naming it: `501 NotImplemented` for the
-/// three that #669 and #670 serve, and `503 ServiceUnavailable` for Create and Abort (#668) and
-/// ListMultipartUploads (#1193), served only where the deployment declares the multipart reaper,
-/// as this fixture does not. The DELETE rows are the point: a DELETE carrying an upload id, in
-/// any spelling and whatever the id, never reaches the object DELETE.
+/// Each of the six operations, well-formed, answers naming it: `501 NotImplemented` for
+/// Complete, which #670 serves, and `503 ServiceUnavailable` for Create and Abort (#668),
+/// ListMultipartUploads (#1193), and UploadPart and ListParts (#1194), served only where the
+/// deployment declares the multipart reaper, as this fixture does not. The DELETE rows are the
+/// point: a DELETE carrying an upload id, in any spelling and whatever the id, never reaches the
+/// object DELETE.
 #[tokio::test]
 async fn well_formed_multipart_shapes_answer_501_naming_the_operation() {
     let served = start().await;
     let mut cases = vec![
         case("POST", K, "uploads", 503, SERVICE_UNAVAILABLE).naming("CreateMultipartUpload"),
-        case("PUT", K, "partNumber=1&uploadId=U", 501, NOT_IMPLEMENTED).naming("UploadPart"),
+        case(
+            "PUT",
+            K,
+            "partNumber=1&uploadId=U",
+            503,
+            SERVICE_UNAVAILABLE,
+        )
+        .naming("UploadPart"),
         case("POST", K, "uploadId=U", 501, NOT_IMPLEMENTED).naming("CompleteMultipartUpload"),
-        case("GET", K, "uploadId=U", 501, NOT_IMPLEMENTED).naming("ListParts"),
+        case("GET", K, "uploadId=U", 503, SERVICE_UNAVAILABLE).naming("ListParts"),
         case("GET", "/b", "uploads", 503, SERVICE_UNAVAILABLE).naming("ListMultipartUploads"),
     ];
     for id in [WELL_FORMED_ID, UNKNOWN_ID, MALFORMED_ID] {

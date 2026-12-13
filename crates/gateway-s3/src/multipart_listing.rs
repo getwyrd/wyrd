@@ -1,7 +1,7 @@
 //! The wire side of the multipart listings: their parameters, the page a request asks for, and
-//! the XML that names it. `ListMultipartUploads` (`GET /{bucket}?uploads`) is served here
-//! (#1193); the parameter and paging rules are written for both listings, so `ListParts` joins
-//! it here.
+//! the XML that names it. `ListMultipartUploads` (`GET /{bucket}?uploads`, #1193) and `ListParts`
+//! (`GET /{bucket}/{key}?uploadId=U`, #1194) are served here, by the same parameter and paging
+//! rules.
 //!
 //! The seam answers a listing **whole** and sorted (`MultipartGateway`: "Listings are
 //! complete"), and the page is computed here over that one sorted view, as
@@ -17,7 +17,8 @@
 //! ([`DecodedQuery`]), and read strictly. A parameter sent twice is `400 InvalidArgument`,
 //! never first-wins. A page size that is not canonical decimal digits from 1 to S3's 32-bit
 //! signed bound is `400 InvalidArgument`, never parsed leniently (`+5`, `05`) and never
-//! ignored. A parameter this front door does not implement (`delimiter`) is refused `501`,
+//! ignored; so is a `part-number-marker` that is not canonical decimal digits from 0 to that
+//! bound. A parameter this front door does not implement (`delimiter`) is refused `501`,
 //! never ignored: a listing that ignored it would answer as if the client had not asked.
 //!
 //! # Keys XML cannot carry
@@ -46,11 +47,12 @@ use std::num::NonZeroUsize;
 
 use axum::http::StatusCode;
 use axum::response::Response;
-use wyrd_gateway_core::ListedUpload;
+use wyrd_gateway_core::{ListedPart, ListedUpload};
 
 use crate::error::{error_response, xml_escape};
 use crate::listing::{iso8601, list_response, project_value};
 use crate::multipart::xml10_text;
+use crate::object::{etag_header, quote_etag};
 use crate::request_id::RequestId;
 use crate::routing::{parse_part_number, DecodedQuery};
 
@@ -150,6 +152,127 @@ fn page<'a, T>(sorted: &'a [T], wanted: impl Fn(&T) -> bool, max: NonZeroUsize) 
         entries,
         is_truncated,
     }
+}
+
+/// The request's `ListParts` parameters, read before the reaper gate and the seam: `max-parts`
+/// and `part-number-marker`.
+pub(crate) struct PartsQuery {
+    max_parts: NonZeroUsize,
+    /// The part number the page resumes after: `0`, the start, when none is sent.
+    marker: u32,
+}
+
+impl PartsQuery {
+    /// Read the parameters of `query`, or the `400` a malformed one answers.
+    pub(crate) fn parse(query: &DecodedQuery) -> Result<Self, ParameterRefusal> {
+        let max_parts = page_size(query, "max-parts")?;
+        // Canonical decimal digits, the page size's grammar, but `0` is a marker too: it
+        // resumes before part 1, the start. A marker past the last part number S3 uses is no
+        // error; it resumes after every part, and the page is empty.
+        let marker = match single(query, "part-number-marker")? {
+            None => 0,
+            Some(value) => parse_part_number(value)
+                .filter(|marker| *marker <= MAX_PARAMETER)
+                .ok_or_else(|| {
+                    ParameterRefusal::invalid(format!(
+                        "the `part-number-marker` parameter must be a whole number from 0 to \
+                         {MAX_PARAMETER}, in decimal digits with no sign, no leading zero and \
+                         no whitespace"
+                    ))
+                })?,
+        };
+        Ok(Self { max_parts, marker })
+    }
+}
+
+/// `200` and the `ListPartsResult` page of `parts`, the upload's whole part set ascending by
+/// part number (the seam's contract), that `asked` selects: the parts numbered past its
+/// `part-number-marker`, at most `max-parts` of them. A truncated page names its last part as
+/// the `NextPartNumberMarker` the next request resumes after; a page that is not truncated names
+/// none, so a client that pages on the marker stops there.
+///
+/// Each part is named by its number, its ETag (the part's own content digest, quoted as a PUT's
+/// `ETag` is, and left out when it is no well-formed entity-tag), its size, and its commit time
+/// as `<LastModified>`. That time is the part's stamp
+/// **as the seam gives it** ([`ListedPart::modified`], epoch milliseconds), cut to whole seconds
+/// ([`iso8601`]) and changed in no other way, for the reason [`list_uploads_response`] shows an
+/// upload's creation time as stored: it is a fact fixed when the part was committed, so every
+/// listing shows the same value for it, whichever gateway answers. So this function reads no
+/// clock. A time past year 9999 has no ISO-8601 rendering; such a part is still listed, with its
+/// `<LastModified>` left out rather than made up. A bucket or key holding a character XML 1.0
+/// cannot carry is left out of the document, as the Initiate answer leaves it out
+/// (`multipart::initiate_response`): the client named both.
+pub(crate) fn list_parts_response(
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+    asked: &PartsQuery,
+    parts: &[ListedPart],
+) -> Response {
+    list_response(parts_document(bucket, key, upload_id, asked, parts))
+}
+
+/// The `ListPartsResult` document [`list_parts_response`] answers.
+fn parts_document(
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+    asked: &PartsQuery,
+    parts: &[ListedPart],
+) -> String {
+    let page = page(
+        parts,
+        |part| part.part_number > asked.marker,
+        asked.max_parts,
+    );
+    let mut xml =
+        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListPartsResult xmlns=\"{S3_XMLNS}\">");
+    if let Some(bucket) = xml10_text(bucket) {
+        xml.push_str(&format!("<Bucket>{bucket}</Bucket>"));
+    }
+    if let Some(key) = xml10_text(key) {
+        xml.push_str(&format!("<Key>{key}</Key>"));
+    }
+    xml.push_str(&format!(
+        "<UploadId>{}</UploadId><PartNumberMarker>{}</PartNumberMarker>",
+        xml_escape(upload_id),
+        asked.marker
+    ));
+    if page.is_truncated {
+        // `page` returns at least one entry whenever it is truncated (`max` is never zero).
+        if let Some(last) = page.entries.last() {
+            xml.push_str(&format!(
+                "<NextPartNumberMarker>{}</NextPartNumberMarker>",
+                last.part_number
+            ));
+        }
+    }
+    xml.push_str(&format!(
+        "<MaxParts>{}</MaxParts><IsTruncated>{}</IsTruncated>\
+         <StorageClass>STANDARD</StorageClass>",
+        asked.max_parts, page.is_truncated
+    ));
+    for part in &page.entries {
+        xml.push_str(&format!(
+            "<Part><PartNumber>{}</PartNumber>",
+            part.part_number
+        ));
+        // The stored commit time, never capped at a clock read here (doc above).
+        if let Some(modified) = iso8601(part.modified) {
+            xml.push_str(&format!("<LastModified>{modified}</LastModified>"));
+        }
+        // An ETag that is no well-formed entity-tag is left out, as a ListObjects row leaves
+        // one out (`listing::render_contents`): no escape makes a control byte legal XML.
+        if etag_header(&part.etag).is_some() {
+            xml.push_str(&format!(
+                "<ETag>{}</ETag>",
+                xml_escape(&quote_etag(&part.etag))
+            ));
+        }
+        xml.push_str(&format!("<Size>{}</Size></Part>", part.size));
+    }
+    xml.push_str("</ListPartsResult>");
+    xml
 }
 
 /// The request's `ListMultipartUploads` parameters, read before the reaper gate and the seam:
@@ -380,6 +503,38 @@ mod tests {
         UploadsQuery::parse(&DecodedQuery::decode(query))
     }
 
+    fn part(part_number: u32) -> ListedPart {
+        ListedPart {
+            part_number,
+            etag: format!("{part_number:064x}"),
+            size: u64::from(part_number) * 10,
+            modified: 1_700_000_000_000 + u64::from(part_number) * 1_000,
+        }
+    }
+
+    fn parts_asked(query: &str) -> PartsQuery {
+        PartsQuery::parse(&DecodedQuery::decode(query))
+            .unwrap_or_else(|refused| panic!("{query}: {}", refused.message))
+    }
+
+    /// The `(status, code)` a ListParts request refused at parse answers.
+    fn parts_refusal(query: &str) -> (u16, &'static str) {
+        match PartsQuery::parse(&DecodedQuery::decode(query)) {
+            Ok(_) => panic!("{query} was not refused"),
+            Err(refused) => (refused.status.as_u16(), refused.code),
+        }
+    }
+
+    /// The text of every `<name>` element of `xml`, in order.
+    fn elements(xml: &str, name: &str) -> Vec<String> {
+        let open = format!("<{name}>");
+        let close = format!("</{name}>");
+        xml.split(open.as_str())
+            .skip(1)
+            .map(|rest| rest[..rest.find(close.as_str()).expect("closed")].to_string())
+            .collect()
+    }
+
     fn asked(query: &str) -> UploadsQuery {
         parsed(query).unwrap_or_else(|refused| panic!("{query}: {}", refused.message))
     }
@@ -573,5 +728,100 @@ mod tests {
         let echoed = asked("uploads&encoding-type=url&key-marker=k%01&prefix=k%01");
         assert_eq!(echoed.echoed.key_marker, "k%01");
         assert_eq!(echoed.echoed.prefix, "k%01");
+    }
+
+    #[test]
+    fn list_parts_parameters_are_read_strictly() {
+        let plain = parts_asked("uploadId=u");
+        assert_eq!((plain.max_parts, plain.marker), (MAX_PAGE, 0));
+        let asked = parts_asked("uploadId=u&max-parts=2&part-number-marker=3");
+        assert_eq!((asked.max_parts, asked.marker), (size(2), 3));
+        assert_eq!(parts_asked("uploadId=u&max-parts=5000").max_parts, MAX_PAGE);
+        assert_eq!(parts_asked("uploadId=u&part-number-marker=0").marker, 0);
+        assert_eq!(
+            parts_asked("uploadId=u&part-number-marker=2147483647").marker,
+            MAX_PARAMETER
+        );
+        for bad in ["0", "", "-1", "+1", "01", "two", " 1", "2147483648"] {
+            let query = format!("uploadId=u&max-parts={bad}");
+            assert_eq!(parts_refusal(&query), (400, "InvalidArgument"), "{query}");
+        }
+        for bad in ["", "-1", "+1", "02", "two", "1.0", "2147483648"] {
+            let query = format!("uploadId=u&part-number-marker={bad}");
+            assert_eq!(parts_refusal(&query), (400, "InvalidArgument"), "{query}");
+        }
+        for twice in [
+            "uploadId=u&max-parts=1&max-parts=1",
+            "uploadId=u&part-number-marker=1&part-number-m%61rker=1",
+        ] {
+            assert_eq!(parts_refusal(twice), (400, "InvalidArgument"), "{twice}");
+        }
+    }
+
+    #[test]
+    fn a_parts_page_resumes_after_its_marker_and_names_the_next_only_when_truncated() {
+        let parts: Vec<ListedPart> = (1..=5).map(part).collect();
+        let first = parts_document("b", "k", "u", &parts_asked("max-parts=2"), &parts);
+        assert_eq!(elements(&first, "PartNumber"), ["1", "2"]);
+        assert_eq!(elements(&first, "IsTruncated"), ["true"]);
+        assert_eq!(elements(&first, "NextPartNumberMarker"), ["2"]);
+        assert_eq!(elements(&first, "PartNumberMarker"), ["0"]);
+        assert_eq!(elements(&first, "MaxParts"), ["2"]);
+        let middle = parts_document(
+            "b",
+            "k",
+            "u",
+            &parts_asked("max-parts=2&part-number-marker=2"),
+            &parts,
+        );
+        assert_eq!(elements(&middle, "PartNumber"), ["3", "4"]);
+        assert_eq!(elements(&middle, "NextPartNumberMarker"), ["4"]);
+        let last = parts_document(
+            "b",
+            "k",
+            "u",
+            &parts_asked("max-parts=2&part-number-marker=4"),
+            &parts,
+        );
+        assert_eq!(elements(&last, "PartNumber"), ["5"]);
+        assert_eq!(elements(&last, "IsTruncated"), ["false"]);
+        assert!(
+            elements(&last, "NextPartNumberMarker").is_empty(),
+            "the last page names no resume point: {last}"
+        );
+        // A page ending exactly on the last part is not truncated.
+        let exact = parts_document(
+            "b",
+            "k",
+            "u",
+            &parts_asked("max-parts=1&part-number-marker=4"),
+            &parts,
+        );
+        assert_eq!(elements(&exact, "IsTruncated"), ["false"]);
+    }
+
+    #[test]
+    fn a_part_is_named_by_its_quoted_digest_its_size_and_its_stored_commit_time() {
+        let listed = [part(7)];
+        let xml = parts_document("b", "k", "u", &parts_asked(""), &listed);
+        assert_eq!(
+            elements(&xml, "ETag"),
+            [format!("&quot;{}&quot;", listed[0].etag)]
+        );
+        assert_eq!(elements(&xml, "Size"), ["70"]);
+        // 1_700_000_007_000 ms, cut to whole seconds and shown as stored.
+        assert_eq!(elements(&xml, "LastModified"), ["2023-11-14T22:13:27.000Z"]);
+        assert_eq!(elements(&xml, "Bucket"), ["b"]);
+        assert_eq!(elements(&xml, "Key"), ["k"]);
+        assert_eq!(elements(&xml, "UploadId"), ["u"]);
+        // A key XML cannot carry is left out; a malformed ETag too; the part is still listed.
+        let odd = ListedPart {
+            etag: "a\"b".to_string(),
+            ..part(1)
+        };
+        let xml = parts_document("b", "k\u{1}", "u", &parts_asked(""), &[odd]);
+        assert!(elements(&xml, "Key").is_empty(), "{xml}");
+        assert!(elements(&xml, "ETag").is_empty(), "{xml}");
+        assert_eq!(elements(&xml, "PartNumber"), ["1"]);
     }
 }

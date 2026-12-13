@@ -351,9 +351,9 @@
 //! lifecycle and that staging ran on ([`super::stage`]'s "One clock"). Nothing else here reads a
 //! clock: the re-reads and the compensation read none.
 //!
-//! No production path calls this module yet: the S3 `UploadPart` verb is #669, and the part records
-//! it writes are consumed by Complete (#658). The tests drive every branch over a real store with
-//! each interleaving forced by a scripted wrapper
+//! The S3 `UploadPart` verb calls [`upload_part`] (#1194, `crates/server/src/multipart.rs`), and
+//! the part records it writes are consumed by Complete (#658). The tests drive every branch over a
+//! real store with each interleaving forced by a scripted wrapper
 //! (`crates/core/tests/multipart_upload_part_commit.rs`).
 
 // deferred: #660 — seeded Tier-0 DST coverage of the commit and compensation races (a commit
@@ -1700,7 +1700,8 @@ pub async fn commit_part(
 /// ([`commit_part`]), on one runtime whose clock owns the attempt's leases. A staging refusal is
 /// answered as it is; a staging error is [`UploadPartError::Stage`] and no commit is attempted.
 ///
-/// No production path calls this yet (the S3 verb is #669).
+/// The S3 `UploadPart` verb's one call into core (#1194, `crates/server/src/multipart.rs`), run on
+/// a task of its own so a dropped request never drops it once a batch is sent.
 pub async fn upload_part<B>(
     store: &impl MetadataStore,
     chunk_store: &impl PlacementChunkStore,

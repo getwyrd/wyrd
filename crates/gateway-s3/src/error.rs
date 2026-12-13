@@ -4,6 +4,7 @@ use axum::response::Response;
 use wyrd_gateway_core::GatewayError;
 use wyrd_traits::BoxError;
 
+use crate::multipart_body::PartBodyError;
 use crate::request_id::RequestId;
 use crate::streaming;
 
@@ -256,6 +257,26 @@ pub(crate) fn classify(err: &BoxError) -> (StatusCode, &'static str, String) {
             ),
         };
     }
+    // An UploadPart body that failed on its transport (#1194, `multipart_body`): the client's
+    // fault, never the gateway's. Checked before `IncompleteBody`, which is how the `aws-chunked`
+    // decoder hands such a failure on, so a quiet client is answered `RequestTimeout` in every
+    // payload mode. Nothing was committed or replaced: staging stopped on the body's error.
+    if let Some(body) = part_body_error(err) {
+        return match body {
+            PartBodyError::Stalled { .. } => (
+                StatusCode::BAD_REQUEST,
+                "RequestTimeout",
+                "your socket connection to the server was not read from or written to within \
+                 the timeout period"
+                    .to_string(),
+            ),
+            PartBodyError::Torn(_) => (
+                StatusCode::BAD_REQUEST,
+                "IncompleteBody",
+                "the request body did not arrive whole".to_string(),
+            ),
+        };
+    }
     // The transport carrying an `aws-chunked` body ended or failed before the body its
     // `Content-Length` declares had arrived (#1192): a client fault, answered as a body that
     // does not match its declared length is below. Never published. The transport's own error
@@ -292,10 +313,34 @@ pub(crate) fn classify(err: &BoxError) -> (StatusCode, &'static str, String) {
             "IncompleteBody",
             "the request body does not match its declared length".to_string(),
         ),
+        // An UploadPart into an upload stamped under another clock than the gateway's (#1194):
+        // refused before anything was written, and alarmed by the gateway. Proposal 0016 answers
+        // it `503` (`0016:1974-1976`). The message names neither clock: they are the operator's
+        // diagnosis, raised on the gateway's own alarm, not the client's business.
+        Some(GatewayError::ForeignClock { .. }) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ServiceUnavailable",
+            "this upload is stamped under a clock this gateway does not keep, so it takes no part \
+             here until an operator resolves the upload"
+                .to_string(),
+        ),
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "InternalError",
             "the gateway could not complete the request".to_string(),
         ),
     }
+}
+
+/// The UploadPart body failure `err` reports, if it reports one: the body's own error
+/// ([`PartBodyError`]), or that error as the `aws-chunked` decoder hands it on, as the source of
+/// a [`streaming::IncompleteBody`] (#1192). No deeper cause is read: an error that only carries
+/// a body failure somewhere further down its chain (a part commit left in doubt, say) is
+/// answered as itself.
+fn part_body_error(err: &BoxError) -> Option<&PartBodyError> {
+    if let Some(body) = err.downcast_ref::<PartBodyError>() {
+        return Some(body);
+    }
+    let decoded = err.downcast_ref::<streaming::IncompleteBody>()?;
+    std::error::Error::source(decoded)?.downcast_ref::<PartBodyError>()
 }
