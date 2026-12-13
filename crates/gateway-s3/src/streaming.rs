@@ -22,11 +22,34 @@
 //! independent oracle, not self-consistency.
 //!
 //! # Stream, don't buffer (invariant 0015:789)
-//! Decoding is incremental over a bounded [`tokio::sync::mpsc`] channel: a chunk's data is
-//! forwarded as it is parsed and the reader task blocks on the channel, so peak resident
-//! bytes stay `O(chunk size)`, never `O(object)`. The decoded stream feeds straight into
-//! the object-store's streaming PUT
+//! Decoding is incremental and pulled by its consumer: each poll of the decoded stream parses
+//! and verifies the next chunk, reading the transport only as far as that chunk needs, so peak
+//! resident bytes stay `O(chunk size)`, never `O(object)`. The decoded stream feeds straight
+//! into the object-store's streaming PUT
 //! ([`wyrd_gateway_core::ObjectGateway::put_object_streaming`]).
+//!
+//! No task is spawned: the decode runs inside its consumer's polls, and the stream [`decode`]
+//! returns owns the request body it reads. Dropping that stream drops the body at once,
+//! wherever the decode was waiting, so a write path that stops early (a store fault, a refused
+//! length) never leaves a reader holding a body nobody consumes (#1192, AGENTS.md *Await
+//! discipline*). Until #1192 a spawned reader fed a channel and noticed a gone consumer only
+//! when it next had a chunk to send, so it outlived a consumer that stopped while the client
+//! was quiet.
+//!
+//! # Where the body ends (#1192)
+//! A body is accepted only when its transport has delivered exactly what its framing
+//! describes. After the terminating chunk (and, for a `-TRAILER` framing, its trailer block)
+//! the transport is read to its end: a byte past the framing is refused (→ HTTP 400
+//! `InvalidRequest`), and a transport that fails before its end, such as a connection closed
+//! short of its `Content-Length` (RFC 9112 §6.3 item 5), is refused as [`IncompleteBody`]
+//! (→ HTTP 400 `IncompleteBody`), which keeps the transport's error as its cause. A transport
+//! that panics while it is read unwinds through the consumer's own poll. None of these is
+//! ever a clean end, so the write path never commits a body its transport did not finish.
+//!
+//! The wait for that end has no deadline of its own. A client that declares more than it
+//! sends and keeps its connection open is waited on for as long as it stays connected, as
+//! one that stalls mid-chunk already is: the front door runs with no request-body deadline,
+//! and that deadline belongs to the front door, not to this decoder (deferred: #1191).
 //!
 //! # Bounded per-chunk allocation (issue #364 carry-forward, iter-6 item 2)
 //! A chunk must be buffered whole to verify its signature (the signature is computed over
@@ -40,7 +63,6 @@ use std::pin::Pin;
 
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use tokio_stream::wrappers::ReceiverStream;
 use wyrd_traits::{BoxError, Result};
 
 use crate::checksum::{self, RunningChecksum};
@@ -120,6 +142,31 @@ impl fmt::Display for StreamingError {
 
 impl std::error::Error for StreamingError {}
 
+/// The transport carrying an `aws-chunked` body failed before its end (#1192): the
+/// connection closed short of its `Content-Length`, or the body stream otherwise errored.
+/// The body did not arrive whole, so it is never published. Maps to HTTP 400
+/// `IncompleteBody`, the answer the write path already gives a body that does not match its
+/// declared length.
+///
+/// The transport's own error is this error's [`source`](std::error::Error::source), so the
+/// error log's cause chain still names the root cause (a connection reset, say). It is kept
+/// apart from [`StreamingError`], whose variants compare by value: an error that carries
+/// another error does not.
+#[derive(Debug)]
+pub struct IncompleteBody(BoxError);
+
+impl fmt::Display for IncompleteBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the aws-chunked request body did not arrive whole")
+    }
+}
+
+impl std::error::Error for IncompleteBody {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
 fn framing(what: &str) -> BoxError {
     Box::new(StreamingError::Framing(what.to_string()))
 }
@@ -187,40 +234,38 @@ pub type DecodedStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>;
 
 /// Decode an `aws-chunked` body: strip the chunk framing, verify each chunk (for a signed
 /// stream), and yield the raw object bytes as a stream — the same `Stream<Item = Result<Bytes>>`
-/// shape [`crate::Gateway::put_object_streaming`] consumes. Runs on a spawned task feeding a
-/// bounded channel, so the object is never resident whole.
+/// shape [`crate::Gateway::put_object_streaming`] consumes. One chunk is decoded per item, so
+/// the object is never resident whole.
 ///
-/// The task is spawned **lazily**, on the stream's first poll: a write path that refuses the
-/// PUT from its headers (a declared length past its ceiling, #671) never polls, so not one
-/// body byte is read for it.
+/// The decode runs inside the consumer's polls; no task is spawned (module doc). So it is
+/// **lazy**: a write path that refuses the PUT from its headers (a declared length past its
+/// ceiling, #671) never polls, and not one body byte is read for it. And it stops with its
+/// consumer: the returned stream owns `source`, so dropping the stream drops the request body
+/// at once (#1192).
+///
+/// The stream ends cleanly only once the transport has ended right after the framing; a byte
+/// past it or a transport that fails first ends it with an error (module doc, *Where the body
+/// ends*). The stream ends after its first error, dropping `source` there.
+///
+/// Once ended, the stream stays ended: every later poll is its end again. A consumer that
+/// keeps no "finished" flag of its own may poll once more, and that must not panic the
+/// task serving its connection.
 pub fn decode<S>(source: S, ctx: StreamingContext) -> DecodedStream
 where
     S: Stream<Item = Result<Bytes>> + Send + Unpin + 'static,
 {
-    let started = futures_util::stream::once(async move {
-        // A small bound so peak resident bytes stay O(chunk size): the decoder blocks here
-        // until the write path drains a decoded chunk.
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes>>(4);
-        tokio::spawn(async move {
-            let mut decoder = Decoder::new(source, ctx);
-            loop {
-                match decoder.next_chunk().await {
-                    Ok(Some(data)) => {
-                        if tx.send(Ok(data)).await.is_err() {
-                            break; // receiver gone (write aborted) — stop decoding.
-                        }
-                    }
-                    Ok(None) => break, // final (zero-length) chunk consumed cleanly.
-                    Err(err) => {
-                        let _ = tx.send(Err(err)).await;
-                        break;
-                    }
-                }
-            }
-        });
-        ReceiverStream::new(rx)
+    let decoder = Decoder::new(source, ctx);
+    let chunks = futures_util::stream::unfold(Some(decoder), |decoder| async move {
+        let mut decoder = decoder?;
+        match decoder.next_chunk().await {
+            Ok(Some(data)) => Some((Ok(data), Some(decoder))),
+            // The whole framing, then its transport's end, were read.
+            Ok(None) => None,
+            Err(err) => Some((Err(err), None)),
+        }
     });
-    Box::pin(started.flatten())
+    // `unfold` panics when polled after its end; fused, it reports its end again instead.
+    Box::pin(chunks.fuse())
 }
 
 /// A stateful `aws-chunked` parser over a rolling byte buffer. Pulls from the inner stream
@@ -278,8 +323,9 @@ where
 
     /// Top `buf` up with more body bytes — from the [`Self::pending`] tail of an earlier
     /// oversized frame first, then from the next transport frame. Returns whether more
-    /// data arrived (`false` once both are exhausted). A source error propagates
-    /// unchanged.
+    /// data arrived (`false` once both are exhausted). A source error is the transport
+    /// failing before its end: it becomes [`IncompleteBody`], with the source error kept as
+    /// its cause (#1192).
     ///
     /// `cap` is the parser buffer's bound for the current parse context
     /// ([`MAX_BUF_SIZE`] for the chunk phases; the trailer section's remaining budget in
@@ -315,7 +361,7 @@ where
                 }
                 Ok(true)
             }
-            Some(Err(err)) => Err(err),
+            Some(Err(err)) => Err(Box::new(IncompleteBody(err))),
             None => {
                 self.eof = true;
                 Ok(false)
@@ -425,6 +471,12 @@ where
                 self.consume_trailer(&trailer).await?;
             } else {
                 self.check_decoded_length()?;
+                // The body ends where its transport ends (#1192): a byte past the
+                // terminator is refused, and a transport that fails here is a body that did
+                // not arrive whole, never a clean end. This waits for as long as the client
+                // stays connected; the deadline is the front door's (deferred: #1191).
+                self.expect_transport_end("bytes present after the terminating aws-chunked chunk")
+                    .await?;
             }
             self.done = true;
             return Ok(None);
@@ -560,18 +612,26 @@ where
 
         self.check_decoded_length()?;
 
-        // No half-accept on trailing garbage either: pull once more (or until EOF) and
-        // refuse if the client sent anything past the logical end of the aws-chunked body,
-        // rather than silently dropping it.
+        // No half-accept on trailing garbage either.
+        self.expect_transport_end("bytes present after the aws-chunked trailer block")
+            .await
+    }
+
+    /// Read the transport to its end past the logical end of the body: pull until EOF (or
+    /// until a byte arrives) and refuse (→ HTTP 400, saying `what`) if the client sent
+    /// anything there, rather than silently dropping it. A transport that fails before its
+    /// end is [`IncompleteBody`] ([`Self::fill_bounded`]). Shared by both framings (#1192;
+    /// the `-TRAILER` path's refusal, #505). The wait has no deadline of its own (module doc,
+    /// *Where the body ends*; deferred: #1191).
+    async fn expect_transport_end(&mut self, what: &str) -> Result<()> {
         while self.buf.is_empty() {
             if !self.fill().await? {
                 break;
             }
         }
         if !self.buf.is_empty() {
-            return Err(framing("bytes present after the aws-chunked trailer block"));
+            return Err(framing(what));
         }
-
         Ok(())
     }
 
