@@ -1,29 +1,38 @@
-//! The composition root's multipart **session verbs** (#668): `CreateMultipartUpload` over core's
-//! Create ([`create_session`], #894) and `AbortMultipartUpload` over core's Abort
-//! ([`abort_session`], #895); and `ListMultipartUploads` over the session records (#1193).
-//! [`crate::Gateway`]'s [`MultipartGateway`](wyrd_gateway_core::MultipartGateway) impl calls
-//! [`create`], [`abort`] and [`list_uploads`].
+//! The composition root's multipart verbs. The **session verbs** (#668):
+//! `CreateMultipartUpload` over core's Create ([`create_session`], #894) and
+//! `AbortMultipartUpload` over core's Abort ([`abort_session`], #895). `ListMultipartUploads`
+//! over the session records (#1193). And the **part verbs** (#1194): `UploadPart` over core's
+//! composed part upload ([`commit::upload_part`]: staging, #932 and #933, then the part commit,
+//! #1027), and `ListParts` over the session's part summaries. [`crate::Gateway`]'s
+//! [`MultipartGateway`](wyrd_gateway_core::MultipartGateway) impl calls [`create`], [`abort`],
+//! [`list_uploads`], [`upload_part`] and [`list_parts`].
 //!
 //! # A commit once sent is never abandoned
 //!
-//! Core's Create and Abort are **not cancel-safe once a commit is sent**
-//! (`crates/core/src/multipart/create.rs:328-335`, `abort.rs:297-301`): a future dropped after
-//! that can land a batch no answer names, and a request future is dropped whenever its client
-//! goes away. So each call runs on a task of its own, spawned on the role's runtime with its own
-//! handle on the store, and the request only awaits the task's handle. Dropping the request drops
-//! the handle, which detaches the task and never aborts it: the task runs core's call to its end,
-//! settling or reporting every commit it sent.
+//! Core's Create, Abort and part upload are **not cancel-safe once a commit is sent**
+//! (`crates/core/src/multipart/create.rs:328-335`, `abort.rs:297-301`, `stage.rs:1489`,
+//! `commit.rs:1623`): a future dropped after that can land a batch no answer names, and a request
+//! future is dropped whenever its client goes away. So each call runs on a task of its own,
+//! spawned on the role's runtime with its own handles on the stores, and the request only awaits
+//! the task's handle. Dropping the request drops the handle, which detaches the task and never
+//! aborts it: the task runs core's call to its end, settling or reporting every commit it sent.
+//! An UploadPart whose client went away mid-body still ends: its body then fails, and staging
+//! stops on that ([`Stop::Body`]).
 //!
 //! That task is the request's own commit, not a helper task, so the rule that a spawned helper is
 //! aborted on drop (AGENTS.md, *Await discipline*) does not apply to it: aborting it is exactly the
-//! drop `create.rs:328-335` forbids. What bounds it is the store. No timeout wraps a core call
-//! here or between the router and core; every store call ends by the store's own deadlines
-//! (`crates/traits/src/lib.rs`, "Operational envelope"), and a commit the store abandons at its
-//! deadline comes back to core as a `CommitUnknownResult`, which core settles or reports. That is
-//! how both functions ask to be bounded.
+//! drop those functions forbid. What bounds it is the store. No timeout wraps a core call here or
+//! between the router and core; every store call ends by the store's own deadlines
+//! (`crates/traits/src/lib.rs`, "Operational envelope"), every fragment write by its `W_write`
+//! deadline, and the part body by the S3 front door, which fails a body that sends nothing for
+//! 30 s or whose transport fails (`wyrd_gateway_s3`, `multipart_body`); staging stops on that
+//! failure. A commit the store abandons at its deadline comes back to core as a
+//! `CommitUnknownResult`, which core settles by reads or reports. That is how these functions ask
+//! to be bounded.
 //!
 //! A batch whose outcome core could not settle ([`CreateError::InDoubt`],
-//! [`AbortError::InDoubt`]) is an `Err`, never a protocol answer: the wire answers it `500
+//! [`AbortError::InDoubt`], and for a part [`StageError::InDoubt`] and [`CommitError::InDoubt`],
+//! the quiesce renewal's included) is an `Err`, never a protocol answer: the wire answers it `500
 //! InternalError`, and it is logged here, from the task, with the upload id it names.
 //!
 //! # What each verb sends core
@@ -36,13 +45,12 @@
 //! seam's arm carries neither profile, the alarm is raised here, naming both
 //! ([`alarm_profile_skew`]).
 //!
-//! Abort takes only the store and the upload id, so the bucket and key the request names are
-//! checked here first, against the session's own target
-//! ([`SessionRecord::parent`](wyrd_core::multipart::SessionRecord::parent),
-//! [`SessionRecord::object`](wyrd_core::multipart::SessionRecord::object)): an upload id acts
-//! only on the upload it was minted for, and any other target answers `NoSuchUpload`, as an
+//! Abort, UploadPart and ListParts take only an upload id to core, so the bucket and key the
+//! request names are checked here first, against the session's own target
+//! ([`SessionRecord::parent`], [`SessionRecord::object`]; [`session_on_target`]): an upload id
+//! acts only on the upload it was minted for, and any other target answers `NoSuchUpload`, as an
 //! unknown id does. The target never changes over a session's life (core's transitions keep it),
-//! so the check cannot go stale before the fence.
+//! so the check cannot go stale before core reads the session itself.
 //!
 //! **The fence is the whole of Abort here.** Once it lands ([`AbortOutcome::Fenced`]), or the
 //! session was already `Aborting`, the answer is `204` and the gateway sends nothing more: no
@@ -50,6 +58,63 @@
 //! `retire:bytes:` obligation stay for the custodian's reaper, which proposal 0016 names as the
 //! driver of the `Aborting` exit (`0016:575`). That is why the S3 front door serves these verbs only where the deployment
 //! declares the reaper (`wyrd_gateway_s3::MULTIPART_REAPER_ENV`).
+//!
+//! # UploadPart
+//!
+//! The seam's order first: the part number's range (`1..=`[`MAX_PARTS_PER_SESSION`], S3's
+//! `1..=10000`), whatever the upload id; then the id; then the target. Then the session's state,
+//! as decision 3's table answers it ([`upload_part_answer`]): every state but `Open` answers
+//! `NoSuchUpload` (`0016:975`). Only for an `Open` session does the clock check come next (*One
+//! clock*, below), since only then would anything be stamped. Only then does the part start, on
+//! its task. Each check is a read or a comparison, so a part refused by any of them writes
+//! nothing.
+//!
+//! The body streams into staging as it arrives; nothing here holds it whole. Where the request
+//! signed its payload ([`ContentHash::Expected`]), the body is held to that digest on its way in
+//! ([`PayloadChecked`]): a body whose bytes are not the ones signed ends in
+//! [`GatewayError::PayloadMismatch`] instead of a clean end, staging stops on it ([`Stop::Body`]),
+//! and no commit is attempted, so no part is committed or replaced. What staging registered
+//! before the end stays under the attempt's own slot and owned entries, for the reaper to reclaim
+//! with the session (`stage.rs`, [`StageError::Stopped`]). The body's own failure is handed back
+//! as it came (the payload check's, an `aws-chunked` decode refusal, the transport's), so the
+//! wire answers it as it answers the same failure on a PUT. A refused or failed part keeps its
+//! slot until the reaper clears it, so an upload that has had [`MAX_INFLIGHT_PARTS`] of them
+//! answers `SlowDown` from then on (#1188 releases the slot in the compensation).
+//!
+//! What staging is given: the chunk size and erasure scheme objects are stored under, the
+//! gateway's lease TTL, the custodian's `W_write` ([`wyrd_custodian::gc::W_WRITE_MILLIS`], the
+//! window the custodian judges staged writes by), the shipped profile's [`MAX_INFLIGHT_PARTS`]
+//! and [`MAX_PART_CHUNKS`], and [`PART_BODY_READ_MILLIS`] as the bound on one body read. That
+//! bound is not the one that stops a client gone quiet: staging measures a read of the body it is
+//! handed, and one read of a de-framed `aws-chunked` body lasts until a whole chunk has arrived,
+//! which a slow client that never stops sending can take minutes over. So the quiet client is
+//! stopped where the transport is seen, by the S3 front door (30 s without a byte), and staging's
+//! own bound is the upload's residency ceiling, past which no read could matter: by then the
+//! reaper has fenced the upload and the part's next renewal stops it. The fleet a chunk is placed
+//! on is the one the chunk store names for a chunk's fragments ([`store_topology`]), the
+//! placement a single PUT records.
+//!
+//! # ListParts
+//!
+//! The listing only reads, so it needs no task of its own. It makes the target check, then
+//! answers the session's state as decision 3's table does ([`list_parts_answer`]: `Open` lists
+//! the parts committed so far, `Completing` the frozen set, `0016:978`; any other state
+//! `NoSuchUpload`), then reads the session's part summaries in one scan of `psum:<id>:`, the
+//! fields ListParts needs (`0016:352`). A key or summary that does not decode is an error, never
+//! skipped (ADR-0045). **It reads the session again after that scan**, and answers the part set
+//! only if that read still finds the session `Open` or `Completing`; otherwise `NoSuchUpload`.
+//! That read is the answer's observation point: an abort or a completion that committed while the
+//! scan ran never shows as a part set a teardown was taking apart. One that commits after it is
+//! not seen: the answer is a snapshot as of that read, and nothing holds the session until the
+//! response is sent. The scan is bounded: the gateway admits part numbers up to
+//! [`MAX_PARTS_PER_SESSION`], far below [`SCAN_CAP`](wyrd_traits::SCAN_CAP).
+//!
+//! A part's `modified` time is its summary's `committed_at_millis`, which the seam promises in
+//! epoch milliseconds ([`ListedPart::modified`]). As for an upload's creation time (below), that
+//! holds only for a session stamped under [`WALL_CLOCK_SOURCE`]: a listing of a session under any
+//! other clock fails with an error naming the upload and its clock ([`foreign_part_stamps`]),
+//! and never shows those stamps as dates. This gateway writes no part into such a session (*One
+//! clock*), so only a restore, a hand edit or a differently clocked gateway leaves one.
 //!
 //! # ListMultipartUploads
 //!
@@ -96,38 +161,112 @@
 //!
 //! # One clock (ADR-0009)
 //!
-//! A session's `created_at_millis` is the one clock reading this module makes, from the access
-//! layer's wall clock ([`crate::now_millis`]), and the session records it as
-//! [`WALL_CLOCK_SOURCE`]. The session's lifecycle is the reaper's to judge, and the deployed
-//! reaper reads the wall clock under that same name (`crates/server/src/custodian.rs`,
-//! `reaper_pass`); a session stamped under any other name would be foreign to it and never judged.
-//! The listing makes no clock reading of its own: it hands a session's stamp on as a wall-clock
-//! time only when the session names that same clock (*ListMultipartUploads*), and the S3 front
-//! door shows that stamp as stored, compared with no clock of its own either. So an upload's
-//! shown creation time is one reading of one clock, the same in every listing.
+//! A session's `created_at_millis`, and every lease, deadline and stamp of a part attempt (its
+//! slot's reservation time, its leases, its part's `committed_at_millis`), are read from the
+//! access layer's wall clock ([`crate::now_millis`]), and the session records that clock as
+//! [`WALL_CLOCK_SOURCE`]. Both lifecycles are the reaper's to judge, by the deployment wall clock,
+//! and the deployed reaper reads it under that same name (`crates/server/src/custodian.rs`,
+//! `reaper_pass`); a session stamped under any other name would be foreign to it and never
+//! judged. A part attempt's timer ([`PartRuntime`]) is the runtime's; it may wake early or late
+//! against that clock, and staging reads the clock again when it wakes.
+//!
+//! The reaper reads a session's `clock_source` once and then trusts every stamp under that
+//! session, so every writer of one must share it (`0016:1966-1980`). UploadPart writes several,
+//! so before anything is reserved it compares the session's `clock_source` with its own,
+//! [`WALL_CLOCK_SOURCE`], and refuses a session stamped under any other: nothing is written, the
+//! refusal is raised to the operator as a counter and an audit event naming both clocks, as the
+//! reaper raises a foreign session ([`alarm_foreign_clock`]), and the request is answered
+//! [`GatewayError::ForeignClock`], which the S3 front door answers `503 ServiceUnavailable`
+//! (`0016:1974-1976`). The check follows the state answer: a session that is not `Open` takes no
+//! stamp whatever its clock, so it answers `NoSuchUpload` and raises no alarm.
+//!
+//! The listings make no clock reading of their own: each hands a stamp on as a wall-clock time
+//! only when the session names that same clock (*ListParts*, *ListMultipartUploads*), and the S3
+//! front door shows that stamp as stored, compared with no clock of its own either. So a shown
+//! creation or commit time is one reading of one clock, the same in every listing.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
+use bytes::Bytes;
+use futures_util::Stream;
+use sha2::{Digest as _, Sha256};
 use tracing::Instrument;
 use wyrd_core::metadata;
-use wyrd_core::metadata::SegmentNonce;
+use wyrd_core::metadata::{EcScheme, SegmentNonce};
 use wyrd_core::multipart::abort::{abort_session, AbortError};
+use wyrd_core::multipart::commit::{self, CommitError, UploadPartError};
 use wyrd_core::multipart::create::{create_session, CreateError, CreateRequest, CreateRuntime};
+use wyrd_core::multipart::stage::{StageClock, StageError, StageRequest, StageRuntime, Stop};
 use wyrd_core::multipart::{
-    decode_session_record, list_uploads_answer, mpu_key, parse_mpu_key, AbortOutcome, Backpressure,
-    Budget, CreateOutcome, InvalidPart, ListUploadsAnswer, Refusal, UploadId, MPU_PREFIX,
-    WALL_CLOCK_SOURCE,
+    decode_part_summary, decode_session_record, list_parts_answer, list_uploads_answer, mpu_key,
+    parse_mpu_key, parse_psum_key, psum_range, upload_part_answer, AbortOutcome, AttemptId,
+    Backpressure, Budget, CreateOutcome, InvalidPart, ListPartsAnswer, ListUploadsAnswer,
+    PartNumber, Refusal, SessionRecord, UploadId, UploadPartAnswer, UploadPartOutcome,
+    MAX_INFLIGHT_PARTS, MAX_PARTS_PER_SESSION, MAX_PART_CHUNKS, MPU_PREFIX, WALL_CLOCK_SOURCE,
 };
+use wyrd_core::placement::Topology;
+use wyrd_custodian::reaper::W_SESSION_MILLIS;
 use wyrd_gateway_core::{
-    ListedUpload, MultipartAbortAnswer, MultipartBackpressure, MultipartCreateAnswer,
-    MultipartInvalidPart, MultipartListUploadsAnswer, MultipartRefusal,
+    ContentHash, GatewayError, ListedPart, ListedUpload, MultipartAbortAnswer,
+    MultipartBackpressure, MultipartCreateAnswer, MultipartInvalidPart, MultipartListPartsAnswer,
+    MultipartListUploadsAnswer, MultipartRefusal, MultipartUploadPartAnswer,
 };
-use wyrd_traits::{BoxError, MetadataStore, Result};
+use wyrd_traits::{BoxError, ChunkId, MetadataStore, PlacementChunkStore, Result};
 
-use crate::{now_millis, ROOT};
+use crate::{now_millis, ChunkIds, ROOT};
 
 /// The target of every multipart signal this adapter raises on the audit seam.
 const AUDIT_TARGET: &str = "wyrd.gateway.multipart.audit";
+
+/// How long one read of a part body may stay pending before staging stops the part
+/// ([`StageRequest::body_idle_millis`], [`Stop::BodyIdle`]): the upload's residency ceiling,
+/// `W_session` ([`W_SESSION_MILLIS`]), measured on the clock that owns the part's leases. It is
+/// not the bound on a client gone quiet, which the S3 front door applies to the transport (module
+/// doc, *UploadPart*), and it never cuts off a body that is still arriving, however long one
+/// `aws-chunked` chunk takes. No read can matter past it: by then the reaper has fenced the
+/// upload, and the part's next renewal stops it.
+const PART_BODY_READ_MILLIS: u64 = W_SESSION_MILLIS;
+
+/// The object a multipart verb names: a key in a container, as the request spelled them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Target<'a> {
+    /// The container (the S3 bucket).
+    pub(crate) container: &'a str,
+    /// The object key, relative to the container.
+    pub(crate) key: &'a str,
+}
+
+impl Target<'_> {
+    /// The name a session on this target records ([`SessionRecord::object`]): `<container>/<key>`,
+    /// as Create spells it and a `PutObject` to the same key names its dirent.
+    fn object(&self) -> String {
+        format!("{}/{}", self.container, self.key)
+    }
+}
+
+/// What an UploadPart needs of the gateway, owned, so the task that runs it can outlive the
+/// request that started it (module doc, *A commit once sent is never abandoned*).
+pub(crate) struct PartWriter<M, C> {
+    /// The metadata store.
+    pub(crate) meta: Arc<M>,
+    /// The chunk store the part's fragments are written to.
+    pub(crate) chunks: Arc<C>,
+    /// The gateway's chunk-id minter, its sequence shared with the PUT paths.
+    pub(crate) chunk_ids: ChunkIds,
+    /// Bytes per chunk, as objects are stored.
+    pub(crate) chunk_size: usize,
+    /// The erasure scheme objects are stored under.
+    pub(crate) scheme: EcScheme,
+    /// How long a lease the attempt writes runs past the reading it is written at.
+    pub(crate) lease_ttl_millis: u64,
+    /// The role's metrics sink, for the counter a foreign-clocked session raises
+    /// ([`alarm_foreign_clock`]); `None` sends it to the ambient subscriber.
+    pub(crate) metrics: Option<tracing::Dispatch>,
+}
 
 /// `CreateMultipartUpload` of `key` in `container`, run to its end on a task of its own.
 pub(crate) async fn create<M>(
@@ -182,25 +321,16 @@ where
             MultipartRefusal::NoSuchUpload,
         ));
     };
-    // The target check (module doc): a session read here with another target is answered as an
-    // unknown id is, and a record that does not decode is an error, never a skip. A read sends no
-    // commit, so a request dropped here leaves nothing behind.
-    match meta.get(&mpu_key(&upload_id)).await? {
-        None => {
-            return Ok(MultipartAbortAnswer::Refused(
-                MultipartRefusal::NoSuchUpload,
-            ))
-        }
-        Some(bytes) => {
-            let session = decode_session_record(&bytes).map_err(|torn| -> BoxError {
-                format!("multipart abort: upload {upload_id}: the stored session record is invalid: {torn}").into()
-            })?;
-            if session.parent() != ROOT || session.object() != format!("{container}/{key}") {
-                return Ok(MultipartAbortAnswer::Refused(
-                    MultipartRefusal::NoSuchUpload,
-                ));
-            }
-        }
+    // The target check (module doc). A read sends no commit, so a request dropped here leaves
+    // nothing behind.
+    let target = Target { container, key };
+    if session_on_target(&**meta, &upload_id, target, "abort")
+        .await?
+        .is_none()
+    {
+        return Ok(MultipartAbortAnswer::Refused(
+            MultipartRefusal::NoSuchUpload,
+        ));
     }
     let meta = Arc::clone(meta);
     let task = tokio::spawn(
@@ -208,6 +338,162 @@ where
             .instrument(tracing::Span::current()),
     );
     joined(task.await)
+}
+
+/// `UploadPart` of part `part_number` of upload `upload_id` on `target`: the part number's range,
+/// the upload id, the target, the session's state and then its clock source are checked first,
+/// then core's composed part upload runs to its end on a task of its own, the body held to the
+/// payload check `expected` carries (module doc, *UploadPart*).
+pub(crate) async fn upload_part<M, C, S>(
+    part: PartWriter<M, C>,
+    target: Target<'_>,
+    upload_id: &str,
+    part_number: u32,
+    body: S,
+    expected: ContentHash,
+) -> Result<MultipartUploadPartAnswer>
+where
+    M: MetadataStore + Send + Sync + 'static,
+    C: PlacementChunkStore + Send + Sync + 'static,
+    S: Stream<Item = Result<Bytes>> + Send + Unpin + 'static,
+{
+    // The range first, whatever the upload id (the seam's contract): S3's `1..=10000`, which is
+    // the session's part capacity.
+    let Some(number) = admitted_part_number(part_number) else {
+        return Ok(MultipartUploadPartAnswer::Refused(
+            MultipartRefusal::PartNumberOutOfRange { part_number },
+        ));
+    };
+    let Ok(upload_id) = UploadId::new(upload_id) else {
+        return Ok(MultipartUploadPartAnswer::Refused(
+            MultipartRefusal::NoSuchUpload,
+        ));
+    };
+    // The target check (module doc), before anything is reserved: a part sent to another target
+    // writes nothing at all.
+    let Some(session) = session_on_target(&*part.meta, &upload_id, target, "upload part").await?
+    else {
+        return Ok(MultipartUploadPartAnswer::Refused(
+            MultipartRefusal::NoSuchUpload,
+        ));
+    };
+    // The state answer (`0016:975`): every state but `Open` refuses the part, whatever the
+    // session's clock, since nothing would be stamped into it.
+    if let UploadPartAnswer::Refused(refusal) = upload_part_answer(Some(session.state())) {
+        return Ok(MultipartUploadPartAnswer::Refused(seam_refusal(refusal)));
+    }
+    // The clock check (module doc, *One clock*), before anything is reserved: every stamp this
+    // part writes is read from the wall clock, so a session stamped under another source takes
+    // none of them. The source never changes over a session's life, so the check cannot go stale
+    // before staging reads the session itself.
+    if session.clock_source() != WALL_CLOCK_SOURCE {
+        alarm_foreign_clock(&upload_id, session.clock_source(), part.metrics.as_ref());
+        return Err(Box::new(GatewayError::ForeignClock {
+            upload_id: upload_id.as_str().to_string(),
+            upload_clock: session.clock_source().to_string(),
+            gateway_clock: WALL_CLOCK_SOURCE.to_string(),
+        }));
+    }
+    let task = tokio::spawn(
+        async move {
+            let topology = store_topology(&*part.chunks, part.scheme);
+            let attempt_id = AttemptId::new(random_token())
+                .expect("32 lowercase hex characters are an attempt id");
+            let request = StageRequest {
+                upload_id: &upload_id,
+                part_number: number,
+                attempt_id: &attempt_id,
+                max_inflight_parts: MAX_INFLIGHT_PARTS,
+                lease_ttl_millis: part.lease_ttl_millis,
+                chunk_size: part.chunk_size,
+                scheme: part.scheme,
+                topology: &topology,
+                write_window_millis: wyrd_custodian::gc::W_WRITE_MILLIS,
+                max_part_chunks: MAX_PART_CHUNKS,
+                body_idle_millis: PART_BODY_READ_MILLIS,
+            };
+            let mut runtime = PartRuntime {
+                chunk_ids: part.chunk_ids,
+            };
+            let body = PayloadChecked::new(body, expected);
+            let outcome =
+                commit::upload_part(&*part.meta, &*part.chunks, &mut runtime, &request, body).await;
+            upload_part_outcome(outcome)
+        }
+        .instrument(tracing::Span::current()),
+    );
+    joined(task.await)
+}
+
+/// `ListParts` of upload `upload_id` on `target`: its complete part set, ascending by part
+/// number, as a session read taken after the part scan finds it (module doc, *ListParts*). It
+/// writes nothing.
+pub(crate) async fn list_parts<M>(
+    meta: &M,
+    target: Target<'_>,
+    upload_id: &str,
+) -> Result<MultipartListPartsAnswer>
+where
+    M: MetadataStore,
+{
+    let Ok(upload_id) = UploadId::new(upload_id) else {
+        return Ok(MultipartListPartsAnswer::Refused(
+            MultipartRefusal::NoSuchUpload,
+        ));
+    };
+    let Some(session) = session_on_target(meta, &upload_id, target, "list parts").await? else {
+        return Ok(MultipartListPartsAnswer::Refused(
+            MultipartRefusal::NoSuchUpload,
+        ));
+    };
+    if let ListPartsAnswer::Refused(refusal) = list_parts_answer(Some(session.state())) {
+        return Ok(MultipartListPartsAnswer::Refused(seam_refusal(refusal)));
+    }
+    // A part's commit stamp is epoch milliseconds only under the wall clock's name (module doc,
+    // *ListParts*). Checked here, for a session the table lists, and no earlier.
+    if session.clock_source() != WALL_CLOCK_SOURCE {
+        return Err(foreign_part_stamps(
+            &upload_id,
+            session.object(),
+            session.clock_source(),
+        ));
+    }
+    let mut parts = Vec::new();
+    for (key, value) in meta.scan(&psum_range(&upload_id)).await? {
+        let torn = |reason: &dyn std::fmt::Display| -> BoxError {
+            format!(
+                "multipart list parts: upload {upload_id}: the part summary at {} is invalid: \
+                 {reason}",
+                String::from_utf8_lossy(&key)
+            )
+            .into()
+        };
+        let (owner, number) = parse_psum_key(&key).map_err(|err| torn(&err))?;
+        if owner != upload_id {
+            return Err(torn(&format!(
+                "the key names upload {owner}, outside the range read"
+            )));
+        }
+        let summary = decode_part_summary(&value).map_err(|err| torn(&err))?;
+        parts.push(ListedPart {
+            part_number: number.get(),
+            etag: summary.digest.to_hex(),
+            size: summary.len,
+            modified: summary.committed_at_millis,
+        });
+    }
+    // The observation point (module doc, *ListParts*): the session read again after the scan,
+    // which answers the part set only while it is still listable.
+    let still = session_on_target(meta, &upload_id, target, "list parts").await?;
+    if let ListPartsAnswer::Refused(refusal) =
+        list_parts_answer(still.as_ref().map(SessionRecord::state))
+    {
+        return Ok(MultipartListPartsAnswer::Refused(seam_refusal(refusal)));
+    }
+    // Key order is part-number order, but a scan's order is the store's to choose (trait
+    // contract), so the answer is sorted here: the seam promises ascending part numbers.
+    parts.sort_by_key(|part| part.part_number);
+    Ok(MultipartListPartsAnswer::Listed(parts))
 }
 
 /// `ListMultipartUploads` of `container`: every session on it that core's table lists, sorted by
@@ -277,6 +563,115 @@ where
     Ok(MultipartListUploadsAnswer::Listed(uploads))
 }
 
+/// The target check (module doc): the session `upload_id` names, if it is on `target`. `None`
+/// when no session has that id or it is on another target, which every verb answers as it
+/// answers an unknown id. A record that does not decode is an error naming `verb`, never a skip.
+async fn session_on_target<M>(
+    meta: &M,
+    upload_id: &UploadId,
+    target: Target<'_>,
+    verb: &str,
+) -> Result<Option<SessionRecord>>
+where
+    M: MetadataStore,
+{
+    let Some(bytes) = meta.get(&mpu_key(upload_id)).await? else {
+        return Ok(None);
+    };
+    let session = decode_session_record(&bytes).map_err(|torn| -> BoxError {
+        format!(
+            "multipart {verb}: upload {upload_id}: the stored session record is invalid: {torn}"
+        )
+        .into()
+    })?;
+    let on_target = session.parent() == ROOT && session.object() == target.object();
+    Ok(on_target.then_some(session))
+}
+
+/// `part_number` as a part number this gateway admits: S3's `1..=10000`, which is
+/// [`MAX_PARTS_PER_SESSION`], the session's part capacity.
+fn admitted_part_number(part_number: u32) -> Option<PartNumber> {
+    if !(1..=MAX_PARTS_PER_SESSION).contains(&part_number) {
+        return None;
+    }
+    PartNumber::new(part_number).ok()
+}
+
+/// The fleet a part's chunks are placed on: the D servers the chunk store names for a chunk's
+/// fragments ([`PlacementChunkStore::placement`]), the placement a single PUT records
+/// (`write::plan_write`), each in a failure domain of its own. Each domain is labelled by its
+/// fragment's position, zero-padded, so the selector, which takes equally loaded domains in
+/// label order, hands back that same placement. Staging leaves out a server with a drain record
+/// at every plan (`stage.rs` module doc, *Order, and the drain fence*).
+fn store_topology(chunks: &impl PlacementChunkStore, scheme: EcScheme) -> Topology {
+    let fragments = match scheme {
+        EcScheme::None => 1,
+        EcScheme::ReedSolomon { k, m } => u16::from(k) + u16::from(m),
+    };
+    // deferred: #1189 — one chunk's placement, not the fleet: a drain record on a placed server
+    // leaves fewer domains than fragments, and a spare server is never offered.
+    let mut topology = Topology::default();
+    for (position, dserver) in chunks.placement(fragments).into_iter().enumerate() {
+        topology.register(dserver, format!("fragment-{position:05}"));
+    }
+    topology
+}
+
+/// Core's part upload outcome as the seam's answer.
+fn upload_part_outcome(
+    outcome: std::result::Result<UploadPartOutcome, UploadPartError>,
+) -> Result<MultipartUploadPartAnswer> {
+    match outcome {
+        Ok(UploadPartOutcome::Committed {
+            part_number,
+            digest,
+        }) => Ok(MultipartUploadPartAnswer::Committed {
+            part_number: part_number.get(),
+            etag: digest.to_hex(),
+        }),
+        Ok(UploadPartOutcome::Refused(refusal)) => {
+            Ok(MultipartUploadPartAnswer::Refused(seam_refusal(refusal)))
+        }
+        // The body's own failure, handed back as it came (module doc, *UploadPart*): no commit
+        // was attempted.
+        Err(UploadPartError::Stage(StageError::Stopped {
+            cause: Stop::Body(failed),
+            ..
+        })) => Err(failed),
+        Err(err) => {
+            if let Some((upload_id, may_still_commit)) = part_in_doubt(&err) {
+                tracing::error!(
+                    target: "wyrd.gateway.multipart",
+                    upload_id = %upload_id,
+                    may_still_commit,
+                    error = %err,
+                    "UploadPart left a batch in doubt; answered 500, never a protocol answer",
+                );
+            }
+            Err(Box::new(err))
+        }
+    }
+}
+
+/// The upload and the `may_still_commit` of a part attempt's batch in doubt, if `err` reports
+/// one: staging's, the part commit's, or the commit's quiesce renewal's.
+fn part_in_doubt(err: &UploadPartError) -> Option<(&UploadId, bool)> {
+    match err {
+        UploadPartError::Stage(StageError::InDoubt(doubt))
+        | UploadPartError::Commit(CommitError::Renewal {
+            error: StageError::InDoubt(doubt),
+            ..
+        }) => Some((&doubt.upload_id, doubt.may_still_commit)),
+        UploadPartError::Commit(CommitError::InDoubt(doubt)) => {
+            Some((&doubt.upload_id, doubt.may_still_commit))
+        }
+        UploadPartError::Stage(StageError::Stopped { .. })
+        | UploadPartError::Commit(CommitError::Renewal { .. } | CommitError::Stopped { .. }) => {
+            None
+        }
+    }
+}
+
 /// Why a listing that would name upload `upload_id`, on `object`, fails: its session's creation
 /// stamp is a reading of the clock `clock_source` names, not of the wall clock, so it is no epoch
 /// time the listing can show (module doc, *ListMultipartUploads*). It names the upload, its
@@ -287,6 +682,21 @@ fn foreign_clock(upload_id: &UploadId, object: &str, clock_source: &str) -> BoxE
          {clock_source:?}, not the wall clock ({WALL_CLOCK_SOURCE:?}), so its creation stamp is no \
          wall-clock time and the listing that would show it is refused; an operator abort of the \
          upload (`wyrd mpu abort --upload-id {upload_id}`) lets its bucket list again"
+    )
+    .into()
+}
+
+/// Why ListParts of upload `upload_id`, on `object`, fails: its session names the clock
+/// `clock_source`, not the wall clock, so its parts' commit stamps are readings of that clock and
+/// no epoch time the listing can show (module doc, *ListParts*). It names the upload, its clock
+/// and the operator's exit, for the log; the wire answers it `500 InternalError`, as the upload
+/// listing answers the same session ([`foreign_clock`]).
+fn foreign_part_stamps(upload_id: &UploadId, object: &str, clock_source: &str) -> BoxError {
+    format!(
+        "multipart list parts: upload {upload_id} on {object:?} is stamped under clock source \
+         {clock_source:?}, not the wall clock ({WALL_CLOCK_SOURCE:?}), so its parts' commit \
+         stamps are no wall-clock times and the listing that would show them is refused; an \
+         abort of the upload (`wyrd mpu abort --upload-id {upload_id}`) ends it"
     )
     .into()
 }
@@ -435,6 +845,26 @@ fn alarm_profile_skew(local: &Budget, ledger: &Budget, metrics: Option<&tracing:
     );
 }
 
+/// The alarm `0016:1974-1976` asks of a writer refusing a foreign-clocked session, "the same
+/// alarm the reaper raises" (`wyrd_custodian::reaper`, `emit_foreign`): a counter into the role's
+/// metrics sink, and an audit event naming the upload and both clock sources. Raised once per
+/// refused UploadPart.
+fn alarm_foreign_clock(upload_id: &UploadId, session: &str, metrics: Option<&tracing::Dispatch>) {
+    emit_metric(metrics, || {
+        tracing::warn!(monotonic_counter.multipart_foreign_clock_refusals = 1_u64);
+    });
+    tracing::warn!(
+        target: AUDIT_TARGET,
+        action = "foreign-clock",
+        upload_id = %upload_id,
+        clock_source = %session,
+        gateway_clock_source = WALL_CLOCK_SOURCE,
+        "UploadPart refused: the upload is stamped under a clock this gateway does not stamp \
+         under, so it writes no part into it; abort the upload, or serve it from a gateway under \
+         its clock — operator signal",
+    );
+}
+
 /// Run `f`, which must only raise `tracing` metric events, against the role's metrics sink: the
 /// carried dispatch when the role wired one, else the ambient subscriber. The same rule as the S3
 /// front door's request plane (`wyrd_gateway_s3`'s `emit_into`): the sink is carried, because a
@@ -464,8 +894,98 @@ impl CreateRuntime for GatewayRuntime {
         crate::random_u64()
     }
 
-    fn wait(&mut self, millis: u64) -> impl std::future::Future<Output = ()> + Send {
-        tokio::time::sleep(std::time::Duration::from_millis(millis))
+    fn wait(&mut self, millis: u64) -> impl Future<Output = ()> + Send {
+        tokio::time::sleep(Duration::from_millis(millis))
+    }
+}
+
+/// A part body held to its request's payload check ([`ContentHash`]). Its pieces pass through
+/// unchanged. Where the request signed a digest ([`ContentHash::Expected`]), their SHA-256 is
+/// taken as they pass, and the body's end is answered [`GatewayError::PayloadMismatch`]
+/// **instead of** a clean end when the digest of what arrived is not the one signed: staging
+/// reads that as the body failing ([`Stop::Body`]) and stops before any commit. After an error,
+/// or a clean end, it yields nothing more and never polls the inner stream again. `Unpin` for the
+/// reason `HashingSource` is (`lib.rs`).
+struct PayloadChecked<S> {
+    inner: S,
+    /// The running digest and the signed one; `None` for an unverified body.
+    check: Option<(Sha256, String)>,
+    finished: bool,
+}
+
+impl<S> PayloadChecked<S> {
+    fn new(inner: S, expected: ContentHash) -> Self {
+        let check = match expected {
+            ContentHash::Expected(signed) => Some((Sha256::new(), signed)),
+            ContentHash::Unverified => None,
+        };
+        Self {
+            inner,
+            check,
+            finished: false,
+        }
+    }
+}
+
+impl<S> Stream for PayloadChecked<S>
+where
+    S: Stream<Item = Result<Bytes>> + Unpin,
+{
+    type Item = Result<Bytes>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.finished {
+            return Poll::Ready(None);
+        }
+        match Pin::new(&mut this.inner).poll_next(cx) {
+            Poll::Ready(Some(Ok(piece))) => {
+                if let Some((hasher, _)) = &mut this.check {
+                    hasher.update(&piece);
+                }
+                Poll::Ready(Some(Ok(piece)))
+            }
+            Poll::Ready(Some(Err(failed))) => {
+                this.finished = true;
+                Poll::Ready(Some(Err(failed)))
+            }
+            Poll::Ready(None) => {
+                this.finished = true;
+                let Some((hasher, signed)) = this.check.take() else {
+                    return Poll::Ready(None);
+                };
+                let arrived = crate::hex(&hasher.finalize());
+                if crate::constant_time_eq(arrived.as_bytes(), signed.as_bytes()) {
+                    Poll::Ready(None)
+                } else {
+                    Poll::Ready(Some(Err(Box::new(GatewayError::PayloadMismatch))))
+                }
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// What core's part upload asks of its caller's runtime ([`StageRuntime`]): the access layer's
+/// wall clock (module doc, *One clock*), the gateway's chunk ids ([`ChunkIds`]), and the
+/// runtime's timer.
+struct PartRuntime {
+    chunk_ids: ChunkIds,
+}
+
+impl StageClock for PartRuntime {
+    fn now_millis(&self) -> u64 {
+        now_millis()
+    }
+}
+
+impl StageRuntime for PartRuntime {
+    fn next_chunk_id(&mut self) -> ChunkId {
+        self.chunk_ids.mint()
+    }
+
+    fn wait(&self, millis: u64) -> impl Future<Output = ()> + Send {
+        tokio::time::sleep(Duration::from_millis(millis))
     }
 }
 

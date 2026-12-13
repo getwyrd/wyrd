@@ -813,3 +813,259 @@ async fn the_router_keeps_the_plain_verbs_for_every_non_multipart_query() {
         ["b/k", "b/k2", "b/k3"]
     );
 }
+
+// --- UploadPart and ListParts at the front door (issue #1194) --------------------------------
+// The wire-level red→green discriminator is `crates/server/tests/s3_multipart_parts.rs`, over
+// the real composition root. These pin, inside this crate, what the front door itself decides
+// before and after the seam: the copy-source refusal, the key limit beside it, and the answers
+// it renders from the seam's.
+
+/// A multipart backend for the part verbs: it records each UploadPart it is handed, with the
+/// bytes its body carried, and answers it committed as [`PARTS_ETAG`]; it answers ListParts
+/// with one part, and records every Create and object PUT that reaches it.
+#[derive(Default)]
+struct PartsGateway {
+    parts: std::sync::Mutex<Vec<HandedPart>>,
+    creates: std::sync::Mutex<Vec<String>>,
+    puts: std::sync::Mutex<u32>,
+}
+
+/// An UploadPart as the seam was handed it: bucket, key, upload id, part number, and the bytes
+/// its body carried.
+type HandedPart = (String, String, String, u32, Vec<u8>);
+
+/// The ETag [`PartsGateway`] answers each part with, unquoted.
+const PARTS_ETAG: &str = "5f1d0c7a";
+
+impl ContainerGateway for PartsGateway {}
+
+impl MultipartGateway for PartsGateway {
+    async fn create_multipart_upload(
+        &self,
+        _container: &str,
+        key: &str,
+        _content_type: Option<String>,
+    ) -> wyrd_traits::Result<wyrd_gateway_core::MultipartCreateAnswer> {
+        self.creates.lock().unwrap().push(key.to_string());
+        Ok(wyrd_gateway_core::MultipartCreateAnswer::Refused(
+            wyrd_gateway_core::MultipartRefusal::NotImplemented,
+        ))
+    }
+
+    async fn upload_part<S>(
+        &self,
+        container: &str,
+        key: &str,
+        upload_id: &str,
+        part_number: u32,
+        body: S,
+        _expected: ContentHash,
+    ) -> wyrd_traits::Result<wyrd_gateway_core::MultipartUploadPartAnswer>
+    where
+        S: futures_util::Stream<Item = wyrd_traits::Result<bytes::Bytes>> + Send + Unpin + 'static,
+    {
+        use futures_util::TryStreamExt;
+
+        let pieces: Vec<bytes::Bytes> = body.try_collect().await?;
+        self.parts.lock().unwrap().push((
+            container.to_string(),
+            key.to_string(),
+            upload_id.to_string(),
+            part_number,
+            pieces.concat(),
+        ));
+        Ok(wyrd_gateway_core::MultipartUploadPartAnswer::Committed {
+            part_number,
+            etag: PARTS_ETAG.to_string(),
+        })
+    }
+
+    async fn list_parts(
+        &self,
+        _container: &str,
+        _key: &str,
+        _upload_id: &str,
+    ) -> wyrd_traits::Result<wyrd_gateway_core::MultipartListPartsAnswer> {
+        Ok(wyrd_gateway_core::MultipartListPartsAnswer::Listed(vec![
+            wyrd_gateway_core::ListedPart {
+                part_number: 7,
+                etag: PARTS_ETAG.to_string(),
+                size: 11,
+                modified: 1_700_000_000_000,
+            },
+        ]))
+    }
+}
+
+impl ObjectGateway for PartsGateway {
+    async fn put_object_streaming<S>(
+        &self,
+        _key: &str,
+        _source: S,
+        _declared_len: u64,
+        _expected: ContentHash,
+        _content_type: Option<String>,
+    ) -> wyrd_traits::Result<String>
+    where
+        S: futures_util::Stream<Item = wyrd_traits::Result<bytes::Bytes>> + Send + Unpin + 'static,
+    {
+        *self.puts.lock().unwrap() += 1;
+        Ok(PARTS_ETAG.to_string())
+    }
+
+    async fn get_object_streaming(
+        self: Arc<Self>,
+        _key: &str,
+    ) -> wyrd_traits::Result<Option<ObjectRead>> {
+        Ok(None)
+    }
+
+    async fn head_object(&self, _key: &str) -> wyrd_traits::Result<Option<ObjectMeta>> {
+        Ok(None)
+    }
+
+    async fn delete_object(&self, _key: &str) -> wyrd_traits::Result<bool> {
+        Ok(false)
+    }
+}
+
+/// One signed single-shot request through the real router over `gateway`, in a deployment that
+/// declares the multipart reaper, with `extra` signed beside the usual headers: its status,
+/// its `ETag` header, and its body. Bounded, as [`drive_key_limit_request`] is.
+async fn signed_part_request(
+    gateway: &Arc<PartsGateway>,
+    method: &str,
+    path: &str,
+    query: &str,
+    extra: &[(&str, &str)],
+    body: &[u8],
+) -> (StatusCode, Option<String>, String) {
+    use tower::ServiceExt;
+
+    let amz_date = crate::sigv4::format_amz_date(SystemTime::now());
+    let signed = crate::sigv4::sign_with_payload_hash_and_headers(
+        method,
+        path,
+        query,
+        KEY_LIMIT_HOST,
+        &amz_date,
+        &crate::crypto::hex(&crate::crypto::sha256(body)),
+        extra,
+        &key_limit_credentials(),
+        "us-east-1",
+        "s3",
+    );
+    let mut request = axum::http::Request::builder()
+        .method(method)
+        .uri(format!("{path}?{query}"))
+        .header("host", KEY_LIMIT_HOST)
+        .header("authorization", signed.authorization)
+        .header("x-amz-date", signed.amz_date)
+        .header("x-amz-content-sha256", signed.content_sha256)
+        .header("content-length", body.len());
+    for (name, value) in extra {
+        request = request.header(*name, *value);
+    }
+    let request = request.body(Body::from(body.to_vec())).expect("request");
+    let config = S3Config {
+        multipart_reaper_deployed: true,
+        ..S3Config::new(vec![key_limit_credentials()])
+    };
+    let router = S3Gateway::new(Arc::clone(gateway), config).router();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let response = router.oneshot(request).await.expect("the router answers");
+        let status = response.status();
+        let etag = response
+            .headers()
+            .get("etag")
+            .map(|value| value.to_str().expect("a visible ETag").to_string());
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("drain the body");
+        (status, etag, String::from_utf8_lossy(&bytes).into_owned())
+    })
+    .await
+    .expect("the request completes within 30s")
+}
+
+/// An UploadPart that carries `x-amz-copy-source` is an UploadPartCopy, refused `501` naming it
+/// before the seam is reached; the same request without the header is an UploadPart, whose body
+/// reaches the seam whole and whose committed part answers `200` with its ETag quoted.
+#[tokio::test]
+async fn upload_part_copy_is_refused_before_the_seam_and_a_part_reaches_it() {
+    let gateway = Arc::new(PartsGateway::default());
+    let query = "partNumber=3&uploadId=U";
+    let (status, _, body) = signed_part_request(
+        &gateway,
+        "PUT",
+        "/b/k",
+        query,
+        &[("x-amz-copy-source", "/b/source")],
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert!(
+        body.contains("<Code>NotImplemented</Code>") && body.contains("UploadPartCopy"),
+        "{body}"
+    );
+    assert!(
+        gateway.parts.lock().unwrap().is_empty(),
+        "the copy reached the seam"
+    );
+
+    let (status, etag, body) =
+        signed_part_request(&gateway, "PUT", "/b/k", query, &[], b"part bytes").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(etag.as_deref(), Some("\"5f1d0c7a\""));
+    assert_eq!(
+        gateway.parts.lock().unwrap().as_slice(),
+        [(
+            "b".to_string(),
+            "k".to_string(),
+            "U".to_string(),
+            3,
+            b"part bytes".to_vec()
+        )]
+    );
+    assert_eq!(*gateway.puts.lock().unwrap(), 0, "no object PUT");
+}
+
+/// ListParts renders the seam's part set as a `ListPartsResult`: the part's number, its ETag
+/// quoted, and its size.
+#[tokio::test]
+async fn list_parts_renders_the_seams_part_set() {
+    let gateway = Arc::new(PartsGateway::default());
+    let (status, _, body) =
+        signed_part_request(&gateway, "GET", "/b/k", "uploadId=U", &[], b"").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for wanted in [
+        "<ListPartsResult",
+        "<UploadId>U</UploadId>",
+        "<IsTruncated>false</IsTruncated>",
+        "<Part><PartNumber>7</PartNumber>",
+        "<ETag>&quot;5f1d0c7a&quot;</ETag><Size>11</Size></Part>",
+    ] {
+        assert!(body.contains(wanted), "{wanted} in {body}");
+    }
+}
+
+/// Create is held to the object key limit beside the part verbs' checks: a key of 1,025 bytes is
+/// refused `400 KeyTooLongError` before the seam, and one of 1,024 reaches it.
+#[tokio::test]
+async fn create_is_held_to_the_key_limit_before_the_seam() {
+    let gateway = Arc::new(PartsGateway::default());
+    let over = format!("/b/{}", "k".repeat(MAX_KEY_BYTES + 1));
+    let (status, _, body) = signed_part_request(&gateway, "POST", &over, "uploads", &[], b"").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("<Code>KeyTooLongError</Code>"), "{body}");
+    assert!(gateway.creates.lock().unwrap().is_empty());
+
+    let at = format!("/b/{}", "k".repeat(MAX_KEY_BYTES));
+    signed_part_request(&gateway, "POST", &at, "uploads", &[], b"").await;
+    assert_eq!(
+        gateway.creates.lock().unwrap().as_slice(),
+        ["k".repeat(MAX_KEY_BYTES)],
+        "a key at the limit reaches the seam"
+    );
+}

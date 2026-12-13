@@ -283,7 +283,8 @@ use Operation as Op;
 /// §3; every untagged build reports `0.0.0+git.<sha>`, so no second pre-release profile could
 /// be selected). The six multipart rows move to `supported, not checked (#750)` as #508's children
 /// serve them: `CreateMultipartUpload` and `AbortMultipartUpload` with #668,
-/// `ListMultipartUploads` with #1193, the other three with #669 and #670.
+/// `ListMultipartUploads` with #1193, `UploadPart` and `ListParts` with #1194, and
+/// `CompleteMultipartUpload` with #670.
 const PRE_0_1_ROWS: &[Row] = &[
     Row::required(Op::PutObject, gw!("2008 (put_object_response :3401-3404)")),
     Row::required(Op::GetObject, gw!("2017 (serve_get :2469)")),
@@ -309,14 +310,14 @@ const PRE_0_1_ROWS: &[Row] = &[
     Row::required(Op::ListObjects, gw!("1806-1808 (v1 shim :855)")),
     nimpl(Op::CopyObject, 766, gw!("1865-1871 (x-amz-copy-source)")),
     Row::not_checked(Op::CreateMultipartUpload, 750, gw!("1842-1849 (?uploads)")),
-    nimpl(Op::UploadPart, 508, gw!("1842-1849 (?partNumber&uploadId)")),
+    Row::not_checked(Op::UploadPart, 750, gw!("1842-1849 (?partNumber&uploadId)")),
     nimpl(
         Op::CompleteMultipartUpload,
         508,
         gw!("1842-1849 (?uploadId)"),
     ),
     Row::not_checked(Op::AbortMultipartUpload, 750, gw!("1842-1849 (?uploadId)")),
-    nimpl(Op::ListParts, 508, gw!("1842-1849 (?uploadId)")),
+    Row::not_checked(Op::ListParts, 750, gw!("1842-1849 (?uploadId)")),
     Row::not_checked(
         Op::ListMultipartUploads,
         750,

@@ -217,7 +217,7 @@ pub async fn draining_servers(
 /// third outcome, so no fragment lands on a server after it was reported `Satisfied`. The
 /// `sidx:` writer, `wyrd_core::multipart::stage` (#932), carries that fence on every intent
 /// batch, reading the drain records under the same key ([`desired_key`], one spelling in
-/// core); it has no production caller until the S3 verb is wired (#669). The seeded
+/// core); its production caller is the S3 `UploadPart` verb (#1194). The seeded
 /// interleaving that races an intent against a drain request is `deferred: #665`.
 ///
 /// Every non-satisfied answer says **why**, because "not yet" and "not ever, until you repair

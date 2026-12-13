@@ -473,6 +473,61 @@ fn the_recognised_error_classes_keep_their_s3_codes() {
     assert_eq!(classify(&sig).1, "SignatureDoesNotMatch");
 }
 
+/// An UploadPart body's own failure (#1194) is the client's fault, whether it arrives as the
+/// body's error or as the `aws-chunked` decoder hands it on: a body gone quiet answers `400
+/// RequestTimeout`, a torn one `400 IncompleteBody`. An upload under another clock answers `503`.
+#[tokio::test]
+async fn part_body_failures_and_a_foreign_clock_keep_their_s3_codes() {
+    use futures_util::StreamExt;
+
+    use crate::multipart_body::{PartBodyError, PART_BODY_IDLE};
+
+    let quiet = || -> BoxError {
+        Box::new(PartBodyError::Stalled {
+            idle: PART_BODY_IDLE,
+        })
+    };
+    let (status, code, _) = classify(&quiet());
+    assert_eq!((status, code), (StatusCode::BAD_REQUEST, "RequestTimeout"));
+    let torn: BoxError = Box::new(PartBodyError::Torn("connection reset".into()));
+    let (status, code, _) = classify(&torn);
+    assert_eq!((status, code), (StatusCode::BAD_REQUEST, "IncompleteBody"));
+
+    // The decoder hands a failure of its source on as the source of its own error.
+    let ctx = sigv4::StreamingContext {
+        seed_signature: "0".repeat(64),
+        signing_key: [0; 32],
+        date_time: "20261211T000000Z".to_string(),
+        scope: "20261211/us-east-1/s3/aws4_request".to_string(),
+        signed: true,
+        trailer: None,
+        decoded_content_length: Some(1),
+    };
+    let mut decoded = streaming::decode(futures_util::stream::iter([Err(quiet())]), ctx);
+    let handed_on = decoded
+        .next()
+        .await
+        .expect("an item")
+        .expect_err("the source's failure");
+    let (status, code, _) = classify(&handed_on);
+    assert_eq!((status, code), (StatusCode::BAD_REQUEST, "RequestTimeout"));
+
+    let foreign: BoxError = Box::new(GatewayError::ForeignClock {
+        upload_id: "U".to_string(),
+        upload_clock: "logical".to_string(),
+        gateway_clock: "wall".to_string(),
+    });
+    let (status, code, message) = classify(&foreign);
+    assert_eq!(
+        (status, code),
+        (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
+    );
+    assert!(
+        !message.contains("logical") && !message.contains("wall"),
+        "the clocks are the operator's to see, not the client's: {message}"
+    );
+}
+
 use std::sync::{Arc as StdArc, Mutex};
 
 /// A `MakeWriter` that appends every line into a shared buffer, so a test can read back
