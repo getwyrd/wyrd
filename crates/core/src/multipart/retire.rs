@@ -718,14 +718,14 @@ struct RetirePayloadWire {
 /// | Key | Payload | Row |
 /// |---|---|---|
 /// | `retire:bytes:s:<id>:<E>` | `{session}` | the abort/reap fence's own spelling (`0016:664`) — the session's staged residue, no part |
-/// | `retire:bytes:s:<id>:<E>` | `{session, all}` | a teardown, that residue **and** every part: the `Open` one, the reaper's (`0016:2187`) and the restore fence's ([`SessionRecord::open_teardown`]), and every `Completing`→`Aborting` fence — the restore fence's, the operator abort's, and the reaper's at the residency ceiling `W_session` (#1017, not yet built) ([`SessionRecord::completing_teardown`]: no part commits outside `Open`, [`upload_part_answer`], `0016:1030`; and 10,000 sparse part numbers encode to 128,916 bytes, past [`crate::metadata::MAX_VALUE_BYTES`], #842) — the **only** row the `all` wildcard has |
+/// | `retire:bytes:s:<id>:<E>` | `{session, all}` | a teardown, that residue **and** every part: the `Open` one, the reaper's (`0016:2187`) and the restore fence's ([`SessionRecord::open_teardown`]), and every `Completing`→`Aborting` fence — the restore fence's, the operator abort's, and the reaper's at the residency ceiling `W_session` (#1098, `crates/custodian/src/reaper.rs`) ([`SessionRecord::completing_teardown`]: no part commits outside `Open`, [`upload_part_answer`], `0016:1030`; and 10,000 sparse part numbers encode to 128,916 bytes, past [`crate::metadata::MAX_VALUE_BYTES`], #842) — the **only** row the `all` wildcard has |
 /// | `retire:bytes:s:<id>:<E>` | `{session, parts: <set>}` | `0016`'s spelling of the `Completing`→`Aborting` fence (`0016:665`, `:2193`); no writer installs it: the two that are built install `{session, all}`, above |
 /// | `retire:bytes:s:<id>:<E>` | `{parts: <set>}` | the root flip's **unnamed** staged parts (`0016:662`, `:919-921`) |
 /// | `retire:bytes:s:<id>:<E>:<n>:<a>` | `{chunks: […]}` | a losing writer / re-upload compensation (`0016:659`, `:672`, `:1620`) |
 /// | `retire:bytes:g:<inode>:<version>` | `{generation: {…, chunks}}` | supersede or unlink of a **flat** generation, by the chunk list its root carried (`0016:355`, `:668`) |
 /// | `retire:bytes:g:<inode>:<version>` | `{generation: {…, segments}}` | supersede or unlink of a **segmented** one, by the `seg:` range its group names (`0016:2417`) — **exactly one of the two**, never both ([`RetiredMap`]) |
 /// | `retire:records:s:<id>:<E>` | `{parts: <set>}` | the root flip's **published** parts (`0016:662`, `:919-921`) |
-/// | `retire:records:s:<id>:<E>` | `{seg: {…}}` | a `Completing` rollback's dangling segments (`0016:663`, `:665`) |
+/// | `retire:records:s:<id>:<E>` | `{seg: {…}}` | a `Completing` rollback's dangling segments (`0016:663`, `:665`): Complete's own release once a segment landed, the reaper's `W_completing` rollback ([`SessionRecord::completing_rollback`], #1098), and every `Completing`→`Aborting` fence ([`SessionRecord::completing_teardown`]) |
 /// | `retire:records:s:<id>:<E>` | `{parts: <set>, seg: {…}}` | both, in one payload (`0016:356`, "and/or") |
 ///
 /// The one place the record *is* a choice is one level in, and for the opposite reason: a
@@ -1161,8 +1161,9 @@ pub fn decode_retire_obligation(
 /// and a superseded `{generation}` (`RetireObligation::published_parts`,
 /// `RetireObligation::unnamed_parts`, `RetireObligation::superseded_generation`, [`complete`],
 /// #1008), and the Complete fence release's `{seg}` row once a segment batch of the attempt
-/// landed (`RetireObligation::attempt_segments`, the row `completing_teardown` installs too,
-/// [`complete`], #1009). A later writer's row is added as its own constructor, never as a
+/// landed (`RetireObligation::attempt_segments`, the row `completing_teardown` and the reaper's
+/// `W_completing` rollback, [`SessionRecord::completing_rollback`], install too, [`complete`],
+/// #1009, #1098). A later writer's row is added as its own constructor, never as a
 /// payload handed in beside a key the caller chose. That is what lets [`abort::fence_batch`],
 /// the part commit, the flip and the release write only obligations this decoder accepts.
 #[derive(Debug, Clone, PartialEq, Eq)]

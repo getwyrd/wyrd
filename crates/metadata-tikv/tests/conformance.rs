@@ -87,3 +87,75 @@ fn run(endpoints: Vec<String>) {
          `--features tikv` — skipping. Run it via `cargo xtask tikv-conformance`."
     );
 }
+
+/// **The `B_ops` calibration (#1098)** against TiKV, off-Check: the shared
+/// `calibrate_batch_budget` times an operation-full and a byte-full batch, each exactly inside
+/// production's batch budget, and asserts each commits within its operations ×
+/// `SLOWEST_OP_MILLIS`. Gated exactly as [`trait_contract_against_tikv`]: it skips cleanly with no
+/// PD endpoints, and `cargo xtask tikv-conformance` runs it for real.
+#[test]
+fn batch_budget_calibration_against_tikv() {
+    let Some(endpoints) = pd_endpoints() else {
+        eprintln!(
+            "wyrd-metadata-tikv: WYRD_TIKV_PD_ENDPOINTS not set — skipping the batch-budget \
+             calibration (clean skip; the gate stays green without a TiKV)."
+        );
+        return;
+    };
+    calibrate(endpoints);
+}
+
+#[cfg(feature = "tikv")]
+fn calibrate(endpoints: Vec<String>) {
+    use wyrd_core::multipart::{MAX_BATCH_BYTES, MAX_BATCH_OPS, SLOWEST_OP_MILLIS};
+    use wyrd_metadata_conformance::{calibrate_batch_budget, stress_batch_experiment, BatchBudget};
+    use wyrd_metadata_tikv::TikvMetadataStore;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    // Production's own values, never copies of them.
+    let budget = BatchBudget {
+        max_ops: u64::from(MAX_BATCH_OPS),
+        max_bytes: MAX_BATCH_BYTES,
+        slowest_op_millis: SLOWEST_OP_MILLIS,
+    };
+    // Every run its own namespace, as the FDB leg's prefix is: the pid, this process's stamp,
+    // then the calibration's per-run tag. The stamp keeps a repeat run on a cluster that was not
+    // wiped off the keys an earlier run's `require_absent` guards left behind.
+    let run_stamp = nanos();
+    let store = |tag: String| {
+        let endpoints = endpoints.clone();
+        let namespace =
+            format!("wyrd-calibration/{}/{run_stamp}/{tag}/", std::process::id()).into_bytes();
+        async move {
+            TikvMetadataStore::connect(endpoints)
+                .await
+                .expect("connect to TiKV")
+                .with_namespace(namespace)
+        }
+    };
+    runtime.block_on(calibrate_batch_budget(store, budget));
+    runtime.block_on(stress_batch_experiment(store, budget));
+}
+
+/// Nanoseconds since the epoch — the per-process component of the calibration's namespace.
+#[cfg(feature = "tikv")]
+// wall-clock exempt (test crate): namespace uniqueness must hold across runs against a live,
+// persistent external cluster, so real time is the tool, as in the FDB leg (#619).
+#[allow(clippy::disallowed_methods)]
+fn nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}
+
+#[cfg(not(feature = "tikv"))]
+fn calibrate(endpoints: Vec<String>) {
+    let _ = endpoints;
+    eprintln!(
+        "wyrd-metadata-tikv: WYRD_TIKV_PD_ENDPOINTS is set but the crate was built without \
+         `--features tikv` — skipping. Run it via `cargo xtask tikv-conformance`."
+    );
+}

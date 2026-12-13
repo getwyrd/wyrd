@@ -459,10 +459,14 @@ async fn orphan_record_present(
         .is_some()
 }
 
-// The lease TTL the role derives its grace window from (`cli.rs:68` / `custodian.rs`
-// GC_GRACE_WINDOW_MILLIS = LEASE_TTL_MILLIS). Kept in step with that derivation so the test
-// pins the deployed mechanism, not a re-invented constant.
-const GRACE_MILLIS: u64 = 60_000;
+// The grace the role's GC pass honours: `G_orphan` (#1098). The boundary legs below
+// (`within_grace`, `at_boundary`) drive the deployed loop at `G_orphan`'s value, so they pin the
+// loop's grace VALUE, nothing more. That the loop reads `G_orphan` itself holds by construction,
+// not by these legs: `crates/server/src/custodian.rs` defines `GC_GRACE_WINDOW_MILLIS` as
+// `wyrd_custodian::gc::G_ORPHAN_MILLIS`. While `cli::LEASE_TTL_MILLIS` is also 60 s, no test can
+// tell which of the two the loop reads. The value itself is pinned in `wyrd-custodian`
+// (`crates/custodian/tests/gc.rs`, the `G_orphan` boundary leg).
+const GRACE_MILLIS: u64 = wyrd_custodian::gc::G_ORPHAN_MILLIS;
 const ORPHANED_AT: u64 = 1_000;
 const DOOMED_CHUNK: ChunkId = 0xDEAD_BEEF;
 const DOOMED_INODE: InodeId = 1;

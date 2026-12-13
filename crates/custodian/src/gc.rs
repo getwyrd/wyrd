@@ -255,8 +255,9 @@ pub const DELTA_CLOCK_MILLIS: u64 = 1_000;
 /// 41 s, strictly inside the orphan grace the deployed pass honours, as 0016 requires
 /// (`G_orphan > W_repoint + W_write + δ_clock`, `0016:1386-1388`): a fragment written as late as
 /// its writer may write it lands while its mark's grace is still running, so the reclaim never
-/// removes evidence a late write needs. The build holds that against the deployed grace itself,
-/// beside it (`GC_GRACE_WINDOW_MILLIS`, `crates/server/src/custodian.rs`). The uniform bound is
+/// removes evidence a late write needs. The build holds that against the grace itself,
+/// [`G_ORPHAN_MILLIS`], which the deployed pass reads (`GC_GRACE_WINDOW_MILLIS`,
+/// `crates/server/src/custodian.rs`). The uniform bound is
 /// the safe default; 0016 allows tightening it per event kind (`0016:1388-1390`), which this does
 /// not do.
 ///
@@ -300,6 +301,45 @@ pub const DELTA_CLOCK_MILLIS: u64 = 1_000;
 /// authorized, and nothing else would ever delete such a mark (the sweep's doc says what that
 /// trades).
 pub const LATE_WRITE_DEADLINE_MILLIS: u64 = W_REPOINT_MILLIS + W_WRITE_MILLIS + DELTA_CLOCK_MILLIS;
+
+/// **`G_orphan`** — the orphan grace window (proposal 0016 decision 5, the knob row `0016:1478`
+/// and the clock-lifecycle row `0016:2518`): how long after a mark's `orphaned_at` the deployed GC
+/// pass keeps the marked fragment's bytes. **60 s.** #625's knob, owned here because this crate
+/// owns the reclaim it bounds; the deployed pass reads this constant as its
+/// [`GcContext::grace_window_millis`] (`GC_GRACE_WINDOW_MILLIS`, `crates/server/src/custodian.rs`),
+/// so what the build checks below is the value that runs, not a copy of it.
+///
+/// **The boundary tick.** GC holds a mark while `now < orphaned_at + G_orphan` and reclaims it
+/// from `now == orphaned_at + G_orphan` on — the inclusive check in the sweep's orphan arm. So a
+/// mark a retirement drain writes at `t` (a fence's teardown, or a rolled-back attempt's) is
+/// reclaimable at exactly `t + G_orphan` once GC's cleanup gate is open (`crate::orphan_identity`),
+/// and never a tick before (`crates/custodian/tests/gc.rs`, the `G_orphan` boundary leg).
+///
+/// **Both strict bounds** (`0016:1478`, `:1480`), held at compile time below:
+///
+/// * `G_orphan > W_write + δ_clock` — a fragment authorized before a fence lands within
+///   [`W_WRITE_MILLIS`] of its authorization, which this keeps strictly inside its position's
+///   grace: at `G_orphan == W_write` GC's inclusive check would reclaim the evidence in the same
+///   tick the straggler lands;
+/// * `G_orphan > W_repoint + W_write + δ_clock` ([`LATE_WRITE_DEADLINE_MILLIS`]) — a mover that
+///   pre-marked a position may write there up to [`W_REPOINT_MILLIS`] later still, so the
+///   fragment-less sweep's deadline `D` must end before the grace does.
+///
+/// **Derivation.** The deployed grace has been the CLI's 60 s pending-lease TTL since #554 — the
+/// longer of the two lease timescales a crashed write's garbage is already trusted to outlive
+/// (`crates/server/src/cli.rs`, `LEASE_TTL_MILLIS`). That value is kept: the owner moves here,
+/// the value does not, and the server's build holds it no shorter than either pending-lease TTL
+/// (`crates/server/src/custodian.rs`). It clears the tighter bound, `D` = 41 s, by 19 s. A reader
+/// version-hold bound that would *prove* a value reader-safe does not exist yet (`0005:585-586`),
+/// so this is a floor, as before.
+pub const G_ORPHAN_MILLIS: u64 = 60_000;
+
+// `G_orphan > W_write + δ_clock` (`0016:1478`), strict: no authorized fragment lands at or after
+// the tick its position's evidence is reclaimable.
+const _: () = assert!(G_ORPHAN_MILLIS > W_WRITE_MILLIS + DELTA_CLOCK_MILLIS);
+// `G_orphan > W_repoint + W_write + δ_clock` (`0016:1386-1388`, `:1480`), strict: the
+// fragment-less sweep's late-write deadline ends inside the grace.
+const _: () = assert!(G_ORPHAN_MILLIS > LATE_WRITE_DEADLINE_MILLIS);
 
 /// Where the `orphan:` ledger walk resumes: the one persisted record of [`OrphanWindow`].
 ///

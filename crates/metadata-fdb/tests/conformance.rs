@@ -186,3 +186,65 @@ fn run(cluster_file: String) {
          `--features fdb` — skipping. Run it via `cargo xtask fdb-conformance`."
     );
 }
+
+/// **The `B_ops` calibration (#1098)** against FoundationDB, off-Check: the shared
+/// `calibrate_batch_budget` times an operation-full and a byte-full batch, each exactly inside
+/// production's batch budget, and asserts each commits within its operations ×
+/// `SLOWEST_OP_MILLIS`. Gated exactly as [`trait_contract_against_fdb`]: it skips cleanly with no
+/// cluster file, and `cargo xtask fdb-conformance` runs it for real.
+#[test]
+fn batch_budget_calibration_against_fdb() {
+    let Some(cluster_file) = cluster_file() else {
+        eprintln!(
+            "wyrd-metadata-fdb: WYRD_FDB_CLUSTER_FILE not set — skipping the batch-budget \
+             calibration (clean skip; the gate stays green without an FDB)."
+        );
+        return;
+    };
+    calibrate(cluster_file);
+}
+
+#[cfg(feature = "fdb")]
+fn calibrate(cluster_file: String) {
+    use wyrd_core::multipart::{MAX_BATCH_BYTES, MAX_BATCH_OPS, SLOWEST_OP_MILLIS};
+    use wyrd_metadata_conformance::{calibrate_batch_budget, stress_batch_experiment, BatchBudget};
+    use wyrd_metadata_fdb::FdbMetadataStore;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    // Production's own values, never copies of them.
+    let budget = BatchBudget {
+        max_ops: u64::from(MAX_BATCH_OPS),
+        max_bytes: MAX_BATCH_BYTES,
+        slowest_op_millis: SLOWEST_OP_MILLIS,
+    };
+    // Every run its own prefix: the pid and this process's stamp, as `run` above, then the
+    // calibration's per-run tag.
+    let run_stamp = nanos();
+    let store = |tag: String| {
+        let cluster_file = cluster_file.clone();
+        let prefix = format!(
+            "wyrd-fdb-calibration/{}/{run_stamp}/{tag}/",
+            std::process::id()
+        )
+        .into_bytes();
+        async move {
+            FdbMetadataStore::open(&cluster_file)
+                .expect("open the FoundationDB metadata store")
+                .with_prefix(prefix)
+        }
+    };
+    runtime.block_on(calibrate_batch_budget(store, budget));
+    runtime.block_on(stress_batch_experiment(store, budget));
+}
+
+#[cfg(not(feature = "fdb"))]
+fn calibrate(cluster_file: String) {
+    let _ = cluster_file;
+    eprintln!(
+        "wyrd-metadata-fdb: WYRD_FDB_CLUSTER_FILE is set but the crate was built without \
+         `--features fdb` — skipping. Run it via `cargo xtask fdb-conformance`."
+    );
+}
