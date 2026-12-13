@@ -1,17 +1,21 @@
 //! The composition root's multipart verbs. The **session verbs** (#668):
 //! `CreateMultipartUpload` over core's Create ([`create_session`], #894) and
 //! `AbortMultipartUpload` over core's Abort ([`abort_session`], #895). `ListMultipartUploads`
-//! over the session records (#1193). And the **part verbs** (#1194): `UploadPart` over core's
+//! over the session records (#1193). The **part verbs** (#1194): `UploadPart` over core's
 //! composed part upload ([`commit::upload_part`]: staging, #932 and #933, then the part commit,
-//! #1027), and `ListParts` over the session's part summaries. [`crate::Gateway`]'s
+//! #1027), and `ListParts` over the session's part summaries. And `CompleteMultipartUpload`
+//! (#670) over core's Complete ([`complete_upload`], #658), whose publication starts the drain of
+//! what the upload leaves owed ([`drain_publication`], #659). [`crate::Gateway`]'s
 //! [`MultipartGateway`](wyrd_gateway_core::MultipartGateway) impl calls [`create`], [`abort`],
-//! [`list_uploads`], [`upload_part`] and [`list_parts`].
+//! [`list_uploads`], [`upload_part`], [`list_parts`] and [`complete`], and the S3 front door's
+//! restore gate calls [`unfinished_restore`] (*The restore gate*).
 //!
 //! # A commit once sent is never abandoned
 //!
-//! Core's Create, Abort and part upload are **not cancel-safe once a commit is sent**
+//! Core's Create, Abort, part upload and Complete are **not cancel-safe once a commit is sent**
 //! (`crates/core/src/multipart/create.rs:328-335`, `abort.rs:297-301`, `stage.rs:1489`,
-//! `commit.rs:1623`): a future dropped after that can land a batch no answer names, and a request
+//! `commit.rs:1623`, `complete.rs:925`, `:1534`): a future dropped after that can land a batch no
+//! answer names (for Complete, a fence, a segment batch or a flip), and a request
 //! future is dropped whenever its client goes away. So each call runs on a task of its own,
 //! spawned on the role's runtime with its own handles on the stores, and the request only awaits
 //! the task's handle. Dropping the request drops the handle, which detaches the task and never
@@ -31,9 +35,13 @@
 //! to be bounded.
 //!
 //! A batch whose outcome core could not settle ([`CreateError::InDoubt`],
-//! [`AbortError::InDoubt`], and for a part [`StageError::InDoubt`] and [`CommitError::InDoubt`],
-//! the quiesce renewal's included) is an `Err`, never a protocol answer: the wire answers it `500
-//! InternalError`, and it is logged here, from the task, with the upload id it names.
+//! [`AbortError::InDoubt`], [`CompleteError::InDoubt`], and for a part [`StageError::InDoubt`]
+//! and [`CommitError::InDoubt`], the quiesce renewal's included) is an `Err`, never a protocol
+//! answer: the wire answers it `500 InternalError`, and it is logged here, from the task, with the
+//! upload id it names. So is a Complete that stopped ([`CompleteError::Stopped`]: among its
+//! causes, a fence it holds and could not release, a session stamped under another clock, a
+//! damaged record): its report says what became of its fence, and a fence it leaves standing is
+//! the reaper's to settle.
 //!
 //! # What each verb sends core
 //!
@@ -45,12 +53,20 @@
 //! seam's arm carries neither profile, the alarm is raised here, naming both
 //! ([`alarm_profile_skew`]).
 //!
+//! Complete names its target to core the same way, as the request's bucket, the root and
+//! `<bucket>/<key>`: core refuses a session minted for another target `NoSuchUpload`
+//! (`complete.rs:1091-1093`) and publishes only there. With it go the list of named parts, the
+//! fence's stamp and the clock it is read on (*One clock*), and the inode a publication onto a
+//! free name creates (*Complete*).
+//!
 //! Abort, UploadPart and ListParts take only an upload id to core, so the bucket and key the
 //! request names are checked here first, against the session's own target
 //! ([`SessionRecord::parent`], [`SessionRecord::object`]; [`session_on_target`]): an upload id
 //! acts only on the upload it was minted for, and any other target answers `NoSuchUpload`, as an
 //! unknown id does. The target never changes over a session's life (core's transitions keep it),
-//! so the check cannot go stale before core reads the session itself.
+//! so the check cannot go stale before core reads the session itself. Complete makes the same
+//! check here although core makes it again, so that a Complete on another target is answered
+//! before its ETags are judged or an inode is minted for it.
 //!
 //! **The fence is the whole of Abort here.** Once it lands ([`AbortOutcome::Fenced`]), or the
 //! session was already `Aborting`, the answer is `204` and the gateway sends nothing more: no
@@ -116,6 +132,60 @@
 //! and never shows those stamps as dates. This gateway writes no part into such a session (*One
 //! clock*), so only a restore, a hand edit or a differently clocked gateway leaves one.
 //!
+//! # Complete
+//!
+//! The seam's order first, as for a part: the range of every part number the list names
+//! (`1..=10000`), whatever the upload id; then the id; then the target. Then the ETags: core
+//! names a part by its SHA-256 ([`Digest`]), the ETag this gateway answers for every part, 64
+//! lowercase hex characters. A list naming a part by any other spelling names no part this
+//! gateway recorded, so it is answered here, without asking core ([`unrecorded_etag`]): as core
+//! answers a list naming a part by another digest, the session's state first, then the list's
+//! order, then `InvalidPart`. Core takes a named part only as a digest, so such a list could reach
+//! it only under a made-up one, after an inode id was spent on it (below). Core would also check
+//! the session's clock and its spent attempts between the order and the digests; a part no
+//! digest names is `InvalidPart` whatever those hold. Each of these checks is a read or a
+//! comparison, so a Complete refused by any of them writes nothing.
+//!
+//! Then core's Complete runs on its task ([`complete_upload`]). It answers the session's state as
+//! decision 3's table does ([`complete_answer`]: `Open` is fenced, `Completing` answers
+//! `OperationAborted`, and `Completed` answers the identical request from the tombstone and any
+//! other `NoSuchUpload`), checks the session's clock, validates the list against the part set it
+//! fences, and publishes. Before core, the task mints the inode a publication onto a free name
+//! creates, from the store's shared allocator, as a PUT that creates an object mints one
+//! (`crate::cli::alloc_inode`): core takes it before it fences, so one id is spent on every
+//! Complete that reaches core, whatever it answers, and an id no publication used is a gap in the
+//! counter, never reused.
+//!
+//! No part size is checked here. A minimum part size is S3's rule, not Wyrd's (0016 sets none),
+//! and the S3 front door applies it before it calls the seam (`wyrd_gateway_s3`'s
+//! `multipart_complete`).
+//!
+//! # After a publication
+//!
+//! A flip that publishes installs the upload's `retire:` obligations in the same batch: the part
+//! records (`retire:records:s:`), the bytes of the parts the list did not name
+//! (`retire:bytes:s:`), and the generation the publication replaced at its key, when that held
+//! bytes (`retire:bytes:g:`). Once core answers `Published`, the gateway starts their drain on a
+//! task of its own ([`drain_after`]): the custodian walk's own steps ([`drain_publication`]), one
+//! batch each, conditioned on the obligation's exact bytes, at most a pass's worth of them. The
+//! answer does not wait for it and nothing depends on it finishing: what it leaves stays in the
+//! ledger, and the custodian's walk drains it. An identical request answered from the tombstone
+//! starts nothing; the call that published started it.
+//!
+//! # The restore gate
+//!
+//! After a metadata restore, the post-restore pass (`wyrd custodian --reconcile-after-restore`)
+//! must run before any gateway is re-enabled. That deployment order is the guarantee that no
+//! gateway serves a multipart verb from a restored image whose sessions the pass has not settled,
+//! and the gate is defence in depth beside it. [`unfinished_restore`] reads the store's
+//! restore-fence record (`mpufence`, [`MPUFENCE_KEY`]) and nothing else, and the S3 front door
+//! refuses every multipart verb `503 ServiceUnavailable` while that record names a pass that began
+//! and has not completed (`crate::cli`'s `StoreRestoreGate`). A record that cannot be read or
+//! does not decode fails the gate closed. The record cannot be the guarantee: a restore rewinds it with everything
+//! else, so an image taken after an earlier pass completed carries a completed record, and one
+//! taken before any pass carries none, and in both the gate sees nothing unfinished although this
+//! restore's pass has not run.
+//!
 //! # ListMultipartUploads
 //!
 //! The listing only reads, so it needs no task of its own: a request dropped mid-read leaves
@@ -180,6 +250,15 @@
 //! (`0016:1974-1976`). The check follows the state answer: a session that is not `Open` takes no
 //! stamp whatever its clock, so it answers `NoSuchUpload` and raises no alarm.
 //!
+//! Complete stamps two things, both read from that clock and both under [`WALL_CLOCK_SOURCE`]:
+//! its fence's `fenced_at_millis`, which the reaper measures `W_completing` from, and the flip's
+//! `completed_at_millis`, which it measures `W_tombstone` from and which the published object's
+//! `modified` shares (core reads the clock it is handed once, at the flip). Core compares the
+//! session's `clock_source` with the request's before it fences and stops on any other, which
+//! answers `500` here as every stopped Complete does. The drain after a publication stamps the
+//! marks it writes from the same clock ([`AccessClock`]): the one this gateway's deletes and
+//! overwrites stamp their marks from, and the deployed custodian's GC measures them by.
+//!
 //! The listings make no clock reading of their own: each hands a stamp on as a wall-clock time
 //! only when the session names that same clock (*ListParts*, *ListMultipartUploads*), and the S3
 //! front door shows that stamp as stored, compared with no clock of its own either. So a shown
@@ -199,22 +278,30 @@ use wyrd_core::metadata;
 use wyrd_core::metadata::{EcScheme, SegmentNonce};
 use wyrd_core::multipart::abort::{abort_session, AbortError};
 use wyrd_core::multipart::commit::{self, CommitError, UploadPartError};
+use wyrd_core::multipart::complete::{
+    complete_upload, CompleteError, CompleteRequest, NamedParts as CoreNamedParts, PublishRequest,
+};
 use wyrd_core::multipart::create::{create_session, CreateError, CreateRequest, CreateRuntime};
 use wyrd_core::multipart::stage::{StageClock, StageError, StageRequest, StageRuntime, Stop};
 use wyrd_core::multipart::{
-    decode_part_summary, decode_session_record, list_parts_answer, list_uploads_answer, mpu_key,
-    parse_mpu_key, parse_psum_key, psum_range, upload_part_answer, AbortOutcome, AttemptId,
-    Backpressure, Budget, CreateOutcome, InvalidPart, ListPartsAnswer, ListUploadsAnswer,
-    PartNumber, Refusal, SessionRecord, UploadId, UploadPartAnswer, UploadPartOutcome,
-    MAX_INFLIGHT_PARTS, MAX_PARTS_PER_SESSION, MAX_PART_CHUNKS, MPU_PREFIX, WALL_CLOCK_SOURCE,
+    complete_answer, decode_fence_generation, decode_part_summary, decode_session_record,
+    list_parts_answer, list_uploads_answer, mpu_key, parse_mpu_key, parse_psum_key, psum_range,
+    upload_part_answer, AbortOutcome, AttemptId, Backpressure, Budget, CompleteAnswer,
+    CompleteOutcome, CreateOutcome, Digest, InvalidPart, ListPartsAnswer, ListUploadsAnswer,
+    PartNumber, Publication, Refusal, SessionRecord, SessionState, UploadId, UploadPartAnswer,
+    UploadPartOutcome, MAX_INFLIGHT_PARTS, MAX_PARTS_PER_SESSION, MAX_PART_CHUNKS, MPUFENCE_KEY,
+    MPU_PREFIX, WALL_CLOCK_SOURCE,
 };
 use wyrd_core::placement::Topology;
 use wyrd_custodian::reaper::W_SESSION_MILLIS;
+use wyrd_custodian::retirement::drain_publication;
 use wyrd_gateway_core::{
     ContentHash, GatewayError, ListedPart, ListedUpload, MultipartAbortAnswer,
-    MultipartBackpressure, MultipartCreateAnswer, MultipartInvalidPart, MultipartListPartsAnswer,
-    MultipartListUploadsAnswer, MultipartRefusal, MultipartUploadPartAnswer,
+    MultipartBackpressure, MultipartCompleteAnswer, MultipartCreateAnswer, MultipartInvalidPart,
+    MultipartListPartsAnswer, MultipartListUploadsAnswer, MultipartPublication, MultipartRefusal,
+    MultipartUploadPartAnswer, NamedParts,
 };
+use wyrd_testkit::Clock;
 use wyrd_traits::{BoxError, ChunkId, MetadataStore, PlacementChunkStore, Result};
 
 use crate::{now_millis, ChunkIds, ROOT};
@@ -338,6 +425,143 @@ where
             .instrument(tracing::Span::current()),
     );
     joined(task.await)
+}
+
+/// `CompleteMultipartUpload` of upload `upload_id` on `target`, publishing the parts
+/// `named_parts` names (module doc, *Complete*): the part numbers' range, the upload id, the
+/// target and the named ETags are checked first, then core's Complete runs to its end on a task
+/// of its own, and a publication it lands starts the upload's drain ([`drain_after`]).
+pub(crate) async fn complete<M>(
+    meta: &Arc<M>,
+    target: Target<'_>,
+    upload_id: &str,
+    named_parts: NamedParts,
+) -> Result<MultipartCompleteAnswer>
+where
+    M: MetadataStore + Send + Sync + 'static,
+{
+    // The range first, whatever the upload id (the seam's contract): the first number in the list
+    // outside S3's `1..=10000`.
+    let mut named = Vec::with_capacity(named_parts.as_slice().len());
+    for (part_number, etag) in named_parts.into_vec() {
+        let Some(number) = admitted_part_number(part_number) else {
+            return Ok(MultipartCompleteAnswer::Refused(
+                MultipartRefusal::PartNumberOutOfRange { part_number },
+            ));
+        };
+        named.push((number, etag));
+    }
+    let Ok(upload_id) = UploadId::new(upload_id) else {
+        return Ok(MultipartCompleteAnswer::Refused(
+            MultipartRefusal::NoSuchUpload,
+        ));
+    };
+    // The target check (module doc). A read sends no commit, so a request dropped here leaves
+    // nothing behind.
+    let Some(session) = session_on_target(&**meta, &upload_id, target, "complete").await? else {
+        return Ok(MultipartCompleteAnswer::Refused(
+            MultipartRefusal::NoSuchUpload,
+        ));
+    };
+    let mut parts = Vec::with_capacity(named.len());
+    for (part_number, etag) in &named {
+        let Ok(digest) = Digest::from_hex(etag) else {
+            return Ok(unrecorded_etag(session.state(), &named, *part_number));
+        };
+        parts.push((*part_number, digest));
+    }
+    // Never empty: the seam's list cannot be.
+    let parts = CoreNamedParts::new(parts).map_err(|empty| -> BoxError { Box::new(empty) })?;
+    let meta = Arc::clone(meta);
+    let bucket = target.container.to_string();
+    let object = target.object();
+    let task = tokio::spawn(
+        async move {
+            // The inode a flip that finds the name free creates, minted as a PUT that creates an
+            // object mints one (`Gateway::commit_written`): from the store's shared allocator,
+            // never a per-process counter. Core takes it before its fence, so one id is spent on
+            // every Complete that gets this far, whatever it answers; an unused id is a gap.
+            let fresh_inode = match crate::cli::alloc_inode(&*meta).await {
+                Ok(fresh_inode) => fresh_inode,
+                Err(err) => {
+                    tracing::error!(
+                        target: "wyrd.gateway.multipart",
+                        upload_id = %upload_id,
+                        error = %err,
+                        "CompleteMultipartUpload could not mint the inode its publication may \
+                         create; answered 500 with nothing sent to the session",
+                    );
+                    return Err(err);
+                }
+            };
+            let request = CompleteRequest {
+                bucket: &bucket,
+                parent: ROOT,
+                object: &object,
+                parts: &parts,
+                // The fence's stamp, which the reaper measures `W_completing` from (module doc,
+                // *One clock*).
+                fenced_at_millis: now_millis(),
+                clock_source: WALL_CLOCK_SOURCE,
+            };
+            let publish = PublishRequest { fresh_inode };
+            let outcome = complete_upload(&*meta, &upload_id, &request, &publish, now_millis).await;
+            complete_outcome(&meta, &upload_id, outcome)
+        }
+        .instrument(tracing::Span::current()),
+    );
+    joined(task.await)
+}
+
+/// What a Complete answers whose list names part `part_number` by an ETag that is not 64
+/// lowercase hex characters, the only spelling of an ETag this gateway answers (module doc,
+/// *Complete*). No recorded part carries it, so core is not asked: the answer is the one core
+/// gives a list naming a part by another digest. The session's state first ([`complete_answer`],
+/// with no fingerprint: such a list is never the identical retry), then the list's order, then
+/// `InvalidPart` at that part, whatever the session's clock and spent attempts, which core checks
+/// before the digests.
+fn unrecorded_etag(
+    state: &SessionState,
+    named: &[(PartNumber, String)],
+    part_number: PartNumber,
+) -> MultipartCompleteAnswer {
+    let refusal = match complete_answer(Some(state), None) {
+        CompleteAnswer::Refused(refusal) => seam_refusal(refusal),
+        // Only a request whose fingerprint matches is answered from the tombstone, and one with
+        // no fingerprint never does; answered as any other list on a `Completed` session.
+        CompleteAnswer::AlreadyCompleted(_) => MultipartRefusal::NoSuchUpload,
+        CompleteAnswer::Fences => match named.windows(2).find(|pair| pair[1].0 <= pair[0].0) {
+            // Strictly ascending, each once (core's `InvalidPart::OutOfOrder`), at the later of
+            // the first pair that breaks it.
+            Some(pair) => MultipartRefusal::InvalidPart {
+                part_number: pair[1].0.get(),
+                reason: MultipartInvalidPart::OutOfOrder,
+            },
+            None => MultipartRefusal::InvalidPart {
+                part_number: part_number.get(),
+                reason: MultipartInvalidPart::DigestMismatch,
+            },
+        },
+    };
+    MultipartCompleteAnswer::Refused(refusal)
+}
+
+/// The generation of the store's restore-fence record (`mpufence`, [`MPUFENCE_KEY`]) when it names
+/// a post-restore pass that began and has not completed: the restore gate's one read (module doc,
+/// *The restore gate*). `None` when the record is absent or its generation is complete. A record
+/// that does not decode is an error, never taken for either (ADR-0045), so the gate fails closed
+/// on it.
+pub(crate) async fn unfinished_restore<M>(meta: &M) -> Result<Option<u64>>
+where
+    M: MetadataStore,
+{
+    let Some(value) = meta.get(MPUFENCE_KEY).await? else {
+        return Ok(None);
+    };
+    let fence = decode_fence_generation(&value).map_err(|torn| -> BoxError {
+        format!("multipart restore gate: the restore-fence record is invalid: {torn}").into()
+    })?;
+    Ok((!fence.is_complete()).then(|| fence.generation()))
 }
 
 /// `UploadPart` of part `part_number` of upload `upload_id` on `target`: the part number's range,
@@ -777,6 +1001,117 @@ fn abort_answer(
             }
             Err(Box::new(err))
         }
+    }
+}
+
+/// Core's Complete outcome as the seam's answer. A publication this call's flip landed starts the
+/// upload's drain ([`drain_after`]); an identical retry answered from the tombstone starts
+/// nothing, since the call that published started it.
+fn complete_outcome<M>(
+    meta: &Arc<M>,
+    upload_id: &UploadId,
+    outcome: std::result::Result<CompleteOutcome, CompleteError>,
+) -> Result<MultipartCompleteAnswer>
+where
+    M: MetadataStore + Send + Sync + 'static,
+{
+    match outcome {
+        Ok(CompleteOutcome::Published(publication)) => {
+            drain_after(meta, upload_id, &publication);
+            Ok(MultipartCompleteAnswer::Published(seam_publication(
+                &publication,
+            )))
+        }
+        Ok(CompleteOutcome::AlreadyCompleted(publication)) => Ok(
+            MultipartCompleteAnswer::AlreadyCompleted(seam_publication(&publication)),
+        ),
+        Ok(CompleteOutcome::Refused(refusal)) => {
+            Ok(MultipartCompleteAnswer::Refused(seam_refusal(refusal)))
+        }
+        Err(err) => {
+            match &err {
+                CompleteError::InDoubt(doubt) => tracing::error!(
+                    target: "wyrd.gateway.multipart",
+                    upload_id = %doubt.upload_id,
+                    may_still_commit = doubt.may_still_commit,
+                    error = %err,
+                    "CompleteMultipartUpload left a commit in doubt; answered 500, never a \
+                     protocol answer",
+                ),
+                CompleteError::Stopped(stopped) => tracing::error!(
+                    target: "wyrd.gateway.multipart",
+                    upload_id = %stopped.upload_id,
+                    error = %err,
+                    "CompleteMultipartUpload stopped; answered 500, never a protocol answer",
+                ),
+            }
+            Err(Box::new(err))
+        }
+    }
+}
+
+/// A publication as the seam carries it: the ETag as core composed it, `-N` suffix included, and
+/// the flip's stamp, a wall-clock reading (module doc, *One clock*).
+fn seam_publication(publication: &Publication) -> MultipartPublication {
+    MultipartPublication {
+        etag: publication.etag.to_string(),
+        modified: publication.completed_at_millis,
+    }
+}
+
+/// Start the drain of what upload `upload_id`'s publication left owed (module doc, *After a
+/// publication*): the obligations of its two `retire:` session ranges, and the generation the
+/// flip superseded, one version below the published one on the same inode. A flip onto a free
+/// name superseded nothing, and the row it would name is absent, which costs one read.
+///
+/// Detached on purpose, and never aborted with the request: it is bounded by itself
+/// ([`STEPS_PER_PASS`](wyrd_custodian::retirement::STEPS_PER_PASS) steps, each one batch the store
+/// bounds), and every step is a whole batch conditioned on its obligation's exact bytes, so where
+/// it stops (its budget, a hold, the process ending) the ledger is as a custodian pass leaves it,
+/// and the custodian's walk drains the rest. The answer does not wait for it.
+fn drain_after<M>(meta: &Arc<M>, upload_id: &UploadId, publication: &Publication)
+where
+    M: MetadataStore + Send + Sync + 'static,
+{
+    let meta = Arc::clone(meta);
+    let upload_id = upload_id.clone();
+    let superseded = publication
+        .version
+        .checked_sub(1)
+        .map(|version| (publication.inode, version));
+    tokio::spawn(
+        async move {
+            match drain_publication(&*meta, &AccessClock, &upload_id, superseded).await {
+                Ok(drained) => tracing::debug!(
+                    target: "wyrd.gateway.multipart",
+                    upload_id = %upload_id,
+                    drained = ?drained,
+                    "the post-Complete drain ran; the custodian drains whatever it left",
+                ),
+                Err(err) => tracing::warn!(
+                    target: "wyrd.gateway.multipart",
+                    upload_id = %upload_id,
+                    error = %err,
+                    "the post-Complete drain stopped on an error; the custodian drains what it \
+                     left",
+                ),
+            }
+        }
+        .instrument(tracing::Span::current()),
+    );
+}
+
+/// The access layer's wall clock ([`now_millis`]) as the retirement drain's clock: what a mark the
+/// post-Complete drain writes is stamped with. GC measures a mark's grace on the deployment wall
+/// clock, the one the deployed custodian reads (`crates/server/src/custodian.rs`, `LoopClock`
+/// over `wall_clock_millis`) and the one this gateway's own deletes and overwrites stamp their
+/// marks from (`crate::now_millis`, `metadata::unlink`, `write::commit_overwrite`), so every mark
+/// of one fragment's lifecycle is read from one clock (ADR-0009).
+struct AccessClock;
+
+impl Clock for AccessClock {
+    fn now_millis(&self) -> u64 {
+        now_millis()
     }
 }
 

@@ -46,9 +46,8 @@ pub use wyrd_gateway_core::GatewayError;
 use wyrd_gateway_core::{
     resolve_byte_range, ByteRange, ContainerGateway, ContentHash, ListedObject,
     MultipartAbortAnswer, MultipartCompleteAnswer, MultipartCreateAnswer, MultipartGateway,
-    MultipartListPartsAnswer, MultipartListUploadsAnswer, MultipartRefusal,
-    MultipartUploadPartAnswer, NamedParts, ObjectGateway, ObjectMeta, ObjectRead, RangeOutcome,
-    RangeRead,
+    MultipartListPartsAnswer, MultipartListUploadsAnswer, MultipartUploadPartAnswer, NamedParts,
+    ObjectGateway, ObjectMeta, ObjectRead, RangeOutcome, RangeRead,
 };
 
 /// The root inode every object key is bound under — a flat namespace at M0.
@@ -226,6 +225,15 @@ where
         // closed there instead of computing `id + 1` (`cli.rs:1662`) is allocator safety —
         // deferred: getwyrd/wyrd#687.
         crate::cli::seed_next_inode_floor(&*self.meta, max_inode.saturating_add(1)).await
+    }
+
+    /// The generation of a post-restore pass this gateway's store records as begun and not
+    /// completed, if any: the one read the S3 front door's restore gate makes before every
+    /// multipart verb (#670; `multipart::unfinished_restore`, installed by
+    /// [`serve_s3`](crate::cli::serve_s3)). An `Err` is a record the gate cannot read, which
+    /// refuses the verb.
+    pub(crate) async fn unfinished_restore(&self) -> Result<Option<u64>> {
+        multipart::unfinished_restore(&*self.meta).await
     }
 
     /// Set the chunk size every object is split into before erasure coding.
@@ -862,13 +870,12 @@ where
 
 /// `Gateway` is also the composition root's [`MultipartGateway`] — ADR-0046 decision 6, as for
 /// [`ContainerGateway`]: multipart crosses the seam as a narrow companion trait so
-/// [`ObjectGateway`] stays object-only. Create and Abort run core's session verbs (#668), and
-/// UploadPart core's composed part upload (#1194), each on a task of its own that a dropped
-/// request never cancels (`multipart`). ListMultipartUploads lists the bucket's sessions that
-/// core's table lists (#1193), and ListParts the upload's committed parts (#1194). Complete
-/// answers [`MultipartRefusal::NotImplemented`] until #670 wires it. Each verb is written out
-/// (not left to the trait's default) so the slice that wires it to `wyrd_core::multipart`
-/// replaces only its body.
+/// [`ObjectGateway`] stays object-only. Create and Abort run core's session verbs (#668),
+/// UploadPart core's composed part upload (#1194), and Complete core's Complete (#670), which
+/// then starts the drain of what the publication left owed; each runs on a task of its own that
+/// a dropped request never cancels (`multipart`). ListMultipartUploads lists the bucket's
+/// sessions that core's table lists (#1193), and ListParts the upload's committed parts (#1194).
+/// Each verb is written out, none left to the trait's default.
 impl<M, C, Co> MultipartGateway for Gateway<M, C, Co>
 where
     M: MetadataStore + Send + Sync + 'static,
@@ -917,11 +924,8 @@ where
         upload_id: &str,
         named_parts: NamedParts,
     ) -> Result<MultipartCompleteAnswer> {
-        // #670 replaces this body.
-        let _ = (container, key, upload_id, named_parts);
-        Ok(MultipartCompleteAnswer::Refused(
-            MultipartRefusal::NotImplemented,
-        ))
+        let target = multipart::Target { container, key };
+        multipart::complete(&self.meta, target, upload_id, named_parts).await
     }
 
     async fn abort_multipart_upload(

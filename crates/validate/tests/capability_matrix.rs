@@ -281,7 +281,7 @@ fn pre_0_1_declares_exactly_todays_rows() {
         status,
         code,
     };
-    let (r, n508) = (Expected::Required, unsupported(508, 501, NIMPL));
+    let r = Expected::Required;
     let served = Expected::SupportedNotChecked { issue: 750 };
     let invalid = unsupported(511, 400, DeclaredCode::Code("InvalidRequest"));
     let mut want: Vec<(Operation, Expected)> = vec![
@@ -298,7 +298,7 @@ fn pre_0_1_declares_exactly_todays_rows() {
         (CopyObject, unsupported(766, 501, NIMPL)),
         (CreateMultipartUpload, served),
         (UploadPart, served),
-        (CompleteMultipartUpload, n508),
+        (CompleteMultipartUpload, served),
         (AbortMultipartUpload, served),
         (ListParts, served),
         (ListMultipartUploads, served),
@@ -308,8 +308,9 @@ fn pre_0_1_declares_exactly_todays_rows() {
         (ListBuckets, invalid),
         (HeadBucket, unsupported(511, 400, DeclaredCode::NoBody)),
     ];
-    // Exactly these rows, in any order: `supported, not checked` only the two session verbs
-    // #668 serves, the upload listing #1193 serves, and the two part verbs #1194 serves.
+    // Exactly these rows, in any order: `supported, not checked` the six multipart verbs, the
+    // two session verbs #668 serves, the upload listing #1193 serves, the two part verbs #1194
+    // serves, and Complete #670 serves.
     let rows = PRE_0_1.rows();
     let mut got: Vec<_> = rows.iter().map(|r| (r.operation, r.expected)).collect();
     got.sort_by_key(|(op, _)| *op);
@@ -325,7 +326,6 @@ fn pre_0_1_declares_exactly_todays_rows() {
     }
     let refusals = [
         (CopyObject, ":1865-1871"),
-        (CompleteMultipartUpload, ":1842-1849"),
         (GetBucketLocation, ":1797-1804"),
         (CreateBucket, ":1809-1815"),
         (DeleteBucket, ":1809-1815"),
@@ -689,9 +689,9 @@ fn head_bucket_passes_on_a_400_with_no_body_only() {
 
 #[test]
 fn any_2xx_to_an_unsupported_row_is_unexpected_support() {
-    // `CompleteMultipartUpload` is the multipart row pre-0.1 still declares unsupported: since
-    // #1194 serves `UploadPart`, its row is `supported, not checked`.
-    for op in [CopyObject, CompleteMultipartUpload, ListBuckets, HeadBucket] {
+    // No multipart row is unsupported any more: since #670 serves `CompleteMultipartUpload`, the
+    // last of the six is `supported, not checked`, and `GetBucketLocation` is the `501` row here.
+    for op in [CopyObject, GetBucketLocation, ListBuckets, HeadBucket] {
         // A 2xx head, whatever the body did after: nothing, cut, unreadable, a clean <Error>.
         for answer in [
             just(200),
@@ -713,7 +713,7 @@ fn any_2xx_to_an_unsupported_row_is_unexpected_support() {
             );
         }
     }
-    fails(other(CompleteMultipartUpload, just(200)), UnexpectedSupport);
+    fails(other(GetBucketLocation, just(200)), UnexpectedSupport);
     fails(other(CopyObject, body(200, cutn(3))), UnexpectedSupport);
     // A typed exercise of a row a profile declares `unsupported` is judged the same way.
     const PUT_UNSUPPORTED: Row = Row::unsupported(PutObject, 1, 501, NIMPL, "test");

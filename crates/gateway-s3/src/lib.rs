@@ -72,6 +72,7 @@ mod error;
 mod listing;
 mod multipart;
 mod multipart_body;
+mod multipart_complete;
 mod multipart_listing;
 mod object;
 mod routing;
@@ -83,9 +84,10 @@ use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, Method};
 use axum::response::Response;
 use axum::Router;
+use futures_util::future::BoxFuture;
 use tracing::Instrument;
 use wyrd_gateway_core::{ContainerGateway, MultipartGateway, ObjectGateway};
-use wyrd_traits::ErrorClass;
+use wyrd_traits::{BoxError, ErrorClass};
 
 use crate::access_log::{finish_response, PartialFailure};
 use crate::dispatch::dispatch;
@@ -144,6 +146,29 @@ pub const UNKNOWN_SERVER_VERSION: &str = "unknown";
 /// it, in the refusal an undeclared front door answers, so the operator reading that refusal
 /// learns the one setting that ends it.
 pub const MULTIPART_REAPER_ENV: &str = "WYRD_S3_MULTIPART_REAPER_DEPLOYED";
+
+/// **The restore gate** (#670): what the front door asks of the store it serves before any
+/// multipart verb, at the reaper gate's point (#668): whether a post-restore pass has begun there
+/// and not completed. A metadata restore brings back uploads torn down after its restore point,
+/// open again while their staged bytes may already be reclaimed, and a Complete would publish
+/// over those bytes (proposal 0016, D-B). The post-restore pass (`wyrd custodian
+/// --reconcile-after-restore`) settles every such upload and records its progress in the store's
+/// restore-fence record. While that record names a pass that has not completed, every multipart
+/// verb this front door serves is refused `503 ServiceUnavailable`, before its body is read and
+/// before any [`MultipartGateway`] call; object reads and writes are not gated.
+///
+/// It is defence in depth, never the guarantee: a restore rewinds the record too, so an image
+/// taken after a pass completed reads complete until the next pass begins. What keeps a restored
+/// store safe is the deployment order: the pass runs before any gateway is re-enabled. The
+/// composition root implements the gate over that record and installs it
+/// ([`S3Gateway::with_multipart_restore_gate`]); a front door given none gates nothing.
+pub trait MultipartRestoreGate: Send + Sync + 'static {
+    /// The generation of the post-restore pass the store records as begun and not completed:
+    /// `Ok(None)` when it records none (no record, or its generation complete). `Err` when the
+    /// record cannot be read or does not decode, which the front door answers as it answers any
+    /// gateway error, so the verb is refused.
+    fn unfinished_generation(&self) -> BoxFuture<'_, Result<Option<u64>, BoxError>>;
+}
 
 /// The product token of the `Server` header — the one place `wyrd/` is spelled.
 const SERVER_PRODUCT: &str = "wyrd";
@@ -215,6 +240,7 @@ pub struct S3Gateway<G> {
     gateway: Arc<G>,
     config: Arc<S3Config>,
     metrics: Option<tracing::Dispatch>,
+    restore_gate: Option<Arc<dyn MultipartRestoreGate>>,
 }
 
 struct AppState<G> {
@@ -232,6 +258,9 @@ struct AppState<G> {
     /// which is what a library caller and this crate's own tests get: the emission is
     /// unconditional, only the *sink* is a role's choice.
     metrics: Option<tracing::Dispatch>,
+    /// The restore gate every multipart verb passes ([`MultipartRestoreGate`]); `None` gates
+    /// nothing.
+    restore_gate: Option<Arc<dyn MultipartRestoreGate>>,
 }
 
 // `Arc` makes the state cheap to clone regardless of the gateway type, so avoid a
@@ -246,6 +275,7 @@ impl<G> Clone for AppState<G> {
             // `Dispatch` is itself a cheap handle (an `Arc` inside), so cloning the state
             // per request does not clone the subscriber.
             metrics: self.metrics.clone(),
+            restore_gate: self.restore_gate.clone(),
         }
     }
 }
@@ -260,7 +290,16 @@ where
             gateway,
             config: Arc::new(config),
             metrics: None,
+            restore_gate: None,
         }
+    }
+
+    /// Refuse every multipart verb while `gate` reports a post-restore pass that has begun and
+    /// not completed ([`MultipartRestoreGate`], #670). The composition root installs the gate
+    /// over the store it serves (`wyrd_server::cli::serve_s3`); unset, nothing is gated.
+    pub fn with_multipart_restore_gate(mut self, gate: Arc<dyn MultipartRestoreGate>) -> Self {
+        self.restore_gate = Some(gate);
+        self
     }
 
     /// Emit this front door's **request-plane RED metrics** into `dispatch` (observability
@@ -295,6 +334,7 @@ where
             server,
             request_ids: Arc::new(RequestIds::new()),
             metrics: self.metrics,
+            restore_gate: self.restore_gate,
         };
         Router::new().fallback(handle::<G>).with_state(state)
     }

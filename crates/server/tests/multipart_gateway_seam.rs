@@ -4,9 +4,10 @@
 //! the gateway seam in neutral container/object vocabulary (ADR-0046 decision 6, ADR-0010).
 //! This slice added the seam only: the composition root answered every verb "not implemented",
 //! the S3 crate requires the trait of its gateway type, and the wire did not change. Since #668
-//! the composition root serves Create and Abort, since #1193 ListMultipartUploads, and since
-//! #1194 UploadPart and ListParts; the S3 front door refuses all five `503` unless its
-//! deployment declares the multipart reaper. What is asserted, each separately:
+//! the composition root serves Create and Abort, since #1193 ListMultipartUploads, since #1194
+//! UploadPart and ListParts, and since #670 CompleteMultipartUpload; the S3 front door refuses
+//! all six `503` unless its deployment declares the multipart reaper. What is asserted, each
+//! separately:
 //!
 //! 1. [`the_composition_root_answers_every_multipart_verb_typed`] — each of the six methods,
 //!    called on a real `wyrd_server::Gateway`, returns `Ok` carrying a typed seam answer: a value
@@ -14,7 +15,8 @@
 //!    no marker answers `MultipartRefusal::NoSuchContainer` and Abort of an id that does not
 //!    parse `MultipartRefusal::NoSuchUpload` (#668), ListMultipartUploads of that bucket
 //!    `MultipartRefusal::NoSuchContainer` (#1193), UploadPart and ListParts of that id
-//!    `MultipartRefusal::NoSuchUpload` (#1194); Complete alone `NotImplemented` (#670).
+//!    `MultipartRefusal::NoSuchUpload` (#1194), and Complete of that id
+//!    `MultipartRefusal::NoSuchUpload` (#670).
 //!    [`the_trait_defaults_answer_every_multipart_verb_not_implemented`] checks the six
 //!    methods of an empty `impl MultipartGateway` answer `NotImplemented`, so the trait's default
 //!    bodies (what the S3 crate's object-only test doubles rely on) answer that typed value.
@@ -23,21 +25,19 @@
 //! 2. [`the_real_gateway_meets_the_s3_crates_gateway_bound`] — a helper bounded on
 //!    `ObjectGateway + ContainerGateway + MultipartGateway` accepts the real `Gateway` and
 //!    composes `S3Gateway::new` over it; the served router, given no reaper declaration,
-//!    answers Create, UploadPart, Abort, ListParts and ListMultipartUploads `503` and Complete
-//!    `501`.
-//! 3. [`every_multipart_form_still_answers_501_without_entering_the_seam`] — over the
-//!    in-process listener, a sentinel gateway counts every call into its seams. Each multipart
-//!    form answers its refusal (`501 NotImplemented` naming its subresource for Complete, the
-//!    reaper gate's `503` for the five served verbs), and afterwards the multipart counter is
-//!    **zero**. The
-//!    status alone cannot tell "refused before the seam" from "entered the seam, got
-//!    `NotImplemented`, mapped it to `501`"; the counter can.
+//!    answers all six verbs `503`.
+//! 3. [`every_multipart_form_answers_503_without_entering_the_seam`] — over the in-process
+//!    listener, a sentinel gateway counts every call into its seams. Each multipart form answers
+//!    the reaper gate's `503`, and afterwards both counters are **zero**. The status alone cannot
+//!    tell "refused before the seam" from "entered the seam and mapped its answer to a refusal";
+//!    the counter can.
 //!
-//! The wire oracle of legs 2 and 3 ([`judge_501`], [`judge_503`]) first proves the response is
-//! completely framed (`content-length` equal to the bytes received, or every chunked delimiter
-//! through the final CRLF), then checks status and XML. [`the_wire_oracle_refuses_torn_framing`]
-//! shows a torn response fails at the framing check even when it carries every asserted XML
-//! fragment.
+//! The wire oracle of legs 2 and 3 ([`judge_503`]) first proves the response is completely
+//! framed (`content-length` equal to the bytes received, or every chunked delimiter through the
+//! final CRLF; [`parse_response`]), then checks status and XML.
+//! [`the_wire_oracle_refuses_torn_framing`] shows a torn response fails at that framing check even
+//! when it carries every asserted XML fragment, through [`judge_501`], which makes the same check
+//! first; no multipart form answers `501` any more (#670), so that judge is the self-tests' alone.
 //!
 //! RED on the base: the file names `MultipartGateway`, which does not exist there, so it does
 //! not build. Leg 3's assertions would hold on the base too, on purpose: it pins "routing
@@ -81,58 +81,18 @@ const REGION: &str = "us-east-1";
 /// How long one request/response exchange may take before the test fails instead of hanging.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The six S3 multipart wire forms, as `(method, path, query, how a front door with no reaper
-/// declaration refuses it)`.
-const MULTIPART_FORMS: [(&str, &str, &str, Refused); 6] = [
-    // CreateMultipartUpload
-    (
-        "POST",
-        "/b/k",
-        "uploads",
-        Refused::Gated("CreateMultipartUpload"),
-    ),
-    // UploadPart
-    (
-        "PUT",
-        "/b/k",
-        "partNumber=1&uploadId=u",
-        Refused::Gated("UploadPart"),
-    ),
-    // CompleteMultipartUpload
-    (
-        "POST",
-        "/b/k",
-        "uploadId=u",
-        Refused::NotImplemented("uploadId"),
-    ),
-    // AbortMultipartUpload
-    (
-        "DELETE",
-        "/b/k",
-        "uploadId=u",
-        Refused::Gated("AbortMultipartUpload"),
-    ),
-    // ListParts
-    ("GET", "/b/k", "uploadId=u", Refused::Gated("ListParts")),
-    // ListMultipartUploads (bucket-scoped)
-    (
-        "GET",
-        "/b",
-        "uploads",
-        Refused::Gated("ListMultipartUploads"),
-    ),
+/// The six S3 multipart wire forms, as `(method, path, query, operation)`. A front door whose
+/// deployment declared no reaper refuses each `503 ServiceUnavailable` from the reaper gate
+/// (#668), naming the operation, before any seam call.
+const MULTIPART_FORMS: [(&str, &str, &str, &str); 6] = [
+    ("POST", "/b/k", "uploads", "CreateMultipartUpload"),
+    ("PUT", "/b/k", "partNumber=1&uploadId=u", "UploadPart"),
+    ("POST", "/b/k", "uploadId=u", "CompleteMultipartUpload"),
+    ("DELETE", "/b/k", "uploadId=u", "AbortMultipartUpload"),
+    ("GET", "/b/k", "uploadId=u", "ListParts"),
+    // bucket-scoped
+    ("GET", "/b", "uploads", "ListMultipartUploads"),
 ];
-
-/// How a multipart form is refused by a front door whose deployment declared no reaper.
-#[derive(Debug, Clone, Copy)]
-enum Refused {
-    /// `501 NotImplemented`, naming the subresource: the query key that selects the operation,
-    /// which is what the S3 crate's classifier reports (`MultipartOp::selector`).
-    NotImplemented(&'static str),
-    /// `503 ServiceUnavailable` from the reaper gate (#668), naming the operation: a verb the
-    /// front door serves, refused before any seam call.
-    Gated(&'static str),
-}
 
 type Backend = Gateway<RedbMetadataStore, FsChunkStore, MemCoordination>;
 
@@ -150,9 +110,9 @@ fn real_gateway(dir: &std::path::Path) -> Backend {
 
 /// The real adapter, called directly (no front door, so no reaper gate): Create on `b`, a bucket
 /// with no marker, and Abort of `u`, an id that does not parse, answer their typed refusals
-/// (#668), and so do ListMultipartUploads of `b` (#1193) and UploadPart and ListParts of `u`
-/// (#1194); Complete, left to #670, still answers `NotImplemented`. Each call is fully
-/// qualified, as in [`assert_every_verb_not_implemented`].
+/// (#668), and so do ListMultipartUploads of `b` (#1193), UploadPart and ListParts of `u`
+/// (#1194), and Complete of `u` (#670). Each call is fully qualified, as in
+/// [`assert_every_verb_not_implemented`].
 #[tokio::test]
 async fn the_composition_root_answers_every_multipart_verb_typed() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -191,7 +151,7 @@ async fn the_composition_root_answers_every_multipart_verb_typed() {
         .expect("complete answers a value, not Err");
     assert_eq!(
         complete,
-        MultipartCompleteAnswer::Refused(MultipartRefusal::NotImplemented),
+        MultipartCompleteAnswer::Refused(MultipartRefusal::NoSuchUpload),
         "complete_multipart_upload",
     );
 
@@ -355,8 +315,8 @@ where
 async fn the_real_gateway_meets_the_s3_crates_gateway_bound() {
     let dir = tempfile::tempdir().expect("temp dir");
     let served = start_s3(Arc::new(real_gateway(dir.path()))).await;
-    for (method, path, query, refused) in MULTIPART_FORMS {
-        assert_refused(served.addr, method, path, query, refused).await;
+    for (method, path, query, operation) in MULTIPART_FORMS {
+        assert_refused(served.addr, method, path, query, operation).await;
     }
 }
 
@@ -498,12 +458,12 @@ impl ObjectGateway for Sentinel {
 }
 
 #[tokio::test]
-async fn every_multipart_form_still_answers_501_without_entering_the_seam() {
+async fn every_multipart_form_answers_503_without_entering_the_seam() {
     let sentinel = Arc::new(Sentinel::default());
     let served = start_s3(Arc::clone(&sentinel)).await;
 
-    for (method, path, query, refused) in MULTIPART_FORMS {
-        assert_refused(served.addr, method, path, query, refused).await;
+    for (method, path, query, operation) in MULTIPART_FORMS {
+        assert_refused(served.addr, method, path, query, operation).await;
     }
 
     // Each response above was read to the end and proven completely framed, so its handler
@@ -522,15 +482,11 @@ async fn every_multipart_form_still_answers_501_without_entering_the_seam() {
 
 // ---- the wire oracle -----------------------------------------------------------------------
 
-/// Send one signed multipart form and assert it is refused as `refused` says, in a completely
-/// framed response.
-async fn assert_refused(addr: SocketAddr, method: &str, path: &str, query: &str, refused: Refused) {
+/// Send one signed multipart form and assert the reaper gate refuses it, naming `operation`, in a
+/// completely framed response.
+async fn assert_refused(addr: SocketAddr, method: &str, path: &str, query: &str, operation: &str) {
     let raw = send_signed(addr, method, path, query).await;
-    let judged = match refused {
-        Refused::NotImplemented(subresource) => judge_501(&raw, subresource),
-        Refused::Gated(operation) => judge_503(&raw, operation),
-    };
-    if let Err(e) = judged {
+    if let Err(e) = judge_503(&raw, operation) {
         panic!(
             "{method} {path}?{query}: {e}\nraw response: {}",
             String::from_utf8_lossy(&raw)
@@ -538,10 +494,12 @@ async fn assert_refused(addr: SocketAddr, method: &str, path: &str, query: &str,
     }
 }
 
-/// The whole oracle for one multipart form, over the raw response bytes. Framing first: the
+/// A `501 NotImplemented` naming `subresource`, over the raw response bytes. Framing first: the
 /// bytes must be one complete HTTP/1.1 response ([`parse_response`]), so a torn or truncated
 /// response fails here even if it carries every fragment checked below. Then the status must be
-/// `501`, the S3 error code `NotImplemented`, and the message must name `subresource`.
+/// `501`, the S3 error code `NotImplemented`, and the message must name `subresource`. No
+/// multipart form answers `501` any more (#670); the framing self-tests below drive the framing
+/// check through this judge.
 fn judge_501(raw: &[u8], subresource: &str) -> std::result::Result<(), String> {
     let response = parse_response(raw).map_err(|e| format!("malformed response: {e}"))?;
     let body = std::str::from_utf8(&response.body).map_err(|e| format!("body not UTF-8: {e}"))?;

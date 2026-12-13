@@ -1152,13 +1152,13 @@ export WYRD_S3_ACCESS_KEY=... WYRD_S3_SECRET_KEY=...
 # (158 MiB at 1 MiB, about 2.47 GiB at 16 MiB), and a PUT declaring more is refused
 # 400 EntityTooLarge before its body is read. A PUT must declare its length
 # (Content-Length, or x-amz-decoded-content-length for aws-chunked), else 411.
-# Multipart upload is not supported yet: CompleteMultipartUpload answers 501.
-# CreateMultipartUpload, UploadPart, AbortMultipartUpload, ListParts and
-# ListMultipartUploads serve only with WYRD_S3_MULTIPART_REAPER_DEPLOYED=true, set only
-# where a custodian runs the multipart reaper over this store; unset or false, they
-# answer 503 and the gateway alarms every 10 s. Once it is supported, a part will hold up to 158 × c and an object up to
-# 80,896 × c in at most 10,000 parts (about 79 GiB at 1 MiB, 1.23 TiB at 16 MiB).
-# Until then, raise --chunk-size to accept larger objects.
+# Multipart upload serves only with WYRD_S3_MULTIPART_REAPER_DEPLOYED=true, set only
+# where a custodian runs the multipart reaper over this store; unset or false, all six
+# multipart verbs answer 503 and the gateway alarms every 10 s. A part holds up to 158 × c
+# and an object up to 80,896 × c in at most 10,000 parts (about 79 GiB at 1 MiB, 1.23 TiB
+# at 16 MiB). After a metadata restore, run `wyrd custodian --reconcile-after-restore` to
+# completion before starting this gateway: the multipart verbs answer 503 while that pass
+# is unfinished, but a freshly restored image can read as finished.
 # --endpoints are the D servers from B.4.
 wyrd s3 \
   --metadata-backend fdb \

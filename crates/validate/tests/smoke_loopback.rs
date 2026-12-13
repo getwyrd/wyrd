@@ -1791,10 +1791,8 @@ async fn a_smoke_run_passes_against_loopback_and_leaves_nothing_but_what_was_the
     // the probe, answered 404 by the gateway, then a GET of it answered 404 NoSuchKey. The
     // CopyObject probe copies from an object the run wrote, named as sent.
     let puts = put_keys(&record, run_id);
-    let mut named = 0;
-    for (i, exchange) in record.iter().enumerate() {
-        let operation = exchange.request.operation();
-        let names_a_key = matches!(
+    let names_a_key = |operation: Operation| {
+        matches!(
             operation,
             Operation::CopyObject
                 | Operation::CreateMultipartUpload
@@ -1802,8 +1800,12 @@ async fn a_smoke_run_passes_against_loopback_and_leaves_nothing_but_what_was_the
                 | Operation::CompleteMultipartUpload
                 | Operation::AbortMultipartUpload
                 | Operation::ListParts
-        );
-        if !names_a_key {
+        )
+    };
+    let mut named = 0;
+    for (i, exchange) in record.iter().enumerate() {
+        let operation = exchange.request.operation();
+        if !names_a_key(operation) {
             continue;
         }
         named += 1;
@@ -1831,7 +1833,19 @@ async fn a_smoke_run_passes_against_loopback_and_leaves_nothing_but_what_was_the
             );
         }
     }
-    assert!(named >= 6, "the relay saw {named} probes that name a key");
+    // Only a row the profile declares unsupported is probed, each once a sweep. Of those that
+    // name a key, CopyObject is the one left since #670 served CompleteMultipartUpload.
+    let probed = PRE_0_1
+        .rows()
+        .iter()
+        .filter(|row| {
+            matches!(row.expected, Expected::Unsupported { .. }) && names_a_key(row.operation)
+        })
+        .count();
+    assert!(
+        probed >= 1 && named >= probed,
+        "the relay saw {named} probes that name a key, of {probed} rows that a probe names one for"
+    );
 
     // Nothing is left under the run prefix, and nothing outside it changed.
     assert_eq!(

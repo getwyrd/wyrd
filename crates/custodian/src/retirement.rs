@@ -85,6 +85,18 @@
 //! [`Reconciled::Partial`], never [`Reconciled::Satisfied`]: it read only part of the ledger. The
 //! operator one-shot and the loop with no fleet do not run it: a refusal there writes nothing.
 //!
+//! # A publication's own drain
+//!
+//! A Complete's flip installs its obligations in its own batch, and proposal 0016 lets a gateway
+//! drain them inline or the custodian drain them later, in either order (`0016:910-925`). The
+//! gateway whose Complete published an upload runs [`drain_publication`] once its flip has landed
+//! (`crates/server/src/multipart.rs`): the obligations of that upload's two `retire:` session
+//! ranges, at most a page of each, and the superseded generation's row, each drained by the step
+//! below, at most [`STEPS_PER_PASS`] steps in all, with no fleet. It is the same step under the
+//! same precondition, so it and the walk can meet on one obligation the way two passes can: the
+//! one whose commit lands moves the obligation, and the other re-reads it. What it leaves stays
+//! in the ledger for the walk, and it moves neither walk's position.
+//!
 //! # One step
 //!
 //! Decode the obligation against its key, with its cursor; derive the next batch from the cursor;
@@ -216,11 +228,13 @@ pub use sessions::{owned_scan_key, owned_walk_key, OWNED_SCAN_PREFIX, OWNED_WALK
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use wyrd_core::metadata::{self, seg_key, seg_range_prefix, SegmentGroup, MAX_VALUE_BYTES};
+use wyrd_core::metadata::{
+    self, seg_key, seg_range_prefix, InodeId, SegmentGroup, MAX_VALUE_BYTES,
+};
 use wyrd_core::multipart::{
-    decode_retire_obligation, part_key, psum_key, PartNumber, PartScope, RetireComponent,
-    RetireCursor, RetireMode, RetirePayload, RetireToken, SessionRecord, SessionState, UploadId,
-    MAX_BATCH_BYTES, MAX_BATCH_OPS, RETIRE_RECORDS_PREFIX,
+    decode_retire_obligation, part_key, psum_key, retire_key, retire_session_range, PartNumber,
+    PartScope, RetireComponent, RetireCursor, RetireMode, RetirePayload, RetireToken,
+    SessionRecord, SessionState, UploadId, MAX_BATCH_BYTES, MAX_BATCH_OPS, RETIRE_RECORDS_PREFIX,
 };
 use wyrd_testkit::Clock;
 use wyrd_traits::{
@@ -744,6 +758,85 @@ async fn run(ctx: &Drain<'_>, by_chunk: &ByChunk<'_>) -> Result<Reconciled> {
 /// its own ([`RECORDS_CURSOR_KEY`]). It never answers [`Reconciled::Satisfied`].
 pub(crate) async fn drain_records_alone(meta: &dyn MetadataStore) -> Result<Reconciled> {
     walk_ledger(meta, Walk::RecordsAlone).await
+}
+
+/// **A publication's own drain** (#670, module doc *A publication's own drain*): the obligations
+/// upload `upload_id` owes, drained by the gateway whose Complete just published it rather than
+/// left for the walk to reach. It reads the first [`LEDGER_PAGE`] obligations of each of the
+/// upload's two `retire:` ranges ([`retire_session_range`]) and, when `superseded` names the
+/// generation the publication replaced as `(inode, version)`, that generation's `retire:bytes:g:`
+/// row. Each is drained by the walk's own step (`visit`), stepped again while its steps commit:
+/// one batch per step, conditioned on the obligation's exact bytes, every mark stamped from
+/// `clock` once its obligation is in hand. With **no fleet**, as on the record-only drain
+/// (`ByChunk::none`): a record that could only be retired by chunk id is held, unchanged. At
+/// most [`STEPS_PER_PASS`] steps in all. Whatever it leaves (waiting, held, or past the budget)
+/// stays in the ledger as a pass leaves it, for the walk. It moves no walk position and certifies
+/// nothing: [`Reconciled::Blocked`] if it held anything, else [`Reconciled::Changed`] if a step
+/// committed, else [`Reconciled::Partial`].
+// deferred: #660 — seeded Tier-0 DST coverage of two drainers of one obligation (this drain and
+// the custodian's walk), which each step's `require(retire:… == prior)` serializes as it does
+// any two.
+pub async fn drain_publication(
+    meta: &dyn MetadataStore,
+    clock: &(dyn Clock + Sync),
+    upload_id: &UploadId,
+    superseded: Option<(InodeId, u64)>,
+) -> Result<Reconciled> {
+    // Each obligation with the bytes its page read, or none to read them at its first step.
+    let mut owed: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+    for mode in [RetireMode::Records, RetireMode::Bytes] {
+        let range = retire_session_range(mode, upload_id);
+        let (page, _) = checked_page(meta, &range, "retire-publication", None, LEDGER_PAGE).await?;
+        owed.extend(
+            page.into_iter()
+                .map(|(key, value)| (key, Some(value.to_vec()))),
+        );
+    }
+    if let Some((inode, version)) = superseded {
+        let token = RetireToken::Generation { inode, version };
+        owed.push((retire_key(RetireMode::Bytes, &token), None));
+    }
+    let by_chunk = ByChunk::none();
+    let walk = Walk::Whole {
+        clock,
+        by_chunk: &by_chunk,
+    };
+    let mut pass = Pass {
+        visits_left: owed.len(),
+        steps_left: STEPS_PER_PASS,
+        changed: false,
+        held: false,
+        owed: false,
+    };
+    let mut changed = false;
+    for (key, read) in owed {
+        let mut read = read;
+        while pass.steps_left > 0 {
+            let value = match read.take() {
+                Some(value) => value,
+                None => match meta.get(&key).await? {
+                    Some(value) => value.to_vec(),
+                    // Drained: its last step deleted it.
+                    None => break,
+                },
+            };
+            pass.changed = false;
+            visit(meta, walk, &mut pass, &key, value).await?;
+            // A step that committed moved the obligation on, so it is read again and stepped
+            // again; anything else (a hold, a wait, the steps spent) ends its turn.
+            if !pass.changed {
+                break;
+            }
+            changed = true;
+        }
+    }
+    Ok(if pass.held {
+        Reconciled::Blocked
+    } else if changed {
+        Reconciled::Changed
+    } else {
+        Reconciled::Partial
+    })
 }
 
 /// Which obligations one pass of the ledger walk drains, and what it needs to drain them.
