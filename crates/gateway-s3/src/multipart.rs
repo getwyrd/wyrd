@@ -27,6 +27,14 @@ use crate::{AppState, MULTIPART_REAPER_ENV};
 /// `aws-chunked` empty body is under 100 bytes.
 pub(crate) const MAX_SESSION_BODY_BYTES: usize = 4096;
 
+/// The longest a multipart session verb waits for its request body to arrive whole
+/// ([`intact_body`]). The byte cap bounds what is held, not how long: a client that sends fewer
+/// bytes than its `Content-Length`, or stops a `chunked` body before its last chunk, and keeps
+/// the connection open would otherwise hold the request task forever. A body of at most
+/// [`MAX_SESSION_BODY_BYTES`] has no reason to take longer; past the deadline the request fails
+/// closed with S3's `400 RequestTimeout`, before any seam call.
+pub(crate) const SESSION_BODY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// A well-formed S3 multipart request: the operation and its parsed arguments. The upload id is
 /// the decoded value as sent: checking it is the verb's (the seam answers an id that does not
 /// parse `NoSuchUpload`, see `MultipartGateway`), so an unknown or malformed id routes here
@@ -316,7 +324,31 @@ async fn intact_body(
     payload: sigv4::PayloadHash,
     body: Body,
 ) -> Result<(), Response> {
-    let bytes = match buffer_capped(body, MAX_SESSION_BODY_BYTES).await {
+    intact_body_within(request_id, payload, body, SESSION_BODY_DEADLINE).await
+}
+
+/// [`intact_body`] under an explicit read deadline: the body read is bounded by `deadline`
+/// (AGENTS.md, await discipline), and a body still incomplete when it passes is `400
+/// RequestTimeout`.
+async fn intact_body_within(
+    request_id: RequestId,
+    payload: sigv4::PayloadHash,
+    body: Body,
+    deadline: std::time::Duration,
+) -> Result<(), Response> {
+    let read =
+        match tokio::time::timeout(deadline, buffer_capped(body, MAX_SESSION_BODY_BYTES)).await {
+            Ok(read) => read,
+            Err(_elapsed) => {
+                return Err(error_response(
+                    request_id,
+                    StatusCode::BAD_REQUEST,
+                    "RequestTimeout",
+                    "the request body did not arrive whole within the time this operation allows",
+                ))
+            }
+        };
+    let bytes = match read {
         Ok(bytes) => bytes,
         Err(BufferError::TooLarge) => {
             return Err(error_response(
@@ -511,4 +543,51 @@ fn refusal_response(request_id: RequestId, refusal: &MultipartRefusal) -> Respon
         ),
     };
     error_response(request_id, status, code, &message)
+}
+
+#[cfg(test)]
+mod body_deadline_tests {
+    use super::*;
+    use crate::request_id::RequestIds;
+
+    /// A body that never completes, under the byte cap, fails closed with `400 RequestTimeout`
+    /// once the read deadline passes, rather than holding the request forever.
+    #[tokio::test]
+    async fn a_body_that_never_completes_is_refused_at_the_deadline() {
+        let stalled = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+        let body = Body::from_stream(stalled);
+        let request_id = RequestIds::new().mint();
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            intact_body_within(
+                request_id,
+                sigv4::PayloadHash::Unsigned,
+                body,
+                std::time::Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("the body read is bounded by its deadline");
+        let refused = answer.expect_err("a stalled body is refused");
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let xml = axum::body::to_bytes(refused.into_body(), 64 * 1024)
+            .await
+            .expect("the refusal body");
+        let xml = String::from_utf8_lossy(&xml);
+        assert!(xml.contains("<Code>RequestTimeout</Code>"), "{xml}");
+    }
+
+    /// An intact empty body is read well within the deadline.
+    #[tokio::test]
+    async fn an_intact_empty_body_passes_within_the_deadline() {
+        let request_id = RequestIds::new().mint();
+        assert!(intact_body_within(
+            request_id,
+            sigv4::PayloadHash::Unsigned,
+            Body::empty(),
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .is_ok());
+    }
 }
