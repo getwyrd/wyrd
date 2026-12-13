@@ -93,8 +93,9 @@ jobs:
       && github.event.pull_request.state == 'open'))
     runs-on: ubuntu-latest
     # A cancelled job shows as a failed check (`continue-on-error` only covers a
-    # failing step), so leave room for large PRs: ~150 mutants took ~20 min serially.
-    timeout-minutes: 30
+    # failing step). The mutants step stops itself after 25 min (see below), so this
+    # limit only has to cover setup plus that budget.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -120,24 +121,48 @@ jobs:
         # Memory-capped cgroup — see the full-sweep step below for why: a
         # no-op-loop-counter mutant can OOM-kill the runner before the timeout
         # fires. `OOMPolicy=continue` confines the kill to the runaway test.
+        #
+        # Size and time limits (#1203). Mutant count is a poor predictor of run time
+        # (Dec 2026: 60 and 104 mutants were cancelled at 30 min, 94 finished in 16), so
+        # both apply:
+        #   * more than MAX_MUTANTS in the diff → skip, with a notice: the nightly full
+        #     sweep (`mutants-full`) covers that code;
+        #   * otherwise stop after BUDGET (SIGINT, so cargo-mutants exits cleanly and
+        #     keeps its report) and pass with a notice that the result is partial.
+        # Neither turns the check red; survivors in a finished or partial run still show
+        # in the log and the uploaded report.
+        env:
+          MAX_MUTANTS: "150"
+          BUDGET: "25m"
         run: |
           git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
           git diff "origin/${{ github.base_ref }}" > pr.diff
-          sudo systemd-run --scope --quiet --collect \
+          pkgs=(--package wyrd-chunk-format --package wyrd-core --package wyrd-traits
+                --package wyrd-metadata-redb --package wyrd-chunkstore-fs
+                --package wyrd-chunkstore-grpc --package wyrd-coordination-mem
+                --package wyrd-server)
+          n="$(cargo mutants --list --in-diff pr.diff "${pkgs[@]}" | grep -c . || true)"
+          echo "mutants in this diff: $n"
+          if [ "$n" -gt "$MAX_MUTANTS" ]; then
+            echo "::notice title=mutants-pr skipped::$n mutants in this diff (limit $MAX_MUTANTS); the nightly full sweep covers them."
+            exit 0
+          fi
+          set +e
+          timeout --signal=INT --kill-after=60 "$BUDGET" \
+            sudo systemd-run --scope --quiet --collect \
             -p MemoryMax=12G -p MemorySwapMax=0 -p OOMPolicy=continue \
             --uid="$(id -u)" --gid="$(id -g)" \
             --setenv=HOME="$HOME" --setenv=PATH="$PATH" \
             --setenv=CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
             --setenv=RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
-            "$(command -v cargo)" mutants --in-diff pr.diff --no-shuffle --jobs 2 \
-            --package wyrd-chunk-format \
-            --package wyrd-core \
-            --package wyrd-traits \
-            --package wyrd-metadata-redb \
-            --package wyrd-chunkstore-fs \
-            --package wyrd-chunkstore-grpc \
-            --package wyrd-coordination-mem \
-            --package wyrd-server
+            "$(command -v cargo)" mutants --in-diff pr.diff --no-shuffle --jobs 2 "${pkgs[@]}"
+          rc=$?
+          set -e
+          if [ "$rc" -eq 124 ]; then
+            echo "::notice title=mutants-pr partial::stopped after $BUDGET; the report covers the mutants that finished, the nightly full sweep covers the rest."
+            exit 0
+          fi
+          exit "$rc"
 
       - name: Upload mutants report
         if: always()
