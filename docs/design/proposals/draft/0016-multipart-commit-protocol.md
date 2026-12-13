@@ -870,7 +870,14 @@ urgent-drain remedy for when `W_session` is too long to wait is **FU-2**, not th
 **Invariant preserved.** (2) Every durable byte is, at every instant, classifiable as
 committed-referenced, staged-with-an-exit, or garbage-with-a-sound-reclamation-path. Staged is
 now a named class with a named exit (bounded by `W_session`), and the fourth category —
-"protected forever by residue" — is closed by decisions 5, 6 and 7.
+"protected forever by residue" — is closed by decisions 5, 6 and 7, except for the late-landing
+residuals decision 5 rule 1 records (#975): the reaper's owned-staging walk's marks over
+positions no fragment reaches are ledger entries with no reclamation path, and a late part
+fragment that lands where no mark is left — at a position that walk did not mark, or rebuilt in
+place by a staged re-place after its position's mark was swept — is garbage with none. Storage
+leaks, never data loss, owned by #1225. (A committed object's in-place repair can leave a
+fragment the same way — decision 4.2's #975 paragraph: #1225 when its publication straddles its
+deadline, deferred: #1100 when it lands in time.)
 
 **Failure-mode table.**
 
@@ -1123,9 +1130,15 @@ each is one JSON value:
 2. **Evidence precedes the lifting of protection, always.** The drain writes `orphan:` records
    for a batch of fragments *before* deleting the record that protected them. There is
    therefore no instant at which a durable byte is both unprotected and unevidenced —
-   invariant (2) restated as an ordering rule. It also means the drain can never reclaim
-   earlier than today's inline orphaning, only later: a strictly safe direction, at the cost of
-   a longer retention window (registered as an accepted cost).
+   invariant (2) restated as an ordering rule. *(The rule orders bytes a record protects. A
+   fragment that lands after the record naming its position is gone was never protected by it,
+   and where no mark covers it it is unprotected and unevidenced from the instant it lands: a late
+   part fragment at a position the owned-staging walk did not mark, or one rebuilt in place whose
+   mark the sweep retired first — decision 5 rule 1's residuals (2) and (3), #975, owned by
+   #1225 — and a committed object's fragment repaired in place the same way: #1225 when its
+   publication straddled its deadline, deferred: #1100 when it landed in time.)* It also means
+   the drain can never reclaim earlier than today's inline orphaning, only later: a strictly safe
+   direction, at the cost of a longer retention window (registered as an accepted cost).
    **An `orphan:` mark is never re-stamped by a DUPLICATE of the retirement that wrote it, and is
    always replaced by a LATER unreference event — the three-arm rule below (normative; iteration-7
    finding 3 as corrected by iteration-9 finding 3 and iteration-13 finding 1).** The blanket
@@ -1347,8 +1360,17 @@ each is one JSON value:
    (a), a strand. `W_write` cannot cover it, because `W_write` bounds only the interval *after*
    authorization. So the worker **MUST NOT authorize the destination write if its own pre-mark is
    older than `W_repoint`** — it restarts from a fresh pre-mark instead — and the sizing is
-   **`G_orphan > W_repoint + W_write + δ_clock`** (strict), so any write this rule permits lands
-   strictly inside its evidence's grace.
+   **`G_orphan > W_repoint + W_write + δ_clock`** (strict), so any write this rule permits is
+   accepted strictly inside its evidence's grace (accepted, not landed: a publication can
+   straddle `W_write`, and decision 5 records what evidences it then — #975).
+   *(The pause above is the hole as designed, against a GC that removes a fragment-less mark on
+   its age. As landed, GC does not remove a pre-mark that way (#975): its grace arm reaches a mark
+   only through a fragment some server lists (`crates/custodian/src/gc.rs:60-62`), and its
+   fragment-less sweep keeps a pre-mark however old, because the pre-mark's event is a per-move
+   nonce, not a retirement token (the `event-may-await-write` arm, `gc.rs:1084-1087`; the
+   paragraph on the sweep below). The rule still binds the movers (`PreMarked::authorize`,
+   `crates/custodian/src/premark.rs:497-510`), and the sweep needs it again once a mover's
+   pre-mark event joins the swept set — for the staged re-place, deferred: #825.)*
 
    The distinction from the mistake this section already records is the point, and it is worth
    stating rather than leaving to inference: a caller-side deadline can soundly gate a **caller-side
@@ -1357,10 +1379,13 @@ each is one JSON value:
    wrongly asked of it. `W_repoint` is normative for the first job and irrelevant to the second; the
    adoption CAS's safety is the GC ordering alone. The invariant remains: **no fragment is destroyed
    before its reclamation is durable in metadata**, and **no fragment is written after its evidence
-   may have been reclaimed**.
+   may have been reclaimed** *(written meaning authorized: a publication that straddles its
+   deadline can still land after the sweep removed a mark written over its position after the
+   authorization — the cases the #975 paragraph below records)*.
    **A mark whose position never receives a fragment still needs a reclaimer (iteration-11
    finding 6).** Teardown deliberately marks a failed attempt's **full planned placement** (decision
-   5), so a fragment authorized before the fence is covered wherever it lands — which means a
+   5), so a fragment authorized before the fence is covered wherever it lands in that placement
+   (decision 5 rule 1 records the cases the walk cannot cover, #975) — which means a
    position that never received one is marked too, by design. But today's GC consumes an `orphan:`
    key only while iterating an actual `list_fragments()` result, so a mark with no fragment beneath
    it is **never visited and never deleted**. `orphan:` is one of the few namespaces read by a
@@ -1369,8 +1394,11 @@ each is one JSON value:
    outcome this protocol exists to avoid. GC therefore also reclaims **the marks themselves**: the
    positions in the ledger that no server's `list_fragments()` reported are exactly the
    fragment-less marks, computable in the pass GC already runs, and one older than the
-   **late-write deadline** is deleted in the sweep's ordinary `B`-batches — **provided the ABSENCE
-   was observed after that deadline, not merely the mark aged past it (iteration-13 finding 5).**
+   **late-write deadline** is deleted in the sweep's ordinary `B`-batches *(as landed, not every
+   such mark: a non-`reclaiming` mark whose event is not a retirement token is kept however old,
+   the reaper's owned-staging walk's teardown marks among them — see the #975 paragraph below)* —
+   **provided the ABSENCE was observed after that deadline, not merely the mark aged past it
+   (iteration-13 finding 5).**
    A pass that listed a server *before* the deadline holds a listing that a fragment may land into
    afterwards while still inside its authorized window; treating that stale listing as proof of
    absence deletes the evidence for a fragment that is about to exist, leaving it unreferenced and
@@ -1379,6 +1407,10 @@ each is one JSON value:
    position empty was taken after `orphaned_at + W_repoint + W_write + δ_clock`, or the sweep makes
    a **fresh targeted existence check** at delete time. A pass that cannot satisfy either simply
    leaves the mark for the next pass, which is the safe direction and costs one more cycle.
+   *(As landed, either observation is necessary, not sufficient (#975): a publication can
+   straddle `W_write`, so neither proves that a position under a mark written ahead of its
+   fragment stays empty — the #975 paragraph below says which marks the sweep deletes on it, and
+   what it accepts.)*
 
    **That deadline is `W_repoint + W_write + δ_clock`, not `W_write + δ_clock` (iteration-12
    finding 3).** A repoint **pre-mark is legitimately fragment-less** for up to `W_repoint` — that
@@ -1387,9 +1419,65 @@ each is one JSON value:
    passes its age check, authorizes the write, and strands it with no reference and no evidence.
    The two rules were added in the same round and did not compose. The sweep therefore retains any
    fragment-less mark until `W_repoint + W_write + δ_clock`, still **strictly inside** `G_orphan`
-   by the sizing above, so nothing is retained past its grace. (An implementation may tighten this
-   per event kind — a teardown mark cannot be awaiting a repoint write — since the mark carries its
-   event identity; the uniform bound is the safe default.)
+   by the sizing above, so, as designed, nothing would be retained past its grace *(as landed, a
+   non-`reclaiming` mark carrying an event other than a retirement token is kept however old —
+   the #975 paragraph below)*. (An implementation may tighten this per event kind — a teardown
+   mark cannot be awaiting a repoint write — since the mark carries its event identity; the
+   uniform bound is the safe default.)
+
+   **As landed, whether the sweep deletes a fragment-less mark past the deadline depends on what
+   wrote it (#975).** *(Line citations in the #975 notes are to `main` at `6a34d54`; on another
+   revision, the arm and function names given with the `gc.rs` ones find them.)* A D server
+   judges `W_write` before it publishes, but the publishing step can straddle the deadline
+   (`WriteEffect::Unknown`, `crates/traits/src/lib.rs:1128-1141`), so a listing taken after the
+   late-write deadline does not prove that a mark written *ahead of* its fragment stays
+   fragment-less (`crates/custodian/src/gc.rs:287-302`, the doc on `LATE_WRITE_DEADLINE_MILLIS`).
+   Past that deadline the sweep (`Sweep::sweep_fragment_less_marks`: its rules in the doc at
+   `gc.rs:1002-1039`, its arms at `gc.rs:1063-1090`) treats a mark by what it is:
+   - a **legacy** mark (no event, written after its fragment) and a **`reclaiming`** mark (GC's
+     own decision) are swept;
+   - a **retirement drain's** mark — its event a `retire:bytes:` token — is kept while that
+     obligation is present and swept once it is gone (the `draining-retirement` arm,
+     `gc.rs:1077-1083`; `crates/custodian/tests/gc_mark_sweep.rs` B(ix)). Here the code accepts a
+     late landing: a write still unsettled under such a mark — a compensated attempt's, or an
+     in-place rebuild's (below) — whose publication straddles its deadline long enough to land
+     after the sweep's listing (taken at least `W_repoint + δ_clock` after that deadline) is left
+     unmarked, and GC keeps it — bytes kept too long, never a fragment lost (the sweep's doc on
+     that arm, `gc.rs:1012-1028`).
+     A multipart compensation leaves no such write: an attempt compensates only after every
+     fragment write it made has answered `Ok` (decision 5 rule 1, its residuals bullet);
+   - **any other** non-`reclaiming` mark that carries an event — one that is not a retirement
+     token: a repoint pre-mark's per-move nonce, or the reaper's owned-staging walk's
+     `<upload-id>:<epoch>` (`crates/core/src/metadata/orphan.rs:119-126`) — is kept however old
+     (the `event-may-await-write` arm, `gc.rs:1084-1087`; pinned by `gc_mark_sweep.rs` B(viii)).
+
+   **A fragment rebuilt in place is the writer none of these arms covers.** A repair that
+   rebuilds a fragment on the server its record already names — committed (`crate::premark`) or
+   staged (`crates/custodian/src/reconstruction/staged.rs:17-19`) — writes under no mark of its
+   own, so a mark written over that position after the write was authorized, legacy or a
+   retirement drain's, can be swept before the write lands; the fragment is then unmarked and
+   unreferenced, and GC keeps it — kept, never lost. Landing in time behind a mark stamped before
+   the repair's batch is deferred: #1100 (`gc.rs:277-285`, `staged.rs:49-54`); a publication that
+   straddles its deadline past the sweep is a post-deadline publication, owned by #1225.
+
+   So a multipart teardown's marks split by who wrote them. The owned-staging walk's marks — over
+   an owned `sidx:` entry's placement, where a write may still be in flight
+   (`crates/custodian/src/retirement/sessions.rs:89-90`) — are of the last kind: over positions
+   that never receive a fragment they are **kept, not swept**, and GC's grace arm never reaches
+   them either, since it reaches a mark only through a fragment some server lists
+   (`gc.rs:60-62`). The unbounded ledger growth the sweep was added to prevent is still open for
+   them — a storage leak, never data loss, recorded as residual (1) of decision 5's late-fragment
+   argument and owned by #1225. A teardown's marks over committed `part:` records carry the
+   session's retirement token instead (`s:<upload-id>:<epoch>`,
+   `crates/core/src/multipart/keys.rs:722-726`) and are swept once that obligation drains. A
+   client's writes there all answered `Ok` before the record committed
+   (`crates/custodian/src/retirement.rs:183-184`), but a staged re-place's in-place rebuild,
+   authorized while the session was still `Open`, can still be in flight when the teardown marks
+   its position — the case above, recorded as decision 5's residual (3). The teardown is one
+   retirement of the part among several: a re-upload of its part number and a Complete that
+   leaves it unnamed each mark its positions under their own token, swept once drained the same
+   way, and the object's later removal marks a published part's positions, so the rebuild can
+   outlive any of those marks (residual (3) lists them).
 
    **And the ledger itself must be walked in pages, not one scan (iteration-12 finding 4).**
    `orphan_leases` reads the whole prefix with `scan` today (`gc.rs:315-330`), and this proposal
@@ -1405,9 +1493,12 @@ each is one JSON value:
    per batch as everywhere else. Not a new mechanism: the one decision 4 already introduced for
    `retire:`, applied to the other namespace whose cardinality this protocol drives past the cap.
 
-   So every mark this protocol writes has a deleter whether or not its position is ever written, and
-   the `orphan:` namespace is **accessible at every cardinality** rather than bounded below a cap it
-   can legitimately exceed.
+   So, as designed, every mark this protocol writes has a deleter whether or not its position is
+   ever written *(as landed, two kinds have none (#975): the owned-staging walk's marks over
+   positions no fragment reaches — decision 5 rule 1's residual (1), owned by #1225 — and a
+   mover's pre-mark whose write never landed, deferred: #825; GC keeps both — the #975 paragraph)*,
+   and the `orphan:` namespace is **accessible at every cardinality** rather than bounded below a
+   cap it can legitimately exceed.
 3. **Admission bounds what cannot be drained: the map, the part, the segment, the session's
    staged total, and the session population.** `MAX_MAP_CHUNKS` caps a flat map, `MAX_SEG_CHUNKS`
    a segment record, `MAX_PART_CHUNKS` a part record, `MAX_ROOT_SEGMENTS` the segments a root may
@@ -1477,8 +1568,8 @@ this proposal; only a knob whose entire range is safe is the implementer's freel
 | `B` (drain / segment batch) | **`min(B_bytes, B_ops)`** — mutation bytes per commit `≤ E_tx/2 = 5 MB`, **and** an operation count `B_ops` calibrated to keep a batch's sequential in-transaction round trips inside the **5-second** half of the envelope on the slowest supported backend | one commit stays inside `E_tx = 10 MB / 5 s` on **both** axes. Bytes alone do not prove termination: TiKV awaits each `get_for_update`/`put`/`delete` sequentially (`metadata-tikv/src/lib.rs:1063-1095`) and FDB awaits every precondition read (`metadata-fdb/src/lib.rs:1425-1438`), so ~1,000 small marks can exceed 5 s while far under 5 MB — and a batch that always times out is stuck, not slow (iteration-13 finding 3) | #625 |
 | `R_publish` (publish retries) | `[1, small]` | bounded so Complete terminates; exceeding it releases the fence rather than looping | #508 |
 | `MAX_COMPLETE_ATTEMPTS` (fences per session) | `[1, small]` | each Complete fence mints a new `Completing@E` epoch whose rolled-back segments become one `retire:records:{seg:<g>:<E>}` obligation, so an unbounded fence/rollback cycle would let **one** session install obligations and `seg:` generations without bound (`W_session` alone does not bound it — a client can loop faster than the drain). The counter lives in the session record, which every fence CASes anyway; at the cap Complete is refused and the session's only exit is Abort | #508 |
-| `W_write` / `G_orphan` (fragment-write deadline / orphan grace window) | `W_write > 0`, enforced **at both ends** (a fail-closed caller await **and** a D-server refusal of a write past its deadline), and **`G_orphan > W_write + δ_clock`** (**strict**, with a clock-resolution/skew margin `δ_clock`) under the one deployment wall clock | a fragment authorized before a fence lands within `W_write` of its authorization (the write is deadline-bounded, not merely un-renewed), which `G_orphan > W_write + δ_clock` keeps **strictly** inside its landing position's orphan grace — the boundary `G_orphan == W_write` would let GC's inclusive `≥` grace check reclaim the evidence in the same tick the straggler lands, so no straggler is ever unevidenced (finding 3, clock-lifecycle table) | write path (`W_write`) / #625 (`G_orphan`, today's grace window) |
-| `W_repoint` (pre-mark → destination-write deadline) | `W_repoint > 0`, enforced fail-closed **before the worker authorizes the destination write** (it restarts from a fresh pre-mark instead), and **`G_orphan > W_repoint + W_write + δ_clock`** (strict) | It bounds a **caller-side action** — whether this worker issues the write — which is what a caller-side deadline can soundly do; it is **not** what makes the adoption CAS safe (that is GC's reclaim-intent ordering, X61), because no caller-side check can bound when a transaction *applies*. Without it, a worker that pauses between pre-mark and write can have its evidence reclaimed and then strand the fragment it writes (iteration-11 finding 7) | reconstruction + rebalance |
+| `W_write` / `G_orphan` (fragment-write deadline / orphan grace window) | `W_write > 0`, enforced **at both ends** (a fail-closed caller await **and** a D-server refusal of a write past its deadline), and **`G_orphan > W_write + δ_clock`** (**strict**, with a clock-resolution/skew margin `δ_clock`) under the one deployment wall clock | a fragment write authorized before a fence is **accepted** within `W_write` of its authorization or refused (the write is deadline-bounded, not merely un-renewed), and `G_orphan > W_write + δ_clock` keeps that acceptance window **strictly** inside its landing position's orphan grace (finding 3, clock-lifecycle table). **It bounds acceptance, not effect (#975):** the D server judges the deadline before publishing, but the publishing step can straddle it (`WriteEffect::Unknown`, `crates/traits/src/lib.rs:1128-1141`), so the bytes can land arbitrarily late. A late landing at a position the reaper's owned-staging walk marked stays evidenced because GC's fragment-less sweep keeps that walk's marks however old — their event, `<upload-id>:<epoch>`, is not a retirement token (the `event-may-await-write` arm, `crates/custodian/src/gc.rs:1084-1087`; `gc_mark_sweep.rs` B(viii)) — not because of this sizing; the residuals (an unbounded ledger, a landing no mark covers — storage leaks, never data loss) are decision 5's, owned by #1225 | write path (`W_write`) / #625 (`G_orphan`, today's grace window) |
+| `W_repoint` (pre-mark → destination-write deadline) | `W_repoint > 0`, enforced fail-closed **before the worker authorizes the destination write** (it restarts from a fresh pre-mark instead), and **`G_orphan > W_repoint + W_write + δ_clock`** (strict) | It bounds a **caller-side action** — whether this worker issues the write — which is what a caller-side deadline can soundly do; it is **not** what makes the adoption CAS safe (that is GC's reclaim-intent ordering, X61), because no caller-side check can bound when a transaction *applies*. Without it, a worker that pauses between pre-mark and write can have its evidence reclaimed and then strand the fragment it writes (iteration-11 finding 7) — as designed: as landed, GC keeps a fragment-less pre-mark however old (X88's #975 note), and the rule still binds the movers | reconstruction + rebalance |
 
 **Invariant preserved.** (4) Every obligation installed at publication or teardown is drained
 in bounded work, and replay safety is built into each batch (each drain step carries
@@ -1543,44 +1634,96 @@ flight.
    or the reaper's fence) **no further owned entry can be created for it** — so the backstop's
    single per-session `sidx:` walk sees a *frozen*, complete set, and nothing can appear after it
    (the finding-1 teardown/fence race, closed at creation rather than patched at teardown).
-   **A fragment write authorized *before* the fence but landing *after* it is still evidenced**
-   (the iteration-4 late-fragment race, findings 3/5/6). Two properties make this hold, and the
-   second is a *bound*, not the renewal-loop hand-wave iteration 5 relied on:
+   **A fragment write authorized *before* the fence but landing *after* it is still evidenced
+   when it lands at a position the reaper's owned-staging walk marked** (the iteration-4
+   late-fragment race, findings 3/5/6). Two properties make this hold, the first two bullets
+   below: position coverage, and the *retention* of the marks. Until #975 this section credited
+   the second to a bound on when the fragment lands; the third bullet records why there is none
+   (the storage contract that landed with #932), and the fourth names the cases the two
+   properties leave open.
    - **Position coverage.** The reclaimer orphan-marks the chunk's full `staged` placement — every
      position the fragment *could* land on — so a late-landing fragment lands on a position an
-     `orphan:` record already covers. The placement is fixed at intent (§1), so the reaper marks
-     exactly the straggler's landing positions regardless of *when* it lands.
-   - **A landing deadline the grace window covers.** Refusing to *renew* does not *cancel* an
-     already-authorized in-flight fragment write, so the renewal refusal alone bounds nothing (the
-     finding-3 hole in the "≈15 s" claim). The bound is instead the **fragment-write deadline
-     `W_write`**: every fragment write to a D server is a bounded, fail-closed await (the rubric's
-     *await discipline* MUST — every await on external work is timeout-bounded, `AGENTS.md:181-183`),
-     so an authorized write either lands within `W_write` of its authorization or is abandoned; it
-     can **not** land arbitrarily late. **`W_write` is an end-to-end deadline, not merely a caller
-     timeout** — a caller-side `await` timeout bounds how long the *writer waits*, not when an
-     already-accepted fragment write *takes effect* on the D server, so the bound is only real if
-     the D server enforces it too: the fragment write carries its authorization instant, and the D
-     server **refuses** (rather than queues) a write whose deadline has passed, so no accepted
-     write can be applied more than `W_write` after it was authorized. That refusal is the
-     implementing slices' obligation and its DST observable is in the failure-mode table below;
-     without it `G_orphan > W_write + δ_clock` bounds nothing, because a write parked in a server
-     queue can land arbitrarily late. The reaper's `orphan:` grace `G_orphan` is required to
-     satisfy **`G_orphan > W_write + δ_clock`** — a **strict** margin, where `δ_clock` bounds the
-     deployment wall clock's resolution and any skew between the two evaluation sites (the write
-     path's deadline check and GC's grace check) — under the **one** deployment wall clock that owns
-     both (the grace is evaluated at `gc.rs:171-176`; the clock-lifecycle table records the
-     coupling). The strictness is load-bearing: at the boundary `G_orphan == W_write`, GC's
-     `now − orphaned_at ≥ G_orphan` test (`gc.rs:171-176`, an inclusive `≥`) could fire at the
-     **exact** tick a fragment authorized at its deadline lands, reclaiming the evidence in the same
-     instant it is needed (the finding-3 boundary race). With the strict margin `G_orphan` exceeds
-     the worst-case landing time `W_write` by at least one clock tick, so a fragment authorized under
-     the last live lease lands **strictly before** its position's orphan grace can elapse — the mark
-     is still present, and GC never reclaims the evidence before the late fragment is covered by it.
-     The renewal loop's *refuse-rather-than-resurrect* (`crates/core/src/write.rs:474-478`)
-     is a *supporting* property (it stops *new* authorizations after the fence), not the bound.
-   This is the same coverage-plus-deadline mechanism an ordinary abandoned streaming write already
-   relies on; multipart adds only that the placement is read from the `sidx:` record instead of a
-   committed `ChunkRef`.
+     `orphan:` record already covers. The placement is fixed at intent (§1), so for an entry that
+     decodes with its placement intact the reaper marks exactly the straggler's landing positions
+     regardless of *when* it lands. (An entry whose placement the walk cannot trust is the second
+     residual below.)
+   - **Retention: GC's sweep keeps the owned-staging walk's marks however old.** The reaper's
+     owned-staging walk marks each position with its `<upload-id>:<epoch>` event
+     (`crates/custodian/src/retirement/sessions.rs:89-90`), which is not a retirement token
+     (`crates/core/src/metadata/orphan.rs:119-126`), and GC's sweep of fragment-less marks keeps a
+     non-`reclaiming` mark carrying such an event however old (the `event-may-await-write` arm,
+     `crates/custodian/src/gc.rs:1084-1087`, reasoning at `gc.rs:287-302`; pinned by
+     `crates/custodian/tests/gc_mark_sweep.rs` B(viii)), while GC's grace arm reaches a mark only
+     through a fragment some server lists (`gc.rs:60-62`). So a mark over a position nothing has
+     landed on stays, a late fragment that lands there — however late — finds it, and GC reclaims
+     that fragment once the grace has elapsed, like any marked fragment
+     (`crates/custodian/tests/multipart_session_terminal.rs`, E2 and its leg landing past every
+     deadline). This is a property of the mark's event, not of every mark: a retirement drain's
+     mark, whose event *is* a token, is swept once its obligation is gone (decision 4.2, the #975
+     paragraph) — no write of a client's part attempt can still be unsettled under such a mark,
+     but a staged re-place's in-place rebuild can (the residuals bullet below, (3)).
+   - **The fragment-write deadline bounds acceptance, not effect.** Refusing to *renew* does not
+     *cancel* an already-authorized in-flight fragment write, so the renewal refusal alone bounds
+     nothing (the finding-3 hole in the "≈15 s" claim). Every fragment write carries the
+     **fragment-write deadline `W_write`**, and **both ends enforce it**: the caller's await is
+     bounded and fail-closed (the rubric's *await discipline* MUST, `AGENTS.md:196`), and the
+     D server judges the deadline *before* it publishes, refusing (rather than queueing) a write
+     whose deadline has passed (`ChunkStore::put_fragment`, #638). A caller-side timeout alone
+     would bound only how long the *writer waits*; the server-side refusal is what stops a write
+     parked in a server queue from being *applied* late. But neither end bounds when the bytes
+     *land*: the publishing step itself — a `rename`, an object `PUT` — takes a time the store
+     neither bounds nor cancels, so on a hung device it can straddle the deadline, and the store
+     then answers `WriteEffect::Unknown` and leaves the bytes where they are
+     (`crates/traits/src/lib.rs:1128-1141`, rationale `:872-892`; `FsChunkStore`,
+     `crates/chunkstore-fs/src/lib.rs:367`, `:403`). So `W_write` bounds when a write is
+     **accepted**, not when it takes **effect**, and a fragment authorized before the fence can
+     land arbitrarily late after it — staging says so for exactly these writes
+     (`crates/core/src/multipart/stage.rs:46-56`), and GC says the same (`gc.rs:287-302`). The
+     strict sizing `G_orphan > W_write + δ_clock` (`δ_clock` the deployment wall clock's
+     resolution and skew margin; the grace is evaluated with an inclusive `≥` in the
+     `within-grace` arm, `gc.rs:805-813`, and the clock-lifecycle table records the coupling)
+     still holds for the knobs, but it is not
+     what keeps a straggler evidenced. The renewal's refusal once the session has left `Open`
+     (`crates/core/src/multipart/stage.rs:122-123`) is a *supporting* property (it stops staging,
+     so no *new* write is authorized after the fence), not a bound.
+   - **Residuals — storage leaks, never data loss (owner: #1225, reclaim by the deadline a
+     fragment carries).** (1) **The ledger grows without bound.** The owned-staging walk's marks
+     over positions where no fragment ever lands (an aborted upload's unwritten positions) are kept
+     forever, and the `orphan:` ledger grows with every such upload — the growth the
+     fragment-less mark sweep (decision 4.2) was meant to bound. (2) **A late landing the walk
+     did not mark is unevidenced.** The walk marks the positions the entry names plus the other
+     fragments of its chunk that the fleet's listings find at that moment
+     (`crates/custodian/src/retirement/sessions.rs:765-785`); a write that lands after that
+     listing at any other position has no mark and no record, and GC keeps it forever. That
+     happens when the entry's value will not decode, so no position is known in advance
+     (`multipart_session_terminal.rs` E3, "the stated residual"), **and** when it decodes but its
+     placement is damaged where the write went (`crates/custodian/src/retirement.rs:184-188`).
+     (3) **An in-place rebuild that outlives its position's mark is unevidenced.** A staged
+     re-place rebuilding a committed part's fragment in place writes under no mark of its own
+     (`crates/custodian/src/reconstruction/staged.rs:17-19`). Whatever later retires the part
+     marks that position under its own retirement token — the session's teardown
+     (`s:<upload-id>:<epoch>`), a client's re-upload of the part number (the `{chunks}`
+     obligation naming the prior part's chunks, `s:<upload-id>:<epoch>:<part>:<attempt>`,
+     `crates/core/src/multipart/commit.rs:13`), or a Complete that leaves the part unnamed
+     (`retire:bytes:{parts}`, `crates/core/src/multipart/complete.rs:163`) — and GC sweeps that
+     mark once its obligation has drained (the `draining-retirement` arm, `gc.rs:1077-1083`).
+     Once a Complete has published the part, the unlink or overwrite that later removes the object
+     marks the position too, inline with a legacy mark swept past the deadline or through a
+     `retire:bytes:g:<inode>:<version>` obligation whose mark is swept once drained
+     (`crates/core/src/metadata/retirement.rs:13-19`, the inline marks at `:442-455`) — as GC
+     also sweeps a competing move's legacy mark on a position that move vacates. Whichever mark it
+     is, a publication that straddles its deadline past the sweep lands with no mark and no
+     record, and GC keeps it (the sweep's doc on the `draining-retirement` arm, `gc.rs:1012-1028`;
+     decision 4.2's #975 paragraph, which also names #1100's in-time case).
+     **A compensated attempt adds no fourth.** Its marks carry its obligation's token too, but a
+     multipart attempt reaches the part commit, and so any compensation (rule 2,
+     `crates/core/src/multipart/commit.rs:14`), only once every fragment write of every chunk it
+     holds has answered `Ok` — published strictly before its deadline — and a write abandoned or
+     answered `Unknown` stops staging instead, with no compensation, its owned entries left to the
+     owned-staging walk (`crates/core/src/multipart/stage.rs:40-44`, `:126-135`, `:363-364`).
+   Position coverage is the same mechanism an ordinary abandoned streaming write relies on;
+   multipart adds only that the placement is read from the `sidx:` record instead of a committed
+   `ChunkRef`.
 2. **Fast path — a live-session loser compensates; nothing else can make it lose
    (iteration-7 findings 1 and 4).** A part-commit batch carries three preconditions —
    `require(mpu == Open@E)`, the part-key precondition (`require_absent(part:…)` or
@@ -1764,7 +1907,11 @@ wedged at `MAX_INFLIGHT_PARTS` by crash residue is a **bounded availability cost
 aborts and restarts; registered in *Accepted costs*), never a safety hole.
 
 **Invariant preserved.** (2) — the residue of a failed in-flight part is
-garbage-with-a-sound-reclamation-path within `W_session`, not a fourth, forever-protected class.
+garbage-with-a-sound-reclamation-path within `W_session`, not a fourth, forever-protected class —
+except the late-fragment residuals rule 1 names (#975): the owned-staging walk's marks over
+positions no fragment reaches, and a late fragment that walk did not mark, are kept with no
+reclamation path until #1225 — storage leaks, never data loss (residual (3) is a committed
+part's fragment, not an in-flight part's residue; decision 2's statement of (2) names it).
 
 **Failure-mode table.**
 
@@ -1773,7 +1920,7 @@ garbage-with-a-sound-reclamation-path within `W_session`, not a fourth, forever-
 | Keep owned entries under `pending:` (so a global `scan("pending:")` enumerates them — the iteration-1 hole and the iteration-3 finding-3 contradiction) | Strand `> SCAN_CAP` owned entries across many `Open` sessions, then run `reconcile_after_restore` **and** the reaper: both MUST proceed. Owned entries live under the disjoint `sidx:` prefix, so `scan("pending:")` never sees them and the reaper walks bounded `sidx:<id>:` ranges per session; a design that keeps them under `pending:` fails `ScanCapExceeded` in *both* passes. |
 | Create owned residue after the fence-and-scan, or tear a session down while an in-flight part can still create it (the iteration-3 finding-1 race) | DST: fence a session to `Aborting`, then have a pre-fence in-flight part attempt an intent put; the put MUST fail `require(mpu == Open@E)` (no residue after the fence), and the terminal delete MUST NOT fire while the `sidx:` range is non-empty. A design whose intents carry no session precondition leaves an owned entry nothing can ever discover. |
 | Omit the placement from the `sidx:` value, so the reaper cannot compute orphan keys and drain cannot count in-flight fragments (the iteration-4 finding) | The reaper MUST orphan-mark an in-flight owned chunk's fragments from its `sidx:` value alone: assert the exact `orphan:<placement[i]>:<chunk>:<i>` keys are written for each `i`, and that `reconciliation_status` for a drained server holding an in-flight owned fragment is `Pending` (counted via the `staged` placement). A value with no placement can do neither. |
-| Delete the `sidx:` entry on teardown without covering a fragment that lands afterward, or bound the landing by the renewal loop instead of a write deadline (findings 3/5/6 late fragment) | DST: authorize a part's fragment write, then fence + reaper-walk the session (orphan-marking the full `staged` placement and deleting the `sidx:` entry), then let the authorized fragment land **after a delay approaching `G_orphan`**. Assert (a) the late fragment lands on an `orphan:`-covered position, and (b) the fragment write is `W_write`-bounded with `G_orphan > W_write + δ_clock` (**strict**), so it cannot land at or after its position's grace elapses even at the boundary tick; a design that sets `G_orphan == W_write` (or bounds the landing only by the renewal refusal, which does not cancel an in-flight write) can leave a straggler at/past grace, unevidenced (X49). |
+| Delete the `sidx:` entry on teardown without covering a fragment that lands afterward, or keep the covering evidence only until a deadline after the fence (findings 3/5/6 late fragment; #975) | Fence + reaper-walk the session (orphan-marking the full `staged` placement and deleting the `sidx:` entry), run GC passes with the clock far past the late-write deadline and `G_orphan`, and only then let the authorized fragment land at a position the entry named. Assert (a) the late fragment lands on an `orphan:`-covered position, and (b) GC kept that mark, byte-identical, through every pass because its event — the owned-staging walk's `<upload-id>:<epoch>` — is not a retirement token (the `event-may-await-write` arm, `crates/custodian/src/gc.rs:1084-1087`), so the fragment finds it and is reclaimed after the grace. `W_write` bounds a write's *acceptance*, not when it lands: a publication straddling the deadline (`WriteEffect::Unknown`, `crates/traits/src/lib.rs:1128-1141`) can land at any delay, so a design that sweeps the mark once a deadline has passed (or bounds the landing only by the renewal refusal, which does not cancel an in-flight write) leaves the straggler unevidenced (X49). Pinned by `crates/custodian/tests/multipart_session_terminal.rs` (E2 and its leg landing past every deadline) and `gc_mark_sweep.rs` B(viii); a landing at a position the walk did not mark is the residual owned by #1225 (E3). |
 | Complete a session without reclaiming a crashed in-flight part's owned residue (the iteration-3 finding-2 hole) | Crash one part upload mid-stream (owned `sidx:` residue, no `part:` record), then Complete the session naming other parts and let it reach `Completed` and terminal-delete: the reaper's **Completed-path** `sidx:` walk MUST reclaim the residue and observe the `sidx:<id>:` range **empty** before the terminal delete (which then discards the surviving `slot:` records outright — the crashed attempt still holds its slot; the teardown gate is the empty `sidx:` range, **never** an empty `slot:` range, §2). A Completed teardown that skips the `sidx:` walk strands the residue forever (outcome (a)). |
 | Cap `MAX_INFLIGHT_PARTS` on *live* parts only, letting crashed-part residue accumulate uncounted while the session stays `Open` (the iteration-2 F11a hole) | Crash a part upload mid-stream repeatedly against one `Open` session (no commit, no compensation, so no slot release): `UploadPart` MUST start refusing with `503` once all `MAX_INFLIGHT_PARTS` indices are held **by residue**, so that session's owned `sidx:` population never approaches `SCAN_CAP` and its per-session teardown scan cannot fail. A design that counts only live parts admits unbounded residue and `scan("sidx:<id>:")` eventually fails `ScanCapExceeded`. |
 | Treat a `CommitUnknownResult` on the **reserve** as a failure and claim a different index | DST: inject an unknown result on a slot reserve whose batch lands, then let the request continue. It MUST re-read `slot:<id>:<k>`, recognise its own `attempt_id`, and adopt that slot — the session's held-slot count MUST equal the number of live attempts, and repeated unknown outcomes MUST NOT walk the session up to `MAX_INFLIGHT_PARTS`. A design that probes a fresh index instead leaks the landed slot until teardown. |
@@ -1783,7 +1930,7 @@ garbage-with-a-sound-reclamation-path within `W_session`, not a fourth, forever-
 | Let two drainers re-stamp the same fragment's `orphan:` mark (iteration-7 finding 3) | DST: run the completing gateway's inline drain and a reaper pass concurrently over one session's owned `sidx:` range with a seeded interleaving that has both reach the same fragment. Assert the fragment's `orphaned_at_millis` after both passes equals the **first** mark's value, and that GC reclaims it on the original grace window. A drain that writes marks unguarded (no `require_absent`) re-stamps the clock, and a repeated race postpones reclamation without bound. |
 | Build the staged reference set `part:`-first, `sidx:`-second (no shared snapshot) | DST: begin a reference build, let it read a session's `part:` range, then commit an in-flight part (which deletes its `sidx:` entries and writes the part record), then let the build read `sidx:`. Every chunk of that part MUST still appear in the staged set — with the normative `sidx:`-then-`part:` order it is captured by the owned read; the reverse order captures it in neither, and `reconciliation_status` for the server holding those fragments wrongly reports `Satisfied`. |
 | Rely on the expiry sweep for staged residue | Run one deployed-configuration reconcile (`Defer`) after killing a part upload; the residue MUST still be reclaimed — by the reaper's reference arm, with no `--gc-expired-pending` attestation anywhere in the test. |
-| Bound the fragment write with a caller-side timeout only (no server-enforced deadline) | DST: authorize a fragment write, park it in the D server's accept queue past `W_write` (the caller has long since timed out), fence and reap the session, and let the parked write proceed. The D server MUST refuse it as past its deadline. A design that bounds only the caller's wait lets an accepted write land after its position's `orphan:` grace elapsed — the straggler is then unevidenced, which is what `G_orphan > W_write + δ_clock` was supposed to prevent (X49). |
+| Bound the fragment write with a caller-side timeout only (no server-enforced deadline) | DST: authorize a fragment write, park it in the D server's accept queue past `W_write` (the caller has long since timed out), fence and reap the session, and let the parked write proceed. The D server MUST refuse it as past its deadline. A design that bounds only the caller's wait lets a write parked in a server queue be *applied* at any delay. The refusal bounds acceptance only: a publication already under way can still straddle the deadline (`WriteEffect::Unknown`, `crates/traits/src/lib.rs:1128-1141`), and what keeps that straggler evidenced, at a position the owned-staging walk marked, is the retention of that mark — the walk's event is not a retirement token, so GC's fragment-less sweep keeps it (the `event-may-await-write` arm, `crates/custodian/src/gc.rs:1084-1087`) — not `G_orphan > W_write + δ_clock`; a position the walk did not mark is decision 5's residual (2), owned by #1225 (X49, #975). |
 | Let the expiry sweep touch owned entries | Stage a part with a *lapsed* lease under `ExpiredPendingPolicy::Reclaim` while its session is `Open`; assert the entry and its fragments survive. Deleting them is the #557 mid-flight-deletion defect with a new name. |
 | Register the owned entry after the fragments are written | Assert the **order** directly (a recording store fake: the `sidx:` owned-entry commit precedes the first fragment put), not merely that no un-indexed fragment was observed — the absence is what a passing test would show either way, the order is what makes it true (the rubric's *Absent or unsupported entries* rule against count-only assertions). |
 | Omit `skip_serializing_if` on the new `owner` field | Round-trip a legacy `pending:` entry (`owner = None`): `decode → encode` MUST be byte-identical, and a `renew_pending` against it MUST return `Committed`, not `Conflict` (`metadata.rs:748-758`); and round-trip a `sidx:` owned entry (`owner = Some`) through the conformance suite. |
@@ -2248,8 +2395,11 @@ has **observed the session's `sidx:` range empty**, which fenced intents keep tr
 refill it), so no in-flight part could still be creating owned residue (findings 1/2).
 
 **Invariant preserved.** (3) globally — with the reaper deployed, every state in §2 has a
-driver, and no residency is unbounded (`W_session`); and (2) — every staged byte's exit is the
-reaper's when no client provides one.
+driver, and no residency is unbounded (`W_session`), except the late-fragment residuals decision
+5 records (#975): the owned-staging walk's marks over positions no fragment reaches, a late
+fragment that walk did not mark, and a staged re-place's in-place rebuild that lands after its
+position's mark was swept are kept without bound until #1225 — storage leaks, never data loss;
+and (2) — every staged byte's exit is the reaper's when no client provides one.
 
 **Failure-mode table.**
 
@@ -2515,8 +2665,8 @@ lifecycle, and that one lifecycle never mixes sources.
 | Completing rollback | `mpu.fenced_at_millis` (stamped at the fence) | gateway (fence batch) | reaper (`W_completing`) | deployment wall clock |
 | In-flight part slot | `slot:` record `reserved_at_millis` (fixed, a progress instant) and `lease_expiry_millis` (renewed in flight by the same loop as the owned leases, `write.rs:474-500`) | write path / gateway (reserve, then renewals) | **the reaper**, as abandonment condition (i) — the stamp joins the progress maximum, the lease confers liveness before the first chunk exists (iteration-7 finding 2). The **cap** reads neither: it reads the key's existence | deployment wall clock |
 | Owned staging lease | `sidx:` entry `lease_expiry_millis` (owned entries) | write path, renewed in flight (`write.rs:474-500`) | **the reaper**, as abandonment condition (i)'s liveness input (an unexpired owned lease ⇒ live), *and* the in-flight renewal | deployment wall clock; **the clock guard is the session record's `clock_source`, read first** — the reaper skips a foreign-clocked session before ever reading its owned leases, so owned entries need no `clock_source` field of their own (the iteration-3 finding-6b fix); fail direction is safe (skew → false-positive reap → FU-4's fenced, bounded cost) |
-| Orphan grace | `orphan:` value written by the retirement/reaper drain | whoever drains (gateway inline or reaper) | GC (`gc.rs:171-176`, an inclusive `now − orphaned_at ≥ G_orphan`) | the same deployment wall clock, exactly as the overwrite path's `orphaned_at_millis` (`write.rs:305-313`). **Constraint: `G_orphan > W_write + δ_clock`** (strict, below), so a fragment authorized before a fence lands *strictly before* its position's grace elapses — never at the boundary tick GC's inclusive `≥` would already reclaim (finding 3) |
-| Fragment-write deadline | `W_write` — the fail-closed timeout on a fragment write to a D server (the rubric's *await discipline*, `AGENTS.md:181-183`) | write path **and the D server** | **both ends, and the table must say so (iteration-13 finding 6)**: the caller's fail-closed await abandons the write past the deadline, **and the D server refuses to apply a write whose deadline has passed** — a caller timeout does not un-queue a request the server has already accepted, so a caller-only rule leaves the server free to apply it after the orphan evidence's grace has elapsed. The knob table and the seeded regression already require both sites; this row described only the first | the same deployment wall clock; **coupled to orphan grace by the strict `G_orphan > W_write + δ_clock`** (`δ_clock` = the clock's resolution/skew margin) so no authorized fragment can land at or after its landing position's `orphan:` evidence is reclaimable (finding 3) |
+| Orphan grace | `orphan:` value written by the retirement/reaper drain | whoever drains (gateway inline or reaper) | GC (the `within-grace` arm, `gc.rs:805-813`, an inclusive `now − orphaned_at ≥ G_orphan`) | the same deployment wall clock, exactly as the overwrite path's `orphaned_at_millis` (`crates/core/src/write.rs:306-307`). **Constraint: `G_orphan > W_write + δ_clock`** (strict, below), so a fragment write authorized before a fence is *accepted* strictly before its position's grace elapses — never at the boundary tick GC's inclusive `≥` would already reclaim (finding 3). It does not bound when the bytes land (next row, #975): a late landing at a position the reaper's owned-staging walk marked stays evidenced because GC's fragment-less sweep keeps that walk's marks however old — their event is not a retirement token (the `event-may-await-write` arm, `gc.rs:1084-1087`) |
+| Fragment-write deadline | `W_write` — the fail-closed timeout on a fragment write to a D server (the rubric's *await discipline*, `AGENTS.md:196`) | write path **and the D server** | **both ends, and the table must say so (iteration-13 finding 6)**: the caller's fail-closed await abandons the write past the deadline, **and the D server refuses to apply a write whose deadline has passed** — a caller timeout does not un-queue a request the server has already accepted, so a caller-only rule leaves the server free to apply it after the orphan evidence's grace has elapsed. The knob table and the seeded regression already require both sites; this row described only the first | the same deployment wall clock; **coupled to orphan grace by the strict `G_orphan > W_write + δ_clock`** (`δ_clock` = the clock's resolution/skew margin) so no authorized fragment write is *accepted* at or after its landing position's `orphan:` evidence is reclaimable (finding 3). **Acceptance, not effect (#975):** both ends judge the deadline *before* publishing, but the publishing step (a `rename`, an object `PUT`) can straddle it, and the store then answers `WriteEffect::Unknown` and leaves the bytes (`crates/traits/src/lib.rs:1128-1141`), so the bytes can land at any delay. What evidences such a landing at a position the reaper's owned-staging walk marked is the retention of that mark — its event is not a retirement token, so GC's fragment-less sweep keeps it (the `event-may-await-write` arm, `gc.rs:1084-1087`; `gc_mark_sweep.rs` B(viii)); the cases that retention does not cover are decision 5's residuals, owned by #1225 |
 | Tombstone | `mpu.completed_at_millis` | gateway (flip batch) | reaper (`W_tombstone`) | deployment wall clock |
 
 No new clock *source* is introduced — every lifecycle is the deployment wall clock the overwrite
@@ -2586,7 +2736,7 @@ tested against; every row states what actually happens and what makes it so.
 | X46 (finding 6b) | A foreign-clocked session carries an owned entry whose lease *looks* local | The reaper reads the **session's** `clock_source` first and skips the session before evaluating the owned lease, so a skewed owned stamp is never trusted; owned entries need no clock field of their own | D6 (F10, finding 6b) |
 | X47 (iteration-4, adversary C) | Reconstruction/rebalance **repoints a committed segmented object's `seg:` fragment** (`P_old→P_new`) while a supersede/delete of that generation is in flight | The repoint **pre-marks `orphan:<P_new>` before writing the destination fragment**, then CASes `require(seg == prior)` **and** `require(inode == prior)`. **Repoint wins** (inode not yet superseded): it adopts `P_new` (deletes the pre-mark) and orphans the vacated `P_old`; a later supersede's key-range retirement re-reads the seg's **current** placement (`P_new`) at drain time and orphans it. **Repoint loses** (supersede advanced the inode first): the CAS is a no-op, the `P_new` pre-mark **stays**, so GC reclaims the abandoned destination fragment, and the drain orphans the seg's current placement (still `P_old`). On **either** branch every position is seg-referenced, pre-marked, or orphaned — no moved fragment is left unreferenced-and-unevidenced (outcome (a) closed; the earlier claim that the drain orphans the *pre-repoint* placement was the over-claim adversary C refuted, since a repoint could win before the supersede read) | D2, D7f (§1 `seg:` writers) |
 | X48 (iteration-4) | The committed reference build resolves many **segmented** objects; one max object alone adds ~1.78 M `(server, fragment)` pairs | Per-object resolution is a bounded `seg:<g>:<E>:` range (no scan crosses `SCAN_CAP`); the aggregate in-memory reference set grows with total committed fragments (as today — segmentation only lets one object contribute up to ~1.78 M pairs). It is **not** admission-bounded (durable data is not refusable) and is charged as a **capacity cost** with a reference-build-size telemetry + alarm (`W_ref_committed`), never a stranding/absorbing/over-map/over-envelope outcome | D7(e), D6 (FU-3) |
-| X49 (findings 3/5/6) | A part fragment authorized **before** the fence lands on disk **after** the reaper has orphan-marked and deleted its `sidx:` entry | Two properties close it: (1) the reaper orphan-marked the chunk's **full `staged` placement** (§1, fixed at intent), so the late fragment lands on an `orphan:`-covered position wherever it lands; and (2) the fragment write is a **fail-closed, `W_write`-bounded** await (`AGENTS.md:181-183`) — refusing to *renew* does not *cancel* it, so the deadline, not the renewal loop, is the bound — and the orphan grace satisfies the **strict** **`G_orphan > W_write + δ_clock`** under one clock, so the fragment lands **strictly before** its position's grace elapses (never at the boundary tick GC's inclusive `≥` check would already reclaim) and GC never reclaims the evidence before the late fragment is covered by it (outcome (a) closed). The renewal refusal (`write.rs:474-478`) is a supporting property (no *new* authorizations after the fence), not the bound | D5 (rule 1), D6, clock table |
+| X49 (findings 3/5/6) | A part fragment authorized **before** the fence lands on disk **after** the reaper has orphan-marked and deleted its `sidx:` entry | Two properties close it: (1) the reaper orphan-marked the chunk's **full `staged` placement** (§1, fixed at intent), so the late fragment lands on an `orphan:`-covered position wherever it lands *(for an entry that decodes with its placement intact — the note's second residual)*; and (2) *(superseded — see the #975 note that ends this cell)* the fragment write is a **fail-closed, `W_write`-bounded** await (`AGENTS.md:196`) — refusing to *renew* does not *cancel* it, so the deadline, not the renewal loop, is the bound — and the orphan grace satisfies the **strict** **`G_orphan > W_write + δ_clock`** under one clock, so the fragment lands **strictly before** its position's grace elapses (never at the boundary tick GC's inclusive `≥` check would already reclaim) and GC never reclaims the evidence before the late fragment is covered by it (outcome (a) closed). The renewal refusal (`crates/core/src/multipart/stage.rs:122-123`) is a supporting property (no *new* authorizations after the fence), not the bound. **Note (#975): property (2) does not hold of the landed code.** `W_write` bounds a write's *acceptance* at both ends, not when its bytes land: the publishing step can straddle the deadline, and the store answers `WriteEffect::Unknown` and leaves the bytes (`crates/traits/src/lib.rs:1128-1141`), so the fragment can land arbitrarily late, past its position's grace. What closes outcome (a) for a landing at a position the walk marked is **retention**: GC's fragment-less sweep keeps the reaper's owned-staging walk's marks however old, because their event, `<upload-id>:<epoch>`, is not a retirement token (the `event-may-await-write` arm, `crates/custodian/src/gc.rs:1084-1087`; `gc_mark_sweep.rs` B(viii)), so the mark is still there whenever the fragment lands (`multipart_session_terminal.rs`, E2's leg landing past every deadline). Two residuals remain, each a storage leak, never data loss: those marks are kept forever over positions no fragment ever reaches (an unbounded `orphan:` ledger), and a late fragment that lands, after the walk's listing, at a position the walk did not mark — the entry undecodable (E3) or its placement damaged where the write went (`crates/custodian/src/retirement.rs:184-188`) — is unmarked and kept forever. Owner: #1225 | D5 (rule 1), D6, clock table |
 | X50 (finding 4; revised by #671) | A single `PutObject` whose declared length cannot fit `MAX_MAP_CHUNKS` at the deployment's chunk size `c` | Refused from its headers with `400 EntityTooLarge`, naming the `MAX_MAP_CHUNKS × c` limit, before any byte is written — **never** silently segmented, because segmentation's staged publication needs an upload-id / `Completing@E` / epoch a single PUT has not got. There is no per-PUT chunk-size selection (PR #848 made the chunk size a deployment property), so this is the routine answer for any PUT past the ceiling; larger objects are multipart's | D7 (finding 4 carve-out) |
 | X51 (adversary B) | A GET reads a segmented object's root, then a concurrent supersede/delete retires that generation and the drain deletes its `seg:<g>:<E>:*` records mid-resolution | The **resolve-retry rule** (D7h): a segment read that returns absent re-reads the root; a changed/absent root ⇒ restart against the current root or `NoSuchKey`; an *unchanged* root with an absent segment ⇒ fail-closed (a live generation never loses a segment, since `seg:` deletion follows the root flip). No torn map is ever returned — the reader-transparency claim holds without a record-grace clock | D7h, D2 |
 | X52 (iteration-7 findings 1/4) | Two concurrent part commits for **different** part numbers race while a third part starts, all against one `Open` session | They **cannot conflict**: each commit's only writable session-scoped key is its **own** `slot:<id>:<k>` (deleted under `require(slot == prior)`), each start claims a *different* index under `require_absent`, and the shared session record is a **read** precondition. So there is no "benign collision" class to classify and no retry loop to bound — the iteration-6 shared-`sinf:`-counter design had both, with a false ≤ `MAX_INFLIGHT_PARTS`-round termination claim (fresh starts keep moving the counter) and a compensation branch that could discard a durable part. Compensation (`retire:bytes:{chunks}`) fires **only** for a genuine same-part loss (X10); a session in any **non-`Open`** state is **never** self-compensated — its residue and slots are the reaper's (X7), which is what keeps the release exactly-once; the one case a departed attempt *does* self-compensate is a session **rolled back to a newer `Open@E'`** (X108), where the reaper — which walks `sidx:` only for non-`Open` sessions — would otherwise never reach it | D5 (rule 2), §1 `slot:` |
@@ -2623,20 +2773,20 @@ tested against; every row states what actually happens and what makes it so.
 | X84 (iteration-11 finding 3) | This request's **own** renewal rewrites its slot between the part-commit batch's read and its commit | Once every liveness batch rewrites the slot, the request's renewal loop becomes a writer of the key its own commit preconditions on — producing "session `Open`, part unchanged, own slot moved" with **no prior release**, a state the commit classification treats as unreachable, so the protocol has neither a success response nor a bounded retry. Closed twice over: the request **quiesces and joins its renewal loop before building the commit batch** (its last renewal covering the `E_tx`-bounded commit deadline, so nothing lapses underneath), and a commit failing **only** its own slot precondition with the session still `Open@E` and the part unchanged is classified a **benign retry**, never the losing-writer compensation that would discard durable chunks | D5, X74, X83 |
 | X85 (iteration-11 finding 4) | A fully staged part is refused at commit by the cumulative `MAX_STAGED_CHUNKS` check | The refusal left the session `Open` and usable by design, but the only defined live-session compensation was for a same-part losing writer — so the refused attempt kept its `sidx:` records, its bytes **and its slot**. A client repeating the refusal (which "the session stays usable" invites) fills `MAX_INFLIGHT_PARTS` and turns that session into a permanent `503` with its bytes still protected. Every **post-staging local refusal** now routes through the same compensation batch as a losing writer — `retire:bytes:{chunks}`, the keyed slot release, its own `sidx:` deletes, under `require(mpu == Open@E)` — so a refusal is a bounded event with an exit | D4.4, D5 |
 | X86 (iteration-11 finding 5) | A crash lands between GC's `reclaiming` CAS and its `delete_fragment` | The ordering X61 introduced deliberately opens this window, so it must be specified rather than assumed away: a durable `reclaiming` value with the fragment still present. `reclaiming` is therefore a **third value variant** (`{ orphaned_at_millis, event, reclaiming: true }`) that `orphan_leases` **decodes** — rejecting it would abort the GC pass at its decode boundary, skipping it would make the fragment permanently unreclaimable — and reads as "reclamation already decided; resume it": re-issue the idempotent `delete_fragment`, then delete the key, with no re-evaluation of a grace test that already elapsed | D4.2, X61, X75 |
-| X87 (iteration-11 finding 6) | A failed attempt's teardown marks planned positions where **no fragment was ever written** | Marking the full planned placement is deliberate (it covers a straggler wherever it lands), but GC consumes an `orphan:` key only while iterating an actual `list_fragments()` result, so a mark with nothing beneath it is never visited and never deleted. `orphan:` is read by a **global** scan, so repeated partial uploads grow it past `SCAN_CAP` and halt GC deployment-wide — the F7 outcome by another route. GC now reclaims the marks themselves: positions in `orphan_leases` that no `list_fragments()` reported, once older than the late-write deadline **`W_repoint + W_write + δ_clock`** (X91 — a repoint pre-mark is legitimately fragment-less for `W_repoint`; retained before it, since that is the straggler window) **and only when the absence itself was observed after that deadline** (X96), deleted in the ordinary `B`-batches | D4.2, D5, X49 |
-| X88 (iteration-11 finding 7) | A repoint worker pauses **between** writing its pre-mark and authorizing the destination write, long enough for GC to reclaim the mark | GC ages the mark through `G_orphan`, CASes it `reclaiming`, deletes nothing (no fragment yet) and removes the mark; the resumed worker's write then lands with **no reference and no evidence** (outcome (a)). `W_write` cannot cover it — it bounds only the interval *after* authorization. The worker therefore **MUST NOT authorize the write if its own pre-mark is older than `W_repoint`**, with **`G_orphan > W_repoint + W_write + δ_clock`** strict. This is a caller-side deadline gating a **caller-side action**, which is sound — unlike the iteration-9 attempt to use one to bound when a *transaction applies* | D4.2, X61, X49 |
+| X87 (iteration-11 finding 6) | A failed attempt's teardown marks planned positions where **no fragment was ever written** | Marking the full planned placement is deliberate (it covers a straggler wherever it lands in that placement), but GC consumes an `orphan:` key only while iterating an actual `list_fragments()` result, so a mark with nothing beneath it is never visited and never deleted. `orphan:` is read by a **global** scan, so repeated partial uploads grow it past `SCAN_CAP` and halt GC deployment-wide — the F7 outcome by another route. GC now reclaims the marks themselves *(qualified by the #975 note that ends this cell)*: positions in `orphan_leases` that no `list_fragments()` reported, once older than the late-write deadline **`W_repoint + W_write + δ_clock`** (X91 — a repoint pre-mark is legitimately fragment-less for `W_repoint`; retained before it, since that is the straggler window) **and only when the absence itself was observed after that deadline** (X96), deleted in the ordinary `B`-batches. **Note (#975): as landed, whether the sweep deletes such a mark depends on its event.** A publication can straddle `W_write` (`WriteEffect::Unknown`), so GC keeps a non-`reclaiming` mark carrying an event other than a retirement token however old (the `event-may-await-write` arm, `crates/custodian/src/gc.rs:1084-1087`, reasoning at `gc.rs:287-302`; `gc_mark_sweep.rs` B(viii)); it sweeps a retirement drain's mark once its obligation is gone, accepting that a write still unsettled under it then lands unmarked and is kept (the `draining-retirement` arm, `gc.rs:1077-1083`; the trade in the sweep's doc on that arm, `gc.rs:1012-1028`) — for multipart, a staged re-place's in-place rebuild under the mark a later retirement of its part wrote (the session's teardown, a re-upload of its part number, or a Complete that leaves it unnamed; once a Complete has published it, the object's removal): decision 5's residual (3), #1225. The reaper's owned-staging walk marks with `<upload-id>:<epoch>`, not a token, so the marks this row describes are **kept, not swept**, and the ledger growth it set out to stop is still open for them — a storage leak, never data loss, owned by #1225 (decision 5's residual (1)) | D4.2, D5, X49 |
+| X88 (iteration-11 finding 7) | A repoint worker pauses **between** writing its pre-mark and authorizing the destination write, long enough for GC to reclaim the mark | *(As designed — see the #975 note that ends this cell.)* GC ages the mark through `G_orphan`, CASes it `reclaiming`, deletes nothing (no fragment yet) and removes the mark; the resumed worker's write then lands with **no reference and no evidence** (outcome (a)). `W_write` cannot cover it — it bounds only the interval *after* authorization. The worker therefore **MUST NOT authorize the write if its own pre-mark is older than `W_repoint`**, with **`G_orphan > W_repoint + W_write + δ_clock`** strict. This is a caller-side deadline gating a **caller-side action**, which is sound — unlike the iteration-9 attempt to use one to bound when a *transaction applies*. **Note (#975):** as landed, GC does not remove a fragment-less pre-mark: its grace arm reaches a mark only through a fragment some server lists (`crates/custodian/src/gc.rs:60-62`), and its fragment-less sweep keeps a pre-mark however old, its event being a per-move nonce, not a retirement token (the `event-may-await-write` arm, `gc.rs:1084-1087`). So this pause cannot strand the write today; the rule still binds the movers (`PreMarked::authorize`, `crates/custodian/src/premark.rs:497-510`), and the sweep needs it again once a mover's pre-mark event joins the swept set (for the staged re-place, deferred: #825) | D4.2, X61, X49 |
 | X89 (iteration-11 finding 8) | The bootstrap Create writes `mpuctl = { count: 1, max_sessions }`, omitting the schema's `profile` | Structural violations fail decoding rather than acquiring defaults ([ADR-0045][a45]), so the next Create or terminal decrement could not read or CAS the record — multipart admission wedged immediately after the very first session, on every fresh or upgraded store. The bootstrap shape is `{ count: 1, max_sessions, profile }`, matching the schema everywhere else. A one-field omission with a total-outage blast radius, and the same class of table-versus-prose drift the previous round's sweep was meant to catch | §1, D6, X76 |
 | X90 (iteration-12 finding 4) | One maximum segmented-object delete installs ~1.78 M `orphan:` marks and GC then runs | `orphan_leases` reads the whole prefix with a single `scan` (`gc.rs:315-330`) against `SCAN_CAP = 1,048,576`, and `scan` fails **whole**, with no partial result — so that one delete takes GC out permanently, **including the fragment-less-mark cleanup that is supposed to bound this very namespace**. The failure is self-sealing: the mechanism that would recover it is the mechanism it disables. `orphan:` therefore joins `retire:` as a namespace never read by a single scan — `scan_page` in cursor-keyed pages, sub-ranged by the key's `<dserver>` component so a page joins against that server's `list_fragments()`, mutations byte-budgeted per batch. The fan-out number is decision 4's own, so the cap was always exceeded; this proposal is what made it load-bearing | D4.2, D4, X70, traits seam |
-| X91 (iteration-12 finding 3) | GC's fragment-less-mark sweep meets a repoint **pre-mark** whose worker has not yet authorized its write | A pre-mark is *legitimately* fragment-less for up to `W_repoint` — that is what pre-marking before writing means — so sweeping at `W_write + δ_clock` deletes it out from under a worker still inside its budget; the worker then passes its own age check, authorizes the write, and strands it with no reference and no evidence (X88's hole, reopened by X87's sweep). The two rules landed in the same round and did not compose. The sweep's deadline is `W_repoint + W_write + δ_clock`, still strictly inside `G_orphan`; an implementation may tighten it per event kind, since the mark carries its identity | X87, X88, D4.2 |
+| X91 (iteration-12 finding 3) | GC's fragment-less-mark sweep meets a repoint **pre-mark** whose worker has not yet authorized its write | A pre-mark is *legitimately* fragment-less for up to `W_repoint` — that is what pre-marking before writing means — so sweeping at `W_write + δ_clock` deletes it out from under a worker still inside its budget; the worker then passes its own age check, authorizes the write, and strands it with no reference and no evidence (X88's hole, reopened by X87's sweep). The two rules landed in the same round and did not compose. The sweep's deadline is `W_repoint + W_write + δ_clock`, still strictly inside `G_orphan`; an implementation may tighten it per event kind, since the mark carries its identity. **Note (#975):** as landed, a non-`reclaiming` mark carrying an event other than a retirement token — a pre-mark included — is kept however old (the `event-may-await-write` arm, `crates/custodian/src/gc.rs:1084-1087`); past this deadline the sweep deletes only legacy and `reclaiming` marks, and a retirement drain's mark once its obligation is gone (the `draining-retirement` arm, `gc.rs:1077-1083`), so an in-place rebuild whose publication straddles its deadline past that sweep lands unmarked (decision 4.2's #975 paragraph, #1225) | X87, X88, D4.2 |
 | X92 (iteration-12 finding 5) | The last reference to a fragment carrying a **stale, already-expired** mark is removed, and GC runs before the drain refreshes that mark | The refresh is the drain's work and the drain is asynchronous, so GC sees unreferenced + expired, CASes `reclaiming`, and deletes — a GET overlapping the deletion gets none of the promised grace. X63's fix, relocated into its own gap. Serializing the refresh into the unreference batch is unavailable (that fan-out is precisely what `retire:` keeps out of it), so the **obligation itself becomes a protection class**: `protects()` is true for every position named by an installed, undrained `retire:bytes:` obligation. The stale mark is unactionable until the drain refreshes it, after which the fresh grace governs. Cost: reclamation waits for the drain — the direction this design accepts everywhere | D4.2, D2, X63 |
 | X93 (iteration-12 finding 1) | This request's own renewal moves its slot mid-commit, and the commit's classification reaches the "slot moved while `Open`" branch | X84 added the benign-retry rule but left decision 5's *classification* saying that branch can only mean this attempt's release already landed — so an implementation following it would re-read the part record, find nothing, and have no defined outcome (or worse, report success for a part that does not exist). The branch now splits on that re-read: own commit present ⇒ the X38 retry-of-a-committed-batch case, return success without re-releasing; absent or another attempt's ⇒ the **benign retry**. Quiescing makes the second arm unreachable in a conforming implementation; it exists so a non-conforming one degrades to a retry rather than a false success | D5, X84, X38 |
 | X94 (iteration-12 finding 2) | The classification-sweep test helper is run against a correct execution mid-handoff | "Exactly one class" is the wrong assertion and would fail on correct executions: this protocol **deliberately** overlaps protection across both handoffs — a published chunk is committed-referenced *and* still named by a staged `part:` record until `retire:records:{parts}` drains, and a retirement's marks precede its record deletions by construction. That overlap is what closes the gaps the source-before-destination orders exist to prevent (X67), so a disjointness assertion would pressure an implementer to remove the property that makes the handoffs safe. Invariant (2) is a **no-gaps** claim, not a partition: assert **at least one** safe class, and separately reject only genuinely incompatible pairs | Tests, D2, X67 |
 | X95 (iteration-12 finding 6) | An implementer follows decision 6's *other* foreign-clock failure-mode row (the finding-6b guard-ordering row) | A second row still said the reaper "MUST skip the whole session", so X82's correction of the first row left the contradiction intact one row down — and the rows are the artefacts tests are written from. Both rows now assert the same two-sided property: no timestamp-comparing judgment against a foreign-clocked session, **and** its clock-free teardown still runs. Two rows saying different things about the same guard is the drift class these rounds keep surfacing | D6, X71, X82 |
-| X96 (iteration-13 finding 5) | GC lists a D server, a fragment lands into that position afterwards but still inside its authorized deadline, and the same pass then judges the mark old enough to sweep | The listing is a **stale observation**, not proof of absence: treating it as proof deletes the evidence for a fragment that is about to exist, leaving it unreferenced and unevidenced — outcome (a), reached through the sweep added to bound the ledger. The deletion is therefore conditioned on the **observation**, not the mark: either the listing showing the position empty was taken after `orphaned_at + W_repoint + W_write + δ_clock`, or the sweep makes a fresh targeted existence check at delete time; a pass that can do neither leaves the mark for the next pass | X87, X91, D4.2 |
+| X96 (iteration-13 finding 5) | GC lists a D server, a fragment lands into that position afterwards but still inside its authorized deadline, and the same pass then judges the mark old enough to sweep | The listing is a **stale observation**, not proof of absence: treating it as proof deletes the evidence for a fragment that is about to exist, leaving it unreferenced and unevidenced — outcome (a), reached through the sweep added to bound the ledger. The deletion is therefore conditioned on the **observation**, not the mark: either the listing showing the position empty was taken after `orphaned_at + W_repoint + W_write + δ_clock`, or the sweep makes a fresh targeted existence check at delete time; a pass that can do neither leaves the mark for the next pass *(qualified by the #975 note that ends this cell)*. **Note (#975): either observation is necessary, not sufficient.** A publication can straddle `W_write` (`WriteEffect::Unknown`, `crates/traits/src/lib.rs:1128-1141`), so neither proves that a position stays empty under a mark written *ahead of* its fragment (`crates/custodian/src/gc.rs:287-302`, the doc on `LATE_WRITE_DEADLINE_MILLIS`). As landed, the post-deadline listing licenses the delete only for a mark written *after* its fragment — a legacy or `reclaiming` mark, an in-place repair aside (decision 4.2's #975 paragraph: deferred: #1100 when it lands in time, #1225 when its publication straddles) — and for a retirement drain's mark once its obligation is gone, where the sweep accepts the late landing (the `draining-retirement` arm, `gc.rs:1077-1083`; the trade in the sweep's doc on that arm, `gc.rs:1012-1028`): a staged re-place's in-place rebuild still in flight under the mark a later retirement of its part wrote (the session's teardown, a re-upload of its part number, or a Complete that leaves it unnamed; once a Complete has published it, the object's removal) lands after the sweep with no mark and no record — this row's outcome (a), a fragment GC keeps forever, a storage leak, never data loss (decision 5's residual (3), owned by #1225). A mark whose writer marks ahead of its fragment — a repoint pre-mark, or the reaper's owned-staging walk's mark, each non-`reclaiming` with an event that is not a retirement token — is kept however old (the `event-may-await-write` arm, `gc.rs:1084-1087`), so the sweep never deletes the evidence for that writer's straddling write | X87, X91, D4.2 |
 | X97 (iteration-13 finding 4) | The retirement drain falls behind under sustained deletes while GC needs to know which positions a pending obligation protects | X92 said `protects()` covers "every position named by an installed `retire:bytes:` obligation" — which requires **expanding** every pending obligation in memory, in the one namespace this design declines to bound by cardinality, with a single segmented generation expanding to ~1.78 M positions. The reconcile pass's memory becomes unbounded and GC OOMs or never finishes: a reader-safety window traded for a liveness failure of the whole collector. Pagination bounds each read, not the aggregate. The bounded form is a **keyed lookup** — an event's token *is* its obligation key, so the test is one `get` of `retire:bytes:<token(mark.event)>`, O(1) memory per position — and the residual stale-mark population (rollout skew, restore rewind) is **cleared once** by the upgrade and restore passes rather than protected against forever | X92, D4.2, D2 |
 | X98 (iteration-13 finding 3) | A drain batch of ~1,000 small `orphan:` marks, or an idle fence pinning tens of thousands of slot indices, runs against TiKV or FDB | `B` was derived from **bytes alone**, but the envelope is `10 MB / 5 s` and every backend applies preconditions and mutations **sequentially inside the transaction** (`metadata-tikv/src/lib.rs:1063-1095`, `metadata-fdb/src/lib.rs:1425-1438`). So a batch far under 5 MB can exceed the 5-second deadline and time out **indefinitely** — and a batch that always times out is stuck, not slow, so the drain step, fence or terminal delete it carries never completes at all. `B = min(B_bytes, B_ops)`, and for the batches that cannot be split (the terminal delete, the fence's pin) `B_ops` becomes a clamp on `MAX_INFLIGHT_PARTS` rather than on the batch | §3, D5, X77 |
 | X99 (iteration-13 finding 7) | A rolling change gives the **custodian** a smaller `W_ref` while old-profile sessions are live and old gateways still admit against the ledger | X76's profile check bound only admitters, which is the wrong process: the one that holds `W_ref` worth of chunk-refs is the **reconcile pass**. The custodian/reaper therefore compares its own profile with `prior.profile` and **fails closed with an alarm before constructing the reference set**, rather than discovering the mismatch as an OOM. The operator CAS gated on `count == 0` constrains the ledger, not any individual process's configuration, so it cannot substitute; `mpuctl` is now read by the custodian as well as by Create | D6 (**D-C**), X76, D2 |
-| X100 (iteration-13 finding 6) | A caller's `W_write` await expires while the D server has already accepted or queued the fragment write | A caller timeout does not un-queue an accepted request, so caller-only enforcement leaves the server free to apply the write after the orphan evidence's grace has elapsed — the straggler X49 closes only if **both** ends enforce. The knob table and the seeded regression already required the D-server refusal; the authoritative clock-lifecycle table described a caller-only abandonment, and the clock table is what a reader treats as the enumeration. Both sites are now named there | Clock table, X49, D4.2 |
+| X100 (iteration-13 finding 6) | A caller's `W_write` await expires while the D server has already accepted or queued the fragment write | A caller timeout does not un-queue an accepted request, so caller-only enforcement leaves the server free to apply the write after the orphan evidence's grace has elapsed — the straggler X49 closes only if **both** ends enforce *(qualified by the #975 note that ends this cell)*. The knob table and the seeded regression already required the D-server refusal; the authoritative clock-lifecycle table described a caller-only abandonment, and the clock table is what a reader treats as the enumeration. Both sites are now named there. **Note (#975):** both ends judge the deadline *before* publishing, so together they bound *acceptance*; neither bounds when a publication already under way lands (`WriteEffect::Unknown`, `crates/traits/src/lib.rs:1128-1141`). The straggler X49 describes is therefore evidenced, at a position the reaper's owned-staging walk marked, by the retention of that mark — the walk's event is not a retirement token, so GC's fragment-less sweep keeps it (the `event-may-await-write` arm, `gc.rs:1084-1087`) — not by the two-ended deadline; see X49's note for the residuals, owned by #1225 | Clock table, X49, D4.2 |
 | X101 (iteration-13 finding 8) | An ambiguous Create is re-driven after another Create or terminal delete moved `mpuctl` | Replaying the *identical* batch can never commit — its counter CAS is stale — so the recovery would spin forever with the upload id free and capacity available. The mutual exclusion that makes the retry safe comes from `require_absent(mpu:<id>)`, the **id**, not the whole batch: the retry re-reads `mpuctl`, re-checks `count < max_sessions` and the profile, and increments from the freshly read value | D6, X78 |
 | X102 (iteration-13 finding 9; revised by #671) | A lengthless `aws-chunked` streaming PUT reaches the single-PUT ceiling check | Refused `411 MissingContentLength` from its headers, before any body byte is read: every `aws-chunked` variant must declare `x-amz-decoded-content-length`, as S3 requires and AWS's SDKs and CLI always do, and the decoder holds the stream to it (refused as soon as it passes the declared length, and if it ends short). **Withdrawn:** the earlier size-independent `⌈5 GiB / MAX_MAP_CHUNKS⌉` chunk for lengthless streams — there is no per-PUT chunk size (PR #848), and ≈ 32.4 MiB is past the 16 MiB chunk ceiling every deployment runs under | D7 (finding 4), accepted costs |
 | X103 (iteration-13 findings 1/2) | An implementer reads decision 4.2's headline sentence, or sizes `MAX_INFLIGHT_PARTS` from its stated range | Two more table-versus-prose drifts. 4.2 still opened with the blanket "written only when absent — never re-stamped", the concurrency half alone, which asserted on its own re-opens the reader-safety hole the three-arm rule below it closes. And the `W_ref/2` arithmetic for `MAX_OWNED_FLEET` silently assumed `MAX_INFLIGHT_PARTS ≤ MAX_PARTS_PER_SESSION` while the knob's range never required it — at 10,000 parts against 20,000 slots and one chunk per part the owned term is two thirds of `W_ref`, not half. The headline now states the three-arm rule; the inequality is now a clamp | D4.2, D2, D6 |
@@ -2698,7 +2848,7 @@ tested against; every row states what actually happens and what makes it so.
 - `crates/custodian/src/gc.rs` — **reclamation intent precedes fragment destruction**: the sweep
   CASes `orphan:<pos>` to `reclaiming` and commits **before** `delete_fragment`, deleting the key
   afterwards as today (iteration-10 finding 1) — the ordering the adoption CAS's precondition
-  depends on; **`orphan_leases` and the mark sweep walk the ledger with `scan_page`, never one `scan`** (a single max-object retirement exceeds `SCAN_CAP`, iteration-12 finding 4); **`protects()` gains the pending-`retire:bytes:` class** (finding 5); plus the **three `orphan:` value variants** (legacy bare decimal, `{ orphaned_at_millis, event }`, and `{ …, reclaiming: true }` — findings 3 and 5, all three decoded, never rejected) and the **fragment-less mark sweep** (positions no `list_fragments()` reported, aged past `W_repoint + W_write + δ_clock` and observed absent *after* that deadline — findings 6, X91, X96) in `mark_orphaned`/`orphan_leases`.
+  depends on; **`orphan_leases` and the mark sweep walk the ledger with `scan_page`, never one `scan`** (a single max-object retirement exceeds `SCAN_CAP`, iteration-12 finding 4); **`protects()` gains the pending-`retire:bytes:` class** (finding 5); plus the **three `orphan:` value variants** (legacy bare decimal, `{ orphaned_at_millis, event }`, and `{ …, reclaiming: true }` — findings 3 and 5, all three decoded, never rejected) and the **fragment-less mark sweep** (positions no `list_fragments()` reported, aged past `W_repoint + W_write + δ_clock` and observed absent *after* that deadline — findings 6, X91, X96 — and, as landed, by event: a non-`reclaiming` mark carrying an event other than a retirement token is kept however old, the `event-may-await-write` arm, `gc.rs:1084-1087`, while legacy and `reclaiming` marks are swept, and a retirement drain's mark once its obligation is gone, the `draining-retirement` arm, `gc.rs:1077-1083`, accepting that a write still unsettled under it then lands unmarked and is kept (the sweep's doc on that arm, `gc.rs:1012-1028`) — an in-place rebuild's, decision 5's residual (3), #1225; #975) in `mark_orphaned`/`orphan_leases`.
 - `crates/core/src/write.rs` — staged placement (committed **and** in-flight owned) selects against
   `Topology::excluding(draining)` (`placement.rs:141-152`); `intent` writes the owned `sidx:`
   staging entry with the `WritePlan` placement in `staged` (finding 4) **preconditioned
@@ -2712,11 +2862,15 @@ tested against; every row states what actually happens and what makes it so.
   in the SAME batch** (iteration-10 finding 2 — the atomicity the reap fence's slot pin rests on) and
   **refuses rather than resurrects** once the session leaves `Open` (`write.rs:474-478`) — a
   *supporting* property that stops *new* fragment authorizations after the fence, **not** the
-  late-fragment bound. A fragment authorized *before* the fence is bounded by the fail-closed
-  **`W_write`** write deadline (the *await discipline* MUST, `AGENTS.md:181-183`; decision 5, not
-  the renewal loop), coupled to the orphan grace by the strict `G_orphan > W_write + δ_clock` so no
-  straggler lands unevidenced (findings 3/5/6); the live-session losing-writer compensation path
-  releases the slot.
+  late-fragment bound. A fragment write authorized *before* the fence is bounded in
+  **acceptance** by the fail-closed **`W_write`** write deadline (the *await discipline* MUST,
+  `AGENTS.md:196`; decision 5, not the renewal loop), coupled to the orphan grace by the strict
+  `G_orphan > W_write + δ_clock` (findings 3/5/6) — not in effect: a publication can straddle the
+  deadline (`WriteEffect::Unknown`), and a straggler at a position the reaper's owned-staging
+  walk marked stays evidenced because GC's fragment-less sweep keeps that walk's marks however
+  old, their event not being a retirement token (the `event-may-await-write` arm,
+  `gc.rs:1084-1087`); decision 5 names the residuals, owned by #1225 (#975); the live-session
+  losing-writer compensation path releases the slot.
 - `crates/custodian/src/gc.rs` — `ReferenceSet` gains the disjoint staged set (committed `part:`
   **and** in-flight owned `sidx:` fragments, built by bounded per-session ranges, finding 4) and
   resolves segmented maps by bounded `seg:` ranges; the expiry arm is unchanged (it scans only
@@ -2826,7 +2980,7 @@ obligation past the envelope — is disposed of as an accepted cost.
 |---|---|---|---|
 | **F1** absorbing state on publication CAS loss | **Eliminated** | D3: bounded retry, then fence release to `Open`; reaper rollback for a crashed completer; §2's exit table | After a concurrent `PutObject` wins, the session is never left in `Completing`; a state-machine test asserts every state has a taken exit |
 | **F2** staging-record disposal at publication | **Eliminated** | `retire:records:` installed in the flip batch; drained in bounded batches; the mode lives in the key | After Complete + full drain: `scan("part:<id>:")` is empty, and **no** `orphan:` record exists for any published chunk |
-| **F3** abort-race residue unreclaimable under `Defer` | **Eliminated** | D5: disjoint `sidx:` owned record, live-session loser compensation, reference-based per-session backstop; the expiry sweep scans only `pending:` and so never touches an owned entry | Kill a part upload, run the deployed configuration (`Defer`, no attestation): residue reclaimed within `W_session`; owned entries survive an expiry sweep while `Open` (they are not under `pending:`) |
+| **F3** abort-race residue unreclaimable under `Defer` | **Eliminated** | D5: disjoint `sidx:` owned record, live-session loser compensation, reference-based per-session backstop; the expiry sweep scans only `pending:` and so never touches an owned entry | Kill a part upload, run the deployed configuration (`Defer`, no attestation): residue reclaimed within `W_session` (a fragment landing after the teardown aside — decision 5 rule 1's residuals, storage leaks owned by #1225, #975); owned entries survive an expiry sweep while `Open` (they are not under `pending:`) |
 | **F4** obligation fan-out vs. the envelope | **Eliminated** | D4: retirement ledger for every superseding publication **and for `DeleteObject`/`DeleteObjects` of a large/segmented object** (finding 5 — `unlink` stops orphaning inline); D7 staged publication for the map itself | Overwrite **and delete** a max-size segmented object on FoundationDB: both return in one O(1) batch, and every commit in the batch inventory (including the drain) stays inside the envelope; a bulk `DeleteObjects` of 1,000 large/segmented objects installs its obligations in `≤ E_tx/2` byte-budgeted transactions (≈ 50 per commit), never one `1,000 × V ≈ 100 MB` over-envelope commit (X54) |
 | **F5** non-idempotent Complete / retry after unknown outcome (incl. the segment-write phase) | **Eliminated** | Flip + `Completed` in one batch; deterministic segment keys/content; the session record is the durable evidence; re-read protocol `traits/src/lib.rs:730-745`; tombstone window | Retry Complete after an injected `CommitUnknownResult` mid segment-write phase: exactly one publication, one obligation set, identical ETag, no double-written segment |
 | **F6** maintenance-pass visibility split | **Eliminated** (safety half); **bounded availability cost** (drain half) | D2's per-consumer table; staged placement excludes draining servers; drain bound re-derived as `W_session` | The wipe trace: drain a server holding staged fragments → `Pending`, never `Satisfied`. **Cost:** a drain waits up to `W_session`. **Follow-up:** FU-2 (urgent operator-forced staged evacuation) |
