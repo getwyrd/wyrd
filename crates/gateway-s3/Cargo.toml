@@ -36,9 +36,8 @@ crc32c.workspace = true
 # and delete nothing; delegating the whole grammar to a vetted parser (rather than a hand-rolled
 # well-formedness pass) is what makes that invariant structural instead of a list of point checks.
 roxmltree.workspace = true
-# The runtime that hosts the listener and the bounded-channel decode/read tasks.
+# The runtime that hosts the listener. The aws-chunked decoder spawns no task (#1192).
 tokio.workspace = true
-tokio-stream.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

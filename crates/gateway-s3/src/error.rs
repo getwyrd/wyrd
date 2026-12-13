@@ -256,6 +256,17 @@ pub(crate) fn classify(err: &BoxError) -> (StatusCode, &'static str, String) {
             ),
         };
     }
+    // The transport carrying an `aws-chunked` body ended or failed before the body its
+    // `Content-Length` declares had arrived (#1192): a client fault, answered as a body that
+    // does not match its declared length is below. Never published. The transport's own error
+    // is this one's source, so the log's cause chain still names it.
+    if err.downcast_ref::<streaming::IncompleteBody>().is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "IncompleteBody",
+            "the request body did not arrive whole".to_string(),
+        );
+    }
     match err.downcast_ref::<GatewayError>() {
         Some(GatewayError::Conflict) => (
             StatusCode::CONFLICT,
