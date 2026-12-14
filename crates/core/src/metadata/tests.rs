@@ -76,3 +76,37 @@ fn read_path_fragments_stays_liberal_for_malformed_placement() {
         vec![(0, 10), (1, 11), (2, 2), (3, 3), (4, 4), (5, 5)]
     );
 }
+
+#[test]
+fn bucket_record_round_trips_byte_identical_and_refuses_unknown_fields() {
+    // The record is immutable and object writes will `require` its exact bytes (ADR-0046
+    // decision 2), so decode → encode of the encoder's own output must give back the bytes
+    // stored — including the shape the existing test seeds write by hand.
+    let stored: &[u8] = br#"{"name":"photos","created_millis":1700000000123}"#;
+    let record: BucketRecord = decode(stored).expect("a well-formed bucket record");
+    assert_eq!(
+        record,
+        BucketRecord {
+            name: "photos".to_string(),
+            created_millis: 1_700_000_000_123,
+        }
+    );
+    assert_eq!(&encode(&record)[..], stored);
+    // A field the record does not have is a structural fault, refused at decode (ADR-0045).
+    let extra: &[u8] = br#"{"name":"photos","created_millis":1,"owner":"x"}"#;
+    assert!(decode::<BucketRecord>(extra).is_err());
+    // So is a missing one.
+    assert!(decode::<BucketRecord>(br#"{"name":"photos"}"#).is_err());
+    // Decoding does not pin the bytes: another field order or spacing decodes to the same
+    // record and re-encodes to the canonical bytes, not to the ones read. A precondition must
+    // name the bytes as read (the type's doc).
+    for other in [
+        &br#"{"created_millis":1700000000123,"name":"photos"}"#[..],
+        br#"{ "name": "photos", "created_millis": 1700000000123 }"#,
+    ] {
+        let decoded: BucketRecord = decode(other).expect("another spelling of the record");
+        assert_eq!(decoded, record);
+        assert_eq!(&encode(&decoded)[..], stored);
+        assert_ne!(&encode(&decoded)[..], other);
+    }
+}

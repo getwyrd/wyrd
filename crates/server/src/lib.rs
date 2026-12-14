@@ -37,17 +37,18 @@ use wyrd_core::multipart::{
 };
 use wyrd_core::{read, write};
 use wyrd_traits::{
-    ChunkId, CommitOutcome, Coordination, MetadataStore, PlacementChunkStore, Result,
+    ChunkId, CommitOutcome, Coordination, MetadataStore, PlacementChunkStore, Result, WriteBatch,
 };
 
 // The client-facing gateway seam this crate composes concretes behind (ADR-0010). The S3
 // wire surface (`wyrd-gateway-s3`) is generic over `ObjectGateway`; `Gateway` implements it.
 pub use wyrd_gateway_core::GatewayError;
 use wyrd_gateway_core::{
-    resolve_byte_range, ByteRange, ContainerGateway, ContentHash, ListedObject,
-    MultipartAbortAnswer, MultipartCompleteAnswer, MultipartCreateAnswer, MultipartGateway,
-    MultipartListPartsAnswer, MultipartListUploadsAnswer, MultipartUploadPartAnswer, NamedParts,
-    ObjectGateway, ObjectMeta, ObjectRead, RangeOutcome, RangeRead,
+    resolve_byte_range, ByteRange, ContainerCreateAnswer, ContainerGateway, ContentHash,
+    ListedObject, MultipartAbortAnswer, MultipartCompleteAnswer, MultipartCreateAnswer,
+    MultipartGateway, MultipartListPartsAnswer, MultipartListUploadsAnswer,
+    MultipartUploadPartAnswer, NamedParts, ObjectGateway, ObjectMeta, ObjectRead, RangeOutcome,
+    RangeRead,
 };
 
 /// The root inode every object key is bound under — a flat namespace at M0.
@@ -811,14 +812,57 @@ where
     C: PlacementChunkStore + Send + Sync + 'static,
     Co: Coordination + Send + Sync + 'static,
 {
+    /// CREATE a container (#1221, ADR-0046 decisions 1, 2 and 4): read its record, and if it is
+    /// absent commit a new one gated on `require_absent` in the same batch — the pattern of
+    /// multipart Create's admission (`wyrd_core::multipart`, `admission_batch`). The read alone
+    /// decides nothing: two creates can both read the record absent, and only the precondition
+    /// makes the store admit one of them, so the other's `Conflict` answers `AlreadyExists` and
+    /// the record stays the winner's bytes. The read spares an existing container a commit.
+    ///
+    /// A commit whose outcome is unknown (`CommitUnknownResult`) propagates as the error it is:
+    /// the record may or may not have landed, and answering either `Created` or
+    /// `AlreadyExists` would claim what this call does not know.
+    async fn create_container(&self, container: &str) -> Result<ContainerCreateAnswer> {
+        let key = metadata::bucket_key(container);
+        if self.meta.get(&key).await?.is_some() {
+            return Ok(ContainerCreateAnswer::AlreadyExists);
+        }
+        // The creation time is display data (ListBuckets' `CreationDate`), not a lifecycle
+        // stamp: no lease, expiry or GC reads it. It comes from the access layer's one
+        // wall-clock source, `now_millis`, the clock ADR-0047 publication times are stamped on.
+        let record = metadata::BucketRecord {
+            name: container.to_string(),
+            created_millis: now_millis(),
+        };
+        // deferred: #1226 — seeded Tier-0 DST of the bucket create race
+        let batch = WriteBatch::new()
+            .require_absent(key.clone())
+            .put(key, metadata::encode(&record));
+        match self.meta.commit(batch).await? {
+            CommitOutcome::Committed => Ok(ContainerCreateAnswer::Created),
+            // The record appeared between the read and the commit: a concurrent create won.
+            CommitOutcome::Conflict => Ok(ContainerCreateAnswer::AlreadyExists),
+        }
+    }
+
+    /// HEAD a container (#1221, ADR-0046 decision 4): `true` exactly when its record exists —
+    /// the same plain read [`list_container`](Self::list_container) makes first.
+    async fn head_container(&self, container: &str) -> Result<bool> {
+        Ok(self
+            .meta
+            .get(&metadata::bucket_key(container))
+            .await?
+            .is_some())
+    }
+
     /// LIST a container's objects (issue #507, ADR-0046): the bucket-existence read plus the
     /// per-bucket dirent scan, returned as the container's **complete**, lexicographically
     /// sorted key set. The wire layer computes `prefix`/`delimiter`/`max-keys`/pagination over
     /// this one sorted view (the seam names no S3 vocabulary — ADR-0010, ADR-0046 decision 6).
     async fn list_container(&self, container: &str) -> Result<Option<Vec<ListedObject>>> {
         // ADR-0046 decision 4: listing consults the bucket record (a plain read) FIRST, so an
-        // absent bucket answers `NoSuchBucket` rather than an empty listing. #511 writes the
-        // marker (CreateBucket); this issue only reads it. A present-but-empty bucket falls
+        // absent bucket answers `NoSuchBucket` rather than an empty listing. CreateBucket
+        // writes the marker (`create_container`, #1221). A present-but-empty bucket falls
         // through to an empty `Vec` (a `200` empty listing, not a `404`).
         if self
             .meta
