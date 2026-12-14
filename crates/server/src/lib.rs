@@ -45,8 +45,8 @@ use wyrd_traits::{
 pub use wyrd_gateway_core::GatewayError;
 use wyrd_gateway_core::{
     resolve_byte_range, ByteRange, ContainerCreateAnswer, ContainerGateway, ContentHash,
-    ListedObject, MultipartAbortAnswer, MultipartCompleteAnswer, MultipartCreateAnswer,
-    MultipartGateway, MultipartListPartsAnswer, MultipartListUploadsAnswer,
+    ListedContainer, ListedObject, MultipartAbortAnswer, MultipartCompleteAnswer,
+    MultipartCreateAnswer, MultipartGateway, MultipartListPartsAnswer, MultipartListUploadsAnswer,
     MultipartUploadPartAnswer, NamedParts, ObjectGateway, ObjectMeta, ObjectRead, RangeOutcome,
     RangeRead,
 };
@@ -853,6 +853,41 @@ where
             .get(&metadata::bucket_key(container))
             .await?
             .is_some())
+    }
+
+    /// LIST the containers (#1222, ADR-0046 decision 4): one scan of the `bucket:` prefix — the
+    /// `SCAN_CAP`-bounded, complete-or-`Err` `scan` [`list_container`](Self::list_container)
+    /// makes — each record decoded, then a sort by name, since `scan`'s order is unspecified.
+    /// The prefix is the record key's own (`bucket_key("")`): no object (a `dirent:`), no
+    /// multipart session and no other record shares it, so the answer is exactly the set of
+    /// bucket records, each once.
+    ///
+    /// A record that does not decode, or whose `name` is not the name its key carries, is a
+    /// structural fault and fails the listing (ADR-0045): listing it under either name, or
+    /// skipping it, would tell the client of a bucket set that is not the store's.
+    async fn list_containers(&self) -> Result<Vec<ListedContainer>> {
+        let records = self.meta.scan(&metadata::bucket_key("")).await?;
+        let mut listed = Vec::with_capacity(records.len());
+        for (raw_key, value) in &records {
+            let record: metadata::BucketRecord = metadata::decode(value)?;
+            if metadata::bucket_key(&record.name) != *raw_key {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "the bucket record under `{}` names the bucket `{}`",
+                        String::from_utf8_lossy(raw_key),
+                        record.name
+                    ),
+                )
+                .into());
+            }
+            listed.push(ListedContainer {
+                name: record.name,
+                created_millis: record.created_millis,
+            });
+        }
+        listed.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(listed)
     }
 
     /// LIST a container's objects (issue #507, ADR-0046): the bucket-existence read plus the

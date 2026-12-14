@@ -232,6 +232,17 @@ pub struct ListedObject {
     pub modified: Option<u64>,
 }
 
+/// One container in [`ContainerGateway::list_containers`]'s answer: its name and its creation
+/// time, as its record holds them (#1222, ADR-0046 decision 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedContainer {
+    /// The container's name.
+    pub name: String,
+    /// When the container was created, in milliseconds since the Unix epoch, as its record
+    /// holds it; the wire layer renders it (S3's `CreationDate`).
+    pub created_millis: u64,
+}
+
 /// The payload-integrity instruction a gateway hands its object-store for a streaming PUT.
 ///
 /// Neutral by design: a protocol that authenticated the body against a known hash (S3's
@@ -461,7 +472,8 @@ pub enum ContainerCreateAnswer {
 
 /// The **container** side of the gateway seam — ADR-0046 decision 6: [`ObjectGateway`] stays
 /// object-only and bucket-free, and container operations arrive as this narrow companion
-/// trait speaking container vocabulary (create, head and list now; delete arrives with #1224).
+/// trait speaking container vocabulary (create, head, list the containers and list one
+/// container's objects now; delete arrives with #1224).
 /// Implemented by `wyrd-server` at the composition root per ADR-0010; the S3 crate alone
 /// projects containers as buckets.
 pub trait ContainerGateway: Send + Sync + 'static {
@@ -490,6 +502,19 @@ pub trait ContainerGateway: Send + Sync + 'static {
     fn head_container(&self, container: &str) -> impl Future<Output = Result<bool>> + Send {
         let _ = container;
         std::future::ready(Ok(false))
+    }
+
+    /// Every container there is, **complete** and sorted by name, each with its creation time
+    /// (#1222, ADR-0046 decision 4: one scan of the container records plus a deterministic
+    /// sort). The set is exactly the set of container records: no object and no multipart
+    /// session is ever one. Like [`list_container`](Self::list_container), the answer is one
+    /// materialized, `SCAN_CAP`-bounded [`Vec`], and a scan past the cap is `Err`, never a
+    /// silently truncated list; any paging is the wire layer's, over this one sorted view.
+    ///
+    /// The default answers no containers, as [`head_container`](Self::head_container)'s default
+    /// answers that none exists: a gateway with no container concept has none.
+    fn list_containers(&self) -> impl Future<Output = Result<Vec<ListedContainer>>> + Send {
+        std::future::ready(Ok(Vec::new()))
     }
 
     /// List `container`'s **complete**, lexicographically-sorted object set — each key
