@@ -27,7 +27,7 @@
 //!   lines), the forms the client frames a body by, passes too.
 //! * **(B)** a wrong success fails the run (exit 4, FAIL): the relay answers `CopyObject` 200 with
 //!   a `<CopyObjectResult>` (the key it named left in place, nothing sent after it); answers
-//!   `GetBucketLocation` with a 200 head and cuts the body; flips one byte of a whole GET's body;
+//!   `CopyObject` with a 200 head and cuts the body; flips one byte of a whole GET's body;
 //!   flips one byte of a 206 body; answers the 64 KiB object's whole GET, and its ranged GET,
 //!   with a correctly framed 64 MiB body, which the client stops reading one byte past the
 //!   object or the span. After a wrong body the run sends nothing more, and every object it
@@ -1986,11 +1986,14 @@ async fn b_a_copy_object_answered_200_is_unexpected_support() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn b_a_get_bucket_location_200_cut_mid_body_is_still_unexpected_support() {
+async fn b_a_document_probe_200_cut_mid_body_is_still_unexpected_support() {
+    // `CopyObject`, the `unsupported` row whose S3 success is a document. Until #1222 this leg cut
+    // `GetBucketLocation`'s answer; that row is `supported, not checked (#735)` now, so smoke no
+    // longer sends its probe.
     let run_id = "smoke-b2";
     let gateway = start_gateway(BUILD, run_id).await;
     let policy: Policy = Arc::new(|request: &Request| {
-        if request.operation() == Operation::GetBucketLocation {
+        if request.operation() == Operation::CopyObject {
             // A 200 head declaring 200 bytes, 40 of them, then the connection closed.
             let mut cut = answer(
                 "200 OK",
@@ -2006,7 +2009,7 @@ async fn b_a_get_bucket_location_200_cut_mid_body_is_still_unexpected_support() 
     let relay = Relay::start(gateway.addr, policy).await;
     let ran = smoke(&relay, run_id, &[], &[]).await;
     ran.expect_code(EXIT_FAIL, "(B)(ii)");
-    ran.expect_in_output("fatal: unexpected-support on GetBucketLocation", "(B)(ii)");
+    ran.expect_in_output("fatal: unexpected-support on CopyObject", "(B)(ii)");
     assert!(
         !ran.both().contains("INCONCLUSIVE"),
         "(B)(ii): a 2xx head is never read as INCONCLUSIVE:\n{}",
