@@ -27,7 +27,7 @@ use wyrd_traits::{
 
 use crate::erasure;
 use crate::metadata::{
-    self, ChunkRef, EcScheme, InodeId, InodeRecord, InodeState, ObjectMeta, PendingEntry,
+    self, BucketPin, ChunkRef, EcScheme, InodeId, InodeRecord, InodeState, ObjectMeta, PendingEntry,
 };
 use crate::placement::{select_distinct_domains, SelectorError, Topology};
 
@@ -268,8 +268,13 @@ pub async fn write_fragments(chunks: &impl PlacementChunkStore, plan: &WritePlan
 /// or a lease a racing sweep reclaimed) fails closed with `Conflict` rather than publishing an
 /// object over fragments the custodian GC is free to reclaim. `now_millis` is the commit's own
 /// logical instant (the caller's clock at the commit point). See [`metadata::create_leased`].
+///
+/// `bucket` is the bucket the object is created in, as read: the create carries its existence
+/// precondition (ADR-0046 §4), so it lands only while the bucket's record holds those bytes.
+/// `None` for a write made in no bucket.
 pub async fn commit_create(
     meta: &impl MetadataStore,
+    bucket: Option<&BucketPin>,
     parent: InodeId,
     name: &str,
     inode_id: InodeId,
@@ -290,6 +295,7 @@ pub async fn commit_create(
     };
     metadata::create_leased(
         meta,
+        bucket,
         parent,
         name,
         inode_id,
@@ -320,8 +326,13 @@ pub async fn commit_create(
 /// The committed `modified` is ordered after the prior's ([`metadata::overwrite_modified`],
 /// #768): a plan with no `object_meta.modified` over a prior that has one is refused with
 /// [`metadata::UnstampedOverwrite`] and nothing is written.
+///
+/// `bucket` is the bucket the object is overwritten in, as read: the overwrite carries its
+/// existence precondition (ADR-0046 §4), so it lands only while the bucket's record holds those
+/// bytes. `None` for a write made in no bucket.
 pub async fn commit_overwrite(
     meta: &impl MetadataStore,
+    bucket: Option<&BucketPin>,
     inode_id: InodeId,
     prior: &InodeRecord,
     plan: &WritePlan,
@@ -329,6 +340,7 @@ pub async fn commit_overwrite(
 ) -> Result<CommitOutcome> {
     metadata::commit_chunk_map_superseding_leased(
         meta,
+        bucket,
         inode_id,
         prior,
         plan.chunk_refs(),
@@ -375,7 +387,7 @@ pub async fn write_new_object(
     let plan = plan_write(data, chunk_size, scheme, next_id)?;
     intent(meta, &plan, now_fn() + lease_ttl_millis).await?;
     write_fragments(chunks, &plan).await?;
-    let outcome = commit_create(meta, parent, name, inode_id, &plan, now_fn()).await?;
+    let outcome = commit_create(meta, None, parent, name, inode_id, &plan, now_fn()).await?;
     if outcome == CommitOutcome::Committed {
         release(meta, &plan).await?;
     }
@@ -413,7 +425,7 @@ pub async fn write_new_object_placed(
     plan.place(topology)?;
     intent(meta, &plan, now_fn() + lease_ttl_millis).await?;
     write_fragments(chunks, &plan).await?;
-    let outcome = commit_create(meta, parent, name, inode_id, &plan, now_fn()).await?;
+    let outcome = commit_create(meta, None, parent, name, inode_id, &plan, now_fn()).await?;
     if outcome == CommitOutcome::Committed {
         release(meta, &plan).await?;
     }

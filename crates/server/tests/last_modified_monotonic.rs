@@ -86,7 +86,7 @@ use wyrd_chunkstore_fs::FsChunkStore;
 use wyrd_coordination_mem::MemCoordination;
 use wyrd_core::metadata::{self, encode, inode_key, EcScheme, InodeRecord, InodeState, ObjectMeta};
 use wyrd_core::write;
-use wyrd_gateway_core::{ContentHash, ObjectGateway};
+use wyrd_gateway_core::{ContainerCreateAnswer, ContainerGateway, ContentHash, ObjectGateway};
 use wyrd_gateway_s3::sigv4::{format_amz_date, sign, Credentials as GatewayCredentials};
 use wyrd_gateway_s3::{S3Config, S3Gateway};
 use wyrd_metadata_redb::RedbMetadataStore;
@@ -104,8 +104,10 @@ const MINUTE: u64 = 60 * SECOND;
 const HOUR: u64 = 60 * MINUTE;
 const DAY: u64 = 24 * HOUR;
 
-/// The key legs (1)–(6) address through `ObjectGateway`.
-const KEY: &str = "doc";
+/// The key legs (1)–(6) address through `ObjectGateway`: `doc` in [`BUCKET`], which
+/// [`gateway_over`] creates, since an object verb answers `NoSuchContainer` in a bucket with no
+/// record (ADR-0046 decision 4, #1223).
+const KEY: &str = "stamps/doc";
 /// Same-size bodies: a same-size overwrite is the case a size-and-mtime sync tool misses.
 const OLD: &[u8] = b"old-bytes-of-file";
 const NEW: &[u8] = b"NEW-BYTES-OF-FILE";
@@ -194,7 +196,7 @@ async fn seed_file(
             .await
             .expect("fan out");
         assert_eq!(
-            write::commit_create(meta, ROOT, name, inode, &plan, NOW)
+            write::commit_create(meta, None, ROOT, name, inode, &plan, NOW)
                 .await
                 .expect("commit"),
             CommitOutcome::Committed
@@ -210,13 +212,21 @@ fn gateway(meta: RedbMetadataStore, chunks: FsChunkStore) -> TestGateway {
     Gateway::new(meta, chunks, MemCoordination::new()).with_chunk_size(CHUNK)
 }
 
-/// A gateway over a store holding `KEY` stamped `modified` (or nothing, for a create).
+/// A gateway over a store holding `KEY` stamped `modified` (or nothing, for a create), with
+/// [`BUCKET`] created through the gateway's CreateBucket (#1221).
 async fn gateway_over(prior: Option<u64>) -> (TestGateway, tempfile::TempDir) {
     let (meta, chunks, dir) = backends();
     if let Some(modified) = prior {
         seed_file(&meta, &chunks, 1_001, KEY, OLD, modified).await;
     }
-    (gateway(meta, chunks), dir)
+    let gw = gateway(meta, chunks);
+    assert_eq!(
+        bounded("creating the bucket", gw.create_container(BUCKET))
+            .await
+            .expect("create the bucket"),
+        ContainerCreateAnswer::Created
+    );
+    (gw, dir)
 }
 
 /// PUT `data` under `KEY` through one of the two gateway PUT paths; returns the new ETag.
@@ -418,6 +428,7 @@ async fn overwrite(
             Api::SupersedingLeased => {
                 metadata::commit_chunk_map_superseding_leased(
                     store,
+                    None,
                     ID,
                     &prior,
                     vec![],

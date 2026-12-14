@@ -117,6 +117,7 @@ fn run(cluster_file: String) {
     use wyrd_gateway_s3::{S3Config, S3Gateway};
     use wyrd_metadata_fault_conformance::nemesis::{ClockSkewLeg, PartitionLeg, ProcessPauseLeg};
     use wyrd_metadata_fdb::FdbMetadataStore;
+    use wyrd_server::consistency_observable::ObservableS3Client;
     use wyrd_server::Gateway;
 
     const ACCESS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
@@ -176,6 +177,22 @@ fn run(cluster_file: String) {
         tokio::spawn(async move {
             server.serve(listener).await.expect("serve");
         });
+        // The bucket every pool drives, created over the wire as a client does: an object PUT
+        // in a bucket with no record answers `404 NoSuchBucket` (ADR-0046 decision 4, #1223).
+        // Before the nemesis, so the fault window holds workload ops only. The same client call
+        // `consistency_observable.rs` and `consistency_workload.rs` make against redb.
+        ObservableS3Client::new(
+            addr,
+            "wyrd-consistency-run",
+            Credentials {
+                access_key_id: ACCESS_KEY.to_string(),
+                secret_access_key: SECRET_KEY.to_string(),
+            },
+            "us-east-1",
+        )
+        .create_bucket(std::time::Duration::from_secs(30))
+        .await
+        .expect("CreateBucket the pools' bucket");
         std::mem::forget(dir);
         addr
     });

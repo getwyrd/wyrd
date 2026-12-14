@@ -464,6 +464,14 @@ fn the_recognised_error_classes_keep_their_s3_codes() {
     assert_eq!(classify(&conflict).0, StatusCode::CONFLICT);
     assert_eq!(classify(&conflict).1, "OperationAborted");
 
+    // An object verb in a bucket with no record (ADR-0046 decision 4, #1223) is S3's missing
+    // bucket, never a missing key and never the `500` an unrecognised error falls through to.
+    let no_bucket: BoxError = Box::new(GatewayError::NoSuchContainer);
+    assert_eq!(
+        (classify(&no_bucket).0, classify(&no_bucket).1),
+        (StatusCode::NOT_FOUND, "NoSuchBucket")
+    );
+
     let mismatch: BoxError = Box::new(GatewayError::PayloadMismatch);
     assert_eq!(classify(&mismatch).0, StatusCode::BAD_REQUEST);
     assert_eq!(classify(&mismatch).1, "XAmzContentSHA256Mismatch");

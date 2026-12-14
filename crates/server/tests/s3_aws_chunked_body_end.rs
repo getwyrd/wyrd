@@ -89,6 +89,33 @@ async fn start_gateway() -> (SocketAddr, tempfile::TempDir) {
     tokio::spawn(async move {
         server.serve(listener).await.expect("serve");
     });
+    // The object verbs need their bucket's record (ADR-0046 decision 4, #1223): create it over
+    // S3, as a client does (CreateBucket, #1221).
+    let signed = sign(
+        "PUT",
+        "/wyrd-bucket",
+        "",
+        &addr.to_string(),
+        &format_amz_date(SystemTime::now()),
+        b"",
+        &creds(),
+        REGION,
+        "s3",
+    );
+    let headers = vec![
+        ("authorization".to_string(), signed.authorization),
+        ("x-amz-date".to_string(), signed.amz_date),
+        ("x-amz-content-sha256".to_string(), signed.content_sha256),
+    ];
+    // Held to a bound as a whole (`exchange` bounds only its read), so a gateway that never
+    // answers fails set-up instead of hanging it.
+    let created = tokio::time::timeout(
+        Duration::from_secs(30),
+        exchange(addr, &head("PUT", "/wyrd-bucket", addr, &headers, 0), b""),
+    )
+    .await
+    .expect("CreateBucket wyrd-bucket answered within 30s");
+    assert_eq!(created.status, 200, "CreateBucket wyrd-bucket: {created:?}");
     (addr, dir)
 }
 

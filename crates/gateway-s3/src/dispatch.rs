@@ -139,6 +139,12 @@ where
                     &format!("the `{sub}` S3 subresource/operation is not supported"),
                 );
             }
+            // Each key is deleted as `{bucket}/{key}`, so a decoded bucket containing `/` is
+            // refused as the object verbs refuse it (#1223), before the body is read:
+            // `POST /b%2Fa?delete` names no bucket, and never deletes `b/a/{key}` in bucket `b`.
+            if bucket_name.contains('/') {
+                return invalid_bucket_name(request_id);
+            }
             return delete_objects(&state, request_id, &bucket_name, payload, body).await;
         }
         // The bucket path MUST still classify its query first: only a listing form
@@ -230,6 +236,16 @@ where
         return query_route_response(&state, request_id, target, request, route).await;
     }
 
+    // A decoded bucket containing `/` names no bucket, and `/b%2Fa/k` names the same flat object
+    // as `/b/a/k`. GET, HEAD and DELETE refuse it here, before the gateway is asked anything; the
+    // PUT arm refuses it after its CopyObject guard (#620). The gateway finds an object's bucket
+    // at the key's first `/` (#1223; ADR-0046 decision 6 keeps buckets off the object seam), so
+    // without this a read or delete of `/b%2Fa/k` would act in bucket `b` while bulk
+    // DeleteObjects on `/b%2Fa` refuses bucket `b/a`. The object stays reachable as `/b/a/k`.
+    if bucket_name.contains('/') && matches!(method, Method::GET | Method::HEAD | Method::DELETE) {
+        return invalid_bucket_name(request_id);
+    }
+
     match method {
         Method::PUT => {
             // `x-amz-copy-source` marks this PUT as a CopyObject request (issue #504), not an
@@ -265,7 +281,8 @@ where
             // key are joined into one flat key. So `/b%2Fa/k` would store the same object as
             // `/b/a/k` while the key measured below is only `k` — a way round the length
             // limit. S3 bucket names cannot contain `/`, so a decoded bucket that does is
-            // refused outright (every multipart route refuses it the same way).
+            // refused outright (every other object verb, bulk DeleteObjects and every multipart
+            // route refuse it the same way).
             if bucket_name.contains('/') {
                 return invalid_bucket_name(request_id);
             }
@@ -498,7 +515,7 @@ pub(crate) struct RoutedRequest<'a> {
 }
 
 /// `400 InvalidBucketName` for a bucket name that decoded to contain `/`, which no S3 bucket
-/// name can: the answer of the object PUT arm and of every multipart route.
+/// name can: the answer of every object verb, of bulk DeleteObjects and of every multipart route.
 fn invalid_bucket_name(request_id: RequestId) -> Response {
     error_response(
         request_id,

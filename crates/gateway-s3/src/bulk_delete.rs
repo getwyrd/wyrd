@@ -7,7 +7,9 @@ use wyrd_traits::{BoxError, ErrorClass};
 
 use crate::access_log::{worst_class, PartialFailure};
 use crate::crypto;
-use crate::error::{classify, error_response, record_gateway_error, xml_escape};
+use crate::error::{
+    classify, error_response, gateway_error_response, record_gateway_error, xml_escape,
+};
 use crate::listing::list_response;
 use crate::request_id::RequestId;
 use crate::sigv4;
@@ -148,7 +150,8 @@ pub(crate) fn malformed_xml(request_id: RequestId) -> Response {
 /// Bulk **DeleteObjects** (issue #509): `POST /bucket?delete` with an XML `<Delete>` body of
 /// keys. Deletes each named key over the existing idempotent single-object seam and answers a
 /// `200` S3 `<DeleteResult>` — a per-key `<Deleted>` (removed AND absent keys, S3 delete being
-/// idempotent) or `<Error>` — honouring `<Quiet>`.
+/// idempotent) or `<Error>` — honouring `<Quiet>`. In a bucket with no record it deletes nothing
+/// and answers `404 NoSuchBucket` (ADR-0046 decision 4, #1223).
 ///
 /// **The one destructive-path invariant** (the re-plan's whole point): any body that is not a
 /// well-formed `<Delete>` document is `400 MalformedXML` and touches NO key. Well-formedness is
@@ -240,6 +243,24 @@ where
             );
         }
     };
+
+    // The bucket must exist (ADR-0046 decision 4, #1223): a bulk delete in a bucket with no
+    // record is S3's whole-request `404 NoSuchBucket`, not a `200` of per-key rows. A plain read,
+    // as HeadBucket makes; each per-key delete below still commits under the bucket record's
+    // exact bytes, so a bucket removed during the fan-out removes nothing more, and those keys
+    // answer per-key `NoSuchBucket` rows.
+    match state.gateway.head_container(bucket).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return error_response(
+                request_id,
+                StatusCode::NOT_FOUND,
+                "NoSuchBucket",
+                "the specified bucket does not exist",
+            )
+        }
+        Err(err) => return gateway_error_response(request_id, &err),
+    }
 
     // Fan out over the existing idempotent single-object delete seam (the object DELETE arm,
     // :1755): `delete_object` returns `Ok(_)` for both a removed and an already-absent key (S3

@@ -114,7 +114,7 @@ async fn redb_overwrite_cas_classifies_the_stale_writer_as_conflict() {
     let v0 = write::plan_write(b"v0", CHUNK, RS, ids_from(1)).unwrap();
     write::intent(&*meta, &v0, LEASE_EXPIRY).await.unwrap();
     write::write_fragments(&*chunks, &v0).await.unwrap();
-    write::commit_create(&*meta, 0, "obj", 1, &v0, 0)
+    write::commit_create(&*meta, None, 0, "obj", 1, &v0, 0)
         .await
         .unwrap();
     write::release(&*meta, &v0).await.unwrap();
@@ -137,7 +137,7 @@ async fn redb_overwrite_cas_classifies_the_stale_writer_as_conflict() {
             // The terminal commit-point CAS against the (possibly now-stale) `prior`.
             // `orphaned_at_millis = 0`: this race exercises the commit point, not the
             // overwrite-reclaim grace stamp (#364), so any value is fine here.
-            let outcome = write::commit_overwrite(&*meta, 1, &prior, &plan, 0)
+            let outcome = write::commit_overwrite(&*meta, None, 1, &prior, &plan, 0)
                 .await
                 .unwrap();
             if outcome == CommitOutcome::Committed {

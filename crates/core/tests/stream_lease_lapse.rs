@@ -180,7 +180,7 @@ fn mid_upload_lapse_aborts_the_stream_and_publishes_nothing() {
         // genuinely falsifiable: the base tree resurrects the lease, returns `Ok`, and this
         // commit publishes the new version.
         if let Ok(plan) = &result {
-            let _ = write::commit_overwrite(&meta, inode_id, &prior, plan, 2 * TTL).await;
+            let _ = write::commit_overwrite(&meta, None, inode_id, &prior, plan, 2 * TTL).await;
         }
 
         // BINDING #1 — the upload must FAIL: the renewal cannot resurrect the swept lease.
@@ -258,7 +258,7 @@ fn eof_window_lapse_refuses_at_commit_and_publishes_nothing() {
         );
 
         // The commit must REFUSE (Conflict, not Committed) — the leases are gone.
-        let outcome = write::commit_overwrite(&meta, inode_id, &prior, &plan, 2 * TTL)
+        let outcome = write::commit_overwrite(&meta, None, inode_id, &prior, &plan, 2 * TTL)
             .await
             .unwrap();
         assert_ne!(
@@ -301,7 +301,7 @@ fn present_but_expired_leases_refuse_at_commit_and_publish_nothing() {
         );
 
         // Commit at an instant past every lease's expiry (TTL): expiry <= now → refuse.
-        let outcome = write::commit_overwrite(&meta, inode_id, &prior, &plan, 2 * TTL)
+        let outcome = write::commit_overwrite(&meta, None, inode_id, &prior, &plan, 2 * TTL)
             .await
             .unwrap();
         assert_ne!(
@@ -352,7 +352,7 @@ fn commit_refuses_at_exact_lease_deadline() {
 
         // Commit at EXACTLY the lease deadline (now == expiry == TTL). expiry <= now is true, so
         // a lease is dead at its deadline — the reaper's own contract — and the commit refuses.
-        let outcome = write::commit_overwrite(&meta, inode_id, &prior, &plan, TTL)
+        let outcome = write::commit_overwrite(&meta, None, inode_id, &prior, &plan, TTL)
             .await
             .unwrap();
         assert_ne!(
@@ -389,7 +389,7 @@ fn live_overwrite_still_commits_and_reads_back_the_new_version() {
         .unwrap();
 
         // Commit while the leases are live (now = TTL/2 < expiry = TTL): the guard must pass.
-        let outcome = write::commit_overwrite(&meta, inode_id, &prior, &plan, TTL / 2)
+        let outcome = write::commit_overwrite(&meta, None, inode_id, &prior, &plan, TTL / 2)
             .await
             .unwrap();
         assert_eq!(

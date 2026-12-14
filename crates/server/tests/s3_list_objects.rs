@@ -36,13 +36,11 @@
 //! always carries a query, so the canonical (sorted, encoded) query is signed — an EMPTY-query
 //! signature (the peer object-metadata harness's default) would 403.
 //!
-//! The `bucket:{name}` existence marker (ADR-0046) is seeded **directly** on the
-//! `MetadataStore` — the record CreateBucket (#511) will write, which this issue only reads
-//! — committed BEFORE the store is moved into `Gateway::new` (`Gateway` owns it privately).
-//! The marker is written as **raw** key/value bytes, so this test imports **no new production
-//! symbol**: on the wave base the bucket-only GET is rejected with `400 InvalidRequest`
-//! before any listing logic (`split_bucket_key` returns `None`), so every assertion here
-//! fails by **assertion**, not a compile error (C4-verify red leg).
+//! Each bucket's `bucket:{name}` record (ADR-0046) is created over the wire by S3
+//! CreateBucket (#1221) once the gateway serves, so this test imports **no production symbol**
+//! beyond the gateway it serves: on the wave base the bucket-only GET is rejected with
+//! `400 InvalidRequest` before any listing logic (`split_bucket_key` returns `None`), so every
+//! assertion here fails by **assertion**, not a compile error (C4-verify red leg).
 
 #![forbid(unsafe_code)]
 // wall-clock exempt (test crate): SigV4 request dates / lease stamps against a
@@ -54,7 +52,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use aws_sdk_s3::config::{Credentials as SdkCredentials, Region};
 use aws_sdk_s3::error::ProvideErrorMetadata;
@@ -69,35 +67,20 @@ use wyrd_gateway_s3::sigv4::{format_amz_date, sign, Credentials as GatewayCreden
 use wyrd_gateway_s3::{S3Config, S3Gateway};
 use wyrd_metadata_redb::RedbMetadataStore;
 use wyrd_server::Gateway;
-use wyrd_traits::{MetadataStore, WriteBatch};
 
 const ACCESS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
 const SECRET_KEY: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
 const REGION: &str = "us-east-1";
+/// How long one CreateBucket of the fixture's set-up may take before the test fails.
+const CREATE_BUCKET_BOUND: Duration = Duration::from_secs(30);
 
-/// Seed a `bucket:{name}` existence marker directly on the store (ADR-0046 decision 1). Raw
-/// key/value bytes on purpose — listing only reads the marker for **presence** — so this test
-/// imports no new production symbol and the C4-verify red leg fails by assertion. Committed
-/// as a blind put BEFORE the store is moved into `Gateway::new`.
-async fn seed_bucket(meta: &RedbMetadataStore, name: &str) {
-    let key = format!("bucket:{name}").into_bytes();
-    let value = format!("{{\"name\":\"{name}\",\"created_millis\":0}}").into_bytes();
-    meta.commit(WriteBatch::new().put(key, value))
-        .await
-        .expect("commit bucket marker");
-}
-
-/// Start the S3 gateway on an ephemeral loopback port with each named bucket's marker
-/// pre-seeded. The `TempDir` is returned so the caller keeps the chunk store alive.
+/// Start the S3 gateway on an ephemeral loopback port with each named bucket created over the
+/// wire (S3 CreateBucket). The `TempDir` is returned so the caller keeps the chunk store alive.
 async fn start_gateway(buckets: &[&str]) -> (SocketAddr, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("temp dir");
-    let meta = RedbMetadataStore::in_memory().expect("redb");
-    for b in buckets {
-        seed_bucket(&meta, b).await;
-    }
     let gateway = Arc::new(
         Gateway::new(
-            meta,
+            RedbMetadataStore::in_memory().expect("redb"),
             FsChunkStore::open(dir.path()).expect("fs store"),
             MemCoordination::new(),
         )
@@ -113,6 +96,16 @@ async fn start_gateway(buckets: &[&str]) -> (SocketAddr, tempfile::TempDir) {
     tokio::spawn(async move {
         server.serve(listener).await.expect("serve");
     });
+    // Each create is held to `CREATE_BUCKET_BOUND`: this client sets no operation deadline, so a
+    // gateway that never answers fails set-up instead of hanging it.
+    let client = sdk_client(addr);
+    for b in buckets {
+        let create = client.create_bucket().bucket(*b).send();
+        let Ok(created) = tokio::time::timeout(CREATE_BUCKET_BOUND, create).await else {
+            panic!("CreateBucket {b}: no answer within {CREATE_BUCKET_BOUND:?}");
+        };
+        created.unwrap_or_else(|e| panic!("CreateBucket {b}: {e:?}"));
+    }
     (addr, dir)
 }
 

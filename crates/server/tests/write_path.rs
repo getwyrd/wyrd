@@ -176,7 +176,7 @@ fn crash_between_commit_and_release_leaves_entries_the_sweep_reclaims() {
 
         write::intent(&meta, &plan, NOW + TTL).await.unwrap();
         write::write_fragments(&chunks, &plan).await.unwrap();
-        let outcome = write::commit_create(&meta, ROOT, "file", 1, &plan, NOW)
+        let outcome = write::commit_create(&meta, None, ROOT, "file", 1, &plan, NOW)
             .await
             .unwrap();
         assert_eq!(outcome, CommitOutcome::Committed);
@@ -238,10 +238,10 @@ fn exactly_one_overwrite_wins_under_a_concurrent_writer() {
             write::write_fragments(&chunks, &plan_b).await.unwrap();
 
             // They race to commit on the same prior; exactly one wins.
-            let a = write::commit_overwrite(&meta, 1, &prior, &plan_a, 0)
+            let a = write::commit_overwrite(&meta, None, 1, &prior, &plan_a, 0)
                 .await
                 .unwrap();
-            let b = write::commit_overwrite(&meta, 1, &prior, &plan_b, 0)
+            let b = write::commit_overwrite(&meta, None, 1, &prior, &plan_b, 0)
                 .await
                 .unwrap();
             assert_eq!(a, CommitOutcome::Committed, "seed {seed}");
@@ -280,10 +280,10 @@ fn concurrent_create_of_the_same_name_has_one_winner() {
         write::intent(&meta, &plan_b, NOW + TTL).await.unwrap();
         write::write_fragments(&chunks, &plan_b).await.unwrap();
 
-        let a = write::commit_create(&meta, ROOT, "same", 10, &plan_a, NOW)
+        let a = write::commit_create(&meta, None, ROOT, "same", 10, &plan_a, NOW)
             .await
             .unwrap();
-        let b = write::commit_create(&meta, ROOT, "same", 11, &plan_b, NOW)
+        let b = write::commit_create(&meta, None, ROOT, "same", 11, &plan_b, NOW)
             .await
             .unwrap();
         assert_eq!(a, CommitOutcome::Committed);

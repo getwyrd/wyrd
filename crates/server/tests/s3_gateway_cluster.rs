@@ -174,6 +174,17 @@ async fn s3_gateway_composed_over_cluster_backends_lands_fragments_on_dservers()
     let key = "cluster/round-trip-object";
     let object: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
 
+    // The bucket first: an object verb in a bucket never created answers `404 NoSuchBucket`
+    // (#1223). Held to a bound, since this client sets no operation deadline: a gateway that
+    // never answers fails the test instead of hanging it.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        client.create_bucket().bucket(bucket).send(),
+    )
+    .await
+    .expect("the S3 CreateBucket through the cluster-composed gateway answers within 30s")
+    .expect("an S3 CreateBucket through the cluster-composed gateway must be accepted");
+
     client
         .put_object()
         .bucket(bucket)

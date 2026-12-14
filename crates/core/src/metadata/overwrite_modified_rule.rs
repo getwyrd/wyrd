@@ -113,6 +113,7 @@ fn both_commits_refuse_an_unstamped_overwrite_with_a_typed_error_and_write_nothi
     assert_eq!(
         refusal(pollster::block_on(commit_chunk_map_superseding_leased(
             &store,
+            None,
             2,
             &prior,
             vec![],
@@ -170,6 +171,7 @@ fn the_segmented_refusal_outranks_the_stamp_refusal() {
     assert_eq!(
         shape(pollster::block_on(commit_chunk_map_superseding_leased(
             &store,
+            None,
             2,
             &prior,
             vec![],
@@ -195,6 +197,7 @@ fn the_leased_commit_judges_the_stamp_before_the_leases() {
     assert_eq!(
         refusal(pollster::block_on(commit_chunk_map_superseding_leased(
             &store,
+            None,
             2,
             &prior,
             vec![],
@@ -220,6 +223,7 @@ fn the_leased_commit_judges_the_stamp_before_the_leases() {
     assert_eq!(
         pollster::block_on(commit_chunk_map_superseding_leased(
             &store,
+            None,
             2,
             &prior,
             vec![],

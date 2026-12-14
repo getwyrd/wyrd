@@ -95,7 +95,7 @@ fn slow_streaming_put_renews_in_flight_leases_before_commit() {
 
         // Publish the object (commit + release), then read it back over the fragments that
         // survived the sweep.
-        let outcome = write::commit_create(&meta, ROOT, "slow", 1, &plan, 2 * TTL)
+        let outcome = write::commit_create(&meta, None, ROOT, "slow", 1, &plan, 2 * TTL)
             .await
             .unwrap();
         assert_eq!(outcome, CommitOutcome::Committed);
@@ -202,7 +202,7 @@ fn create_commit_refuses_when_lease_swept() {
             "the sweep must reclaim the streamed create's pending leases",
         );
 
-        let outcome = write::commit_create(&meta, ROOT, "created", 1, &plan, 2 * TTL)
+        let outcome = write::commit_create(&meta, None, ROOT, "created", 1, &plan, 2 * TTL)
             .await
             .unwrap();
         assert_ne!(
@@ -257,7 +257,7 @@ fn create_commit_refuses_at_exact_lease_deadline() {
             "every streamed lease must be present — this pins the create seam's expiry boundary",
         );
 
-        let outcome = write::commit_create(&meta, ROOT, "created", 1, &plan, TTL)
+        let outcome = write::commit_create(&meta, None, ROOT, "created", 1, &plan, TTL)
             .await
             .unwrap();
         assert_ne!(

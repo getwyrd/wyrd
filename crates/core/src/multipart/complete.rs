@@ -1920,10 +1920,10 @@ impl FlipPlan {
         let session_key = mpu_key(&fence.upload_id);
         let obligations: Vec<&RetireObligation> =
             fence.retired.obligations().chain(&superseded).collect();
-        let mut contribution = WriteBatch::new()
-            .require(session_key.clone(), self.ready.clone())
-            // ADR-0046 §4: the bucket is the one validated behind the fence, byte for byte.
-            .require(bucket_key.to_vec(), fence.bucket_marker.clone());
+        let mut contribution = WriteBatch::new().require(session_key.clone(), self.ready.clone());
+        // ADR-0046 §4: the bucket is the one validated behind the fence, byte for byte, pinned
+        // through the one bucket precondition every commit made in a bucket shares.
+        contribution = metadata::require_bucket(contribution, bucket_key, &fence.bucket_marker);
         for obligation in &obligations {
             contribution = contribution.require_absent(obligation.key());
         }

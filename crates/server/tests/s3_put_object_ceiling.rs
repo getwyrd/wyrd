@@ -102,6 +102,12 @@ impl Fixture {
         tokio::spawn(async move {
             server.serve(listener).await.expect("serve");
         });
+        // The object verbs need their bucket's record (ADR-0046 decision 4, #1223): create it
+        // over S3, as a client does (CreateBucket, #1221).
+        let host = addr.to_string();
+        let headers = sign_request("PUT", "/wyrd-bucket", &host, EMPTY_SHA256, &[]).0;
+        let (status, _) = send(addr, "PUT", "/wyrd-bucket", &headers, b"").await;
+        assert_eq!(status, 200, "CreateBucket wyrd-bucket");
         Self {
             addr,
             gateway,

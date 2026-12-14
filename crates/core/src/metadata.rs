@@ -70,8 +70,9 @@ pub fn pending_key(chunk: ChunkId) -> Vec<u8> {
 /// Key for a **bucket record**: `bucket:<name>` (ADR-0046 decision 1) — disjoint from
 /// `inode:`/`dirent:`/`pending:`/`orphan:`. The record is the authority on bucket
 /// existence. CreateBucket (#1221) **writes** it, once, under `require_absent`; HeadBucket,
-/// ListObjectsV2 (#507) and multipart Create **read** it, so an absent bucket answers
-/// `NoSuchBucket` (or HeadBucket's `404`) rather than an empty listing.
+/// ListObjectsV2 (#507), the object verbs (#1223) and multipart Create **read** it, so an absent
+/// bucket answers `NoSuchBucket` (or HeadBucket's `404`) rather than an empty listing or a
+/// missing key. Every commit made in the bucket pins its exact bytes ([`require_bucket`]).
 pub fn bucket_key(name: &str) -> Vec<u8> {
     format!("bucket:{name}").into_bytes()
 }
@@ -98,6 +99,43 @@ pub struct BucketRecord {
     /// layer's wall clock (the clock that stamps an object's publication time, ADR-0047). It
     /// decides nothing: no lease, expiry or GC reads it, so it owns no correctness lifecycle.
     pub created_millis: u64,
+}
+
+/// The bucket-existence precondition of ADR-0046 §4 (`require` on the exact marker bytes read,
+/// `docs/design/adr/0046-bucket-model-real-namespace.md:93-95`), kept in this one place. Every
+/// commit made in a bucket reaches it: an object PUT's create or overwrite and a DeleteObject's
+/// unlink (through [`BucketPin`]), multipart Create's admission and multipart Complete's flip.
+/// The record is immutable (decision 2), so the bytes a writer read are the bytes it pins, and a
+/// commit whose bucket record is gone loses with [`CommitOutcome::Conflict`] and changes nothing.
+pub fn require_bucket(batch: WriteBatch, bucket_key: &[u8], marker: &Bytes) -> WriteBatch {
+    // deferred: #511. ADR-0046 §4 also requires `require_absent` on the bucket's deletion fence
+    // (decision 5, `0046:104-121`). No fence key exists yet: decision 5 only sketches one and
+    // leaves the choice to #511, and nothing writes one, so nothing can put a bucket into the
+    // deleting state today. #511 adds the fence's `require_absent` here.
+    // deferred: #1226 — seeded Tier-0 DST of the bucket precondition
+    batch.require(bucket_key.to_vec(), marker.clone())
+}
+
+/// A bucket's record as one read found it: its [`bucket_key`] and the record's exact bytes. An
+/// object write or delete made in the bucket carries [`require_bucket`] on these bytes in its own
+/// commit ([`BucketPin::require`]), so it lands only while the bucket exists (ADR-0046 §4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BucketPin {
+    key: Vec<u8>,
+    marker: Bytes,
+}
+
+impl BucketPin {
+    /// Read the record of the bucket `name`: its pin, or `None` when the bucket has no record.
+    pub async fn read(store: &impl MetadataStore, name: &str) -> Result<Option<Self>> {
+        let key = bucket_key(name);
+        Ok(store.get(&key).await?.map(|marker| Self { key, marker }))
+    }
+
+    /// `batch` with this bucket's existence precondition ([`require_bucket`]).
+    pub fn require(&self, batch: WriteBatch) -> WriteBatch {
+        require_bucket(batch, &self.key, &self.marker)
+    }
 }
 
 /// Key prefix for the **orphan ledger** — the reader-safe grace record an orphaning

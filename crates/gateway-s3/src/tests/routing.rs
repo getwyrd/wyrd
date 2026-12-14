@@ -54,7 +54,13 @@ struct RecordingGateway {
     deletes: std::sync::Mutex<Vec<String>>,
 }
 
-impl ContainerGateway for RecordingGateway {}
+/// Every bucket exists for this double, so a bulk delete passes its bucket check (#1223) and
+/// reaches the per-key deletes it records.
+impl ContainerGateway for RecordingGateway {
+    async fn head_container(&self, _container: &str) -> wyrd_traits::Result<bool> {
+        Ok(true)
+    }
+}
 
 impl MultipartGateway for RecordingGateway {}
 
@@ -920,6 +926,44 @@ async fn the_router_keeps_the_plain_verbs_for_every_non_multipart_query() {
     assert_eq!(
         gateway.deletes.lock().unwrap().as_slice(),
         ["b/k", "b/k2", "b/k3"]
+    );
+}
+
+/// A decoded bucket containing `/` is refused `400 InvalidBucketName` by every plain object verb
+/// and by bulk delete, as the PUT arm and the multipart routes refuse it, and reaches no write
+/// (#1223): `/b%2Fa/k` would otherwise read or delete `b/a/k` in bucket `b`, while bulk delete on
+/// `/b%2Fa` names bucket `b/a`. HEAD carries no body, so only its status is checked.
+#[tokio::test]
+async fn the_router_refuses_a_slash_in_the_decoded_bucket_on_every_object_verb() {
+    let gateway = Arc::new(RecordingGateway::default());
+    for (method, path, query, body) in [
+        ("GET", "/b%2Fa/k", "", Vec::new()),
+        ("DELETE", "/b%2Fa/k", "", Vec::new()),
+        ("PUT", "/b%2Fa/k", "", b"x".to_vec()),
+        (
+            "POST",
+            "/b%2Fa",
+            "delete",
+            b"<Delete><Object><Key>k</Key></Object></Delete>".to_vec(),
+        ),
+    ] {
+        let (status, text) = signed_key_limit_request(&gateway, method, path, query, body).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{method} {path}?{query}: {text}"
+        );
+        assert!(
+            text.contains("<Code>InvalidBucketName</Code>") && text.contains("cannot contain"),
+            "{method} {path}?{query}: {text}"
+        );
+    }
+    let (status, text) =
+        signed_key_limit_request(&gateway, "HEAD", "/b%2Fa/k", "", Vec::new()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "HEAD /b%2Fa/k: {text}");
+    assert!(
+        gateway.puts.lock().unwrap().is_empty() && gateway.deletes.lock().unwrap().is_empty(),
+        "a request with a `/` in its decoded bucket reached a write"
     );
 }
 

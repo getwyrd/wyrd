@@ -184,7 +184,7 @@ async fn delete_orphans_fragment_reclaimed_by_gc_from_the_placed_dserver() {
     // Delete's metadata commit at t=0 unbinds the object and orphans its fragment. The delete
     // path deliberately does NOT reclaim eagerly (a concurrent reader may still hold the chunk
     // map), so the fragment is still on d1 immediately after — reader-safe, not leaked.
-    let unlinked = metadata::unlink(&meta, ROOT, "obj", 0)
+    let unlinked = metadata::unlink(&meta, None, ROOT, "obj", 0)
         .await
         .unwrap()
         .expect("the bound name is removed");
