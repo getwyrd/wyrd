@@ -102,6 +102,13 @@ impl DecodedQuery {
             .map(|(_, value)| value.as_str())
     }
 
+    /// The first key not in `allowed`, if any, in query order: what a write route that takes no
+    /// parameter of its own refuses, so a key no list names never reaches the write
+    /// (`bucket::create_bucket`, #1221).
+    pub(crate) fn key_outside(&self, allowed: &[&str]) -> Option<&str> {
+        self.keys().find(|key| !allowed.contains(key))
+    }
+
     /// The first [`UNSUPPORTED_SUBRESOURCES`] key present, if any.
     fn unsupported_subresource(&self) -> Option<&str> {
         self.keys()

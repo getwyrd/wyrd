@@ -8,6 +8,7 @@ use futures_util::StreamExt;
 use wyrd_gateway_core::{ContainerGateway, ContentHash, MultipartGateway, ObjectGateway};
 use wyrd_traits::BoxError;
 
+use crate::bucket::{create_bucket, head_bucket};
 use crate::bulk_delete::delete_objects;
 use crate::error::{error_response, gateway_error_response};
 use crate::listing::list_objects;
@@ -100,8 +101,9 @@ where
     // is a bucket-level request, not the malformed object path the guard below rejects —
     // `split_bucket_key` returns `None` for both, so without this split every bucket GET
     // would answer 400. `split_bucket_key` stays UNTOUCHED (it is load-bearing for object
-    // verbs); the split routes bucket-scoped GET to the listing handler and leaves every
-    // other bucket-scoped method on today's 400 (#511 / 509 extend the split later).
+    // verbs); the split routes bucket-scoped GET to the listing handler, PUT to CreateBucket
+    // and HEAD to HeadBucket (#1221), and leaves every other bucket-scoped method on a 400
+    // (DeleteBucket is #1224).
     if let Some(bucket) = bucket_scoped_path(&path) {
         let bucket_name = percent_decode_utf8(bucket);
         // Bulk DeleteObjects (issue #509): `POST /bucket?delete` carries an XML `<Delete>` body
@@ -149,7 +151,24 @@ where
         }
         return match method {
             Method::GET => list_objects(&state, request_id, &bucket_name, &query).await,
-            // Other bucket-scoped methods keep today's behaviour (bucket ops are #511/509).
+            // CreateBucket and HeadBucket (#1221, ADR-0046 decision 4). The classifier above
+            // refuses only the denylisted and multipart keys, so `PUT /b?acl` is already `501`;
+            // a PUT is a write, so CreateBucket refuses every other key it does not allow too
+            // (`bucket::create_bucket`) — `PUT /b?metadataJournalTable` never creates a bucket.
+            Method::PUT => {
+                create_bucket(
+                    &state,
+                    request_id,
+                    &bucket_name,
+                    &decoded,
+                    &parts.headers,
+                    payload,
+                    body,
+                )
+                .await
+            }
+            Method::HEAD => head_bucket(&state, request_id, &bucket_name).await,
+            // Other bucket-scoped methods are refused (DeleteBucket is #1224).
             _ => error_response(
                 request_id,
                 StatusCode::BAD_REQUEST,

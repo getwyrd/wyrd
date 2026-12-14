@@ -284,7 +284,8 @@ use Operation as Op;
 /// be selected). The six multipart rows moved to `supported, not checked (#750)` as #508's
 /// children served them: `CreateMultipartUpload` and `AbortMultipartUpload` with #668,
 /// `ListMultipartUploads` with #1193, `UploadPart` and `ListParts` with #1194, and
-/// `CompleteMultipartUpload` with #670.
+/// `CompleteMultipartUpload` with #670. `CreateBucket` and `HeadBucket` moved to `supported, not
+/// checked (#735)` when #1221 served them, by the same precedent.
 const PRE_0_1_ROWS: &[Row] = &[
     Row::required(Op::PutObject, gw!("2008 (put_object_response :3401-3404)")),
     Row::required(Op::GetObject, gw!("2017 (serve_get :2469)")),
@@ -328,15 +329,17 @@ const PRE_0_1_ROWS: &[Row] = &[
         511,
         gw!("1797-1804 (bucket ?location)"),
     ),
-    invalid(Op::CreateBucket, gw!("1809-1815 (bucket path, PUT)")),
+    Row::not_checked(
+        Op::CreateBucket,
+        735,
+        gw!("1809-1815 (bucket path, PUT: CreateBucket)"),
+    ),
     invalid(Op::DeleteBucket, gw!("1809-1815 (bucket path, DELETE)")),
     invalid(Op::ListBuckets, gw!("1819-1826 (root path /)")),
-    Row::unsupported(
+    Row::not_checked(
         Op::HeadBucket,
-        511,
-        400,
-        DeclaredCode::NoBody,
-        gw!("1809-1815 (bucket path, HEAD; no body on a HEAD :1548-1553)"),
+        735,
+        gw!("1809-1815 (bucket path, HEAD: HeadBucket)"),
     ),
 ];
 

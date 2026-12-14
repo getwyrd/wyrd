@@ -77,12 +77,10 @@
 //!   hex, a chunk size past `u64`, one body byte) stays `protocol` on `PutObject`; a PUT the relay
 //!   answers `200` on its head alone, the upload unread and never stored, cannot pass (`oracle` on
 //!   the `GetObject` that reads it back, or `protocol` on the PUT had the client's source not
-//!   ended), and nothing is deleted; a probe-bucket listing after the refused `CreateBucket`
-//!   answered with a listing is `oracle` on `CreateBucket`, and answered 503 `protocol`, that
-//!   listing the last request and the bucket left in place; the guard listing answered with a
+//!   ended), and nothing is deleted; the guard listing answered with a
 //!   `<CommonPrefixes>` page hiding a key is `protocol`, nothing written; a `--run-id` too long for
 //!   a key is refused with no connection, and a continuation token too long for a URI is
-//!   INCONCLUSIVE with the keys kept, never a panic; `CreateBucket`, then `DeleteBucket`, answered
+//!   INCONCLUSIVE with the keys kept, never a panic; `DeleteBucket` answered
 //!   2xx by the relay is `unexpected-support`, naming a bucket S3's rules forbid that is not
 //!   `--bucket`, every test bucket intact; a `--bucket` equal to the probe name is refused with no
 //!   connection; a probe-bucket listing answered 200, `400 InvalidRequest`, `404 NoSuchKey` or `400
@@ -1384,9 +1382,16 @@ fn s3_allows_bucket_name(name: &str) -> bool {
         && !["xn--", "sthree-", "amzn-s3-demo-"]
             .iter()
             .any(|prefix| name.starts_with(prefix))
-        && !["-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3"]
-            .iter()
-            .any(|suffix| name.ends_with(suffix))
+        && ![
+            "-s3alias",
+            "--ol-s3",
+            ".mrap",
+            "--x-s3",
+            "--table-s3",
+            "-an",
+        ]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
 }
 
 /// `smoke`'s report names `row` with at least one pass.
@@ -3721,8 +3726,8 @@ async fn d_a_put_answered_before_its_upload_was_read_never_passes() {
     assert_still_there_and_listed(&ran, &record, &gateway, &stored, case).await;
 }
 
-/// One bucket-probe run: the relay answers `operation` (CreateBucket or DeleteBucket) with
-/// `status` and forwards everything else.
+/// One bucket-probe run: the relay answers `operation` (DeleteBucket; CreateBucket's probe is not
+/// sent since #1221 served it) with `status` and forwards everything else.
 async fn bucket_probe_answered_2xx(operation: Operation, status: &'static str, run_id: &str) {
     let gateway = start_gateway(BUILD, run_id).await;
     let before = outside_the_run(&gateway, run_id).await;
@@ -3762,11 +3767,6 @@ async fn bucket_probe_answered_2xx(operation: Operation, status: &'static str, r
         before,
         "{case}: a test bucket or its objects changed"
     );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d_create_bucket_answered_2xx_is_unexpected_support_on_a_forbidden_name() {
-    bucket_probe_answered_2xx(Operation::CreateBucket, "200 OK", "smoke-d-create").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3939,141 +3939,6 @@ async fn d_a_probe_bucket_listing_answered_503_before_any_write_is_protocol() {
     });
     assert_last(&record, listing, case);
     assert!(relay.mutating().is_empty(), "{case}: a write was sent");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d_a_probe_bucket_not_proved_absent_after_its_refused_create_fails_and_is_left_in_place() {
-    // The gateway refuses `CreateBucket` as the row declares; the relay then answers the
-    // listing of the probe bucket the run sends right after it: with a listing, as an endpoint
-    // that created the bucket anyway would (`oracle`), or with a 503, a 200 whose whole body is
-    // not a listing, a 200 whose chunk framing is not framing, or a 206 whose body is then cut
-    // (`protocol`: an answer, and not
-    // the defined one). Its first listing of
-    // that name, before any write, is the gateway's (`404 NoSuchBucket`). Each is FAIL on
-    // `CreateBucket`, that listing the run's last request (no `DeleteBucket` that could hide
-    // what the create did), and the bucket named as left in place.
-    // (run id, status line, the body, the fatal fact)
-    let protocol = "fatal: protocol on CreateBucket: the listing of the probe bucket after the \
-                    refused CreateBucket probe";
-    let cases = [
-        (
-            "smoke-d-bucket-after-create",
-            "200 OK",
-            "listing",
-            "fatal: oracle on CreateBucket: the bucket the refused CreateBucket probe named",
-        ),
-        (
-            "smoke-d-bucket-after-create-503",
-            "503 Service Unavailable",
-            "error",
-            protocol,
-        ),
-        (
-            "smoke-d-bucket-after-create-garbled",
-            "200 OK",
-            "garbled",
-            protocol,
-        ),
-        (
-            "smoke-d-bucket-after-create-ill-framed",
-            "200 OK",
-            "ill-framed",
-            protocol,
-        ),
-        (
-            "smoke-d-bucket-after-create-206-cut",
-            "206 Partial Content",
-            "cut",
-            protocol,
-        ),
-    ];
-    for (run_id, status, kind, fatal) in cases {
-        let gateway = start_gateway(BUILD, run_id).await;
-        let listings = Arc::new(AtomicUsize::new(0));
-        let seen = Arc::clone(&listings);
-        let policy: Policy = Arc::new(move |request: &Request| {
-            let (bucket, key) = request.target();
-            let probe_listing = request.operation() == Operation::ListObjectsV2
-                && key.is_none()
-                && bucket != BUCKET;
-            if probe_listing && seen.fetch_add(1, Ordering::SeqCst) == 1 {
-                let body = match kind {
-                    "listing" => format!(
-                        "{XML_DECL}<ListBucketResult xmlns=\"{S3_NS}\"><Name>{bucket}</Name>\
-                         <Prefix></Prefix><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys>\
-                         <IsTruncated>false</IsTruncated></ListBucketResult>"
-                    ),
-                    "error" => format!(
-                        "{XML_DECL}<Error><Code>ServiceUnavailable</Code>\
-                         <Message>injected</Message></Error>"
-                    ),
-                    "cut" => {
-                        // Its head says 206, which no listing answers, and then its body is cut
-                        // short: the head alone is the answer.
-                        let mut cut = answer(
-                            status,
-                            &[("Content-Type", "application/xml")],
-                            &[b' '; 1000],
-                        );
-                        cut.truncate(cut.len() - 982);
-                        return Act::Answer(cut);
-                    }
-                    "ill-framed" => {
-                        // Chunked, with `zz` where a chunk-size line is due: bytes the endpoint
-                        // sent that are not framing, not a body cut short.
-                        return Act::Answer(
-                            format!(
-                                "HTTP/1.1 {status}\r\nx-amz-request-id: \
-                                 0123456789ABCDEF0123456789ABCDEF\r\n\
-                                 Content-Type: application/xml\r\n\
-                                 Transfer-Encoding: chunked\r\n\r\nzz\r\n"
-                            )
-                            .into_bytes(),
-                        );
-                    }
-                    _ => "not a listing".to_owned(),
-                };
-                Act::Answer(answer(
-                    status,
-                    &[("Content-Type", "application/xml")],
-                    body.as_bytes(),
-                ))
-            } else {
-                Act::Forward(Edit::None)
-            }
-        });
-        let relay = Relay::start(gateway.addr, policy).await;
-        let ran = smoke(&relay, run_id, &[], &[]).await;
-        let case = format!("(D) the probe bucket answered {status} after its refused CreateBucket");
-        ran.expect_code(EXIT_FAIL, &case);
-        ran.expect_in_output(fatal, &case);
-        let record = relay.exchanges();
-        let create = position(&record, "the CreateBucket probe", |e| {
-            e.request.operation() == Operation::CreateBucket
-        });
-        assert_eq!(
-            reply(&record[create]).status,
-            400,
-            "{case}: the gateway did not refuse the create"
-        );
-        let after = position(&record, "the listing after the create", |e| {
-            e.by == By::Relay && e.request.operation() == Operation::ListObjectsV2
-        });
-        assert_eq!(
-            after,
-            create + 1,
-            "{case}: the listing did not follow the create"
-        );
-        assert_last(&record, after, &case);
-        let probe = record[after].request.target().0.to_string();
-        ran.expect_in_output(&format!("left in place: bucket {probe:?}"), &case);
-        assert!(
-            !record
-                .iter()
-                .any(|e| e.request.operation() == Operation::DeleteBucket),
-            "{case}: a DeleteBucket was sent after the create"
-        );
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

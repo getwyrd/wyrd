@@ -65,6 +65,7 @@ pub mod sigv4;
 pub mod streaming;
 
 mod access_log;
+mod bucket;
 mod bulk_delete;
 mod dates;
 mod dispatch;
