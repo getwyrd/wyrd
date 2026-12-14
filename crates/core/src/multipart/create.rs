@@ -684,7 +684,7 @@ fn admission_batch(
         Some(prior) => WriteBatch::new().require(MPUCTL_KEY, prior.clone()),
         None => WriteBatch::new().require_absent(MPUCTL_KEY),
     };
-    require_bucket(ledger, bucket_key, marker)
+    metadata::require_bucket(ledger, bucket_key, marker)
         .require_absent(identity.session_key.clone())
         .require_absent(identity.group_key.clone())
         .put(identity.session_key.clone(), identity.session.clone())
@@ -693,14 +693,4 @@ fn admission_batch(
             Bytes::from_static(SEGGRP_MARKER),
         )
         .put(MPUCTL_KEY, metadata::encode(next))
-}
-
-/// The bucket-existence precondition of ADR-0046 §4 (`require` on the exact marker bytes read,
-/// `docs/design/adr/0046-bucket-model-real-namespace.md:93-95`), kept in this one place.
-fn require_bucket(batch: WriteBatch, bucket_key: &[u8], marker: &Bytes) -> WriteBatch {
-    // deferred: #511. ADR-0046 §4 also requires `require_absent` on the bucket's deletion fence
-    // (decision 5, `0046:104-121`). No fence key exists yet: decision 5 only sketches one and
-    // leaves the choice to #511, and nothing writes one, so nothing can put a bucket into the
-    // deleting state today. #511 adds the fence's `require_absent` here.
-    batch.require(bucket_key.to_vec(), marker.clone())
 }

@@ -83,7 +83,7 @@ fn plan(id: ChunkId) -> WritePlan {
 async fn create(meta: &RedbMetadataStore, name: &str, inode: InodeId, chunk: ChunkId) {
     let plan = plan(chunk);
     intent(meta, &plan, NOW + 60_000).await.unwrap();
-    let landed = commit_create(meta, 0, name, inode, &plan, NOW)
+    let landed = commit_create(meta, None, 0, name, inode, &plan, NOW)
         .await
         .unwrap();
     assert_eq!(landed, CommitOutcome::Committed, "{name}");
@@ -103,7 +103,7 @@ async fn overwrite(meta: &RedbMetadataStore, inode: InodeId, chunk: ChunkId) {
     .unwrap();
     let plan = plan(chunk);
     intent(meta, &plan, NOW + 60_000).await.unwrap();
-    let landed = commit_overwrite(meta, inode, &prior, &plan, NOW)
+    let landed = commit_overwrite(meta, None, inode, &prior, &plan, NOW)
         .await
         .unwrap();
     assert_eq!(landed, CommitOutcome::Committed);
@@ -614,7 +614,7 @@ async fn passes_to_the_marker(objects: u64) -> usize {
     let bound = (K3_LEDGER as usize).div_ceil(K3_WINDOW - K3_ADDED) + 1;
     for passes in 1..=bound {
         let n = passes as u64;
-        let unlinked = metadata::unlink(&meta, 0, &format!("doomed-{n}"), NOW)
+        let unlinked = metadata::unlink(&meta, None, 0, &format!("doomed-{n}"), NOW)
             .await
             .unwrap()
             .expect("the object existed");

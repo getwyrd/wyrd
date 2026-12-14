@@ -39,8 +39,15 @@ pub async fn create(
 /// between the read-back and the commit yields [`CommitOutcome::Conflict`], never a publish;
 /// an already-absent or already-lapsed lease refuses up front with the same `Conflict`.
 /// [`create`] is this with no leases to guard.
+///
+/// `bucket` is the bucket the object is created in, as read (ADR-0046 §4): its exact record
+/// bytes are required in the same batch ([`BucketPin::require`]), so a create whose bucket record
+/// is gone by the commit answers `Conflict` and writes nothing. `None` for a create made in no
+/// bucket (the in-process and CLI writers).
+#[allow(clippy::too_many_arguments)]
 pub async fn create_leased(
     store: &impl MetadataStore,
+    bucket: Option<&BucketPin>,
     parent: InodeId,
     name: &str,
     id: InodeId,
@@ -52,7 +59,7 @@ pub async fn create_leased(
     let Some(guards) = live_lease_guards(store, pending_chunks, now_millis).await? else {
         return Ok(CommitOutcome::Conflict);
     };
-    let mut batch = WriteBatch::new()
+    let mut batch = in_bucket(bucket, WriteBatch::new())
         .require_absent(inode_key(id))
         .require_absent(dirent_key(parent, name))
         .put(inode_key(id), encode(record))
@@ -147,8 +154,14 @@ pub struct Unlinked {
 /// to it. On a lost CAS ([`CommitOutcome::Conflict`]) the whole batch rolls back, so no
 /// orphan record or obligation is written for a delete that did not remove the object. A
 /// segmented generation found retired under the removal's own read answers `Conflict` too.
+///
+/// `bucket` is the bucket the object is removed from, as read (ADR-0046 §4): its exact record
+/// bytes are required in the same batch ([`BucketPin::require`]), counted with the rest of the
+/// batch's budget, so a removal whose bucket record is gone by the commit answers `Conflict` and
+/// removes nothing. `None` for a removal made in no bucket.
 pub async fn unlink(
     store: &impl MetadataStore,
+    bucket: Option<&BucketPin>,
     parent: InodeId,
     name: &str,
     orphaned_at_millis: u64,
@@ -165,7 +178,7 @@ pub async fn unlink(
         .map(|bytes| decode::<InodeRecord>(bytes))
         .transpose()?;
 
-    let mut batch = WriteBatch::new()
+    let mut batch = in_bucket(bucket, WriteBatch::new())
         .require(dirent_key.clone(), dirent_bytes)
         .delete(dirent_key)
         .delete(inode_key.clone());
@@ -479,9 +492,16 @@ pub fn overwrite_modified(
 /// [`UnstampedOverwrite`] and nothing is written. It is judged after the shape and before
 /// the leases, for the same reason as the shape: it is a typed refusal no retry can fix, so
 /// it must not be reported as the `Conflict` a lapsed lease answers with.
+///
+/// **The bucket.** `bucket` is the bucket the object is overwritten in, as read (ADR-0046 §4):
+/// its exact record bytes are required in the same batch ([`BucketPin::require`]), counted with
+/// the lease guards toward the batch budget, so an overwrite whose bucket record is gone by the
+/// commit answers `Conflict` and writes nothing — no new chunk map, no grace record, no
+/// obligation. `None` for an overwrite made in no bucket.
 #[allow(clippy::too_many_arguments)]
 pub async fn commit_chunk_map_superseding_leased(
     store: &impl MetadataStore,
+    bucket: Option<&BucketPin>,
     id: InodeId,
     prior: &InodeRecord,
     chunk_map: Vec<ChunkRef>,
@@ -510,7 +530,7 @@ pub async fn commit_chunk_map_superseding_leased(
         modified,
     };
     let key = inode_key(id);
-    let mut batch = WriteBatch::new()
+    let mut batch = in_bucket(bucket, WriteBatch::new())
         .require(key.clone(), encode(prior))
         .put(key, encode(&next));
     for (pk, pv) in guards {
@@ -529,6 +549,15 @@ pub async fn commit_chunk_map_superseding_leased(
     match retired {
         Some(batch) => store.commit(batch).await,
         None => Ok(CommitOutcome::Conflict),
+    }
+}
+
+/// `batch` with `bucket`'s existence precondition when the commit is made in a bucket
+/// ([`BucketPin::require`]), and as it is when it is not.
+fn in_bucket(bucket: Option<&BucketPin>, batch: WriteBatch) -> WriteBatch {
+    match bucket {
+        Some(bucket) => bucket.require(batch),
+        None => batch,
     }
 }
 

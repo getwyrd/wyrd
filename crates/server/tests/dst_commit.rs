@@ -60,7 +60,7 @@ async fn put_new(
     write::intent(meta, &plan, NOW + TTL).await.unwrap();
     write::write_fragments(chunks, &plan).await.unwrap();
     assert_eq!(
-        write::commit_create(meta, 0, name, id, &plan, NOW)
+        write::commit_create(meta, None, 0, name, id, &plan, NOW)
             .await
             .unwrap(),
         CommitOutcome::Committed
@@ -95,10 +95,10 @@ fn exactly_one_wins(scheme: EcScheme, seed: u64) {
             write::intent(&meta, plan, NOW + TTL).await.unwrap();
             write::write_fragments(&chunks, plan).await.unwrap();
         }
-        let out_a = write::commit_overwrite(&meta, 1, &prior, &plan_a, 0)
+        let out_a = write::commit_overwrite(&meta, None, 1, &prior, &plan_a, 0)
             .await
             .unwrap();
-        let out_b = write::commit_overwrite(&meta, 1, &prior, &plan_b, 0)
+        let out_b = write::commit_overwrite(&meta, None, 1, &prior, &plan_b, 0)
             .await
             .unwrap();
         assert_eq!(out_a, CommitOutcome::Committed, "seed {seed}");
@@ -132,7 +132,7 @@ fn never_a_hybrid(scheme: EcScheme, seed: u64) {
         let plan = write::plan_write(&v2, CHUNK, scheme, ids_from(0x9_0000)).unwrap();
         write::intent(&meta, &plan, NOW + TTL).await.unwrap();
         write::write_fragments(&chunks, &plan).await.unwrap();
-        write::commit_overwrite(&meta, 1, &snapshot, &plan, 0)
+        write::commit_overwrite(&meta, None, 1, &snapshot, &plan, 0)
             .await
             .unwrap();
 
@@ -165,7 +165,7 @@ fn crash_is_atomic(scheme: EcScheme, seed: u64) {
         let plan = write::plan_write(&data, CHUNK, scheme, ids_from(0x10)).unwrap();
         write::intent(&meta, &plan, NOW + TTL).await.unwrap();
         write::write_fragments(&chunks, &plan).await.unwrap();
-        write::commit_create(&meta, 0, "obj", 1, &plan, NOW)
+        write::commit_create(&meta, None, 0, "obj", 1, &plan, NOW)
             .await
             .unwrap();
         // --- crash: no release ---

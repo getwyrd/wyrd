@@ -293,7 +293,7 @@ async fn parallel_write_durability_over_network() {
         let chunk_id = plan.chunks[0].id;
         write::intent(&meta, &plan, LEASE_EXPIRY).await.unwrap();
         write::write_fragments(&chunks, &plan).await.unwrap();
-        write::commit_create(&meta, 0, "obj", 1, &plan, 0)
+        write::commit_create(&meta, None, 0, "obj", 1, &plan, 0)
             .await
             .unwrap();
         write::release(&meta, &plan).await.unwrap();
@@ -511,7 +511,7 @@ async fn exactly_one_concurrent_writer_wins_over_network() {
         let v0 = write::plan_write(b"v0", 4, RS, ids_from(1)).unwrap();
         write::intent(&*meta, &v0, LEASE_EXPIRY).await.unwrap();
         write::write_fragments(&*chunks, &v0).await.unwrap();
-        write::commit_create(&*meta, 0, "obj", 1, &v0, 0)
+        write::commit_create(&*meta, None, 0, "obj", 1, &v0, 0)
             .await
             .unwrap();
         write::release(&*meta, &v0).await.unwrap();
@@ -529,7 +529,7 @@ async fn exactly_one_concurrent_writer_wins_over_network() {
                     write::plan_write(b"contended", 4, RS, ids_from(0x1000 * (i + 1))).unwrap();
                 write::intent(&*meta, &plan, LEASE_EXPIRY).await.unwrap();
                 write::write_fragments(&*chunks, &plan).await.unwrap();
-                let outcome = write::commit_overwrite(&*meta, 1, &prior, &plan, 0)
+                let outcome = write::commit_overwrite(&*meta, None, 1, &prior, &plan, 0)
                     .await
                     .unwrap();
                 if outcome == wyrd_traits::CommitOutcome::Committed {

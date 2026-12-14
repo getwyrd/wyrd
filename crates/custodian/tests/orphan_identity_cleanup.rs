@@ -1161,9 +1161,17 @@ impl Rig {
             .await
             .unwrap();
         write_fragments(&self.fleet, &plan).await.unwrap();
-        let landed = commit_create(&*self.store.inner, ROOT, object, inode, &plan, self.now())
-            .await
-            .unwrap();
+        let landed = commit_create(
+            &*self.store.inner,
+            None,
+            ROOT,
+            object,
+            inode,
+            &plan,
+            self.now(),
+        )
+        .await
+        .unwrap();
         assert_eq!(landed, CommitOutcome::Committed, "{object}");
         release(&*self.store.inner, &plan).await.unwrap();
         plan.chunk_refs()
@@ -1171,7 +1179,7 @@ impl Rig {
 
     /// The production inline unlink of `object`, its fragments marked at `at`.
     async fn unlink(&self, object: &str, at: u64) {
-        let unlinked = md::unlink(&*self.store.inner, ROOT, object, at)
+        let unlinked = md::unlink(&*self.store.inner, None, ROOT, object, at)
             .await
             .unwrap()
             .expect("the object existed");
@@ -1489,7 +1497,7 @@ async fn overwrite_on(
     plan.object_meta.modified = Some(at);
     intent(meta, &plan, at + GRACE).await.unwrap();
     write_fragments(fleet, &plan).await.unwrap();
-    let landed = commit_overwrite(meta, inode, &prior, &plan, at)
+    let landed = commit_overwrite(meta, None, inode, &prior, &plan, at)
         .await
         .unwrap();
     assert_eq!(landed, CommitOutcome::Committed);
@@ -4050,7 +4058,7 @@ async fn r1_an_unlink_before_the_drop_commits_wins() {
         When::Drop,
         Box::new(move || {
             Box::pin(async move {
-                let unlinked = md::unlink(&*meta, ROOT, "photos/r1", unlinked_at)
+                let unlinked = md::unlink(&*meta, None, ROOT, "photos/r1", unlinked_at)
                     .await
                     .unwrap()
                     .expect("the object existed");

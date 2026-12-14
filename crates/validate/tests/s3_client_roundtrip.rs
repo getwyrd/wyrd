@@ -96,6 +96,7 @@ use wyrd_gateway_s3::sigv4::Credentials as GatewayCredentials;
 use wyrd_gateway_s3::{S3Config, S3Gateway};
 use wyrd_metadata_redb::RedbMetadataStore;
 use wyrd_server::Gateway;
+use wyrd_validate::s3::Probe;
 use wyrd_validate::{
     resolve_config, BodyError, Deadlines, ErrorCode, ObjectBody, Phase, PutOutcome, PutSource,
     ResolvedConfig, S3Client, S3Error,
@@ -341,11 +342,32 @@ async fn start_gateway_with_chunk(chunk: usize) -> GatewayFixture {
     tasks.spawn(async move {
         server.serve(listener).await.expect("serve");
     });
+    create_bucket(addr).await;
     GatewayFixture {
         _tasks: tasks,
         addr,
         _dir: dir,
     }
+}
+
+/// Create [`BUCKET`] over the wire (S3 CreateBucket, #1221) through this file's own client and
+/// its deadlines: an object verb in a bucket never created answers `404 NoSuchBucket`
+/// (ADR-0046 decision 4, #1223). The whole exchange is held to [`STALL`], so a gateway that
+/// never answers fails set-up instead of hanging it.
+async fn create_bucket(addr: SocketAddr) {
+    let created = timeout(
+        STALL,
+        client(addr).probe(&Probe::CreateBucket {
+            bucket: BUCKET.to_string(),
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("CreateBucket {BUCKET} produced no answer within {STALL:?}"))
+    .unwrap_or_else(|e| panic!("CreateBucket {BUCKET}: {e:?}"));
+    assert_eq!(
+        created.head.status, 200,
+        "CreateBucket {BUCKET}: {created:?}"
+    );
 }
 
 // --- the client, built the way the binary builds it ----------------------------------------

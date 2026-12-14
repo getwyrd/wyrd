@@ -107,7 +107,7 @@ async fn write_flat(
 ) -> write::WritePlan {
     let plan = fragments_for(chunks, data, id_base).await;
     write::intent(meta, &plan, NOW + TTL).await.expect("intent");
-    let outcome = write::commit_create(meta, ROOT, name, inode_id, &plan, NOW)
+    let outcome = write::commit_create(meta, None, ROOT, name, inode_id, &plan, NOW)
         .await
         .expect("commit");
     assert_eq!(outcome, CommitOutcome::Committed);

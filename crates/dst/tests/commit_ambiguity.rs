@@ -200,7 +200,7 @@ async fn ambiguous_cas_settles_over(meta: Arc<SimFdbMetadataStore>, observer: Ob
     let v0 = write::plan_write(b"v0", CHUNK, RS, ids_from(1)).unwrap();
     write::intent(&*meta, &v0, LEASE_EXPIRY).await.unwrap();
     write::write_fragments(&*chunks, &v0).await.unwrap();
-    write::commit_create(&*meta, 0, "obj", 1, &v0, 0)
+    write::commit_create(&*meta, None, 0, "obj", 1, &v0, 0)
         .await
         .unwrap();
     write::release(&*meta, &v0).await.unwrap();
@@ -234,7 +234,8 @@ async fn ambiguous_cas_settles_over(meta: Arc<SimFdbMetadataStore>, observer: Ob
         let prior = prior.clone();
         handles.push(madsim::task::spawn(async move {
             // NOT unwrapped: this commit may legitimately be ambiguous.
-            let outcome = write::commit_overwrite(&*meta, 1, &prior, &plan, ORPHANED_AT).await;
+            let outcome =
+                write::commit_overwrite(&*meta, None, 1, &prior, &plan, ORPHANED_AT).await;
             (outcome, plan.chunk_refs())
         }));
     }
@@ -625,7 +626,7 @@ async fn timed_out_commit_over(meta: Arc<SimFdbMetadataStore>, observer: Timeout
     let v0 = write::plan_write(b"v0", CHUNK, RS, ids_from(1)).unwrap();
     write::intent(&*meta, &v0, LEASE_EXPIRY).await.unwrap();
     write::write_fragments(&*chunks, &v0).await.unwrap();
-    write::commit_create(&*meta, 0, "obj", 1, &v0, 0)
+    write::commit_create(&*meta, None, 0, "obj", 1, &v0, 0)
         .await
         .unwrap();
     write::release(&*meta, &v0).await.unwrap();
@@ -637,7 +638,7 @@ async fn timed_out_commit_over(meta: Arc<SimFdbMetadataStore>, observer: Timeout
     write::write_fragments(&*chunks, &plan).await.unwrap();
     meta.arm_commit_ambiguity(SIM_TRANSACTION_TIMED_OUT, 1);
 
-    let err = write::commit_overwrite(&*meta, 1, &prior, &plan, ORPHANED_AT)
+    let err = write::commit_overwrite(&*meta, None, 1, &prior, &plan, ORPHANED_AT)
         .await
         .expect_err("the nemesis must strike the CAS");
     let ambiguous = expect_ambiguous(&err);
@@ -757,7 +758,7 @@ async fn contended_cas_under_1031_over(
     let v0 = write::plan_write(b"v0", CHUNK, RS, ids_from(1)).unwrap();
     write::intent(&*meta, &v0, LEASE_EXPIRY).await.unwrap();
     write::write_fragments(&*chunks, &v0).await.unwrap();
-    write::commit_create(&*meta, 0, "obj", 1, &v0, 0)
+    write::commit_create(&*meta, None, 0, "obj", 1, &v0, 0)
         .await
         .unwrap();
     write::release(&*meta, &v0).await.unwrap();
@@ -783,7 +784,8 @@ async fn contended_cas_under_1031_over(
         let meta = Arc::clone(&meta);
         let prior = prior.clone();
         handles.push(madsim::task::spawn(async move {
-            let outcome = write::commit_overwrite(&*meta, 1, &prior, &plan, ORPHANED_AT).await;
+            let outcome =
+                write::commit_overwrite(&*meta, None, 1, &prior, &plan, ORPHANED_AT).await;
             (outcome, plan.chunk_refs())
         }));
     }
@@ -939,7 +941,7 @@ async fn deferred_1031_settles_against_current_truth(meta: Arc<SimFdbMetadataSto
     let v0 = write::plan_write(b"v0", CHUNK, RS, ids_from(1)).unwrap();
     write::intent(&*meta, &v0, LEASE_EXPIRY).await.unwrap();
     write::write_fragments(&*chunks, &v0).await.unwrap();
-    write::commit_create(&*meta, 0, "obj", 1, &v0, 0)
+    write::commit_create(&*meta, None, 0, "obj", 1, &v0, 0)
         .await
         .unwrap();
     write::release(&*meta, &v0).await.unwrap();
@@ -955,7 +957,7 @@ async fn deferred_1031_settles_against_current_truth(meta: Arc<SimFdbMetadataSto
 
     // A's CAS is the only struck commit.
     meta.arm_commit_ambiguity(SIM_TRANSACTION_TIMED_OUT, 1);
-    let a_err = write::commit_overwrite(&*meta, 1, &prior, &a, ORPHANED_AT)
+    let a_err = write::commit_overwrite(&*meta, None, 1, &prior, &a, ORPHANED_AT)
         .await
         .expect_err("the 1031 nemesis must strike A's CAS");
     assert_eq!(
@@ -971,7 +973,7 @@ async fn deferred_1031_settles_against_current_truth(meta: Arc<SimFdbMetadataSto
     // B commits determinately (the nemesis budget is spent) and must win cleanly over the
     // prior for the case under test. If A was opportunistically settled during B's commit, B
     // may conflict — that seed is not the one this scenario needs.
-    let _ = write::commit_overwrite(&*meta, 1, &prior, &b, ORPHANED_AT).await;
+    let _ = write::commit_overwrite(&*meta, None, 1, &prior, &b, ORPHANED_AT).await;
     let after_b = read::read_inode(&*meta, 1).await.unwrap().unwrap();
     if after_b.chunk_map.as_flat().unwrap() != b.chunk_refs() {
         return false;

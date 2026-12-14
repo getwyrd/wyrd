@@ -897,9 +897,17 @@ impl Rig {
         released: bool,
     ) -> Vec<ChunkRef> {
         let plan = self.plan(first, count, scheme, true).await;
-        let landed = commit_create(&self.store.inner, ROOT, name, inode, &plan, self.now())
-            .await
-            .unwrap();
+        let landed = commit_create(
+            &self.store.inner,
+            None,
+            ROOT,
+            name,
+            inode,
+            &plan,
+            self.now(),
+        )
+        .await
+        .unwrap();
         assert_eq!(landed, CommitOutcome::Committed, "{name}");
         if released {
             release(&self.store.inner, &plan).await.unwrap();
@@ -920,7 +928,7 @@ impl Rig {
 
     /// The production unlink of `name`, through the recording store.
     async fn unlink(&self, name: &str) -> Result<Option<Unlinked>, BoxError> {
-        md::unlink(&self.store, ROOT, name, self.now()).await
+        md::unlink(&self.store, None, ROOT, name, self.now()).await
     }
 
     /// The production unleased supersede of `inode`'s `prior` with `chunks`.
@@ -947,7 +955,7 @@ impl Rig {
         prior: &InodeRecord,
         plan: &WritePlan,
     ) -> Result<CommitOutcome, BoxError> {
-        commit_overwrite(&self.store, inode, prior, plan, self.now()).await
+        commit_overwrite(&self.store, None, inode, prior, plan, self.now()).await
     }
 
     /// A session made by Create, numbered `n`, targeting `object`.

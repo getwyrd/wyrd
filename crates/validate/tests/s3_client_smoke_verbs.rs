@@ -244,8 +244,9 @@ struct GatewayFixture {
     _dir: tempfile::TempDir,
 }
 
-/// Seed a `bucket:{name}` existence marker directly on the store, as
-/// `crates/server/tests/s3_list_objects.rs` does: a listing reads the marker for presence only.
+/// Seed a `bucket:{name}` existence marker directly on the store, for a test that writes the
+/// store before the gateway over it exists; every other test creates [`BUCKET`] over the wire
+/// ([`start_gateway`]).
 async fn seed_bucket(meta: &RedbMetadataStore, name: &str) {
     let key = format!("bucket:{name}").into_bytes();
     let value = format!("{{\"name\":\"{name}\",\"created_millis\":0}}").into_bytes();
@@ -254,20 +255,28 @@ async fn seed_bucket(meta: &RedbMetadataStore, name: &str) {
         .expect("commit bucket marker");
 }
 
-/// As `s3_client_roundtrip.rs`'s `start_gateway_with_chunk`, with [`BUCKET`]'s marker seeded
-/// before the store goes into the gateway.
+/// As `s3_client_roundtrip.rs`'s `start_gateway_with_chunk`, with [`BUCKET`] created over the
+/// wire (S3 CreateBucket): an object verb in a bucket never created answers `404 NoSuchBucket`.
 async fn start_gateway() -> GatewayFixture {
-    start_gateway_seeding(&[BUCKET]).await
+    let gateway = start_gateway_without_bucket().await;
+    let created = bounded(
+        "CreateBucket",
+        client(gateway.addr, deadlines()).probe(&Probe::CreateBucket {
+            bucket: BUCKET.to_string(),
+        }),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("CreateBucket {BUCKET}: {e:?}"));
+    assert_eq!(
+        created.head.status, 200,
+        "CreateBucket {BUCKET}: {created:?}"
+    );
+    gateway
 }
 
-/// As [`start_gateway`], with the markers of `buckets` seeded: none at all, for a gateway on
-/// which [`BUCKET`] has no record.
-async fn start_gateway_seeding(buckets: &[&str]) -> GatewayFixture {
-    let meta = RedbMetadataStore::in_memory().expect("redb");
-    for bucket in buckets {
-        seed_bucket(&meta, bucket).await;
-    }
-    start_gateway_on(meta).await
+/// As [`start_gateway`], on a gateway on which [`BUCKET`] has no record.
+async fn start_gateway_without_bucket() -> GatewayFixture {
+    start_gateway_on(RedbMetadataStore::in_memory().expect("redb")).await
 }
 
 /// As [`start_gateway`], on a store the test has already written to.
@@ -5068,7 +5077,7 @@ async fn an_s3_error_through_every_new_read_verb_keeps_its_status_headers_code_a
 
     // The real gateway: a bucket with no record (`crates/gateway-s3/src/lib.rs:935-944`), and a
     // key that does not exist (`:2834-2841`).
-    let no_bucket = start_gateway_seeding(&[]).await;
+    let no_bucket = start_gateway_without_bucket().await;
     let with_bucket = start_gateway().await;
     for verb in READ_VERBS {
         let (gateway, code, message) = match verb {

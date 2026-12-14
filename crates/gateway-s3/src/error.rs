@@ -294,6 +294,14 @@ pub(crate) fn classify(err: &BoxError) -> (StatusCode, &'static str, String) {
             "OperationAborted",
             "a concurrent writer won the commit".to_string(),
         ),
+        // An object verb on a key whose bucket has no record (ADR-0046 decision 4, #1223): S3's
+        // own answer for a missing bucket, never `NoSuchKey`. Nothing was read, written or
+        // removed.
+        Some(GatewayError::NoSuchContainer) => (
+            StatusCode::NOT_FOUND,
+            "NoSuchBucket",
+            "the specified bucket does not exist".to_string(),
+        ),
         Some(GatewayError::PayloadMismatch) => (
             StatusCode::BAD_REQUEST,
             "XAmzContentSHA256Mismatch",

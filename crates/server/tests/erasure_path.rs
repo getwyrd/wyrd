@@ -162,10 +162,10 @@ fn exactly_one_overwrite_wins_under_rs() {
             write::intent(&meta, &plan_b, NOW + TTL).await.unwrap();
             write::write_fragments(&chunks, &plan_b).await.unwrap();
 
-            let a = write::commit_overwrite(&meta, 1, &prior, &plan_a, 0)
+            let a = write::commit_overwrite(&meta, None, 1, &prior, &plan_a, 0)
                 .await
                 .unwrap();
-            let b = write::commit_overwrite(&meta, 1, &prior, &plan_b, 0)
+            let b = write::commit_overwrite(&meta, None, 1, &prior, &plan_b, 0)
                 .await
                 .unwrap();
             assert_eq!(a, CommitOutcome::Committed, "seed {seed}: first wins");

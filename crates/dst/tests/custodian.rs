@@ -1590,7 +1590,7 @@ async fn seed_segmented(meta: &MemMeta, fleet: &Fleet<'_>, data: &[u8]) -> metad
     write::intent(meta, &plan, 1_000).await.unwrap();
     write::write_fragments(fleet, &plan).await.unwrap();
     assert_eq!(
-        write::commit_create(meta, ROOT, "obj", INODE, &plan, 0)
+        write::commit_create(meta, None, ROOT, "obj", INODE, &plan, 0)
             .await
             .unwrap(),
         CommitOutcome::Committed
@@ -2573,7 +2573,7 @@ async fn gc_walk_under_a_concurrent_unlink(
             if delay_millis > 0 {
                 madsim::time::sleep(Duration::from_millis(delay_millis)).await;
             }
-            let unlinked = metadata::unlink(&*meta, ROOT, "walk-victim", WALK_NOW)
+            let unlinked = metadata::unlink(&*meta, None, ROOT, "walk-victim", WALK_NOW)
                 .await
                 .unwrap()
                 .expect("the victim's name is bound until this unlink");

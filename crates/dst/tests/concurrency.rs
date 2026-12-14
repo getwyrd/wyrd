@@ -85,7 +85,7 @@ where
     let v0 = write::plan_write(b"v0", CHUNK, RS, ids_from(1)).unwrap();
     write::intent(&*meta, &v0, LEASE_EXPIRY).await.unwrap();
     write::write_fragments(&*chunks, &v0).await.unwrap();
-    write::commit_create(&*meta, 0, "obj", 1, &v0, 0)
+    write::commit_create(&*meta, None, 0, "obj", 1, &v0, 0)
         .await
         .unwrap();
     write::release(&*meta, &v0).await.unwrap();
@@ -103,7 +103,7 @@ where
                 write::plan_write(b"contended", CHUNK, RS, ids_from(0x1000 * (i + 1))).unwrap();
             write::intent(&*meta, &plan, LEASE_EXPIRY).await.unwrap();
             write::write_fragments(&*chunks, &plan).await.unwrap();
-            let outcome = write::commit_overwrite(&*meta, 1, &prior, &plan, 0)
+            let outcome = write::commit_overwrite(&*meta, None, 1, &prior, &plan, 0)
                 .await
                 .unwrap();
             if outcome == CommitOutcome::Committed {

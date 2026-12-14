@@ -16,6 +16,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::net::TcpListener;
 use wyrd_chunkstore_fs::FsChunkStore;
@@ -31,6 +32,8 @@ const ACCESS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
 const SECRET_KEY: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
 const REGION: &str = "us-east-1";
 const BUCKET: &str = "wyrd-bucket";
+/// How long the set-up CreateBucket may take before the test fails.
+const CREATE_BUCKET_BOUND: Duration = Duration::from_secs(30);
 
 type Backend = Gateway<RedbMetadataStore, FsChunkStore, MemCoordination>;
 
@@ -67,6 +70,12 @@ async fn start_gateway_with_handle() -> (SocketAddr, tempfile::TempDir, tokio::t
     let handle = tokio::spawn(async move {
         server.serve(listener).await.expect("serve");
     });
+    // The object verbs need their bucket's record (ADR-0046 decision 4, #1223): create it over
+    // the wire, as a client does.
+    client(addr)
+        .create_bucket(CREATE_BUCKET_BOUND)
+        .await
+        .expect("CreateBucket the workload's bucket");
     (addr, dir, handle)
 }
 

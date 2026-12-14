@@ -129,7 +129,7 @@ async fn write_flat(
         .await
         .expect("fan out");
     assert_eq!(
-        write::commit_create(meta, ROOT, name, inode_id, &plan, NOW)
+        write::commit_create(meta, None, ROOT, name, inode_id, &plan, NOW)
             .await
             .expect("commit"),
         CommitOutcome::Committed

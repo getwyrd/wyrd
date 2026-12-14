@@ -272,6 +272,11 @@ pub enum GatewayError {
     Conflict,
     /// A directory entry pointed at an object record the store does not hold.
     DanglingDirent,
+    /// The container the object key names has no record (ADR-0046 decision 4): it was never
+    /// created, or its record was removed before this verb's commit. Nothing was read, written
+    /// or removed. A wire layer answers it as its protocol's missing container (S3:
+    /// `404 NoSuchBucket`), never as a missing object.
+    NoSuchContainer,
     /// A streaming PUT's delivered bytes did not hash to the [`ContentHash::Expected`]
     /// value — rejected before the write was published.
     PayloadMismatch,
@@ -312,6 +317,9 @@ impl std::fmt::Display for GatewayError {
         match self {
             GatewayError::Conflict => write!(f, "put rejected: a concurrent writer won the commit"),
             GatewayError::DanglingDirent => write!(f, "dangling directory entry: object missing"),
+            GatewayError::NoSuchContainer => {
+                write!(f, "the container the object key names does not exist")
+            }
             GatewayError::PayloadMismatch => {
                 write!(f, "payload does not match the expected content hash")
             }
@@ -346,6 +354,16 @@ impl std::error::Error for GatewayError {}
 /// Every method streams — a PUT source and a GET response are byte streams, never a
 /// buffered whole object — so the "stream, don't buffer" invariant (0015:789 OOM cliff)
 /// holds at the seam, not merely inside one implementation.
+///
+/// **Containers.** A key is `{container}/{name}`: the container an object is stored in is the
+/// key's segment before its first `/` (the flat encoding of ADR-0046 decision 3, the one
+/// [`ContainerGateway::list_container`] lists by). An implementer that keeps containers answers
+/// every method on a key whose container has no record with [`GatewayError::NoSuchContainer`]
+/// — never a missing object, and never a write or a removal — and commits a write or a removal
+/// only under a precondition on that record in the same commit (ADR-0046 decision 4), so no
+/// object is published into, or removed from, a container that is gone. No method takes a
+/// container of its own: the container travels in the key, and the trait stays object-only
+/// (ADR-0046 decision 6).
 pub trait ObjectGateway: Send + Sync + 'static {
     /// Store the object whose bytes arrive over `source` under `key`, creating it or
     /// overwriting an existing one, without ever holding the whole object in memory.

@@ -592,7 +592,7 @@ fn remove(
     };
     match operation {
         "unlink" => {
-            let unlinked = pollster::block_on(unlink(store, ROOT, name, AT))?.expect("bound");
+            let unlinked = pollster::block_on(unlink(store, None, ROOT, name, AT))?.expect("bound");
             assert_eq!(unlinked.inode.as_ref(), Some(prior));
             Ok(unlinked.outcome)
         }
@@ -609,6 +609,7 @@ fn remove(
             assert_eq!(leased.unwrap(), CommitOutcome::Committed);
             pollster::block_on(commit_chunk_map_superseding_leased(
                 store,
+                None,
                 id,
                 prior,
                 next,
@@ -687,7 +688,7 @@ fn with_no_valid_marker_a_removal_does_what_it_always_did() {
         let segmented = segmented_object(&store, "seg", 12, two_segments());
         arrange(&store);
 
-        let unlinked = pollster::block_on(unlink(&store, ROOT, "big", AT))
+        let unlinked = pollster::block_on(unlink(&store, None, ROOT, "big", AT))
             .unwrap()
             .expect("bound");
         assert_eq!(unlinked.outcome, CommitOutcome::Committed, "{state}");

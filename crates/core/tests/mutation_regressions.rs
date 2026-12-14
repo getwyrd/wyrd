@@ -590,6 +590,7 @@ async fn commit_chunk_map_superseding_leased_stamps_a_fresh_modified() {
 
     let outcome = metadata::commit_chunk_map_superseding_leased(
         &meta,
+        None,
         id,
         &prior,
         vec![],
@@ -622,5 +623,306 @@ async fn commit_chunk_map_superseding_leased_stamps_a_fresh_modified() {
     assert_eq!(
         next.content_type, fresh.content_type,
         "the leased overwrite stamps the fresh content type"
+    );
+}
+
+// === metadata.rs:131 (`BucketPin::read` -> `Ok(None)`), metadata.rs:137 (`BucketPin::require`
+// -> `Default::default()`), ops.rs:558 (`in_bucket` -> `Default::default()`) — an object commit
+// made in a bucket requires that bucket's record, byte for byte (ADR-0046 §4, #1223) ============
+//
+// The wire tests of the bucket precondition live in `wyrd-server`
+// (`crates/server/tests/s3_bucket_existence.rs`), and a `cargo mutants` run over these core files
+// runs only this crate's tests, so all three mutants above survived it. Each test below binds one
+// of the three commits that take a pin — create, overwrite, unlink — at the core seam.
+
+/// The bucket the tests below commit in.
+const BUCKET: &str = "photos";
+
+/// Write `BUCKET`'s record as the bytes `record`, and return them.
+async fn seed_bucket(meta: &MemMeta, record: &[u8]) -> Bytes {
+    let record = Bytes::copy_from_slice(record);
+    let outcome = meta
+        .commit(WriteBatch::new().put(metadata::bucket_key(BUCKET), record.clone()))
+        .await
+        .unwrap();
+    assert_eq!(outcome, CommitOutcome::Committed, "seed the bucket record");
+    record
+}
+
+/// Remove `BUCKET`'s record, as a bucket deletion would.
+async fn remove_bucket(meta: &MemMeta) {
+    let outcome = meta
+        .commit(WriteBatch::new().delete(metadata::bucket_key(BUCKET)))
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        CommitOutcome::Committed,
+        "remove the bucket record"
+    );
+}
+
+/// `BUCKET`'s record as encoded by CreateBucket, created at `created_millis`.
+fn bucket_record(created_millis: u64) -> Bytes {
+    metadata::encode(&metadata::BucketRecord {
+        name: BUCKET.to_string(),
+        created_millis,
+    })
+}
+
+/// The pin a read of `BUCKET`'s record gives, failing if it has none.
+async fn pin_bucket(meta: &MemMeta) -> metadata::BucketPin {
+    metadata::BucketPin::read(meta, BUCKET)
+        .await
+        .unwrap()
+        .expect("the bucket has a record, so a read pins it")
+}
+
+/// A committed one-chunk object, its single fragment placed on D-server 0, so a removal of it
+/// writes a grace record for that fragment.
+fn object_in_bucket(chunk: ChunkId) -> InodeRecord {
+    InodeRecord {
+        size: 8,
+        chunk_map: vec![ChunkRef {
+            id: chunk,
+            scheme: EcScheme::None,
+            len: 8,
+            placement: vec![0],
+        }]
+        .into(),
+        state: InodeState::Committed,
+        version: 1,
+        modified: Some(1_700_000_000_000),
+        ..Default::default()
+    }
+}
+
+/// Create `name` as inode `id` under `bucket` with no write leases to guard.
+async fn create_in(
+    meta: &MemMeta,
+    bucket: &metadata::BucketPin,
+    name: &str,
+    id: InodeId,
+) -> CommitOutcome {
+    metadata::create_leased(
+        meta,
+        Some(bucket),
+        ROOT,
+        name,
+        id,
+        &object_in_bucket(0xB0 + u128::from(id)),
+        &[],
+        1_000,
+    )
+    .await
+    .unwrap()
+}
+
+/// A read pins the record as stored, in whatever spelling it is stored in; a bucket with no
+/// record pins nothing. A create under the pin lands while the record holds those bytes and,
+/// once the record is gone or holds other bytes, answers `Conflict` and writes nothing.
+#[tokio::test]
+async fn a_create_in_a_bucket_lands_only_while_the_record_it_pinned_holds() {
+    let meta = MemMeta::default();
+    assert_eq!(
+        metadata::BucketPin::read(&meta, BUCKET).await.unwrap(),
+        None,
+        "a bucket with no record pins nothing"
+    );
+
+    // A record restored in another spelling than `encode`'s: the pin is the bytes as stored.
+    seed_bucket(&meta, br#"{ "created_millis": 1, "name": "photos" }"#).await;
+    let pinned = pin_bucket(&meta).await;
+    assert_eq!(
+        create_in(&meta, &pinned, "photos/a", 1).await,
+        CommitOutcome::Committed,
+        "a create under the pin of the record as stored lands"
+    );
+    assert!(
+        meta.get(&metadata::dirent_key(ROOT, "photos/a"))
+            .await
+            .unwrap()
+            .is_some(),
+        "the landed create bound photos/a"
+    );
+
+    remove_bucket(&meta).await;
+    assert_eq!(
+        create_in(&meta, &pinned, "photos/b", 2).await,
+        CommitOutcome::Conflict,
+        "a create whose bucket record is gone by the commit must lose its precondition"
+    );
+    // A bucket created again holds other bytes, and the old pin names the old ones.
+    seed_bucket(&meta, &bucket_record(2)).await;
+    assert_eq!(
+        create_in(&meta, &pinned, "photos/b", 2).await,
+        CommitOutcome::Conflict,
+        "a create pinned on a removed record's bytes must not land in the bucket created again"
+    );
+    for (key, what) in [
+        (metadata::dirent_key(ROOT, "photos/b"), "dirent"),
+        (metadata::inode_key(2), "inode"),
+    ] {
+        assert_eq!(
+            meta.get(&key).await.unwrap(),
+            None,
+            "a create that lost its bucket precondition wrote the {what}"
+        );
+    }
+
+    let repinned = pin_bucket(&meta).await;
+    assert_ne!(
+        repinned, pinned,
+        "the bucket created again pins its own bytes"
+    );
+    assert_eq!(
+        create_in(&meta, &repinned, "photos/b", 2).await,
+        CommitOutcome::Committed,
+        "a create under the new record's pin lands"
+    );
+}
+
+/// An overwrite under a pin whose record is gone answers `Conflict`: the inode is the prior one
+/// and no grace record was written for the prior generation's fragment. The same overwrite under
+/// the pin of the bucket created again lands and writes that grace record, so its absence above
+/// is the refusal's doing.
+#[tokio::test]
+async fn an_overwrite_whose_bucket_record_is_gone_keeps_the_prior_object() {
+    let meta = MemMeta::default();
+    seed_bucket(&meta, &bucket_record(1)).await;
+    let pinned = pin_bucket(&meta).await;
+    let id: InodeId = 7;
+    assert_eq!(
+        create_in(&meta, &pinned, "photos/k", id).await,
+        CommitOutcome::Committed
+    );
+    let key = metadata::inode_key(id);
+    let stored = meta.get(&key).await.unwrap().expect("the prior inode");
+    let prior: InodeRecord = metadata::decode(&stored).unwrap();
+
+    remove_bucket(&meta).await;
+    let fresh = ObjectMeta {
+        modified: Some(1_700_000_000_001),
+        ..Default::default()
+    };
+    let overwrite = |bucket: metadata::BucketPin| {
+        let (meta, prior, fresh) = (&meta, &prior, &fresh);
+        async move {
+            metadata::commit_chunk_map_superseding_leased(
+                meta,
+                Some(&bucket),
+                id,
+                prior,
+                vec![],
+                0,
+                2_000,
+                &[],
+                2_000,
+                fresh,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(
+        overwrite(pinned).await,
+        CommitOutcome::Conflict,
+        "an overwrite whose bucket record is gone by the commit must lose its precondition"
+    );
+    assert_eq!(
+        meta.get(&key).await.unwrap(),
+        Some(stored.clone()),
+        "the refused overwrite changed the inode"
+    );
+    assert!(
+        meta.scan(metadata::ORPHAN_PREFIX).await.unwrap().is_empty(),
+        "the refused overwrite wrote a grace record for the prior generation"
+    );
+
+    seed_bucket(&meta, &bucket_record(2)).await;
+    assert_eq!(
+        overwrite(pin_bucket(&meta).await).await,
+        CommitOutcome::Committed,
+        "the overwrite under the new record's pin lands"
+    );
+    assert_ne!(
+        meta.get(&key).await.unwrap(),
+        Some(stored),
+        "the landed overwrite replaced the inode"
+    );
+    assert_eq!(
+        meta.scan(metadata::ORPHAN_PREFIX).await.unwrap().len(),
+        1,
+        "the landed overwrite writes a grace record for the prior generation's one fragment"
+    );
+}
+
+/// An unlink under a pin whose record is gone answers `Conflict`: the dirent and the inode stay,
+/// and no grace record was written for the object's fragment. The same unlink under the pin of
+/// the bucket created again removes the object and writes that grace record, so its absence above
+/// is the refusal's doing.
+#[tokio::test]
+async fn an_unlink_whose_bucket_record_is_gone_removes_nothing() {
+    let meta = MemMeta::default();
+    seed_bucket(&meta, &bucket_record(1)).await;
+    let pinned = pin_bucket(&meta).await;
+    let id: InodeId = 9;
+    assert_eq!(
+        create_in(&meta, &pinned, "photos/k", id).await,
+        CommitOutcome::Committed
+    );
+    let dirent = metadata::dirent_key(ROOT, "photos/k");
+    let inode = metadata::inode_key(id);
+    let before = (
+        meta.get(&dirent).await.unwrap(),
+        meta.get(&inode).await.unwrap(),
+    );
+
+    remove_bucket(&meta).await;
+    let unlinked = metadata::unlink(&meta, Some(&pinned), ROOT, "photos/k", 3_000)
+        .await
+        .unwrap()
+        .expect("photos/k is bound");
+    assert_eq!(
+        unlinked.outcome,
+        CommitOutcome::Conflict,
+        "an unlink whose bucket record is gone by the commit must lose its precondition"
+    );
+    assert_eq!(
+        (
+            meta.get(&dirent).await.unwrap(),
+            meta.get(&inode).await.unwrap()
+        ),
+        before,
+        "the refused unlink changed the object"
+    );
+    assert!(
+        meta.scan(metadata::ORPHAN_PREFIX).await.unwrap().is_empty(),
+        "the refused unlink wrote a grace record"
+    );
+
+    seed_bucket(&meta, &bucket_record(2)).await;
+    let repinned = pin_bucket(&meta).await;
+    let unlinked = metadata::unlink(&meta, Some(&repinned), ROOT, "photos/k", 3_000)
+        .await
+        .unwrap()
+        .expect("photos/k is still bound");
+    assert_eq!(
+        unlinked.outcome,
+        CommitOutcome::Committed,
+        "the unlink under the new record's pin lands"
+    );
+    assert_eq!(
+        (
+            meta.get(&dirent).await.unwrap(),
+            meta.get(&inode).await.unwrap()
+        ),
+        (None, None),
+        "the landed unlink removed the object"
+    );
+    assert_eq!(
+        meta.scan(metadata::ORPHAN_PREFIX).await.unwrap().len(),
+        1,
+        "the landed unlink writes a grace record for the object's one fragment"
     );
 }

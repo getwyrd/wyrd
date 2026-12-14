@@ -476,7 +476,7 @@ fn s4_a_leased_commit_refuses_over_a_misfiled_owned_entry() {
         let record = InodeRecord::new_empty();
 
         let refused =
-            metadata::create_leased(&store, 0, "obj", 7, &record, &[CHUNK], LEASE - 1).await;
+            metadata::create_leased(&store, None, 0, "obj", 7, &record, &[CHUNK], LEASE - 1).await;
         assert!(
             refused.is_err(),
             "a commit was guarded by a misfiled owned entry read as a live lease: {refused:?}"
@@ -493,10 +493,18 @@ fn s4_a_leased_commit_refuses_over_a_misfiled_owned_entry() {
         // Guarded by an ordinary live lease, the same commit lands.
         let ordinary_chunk: ChunkId = CHUNK + 1;
         put_raw_pending(&store, ordinary_chunk, &ordinary(LEASE)).await;
-        let landed =
-            metadata::create_leased(&store, 0, "obj", 7, &record, &[ordinary_chunk], LEASE - 1)
-                .await
-                .expect("an ordinary lease guards a commit");
+        let landed = metadata::create_leased(
+            &store,
+            None,
+            0,
+            "obj",
+            7,
+            &record,
+            &[ordinary_chunk],
+            LEASE - 1,
+        )
+        .await
+        .expect("an ordinary lease guards a commit");
         assert_eq!(landed, CommitOutcome::Committed);
     });
 }

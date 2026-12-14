@@ -28,7 +28,9 @@ use wyrd_core::metadata::{
     SegmentRecord, SegmentRef, SegmentedMap,
 };
 use wyrd_core::write;
-use wyrd_gateway_core::{ByteRange, ObjectGateway, ObjectStream, RangeOutcome};
+use wyrd_gateway_core::{
+    ByteRange, ContainerCreateAnswer, ContainerGateway, ObjectGateway, ObjectStream, RangeOutcome,
+};
 use wyrd_metadata_redb::RedbMetadataStore;
 use wyrd_server::Gateway;
 use wyrd_traits::{CommitOutcome, MetadataStore, WriteBatch};
@@ -44,6 +46,10 @@ const OTHER_NONCE: &str = "fedcba9876543210fedcba9876543210";
 const ETAG: &str = "etag-of-the-segmented-generation";
 const CONTENT_TYPE: &str = "text/segmented";
 const MODIFIED: u64 = 111;
+/// The bucket every object here is read in: an object verb answers `NoSuchContainer` in a bucket
+/// with no record (ADR-0046 decision 4, #1223), so each test creates it through the gateway's
+/// CreateBucket (#1221) with [`created`].
+const BUCKET: &str = "b";
 
 fn backends() -> (RedbMetadataStore, FsChunkStore, tempfile::TempDir) {
     let meta = RedbMetadataStore::in_memory().expect("in-memory redb");
@@ -73,7 +79,7 @@ async fn write_flat(
         .await
         .expect("fan out");
     assert_eq!(
-        write::commit_create(meta, ROOT, name, inode_id, &plan, NOW)
+        write::commit_create(meta, None, ROOT, name, inode_id, &plan, NOW)
             .await
             .expect("commit"),
         CommitOutcome::Committed
@@ -137,6 +143,23 @@ async fn drain(mut stream: ObjectStream) -> Vec<u8> {
     out
 }
 
+/// A gateway over `meta` and `chunks`, with [`BUCKET`] created through its CreateBucket (#1221).
+async fn created(
+    meta: RedbMetadataStore,
+    chunks: FsChunkStore,
+) -> Arc<Gateway<RedbMetadataStore, FsChunkStore, MemCoordination>> {
+    let gateway =
+        Arc::new(Gateway::new(meta, chunks, MemCoordination::new()).with_chunk_size(CHUNK));
+    assert_eq!(
+        gateway
+            .create_container(BUCKET)
+            .await
+            .expect("create the bucket"),
+        ContainerCreateAnswer::Created
+    );
+    gateway
+}
+
 /// **Both criterion-(1) gateway entries on one segmented fixture.** The whole-object
 /// stream, and a range that **straddles a segment boundary** — the case a consumer
 /// reading only the root's table, or only the first segment's record, cannot serve. Two
@@ -147,16 +170,15 @@ async fn drain(mut stream: ObjectStream) -> Vec<u8> {
 async fn a_segmented_object_reads_byte_identical_whole_and_across_a_segment_boundary() {
     let (meta, chunks, _dir) = backends();
     let data: Vec<u8> = (0..48u32).map(|i| (i % 251) as u8).collect();
-    let plan = write_flat(&meta, &chunks, 1, "segmented", &data, 0x100).await;
+    let plan = write_flat(&meta, &chunks, 1, "b/segmented", &data, 0x100).await;
     let group = SegmentGroup::new(NONCE, 1).unwrap();
     reshape_into_segments(&meta, 1, &plan, &group, 2, 2).await;
     // The flat control, published the ordinary way and left alone.
-    write_flat(&meta, &chunks, 2, "flat", &data, 0x200).await;
-    let gateway =
-        Arc::new(Gateway::new(meta, chunks, MemCoordination::new()).with_chunk_size(CHUNK));
+    write_flat(&meta, &chunks, 2, "b/flat", &data, 0x200).await;
+    let gateway = created(meta, chunks).await;
 
     let segmented = Arc::clone(&gateway)
-        .get_object_streaming("segmented")
+        .get_object_streaming("b/segmented")
         .await
         .unwrap()
         .expect("the segmented object is committed");
@@ -169,7 +191,7 @@ async fn a_segmented_object_reads_byte_identical_whole_and_across_a_segment_boun
     assert_eq!(segmented_bytes, data, "the source data");
 
     let flat = Arc::clone(&gateway)
-        .get_object_streaming("flat")
+        .get_object_streaming("b/flat")
         .await
         .unwrap()
         .expect("the flat control is committed");
@@ -179,7 +201,7 @@ async fn a_segmented_object_reads_byte_identical_whole_and_across_a_segment_boun
         "segmented and flat stream the same bytes"
     );
 
-    for (case, key) in [("segmented", "segmented"), ("flat", "flat")] {
+    for (case, key) in [("segmented", "b/segmented"), ("flat", "b/flat")] {
         let range_read = Arc::clone(&gateway)
             .get_object_range(key, ByteRange::FromTo(20, 29))
             .await
@@ -212,19 +234,18 @@ async fn an_unresolvable_object_fails_closed_without_ending_another_objects_read
     let (meta, chunks, _dir) = backends();
     let data: Vec<u8> = (0..32u32).map(|i| (i % 251) as u8).collect();
 
-    let broken_plan = write_flat(&meta, &chunks, 1, "broken", &data, 0x300).await;
+    let broken_plan = write_flat(&meta, &chunks, 1, "b/broken", &data, 0x300).await;
     let broken_group = SegmentGroup::new(NONCE, 1).unwrap();
     // Two segments named, one written.
     reshape_into_segments(&meta, 1, &broken_plan, &broken_group, 2, 1).await;
 
-    let whole_plan = write_flat(&meta, &chunks, 2, "whole", &data, 0x400).await;
+    let whole_plan = write_flat(&meta, &chunks, 2, "b/whole", &data, 0x400).await;
     let whole_group = SegmentGroup::new(OTHER_NONCE, 1).unwrap();
     reshape_into_segments(&meta, 2, &whole_plan, &whole_group, 2, 2).await;
-    let gateway =
-        Arc::new(Gateway::new(meta, chunks, MemCoordination::new()).with_chunk_size(CHUNK));
+    let gateway = created(meta, chunks).await;
 
     let err = Arc::clone(&gateway)
-        .get_object_streaming("broken")
+        .get_object_streaming("b/broken")
         .await
         .err()
         .expect("a map that cannot be resolved is an error, never an empty body");
@@ -234,14 +255,14 @@ async fn an_unresolvable_object_fails_closed_without_ending_another_objects_read
     );
     assert!(
         Arc::clone(&gateway)
-            .get_object_range("broken", ByteRange::FromTo(0, 7))
+            .get_object_range("b/broken", ByteRange::FromTo(0, 7))
             .await
             .is_err(),
         "the ranged entry fails closed on the same object"
     );
 
     let whole = Arc::clone(&gateway)
-        .get_object_streaming("whole")
+        .get_object_streaming("b/whole")
         .await
         .unwrap()
         .expect("the well-formed object is still committed");

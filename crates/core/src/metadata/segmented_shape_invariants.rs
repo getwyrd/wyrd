@@ -492,6 +492,7 @@ fn create_refuses_a_segmented_record_this_build_cannot_publish() {
     assert_eq!(
         chunk_map_error(pollster::block_on(create_leased(
             &store,
+            None,
             1,
             "obj",
             2,
@@ -623,6 +624,7 @@ fn a_segmented_prior_outranks_the_lease_state_it_is_committed_under() {
         assert_eq!(
             chunk_map_error(pollster::block_on(commit_chunk_map_superseding_leased(
                 &store,
+                None,
                 2,
                 &prior,
                 next_map,
@@ -673,7 +675,7 @@ fn unlink_refuses_a_segmented_inode_rather_than_unbind_fragments_it_cannot_orpha
     .unwrap();
 
     assert_eq!(
-        chunk_map_error(pollster::block_on(unlink(&store, 1, "obj", 7))),
+        chunk_map_error(pollster::block_on(unlink(&store, None, 1, "obj", 7))),
         ChunkMapError::SegmentedMapUnsupported {
             operation: "unlink"
         }
@@ -704,7 +706,7 @@ fn unlink_refuses_a_segmented_inode_rather_than_unbind_fragments_it_cannot_orpha
         pollster::block_on(create(&store, 1, "flat", 3, &flat)).unwrap(),
         CommitOutcome::Committed
     );
-    let unlinked = pollster::block_on(unlink(&store, 1, "flat", 7))
+    let unlinked = pollster::block_on(unlink(&store, None, 1, "flat", 7))
         .unwrap()
         .expect("the bound name resolves to a record");
     assert_eq!(unlinked.outcome, CommitOutcome::Committed);
