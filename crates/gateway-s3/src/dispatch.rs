@@ -9,7 +9,8 @@ use wyrd_gateway_core::{ContainerGateway, ContentHash, MultipartGateway, ObjectG
 use wyrd_traits::BoxError;
 
 use crate::bucket::{
-    create_bucket, get_bucket_location, head_bucket, list_buckets, unsupported_query_message,
+    create_bucket, delete_bucket, get_bucket_location, head_bucket, list_buckets,
+    unsupported_query_message, DELETE_BUCKET_QUERY_KEYS,
 };
 use crate::bulk_delete::delete_objects;
 use crate::error::{error_response, gateway_error_response};
@@ -115,8 +116,8 @@ where
     // `split_bucket_key` returns `None` for both, so without this split every bucket GET
     // would answer 400. `split_bucket_key` stays UNTOUCHED (it is load-bearing for object
     // verbs); the split routes bucket-scoped GET to the listing handler, PUT to CreateBucket
-    // and HEAD to HeadBucket (#1221), and leaves every other bucket-scoped method on a 400
-    // (DeleteBucket is #1224).
+    // and HEAD to HeadBucket (#1221), DELETE to DeleteBucket (#1224), and leaves every other
+    // bucket-scoped method on a 400.
     if let Some(bucket) = bucket_scoped_path(&path) {
         let bucket_name = percent_decode_utf8(bucket);
         // Bulk DeleteObjects (issue #509): `POST /bucket?delete` carries an XML `<Delete>` body
@@ -189,7 +190,15 @@ where
                 .await
             }
             Method::HEAD => head_bucket(&state, request_id, &bucket_name).await,
-            // Other bucket-scoped methods are refused (DeleteBucket is #1224).
+            // DeleteBucket (#1224, ADR-0046 decisions 4 and 5) takes no query key but the `x-id`
+            // an SDK may add. The classifier above already refused the denylisted keys
+            // (`?policy`, `?cors`, `?tagging`, …) `501`; a DELETE carrying any other key names
+            // some bucket operation that is not DeleteBucket and keeps the refusal below, so no
+            // key this gateway does not know ever deletes a bucket.
+            Method::DELETE if decoded.key_outside(DELETE_BUCKET_QUERY_KEYS).is_none() => {
+                delete_bucket(&state, request_id, &bucket_name, payload, body).await
+            }
+            // Other bucket-scoped methods, and a DELETE that is not DeleteBucket, are refused.
             _ => error_response(
                 request_id,
                 StatusCode::BAD_REQUEST,

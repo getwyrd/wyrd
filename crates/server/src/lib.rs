@@ -16,6 +16,7 @@
 pub mod cli;
 pub mod consistency_observable;
 pub mod consistency_workload;
+mod container_delete;
 pub mod custodian;
 pub mod dserver;
 pub mod logging;
@@ -44,8 +45,8 @@ use wyrd_traits::{
 // wire surface (`wyrd-gateway-s3`) is generic over `ObjectGateway`; `Gateway` implements it.
 pub use wyrd_gateway_core::GatewayError;
 use wyrd_gateway_core::{
-    resolve_byte_range, ByteRange, ContainerCreateAnswer, ContainerGateway, ContentHash,
-    ListedContainer, ListedObject, MultipartAbortAnswer, MultipartCompleteAnswer,
+    resolve_byte_range, ByteRange, ContainerCreateAnswer, ContainerDeleteAnswer, ContainerGateway,
+    ContentHash, ListedContainer, ListedObject, MultipartAbortAnswer, MultipartCompleteAnswer,
     MultipartCreateAnswer, MultipartGateway, MultipartListPartsAnswer, MultipartListUploadsAnswer,
     MultipartUploadPartAnswer, NamedParts, ObjectGateway, ObjectMeta, ObjectRead, RangeOutcome,
     RangeRead,
@@ -282,8 +283,18 @@ where
     /// A buffered PUT is one flat map like any other single PUT, so `data` longer than
     /// [`max_single_put_bytes`] at this gateway's chunk size is refused with
     /// [`GatewayError::EntityTooLarge`] before any chunk is planned or written (#671).
+    ///
+    /// The buffered PUT serves the CLI demo and in-process callers, not the S3 front door, and
+    /// writes its key as it is named whether or not the container the key names has a record. Its
+    /// commit is pinned all the same (ADR-0046 §4 and §5, #1224), on the key's container as read
+    /// before the data phase ([`name_pin`](Self::name_pin)): it lands only in the creation of the
+    /// container it read, never once a delete holds that container, and, when the container had
+    /// no record, only while it still has none. A container a delete holds at the read is
+    /// [`GatewayError::NoSuchContainer`] with nothing written; one fenced, removed or created
+    /// after the read loses the commit, publishing nothing ([`commit_written`](Self::commit_written)).
     pub async fn put_object(&self, key: &str, data: &[u8]) -> Result<()> {
         self.admit_single_put(data.len() as u64)?;
+        let bucket = self.name_pin(key).await?;
         let mut plan = write::plan_write(data, self.chunk_size, self.durability, || {
             self.mint_chunk_id()
         })?;
@@ -304,9 +315,7 @@ where
             content_type: None,
             modified: Some(now_millis()),
         };
-        // No container: the buffered PUT serves the CLI demo and in-process callers, not the S3
-        // front door, and writes its key as it is named.
-        self.commit_written(key, &plan, None).await
+        self.commit_written(key, &plan, bucket.as_ref()).await
     }
 
     /// The largest object one PUT can publish at this gateway's chunk size: one flat map of
@@ -343,12 +352,13 @@ where
     /// nothing is written.
     ///
     /// `bucket` is the container the write is made in, as read before its data phase: the create
-    /// or the overwrite requires the container record's exact bytes in its own commit (ADR-0046
-    /// decision 4, [`metadata::require_bucket`]), so a container removed while the body streamed
-    /// makes the commit lose and publish nothing. That loss answers
-    /// [`GatewayError::NoSuchContainer`] when the container has no record by then, and
-    /// [`GatewayError::Conflict`] otherwise. `None` for the buffered PUT, which is made in no
-    /// container.
+    /// or the overwrite requires, in its own commit, the container record's exact bytes, its
+    /// creation identity, and no deletion fence (ADR-0046 decisions 4 and 5,
+    /// [`metadata::require_bucket`]), so a container removed, created again or held by a delete
+    /// while the body streamed makes the commit lose and publish nothing. That loss answers
+    /// [`GatewayError::NoSuchContainer`] when the container has no record by then or a delete
+    /// holds it ([`container_lost`](Self::container_lost)), and [`GatewayError::Conflict`]
+    /// otherwise. `None` for a key in no container.
     async fn commit_written(
         &self,
         key: &str,
@@ -379,21 +389,24 @@ where
                 write::release(&*self.meta, plan).await?;
                 Ok(())
             }
-            // The commit lost its container precondition if the record is gone: the container
-            // was removed under the write, which names it missing rather than a racing writer.
-            CommitOutcome::Conflict if bucket.is_some() && self.container(key).await?.is_none() => {
-                Err(GatewayError::NoSuchContainer.into())
-            }
-            CommitOutcome::Conflict => Err(GatewayError::Conflict.into()),
+            CommitOutcome::Conflict => match bucket {
+                // The commit lost its container precondition if the record is gone or a delete
+                // holds it: the container was removed (or is being removed) under the write,
+                // which names it missing rather than a racing writer.
+                Some(bucket) if self.container_lost(bucket).await? => {
+                    Err(GatewayError::NoSuchContainer.into())
+                }
+                _ => Err(GatewayError::Conflict.into()),
+            },
         }
     }
 
-    /// The record of the container `key` is stored in, as the pin a write or removal in it
-    /// commits under (ADR-0046 decision 4), or `None` when that container has no record. The
-    /// container is the key's segment before its first `/`: the flat `{container}/{key}`
-    /// encoding every object is stored under (ADR-0046 decision 3), the encoding
-    /// [`list_container`](ContainerGateway::list_container) scans by. A key with no `/` is in no
-    /// container.
+    /// The container `key` is stored in, as the pin a write or removal in it commits under
+    /// (ADR-0046 decisions 4 and 5), or `None` when that container has no record or a delete
+    /// holds it ([`metadata::BucketPin::read`]). The container is the key's segment before its
+    /// first `/`: the flat `{container}/{key}` encoding every object is stored under (ADR-0046
+    /// decision 3), the encoding [`list_container`](ContainerGateway::list_container) scans by. A
+    /// key with no `/` is in no container.
     async fn container(&self, key: &str) -> Result<Option<metadata::BucketPin>> {
         match key.split_once('/') {
             Some((container, _)) => metadata::BucketPin::read(&*self.meta, container).await,
@@ -401,13 +414,55 @@ where
         }
     }
 
-    /// [`container`](Self::container), refusing a key whose container has no record with
-    /// [`GatewayError::NoSuchContainer`]: the one existence read every object verb on the seam
-    /// makes before it reads, writes or removes anything.
+    /// [`container`](Self::container), refusing a key whose container has no record, or is held
+    /// by a delete, with [`GatewayError::NoSuchContainer`]: the read every write or removal on the
+    /// seam makes before it writes or removes anything.
     async fn container_pin(&self, key: &str) -> Result<metadata::BucketPin> {
         self.container(key)
             .await?
             .ok_or_else(|| GatewayError::NoSuchContainer.into())
+    }
+
+    /// The existence read every object read on the seam (GET, ranged GET, HEAD) makes first
+    /// (ADR-0046 decision 4, a plain read of the record): [`GatewayError::NoSuchContainer`] for a
+    /// key whose container has no record. A delete's fence does not hide a container from a
+    /// reader: the delete may yet find the container not empty and release it.
+    async fn container_exists(&self, key: &str) -> Result<()> {
+        let Some((container, _)) = key.split_once('/') else {
+            return Err(GatewayError::NoSuchContainer.into());
+        };
+        match self.meta.get(&metadata::bucket_key(container)).await? {
+            Some(_) => Ok(()),
+            None => Err(GatewayError::NoSuchContainer.into()),
+        }
+    }
+
+    /// The pin the buffered PUT of `key` commits under: `None` for a key in no container (no
+    /// `/`); the container's pin, or the pin of a name with no container record
+    /// ([`metadata::BucketPin::read_name`]), otherwise; [`GatewayError::NoSuchContainer`] when a
+    /// delete holds the container.
+    async fn name_pin(&self, key: &str) -> Result<Option<metadata::BucketPin>> {
+        let Some(container) = metadata::bucket_of(ROOT, key) else {
+            return Ok(None);
+        };
+        match metadata::BucketPin::read_name(&*self.meta, container).await? {
+            Some(pin) => Ok(Some(pin)),
+            None => Err(GatewayError::NoSuchContainer.into()),
+        }
+    }
+
+    /// Whether a commit made under `pin` that lost names its container missing: a delete holds
+    /// the container now, or `pin` held a record and the container has none now. A container that
+    /// still has a record (the same creation, or one created again), or that `pin` read with no
+    /// record and that has one now, is not lost: the write answers
+    /// [`GatewayError::Conflict`], and a retry writes into the container as it is.
+    async fn container_lost(&self, pin: &metadata::BucketPin) -> Result<bool> {
+        Ok(
+            match metadata::BucketPin::read_name(&*self.meta, pin.name()).await? {
+                None => true,
+                Some(now) => pin.marker().is_some() && now.marker().is_none(),
+            },
+        )
     }
 
     /// S3 GET: read the object stored under `key`, or `None` if there is none.
@@ -469,6 +524,14 @@ impl ChunkIds {
 /// The entropy is [`random_u64`]'s.
 fn random_chunk_epoch() -> u64 {
     random_u64() | (1u64 << 63)
+}
+
+/// A fresh 128-bit token as 32 lowercase hex characters: two independent draws of
+/// [`random_u64`]. A multipart upload's identity and a part attempt's id are minted from it
+/// (`multipart`), and so are a bucket's creation identity ([`metadata::bucket_creation_key`],
+/// written by `create_container`) and a bucket delete's fence token (`container_delete`).
+fn random_token() -> String {
+    format!("{:016x}{:016x}", random_u64(), random_u64())
 }
 
 /// A random `u64` from OS entropy: the gateway's one source of randomness, for its chunk-id
@@ -580,7 +643,7 @@ where
     async fn get_object_streaming(self: Arc<Self>, key: &str) -> Result<Option<ObjectRead>> {
         // ADR-0046 decision 4: a plain read of the container record first, so an absent
         // container answers `NoSuchContainer`, never a missing object.
-        self.container_pin(key).await?;
+        self.container_exists(key).await?;
         let Some((inode_id, inode)) = read::committed_inode(&*self.meta, ROOT, key).await? else {
             return Ok(None);
         };
@@ -676,7 +739,7 @@ where
         range: ByteRange,
     ) -> Result<Option<RangeRead>> {
         // ADR-0046 decision 4, as for the whole-object GET: the container record first.
-        self.container_pin(key).await?;
+        self.container_exists(key).await?;
         let Some((inode_id, inode)) = read::committed_inode(&*self.meta, ROOT, key).await? else {
             return Ok(None);
         };
@@ -788,7 +851,7 @@ where
         // The inode id is not needed here: HEAD never resolves the chunk map (a segmented
         // root's own fields answer it), which is what keeps it one metadata round-trip beside the
         // container record, read first (ADR-0046 decision 4).
-        self.container_pin(key).await?;
+        self.container_exists(key).await?;
         let Some((_inode_id, inode)) = read::committed_inode(&*self.meta, ROOT, key).await? else {
             return Ok(None);
         };
@@ -802,8 +865,15 @@ where
 
     /// DELETE: remove the object stored under `key`. Returns `true` if an object was removed
     /// and `false` if `key` was already absent — DELETE is **idempotent** (S3's 204), so
-    /// deleting a missing key is a success, not an error. A key whose container has no record
-    /// is [`GatewayError::NoSuchContainer`] instead (ADR-0046 decision 4).
+    /// deleting a missing key is a success, not an error. A key whose container has no record,
+    /// or is held by a delete of the container, is [`GatewayError::NoSuchContainer`] instead
+    /// (ADR-0046 decisions 4 and 5).
+    ///
+    /// The container is read once, by the first attempt, and every attempt's removal requires
+    /// that creation of it ([`metadata::require_bucket`]), so a retry never removes from a
+    /// container created again under the same name (#1224). An attempt that loses its commit reads
+    /// the container again: gone, held by a delete, or another creation of it is
+    /// [`GatewayError::NoSuchContainer`] — the container this DELETE was aimed at is no more.
     ///
     /// The dirent and its inode are removed under a compare-and-set on both records
     /// ([`metadata::unlink`]). If a concurrent writer wins that CAS, we re-resolve:
@@ -831,13 +901,13 @@ where
         // Bound the retry so a pathological overwrite storm cannot spin forever; a
         // genuine concurrent-delete race resolves on the first re-check.
         const MAX_DELETE_RETRIES: usize = 8;
+        // ADR-0046 decisions 4 and 5: the container as the first attempt reads it, and every
+        // attempt's removal requires that creation of it in the same commit, so a DELETE in an
+        // absent container answers `NoSuchContainer`, and one whose container is removed, created
+        // again or held by a delete before its commit loses, removes nothing, and answers it on
+        // the read after that loss.
+        let bucket = self.container_pin(key).await?;
         for _ in 0..MAX_DELETE_RETRIES {
-            // ADR-0046 decision 4: every attempt reads the container record and the removal
-            // requires its exact bytes in the same commit, so a DELETE in an absent container
-            // answers `NoSuchContainer`, and one whose container is removed before its commit
-            // loses, removes nothing, and answers it on the next attempt's read — or, when that
-            // commit was the last attempt's, on the read after the loop.
-            let bucket = self.container_pin(key).await?;
             match metadata::unlink(&*self.meta, Some(&bucket), ROOT, key, now_millis()).await? {
                 None => return Ok(false),
                 Some(metadata::Unlinked {
@@ -854,22 +924,21 @@ where
                     outcome: CommitOutcome::Conflict,
                     ..
                 }) => {
+                    // The container first: the creation this DELETE pinned gone, replaced or
+                    // held by a delete is a container that is no more, whatever became of the
+                    // key.
+                    if self.container(key).await?.as_ref() != Some(&bucket) {
+                        return Err(GatewayError::NoSuchContainer.into());
+                    }
                     if read::resolve(&*self.meta, ROOT, key).await?.is_none() {
                         // A racing DELETE removed it first: idempotent success.
                         return Ok(false);
                     }
-                    // A racing overwrite replaced the inode, or the container record went:
-                    // retry, and the next attempt's container read tells the two apart.
+                    // A racing overwrite replaced the inode: retry against the new record.
                 }
             }
         }
-        // Every attempt lost its commit, and the last loss has no next attempt to classify it.
-        // It may be that commit's container precondition — the record removed just before it —
-        // so read the record once more: a container with none by now is named missing, not
-        // reported as a racing writer, as `commit_written` classifies a lost write.
-        if self.container(key).await?.is_none() {
-            return Err(GatewayError::NoSuchContainer.into());
-        }
+        // Every attempt lost to a racing overwrite, its container unchanged after each.
         Err(GatewayError::Conflict.into())
     }
 }
@@ -893,6 +962,12 @@ where
     /// A commit whose outcome is unknown (`CommitUnknownResult`) propagates as the error it is:
     /// the record may or may not have landed, and answering either `Created` or
     /// `AlreadyExists` would claim what this call does not know.
+    ///
+    /// The same commit writes the container's creation identity (#1224,
+    /// [`metadata::bucket_creation_key`]): a token fresh to this creation, so a write pinned to an
+    /// earlier creation of the name never lands in this one, even when the two records' bytes are
+    /// the same (two creations in one millisecond, or across a backward step of the wall clock).
+    /// The record keeps its shape: name and creation time, nothing else (ADR-0046 decision 2).
     async fn create_container(&self, container: &str) -> Result<ContainerCreateAnswer> {
         let key = metadata::bucket_key(container);
         if self.meta.get(&key).await?.is_some() {
@@ -908,12 +983,21 @@ where
         // deferred: #1226 — seeded Tier-0 DST of the bucket create race
         let batch = WriteBatch::new()
             .require_absent(key.clone())
-            .put(key, metadata::encode(&record));
+            .put(key, metadata::encode(&record))
+            .put(metadata::bucket_creation_key(container), random_token());
         match self.meta.commit(batch).await? {
             CommitOutcome::Committed => Ok(ContainerCreateAnswer::Created),
             // The record appeared between the read and the commit: a concurrent create won.
             CommitOutcome::Conflict => Ok(ContainerCreateAnswer::AlreadyExists),
         }
+    }
+
+    /// DELETE a container (#1224, ADR-0046 decisions 4 and 5), behind its deletion fence, on a
+    /// task of its own a dropped request never cancels: the protocol, its answers and its
+    /// take-over window are `container_delete`'s module doc.
+    async fn delete_container(&self, container: &str) -> Result<ContainerDeleteAnswer> {
+        // deferred: #1226 — seeded Tier-0 DST of the bucket deletion fence
+        container_delete::delete(&self.meta, container).await
     }
 
     /// HEAD a container (#1221, ADR-0046 decision 4): `true` exactly when its record exists —

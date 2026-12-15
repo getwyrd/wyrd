@@ -313,7 +313,6 @@ fn pre_0_1_declares_exactly_todays_rows() {
     let r = Expected::Required;
     let served = Expected::SupportedNotChecked { issue: 750 };
     let bucket_served = Expected::SupportedNotChecked { issue: 735 };
-    let invalid = unsupported(511, 400, DeclaredCode::Code("InvalidRequest"));
     let mut want: Vec<(Operation, Expected)> = vec![
         (PutObject, r),
         (GetObject, r),
@@ -334,14 +333,14 @@ fn pre_0_1_declares_exactly_todays_rows() {
         (ListMultipartUploads, served),
         (GetBucketLocation, bucket_served),
         (CreateBucket, bucket_served),
-        (DeleteBucket, invalid),
+        (DeleteBucket, bucket_served),
         (ListBuckets, bucket_served),
         (HeadBucket, bucket_served),
     ];
     // Exactly these rows, in any order: `supported, not checked` the six multipart verbs, the
     // two session verbs #668 serves, the upload listing #1193 serves, the two part verbs #1194
-    // serves, and Complete #670 serves; and (#735) the two bucket verbs #1221 serves and the two
-    // #1222 serves.
+    // serves, and Complete #670 serves; and (#735) the two bucket verbs #1221 serves, the two
+    // #1222 serves and DeleteBucket, which #1224 serves.
     let rows = PRE_0_1.rows();
     let mut got: Vec<_> = rows.iter().map(|r| (r.operation, r.expected)).collect();
     got.sort_by_key(|(op, _)| *op);
@@ -357,7 +356,6 @@ fn pre_0_1_declares_exactly_todays_rows() {
     }
     let refusals = [
         (CopyObject, ":1865-1871"),
-        (DeleteBucket, ":1809-1815"),
         (DeleteObject, ":2026-2028"),
         (DeleteObjects, ":1766-1788"),
     ];
@@ -722,8 +720,8 @@ fn any_2xx_to_an_unsupported_row_is_unexpected_support() {
     // No multipart row is unsupported any more: since #670 serves `CompleteMultipartUpload`, the
     // last of the six is `supported, not checked`, and `CopyObject` is the `501` row here.
     // Nor is `HeadBucket` since #1221: the no-body refusal is [`CHECKED`]'s row. Nor are
-    // `GetBucketLocation` and `ListBuckets` since #1222.
-    for r in [row(CopyObject), row(DeleteBucket), no_body_row()] {
+    // `GetBucketLocation` and `ListBuckets` since #1222, nor `DeleteBucket` since #1224.
+    for r in [row(CopyObject), no_body_row()] {
         let op = r.operation;
         // A 2xx head, whatever the body did after: nothing, cut, unreadable, a clean <Error>.
         for answer in [
@@ -746,7 +744,7 @@ fn any_2xx_to_an_unsupported_row_is_unexpected_support() {
             );
         }
     }
-    fails(other(DeleteBucket, just(200)), UnexpectedSupport);
+    fails(other(CopyObject, just(200)), UnexpectedSupport);
     fails(other(CopyObject, body(200, cutn(3))), UnexpectedSupport);
     // A typed exercise of a row a profile declares `unsupported` is judged the same way.
     const PUT_UNSUPPORTED: Row = Row::unsupported(PutObject, 1, 501, NIMPL, "test");
@@ -774,7 +772,7 @@ fn unsupported_row_with_its_error_body_cut_off_is_unsettled() {
             }
         );
         unproved(other(CopyObject, body(501, cutn(n))));
-        unproved(other(DeleteBucket, body(400, cutb(b"<Err"))));
+        unproved(other(CopyObject, body(501, cutb(b"<Err"))));
     }
 }
 
@@ -1088,9 +1086,11 @@ fn a_run_proving_every_checked_row_passes_and_lists_the_not_checked_row() {
 #[test]
 fn any_fatal_fails_the_run_naming_every_fatal_row() {
     let mut run = declared_refusals(&PRE_0_1);
-    run.retain(|e| !matches!(e.operation(), CopyObject | DeleteBucket));
+    run.retain(|e| !matches!(e.operation(), CopyObject));
+    // `CopyObject` is the one unsupported row since #1224 served `DeleteBucket`: two exercises
+    // of it, one answered 2xx and one answered the wrong refusal, are two fatal results.
     run.push(other(CopyObject, body(200, cutn(3))));
-    run.push(other(DeleteBucket, refusal(400, "AccessDenied")));
+    run.push(other(CopyObject, refusal(400, "AccessDenied")));
     // A required row's 5xx, and an unproved row, which does not soften a fatal one.
     run.push(other(PutObject, just(503)));
     run.push(other(ListObjects, none()));
@@ -1101,11 +1101,11 @@ fn any_fatal_fails_the_run_naming_every_fatal_row() {
         fatal,
         [
             (CopyObject, UnexpectedSupport),
-            (DeleteBucket, Protocol),
+            (CopyObject, Protocol),
             (PutObject, Protocol)
         ]
     );
-    for op in [CopyObject, DeleteBucket, PutObject, ListObjects] {
+    for op in [CopyObject, PutObject, ListObjects] {
         assert!(!v.proved.contains(&op), "{op:?}: {v:?}");
     }
     let listed = v.unproved.iter().find(|(op, _)| *op == ListObjects);

@@ -1387,8 +1387,8 @@ async fn d_typos_and_a_part_replaced_before_the_fence_never_spend_the_budget() {
             .collect();
         assert_eq!(fence.frozen_parts(), &frozen, "the frozen set");
         assert_eq!(
-            fence.bucket_marker().as_ref(),
-            MARKER,
+            fence.bucket_marker().map(|marker| marker.as_ref()),
+            Some(MARKER),
             "the marker bytes read"
         );
         let commits = up.store.take_commits();

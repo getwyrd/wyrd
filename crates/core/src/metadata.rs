@@ -72,9 +72,84 @@ pub fn pending_key(chunk: ChunkId) -> Vec<u8> {
 /// existence. CreateBucket (#1221) **writes** it, once, under `require_absent`; HeadBucket,
 /// ListObjectsV2 (#507), the object verbs (#1223) and multipart Create **read** it, so an absent
 /// bucket answers `NoSuchBucket` (or HeadBucket's `404`) rather than an empty listing or a
-/// missing key. Every commit made in the bucket pins its exact bytes ([`require_bucket`]).
+/// missing key. Every commit made in the bucket pins its exact bytes ([`require_bucket`]), and
+/// only DeleteBucket (#1224) removes it, under the bucket's deletion fence
+/// ([`bucket_fence_key`]).
 pub fn bucket_key(name: &str) -> Vec<u8> {
     format!("bucket:{name}").into_bytes()
+}
+
+/// Key for a bucket's **creation identity**: `bucket-creation:<name>` (#1224, ADR-0046 decision
+/// 2). The bucket record holds only the name and the creation time, so a bucket deleted and
+/// created again in the same millisecond, or across a backward step of the wall clock, writes the
+/// very bytes the deleted one held, and a write that pinned the deleted bucket by those bytes
+/// alone would land in the new one. This key tells one creation of a name from the next instead:
+/// CreateBucket writes it in the commit that writes the record, with a value fresh to that
+/// creation (a random token, so it never repeats whatever the clock does), DeleteBucket removes it
+/// in the commit that removes the record, and every write pinned to the bucket requires it as read
+/// ([`require_bucket`]). Decision 2 puts per-bucket state under keys of its own, so the record
+/// keeps its shape.
+///
+/// The value is opaque: nothing decodes it, and it is only ever compared byte for byte. A bucket
+/// record written before this key existed, or planted by a test, has none; a write in such a
+/// bucket requires it absent, which is what it was, so that bucket keeps working with no backfill.
+///
+/// Its prefix is not `bucket:`'s (`bucket-` is not `bucket:`), so ListBuckets' scan of `bucket:`
+/// never reads it.
+pub fn bucket_creation_key(name: &str) -> Vec<u8> {
+    format!("bucket-creation:{name}").into_bytes()
+}
+
+/// Key for a bucket's **deletion fence**: `bucket-deleting:<name>`, the key ADR-0046 decision 5
+/// names (#1224). DeleteBucket takes it, exclusively, before it judges the bucket empty; while it
+/// stands every write pinned to the bucket refuses (each requires it absent, [`require_bucket`]),
+/// and only the holder, by its exact bytes ([`BucketFence`]), can remove the bucket or the fence.
+/// Its prefix is not `bucket:`'s, so ListBuckets never reads it.
+pub fn bucket_fence_key(name: &str) -> Vec<u8> {
+    format!("bucket-deleting:{name}").into_bytes()
+}
+
+/// Key for a bucket's **fence epoch**: `bucket-fence-epoch:<name>` (#1224). Every take of the
+/// bucket's deletion fence ([`bucket_fence::take`]) requires it as read, and nothing else reads
+/// it: no write in the bucket names it.
+///
+/// It exists for a take whose outcome the store cannot report. A distributed store may apply a
+/// batch **after** it answered `CommitUnknownResult { may_still_commit: true }`, so a delete that
+/// meets that answer cannot settle its take by releasing the fence: a release sent before the
+/// take lands finds no fence and loses, and the take then lands with no owner left to release
+/// it. The take requires the fence absent, a state every release returns to, so nothing about
+/// the fence key alone can stop it. The delete **voids** the take instead
+/// ([`bucket_fence::void`]): it writes a fresh value here, and once that commits the take can
+/// never land: its precondition names a value this key never holds again while the bucket is
+/// that creation, and the take requires that creation too. Only then does the delete read the
+/// fence for what is left (`crates/server/src/container_delete.rs`).
+///
+/// Absent until a delete first voids a take; removed with the record. The value is opaque (a
+/// random token, fresh to each void), never decoded, and only ever compared byte for byte. Its
+/// prefix is not `bucket:`'s, so ListBuckets never reads it.
+pub fn bucket_fence_epoch_key(name: &str) -> Vec<u8> {
+    format!("bucket-fence-epoch:{name}").into_bytes()
+}
+
+/// The value of a bucket's deletion fence ([`bucket_fence_key`], ADR-0046 decision 5): a token
+/// unique to the delete attempt that took it, and when it was taken.
+///
+/// Encoded as JSON by [`encode`] in field order, `{"token":…,"taken_millis":…}`. A field it does
+/// not know, or a missing one, is refused at decode (ADR-0045): a fence that does not decode is
+/// an error to the delete that reads it, never a fence of any age. As for [`BucketRecord`], a
+/// precondition on the fence names its bytes as read or as written, never [`encode`] of a decoded
+/// value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BucketFence {
+    /// The delete attempt's own token, so two attempts never write the same bytes and each step
+    /// of one precondition on bytes no other attempt holds.
+    pub token: String,
+    /// When the fence was taken, in milliseconds since the Unix epoch, on the access layer's one
+    /// wall clock. The same clock judges its age: a later delete takes over a fence older than
+    /// its take-over window (the composition root's `FENCE_TAKEOVER_MILLIS`), so the stamp and
+    /// that judgement share one source (ADR-0009, one clock per correctness lifecycle).
+    pub taken_millis: u64,
 }
 
 /// The value of a [`bucket_key`] record (ADR-0046 decisions 1 and 2): the bucket's name and
@@ -101,41 +176,221 @@ pub struct BucketRecord {
     pub created_millis: u64,
 }
 
-/// The bucket-existence precondition of ADR-0046 §4 (`require` on the exact marker bytes read,
-/// `docs/design/adr/0046-bucket-model-real-namespace.md:93-95`), kept in this one place. Every
-/// commit made in a bucket reaches it: an object PUT's create or overwrite and a DeleteObject's
-/// unlink (through [`BucketPin`]), multipart Create's admission and multipart Complete's flip.
-/// The record is immutable (decision 2), so the bytes a writer read are the bytes it pins, and a
-/// commit whose bucket record is gone loses with [`CommitOutcome::Conflict`] and changes nothing.
-pub fn require_bucket(batch: WriteBatch, bucket_key: &[u8], marker: &Bytes) -> WriteBatch {
-    // deferred: #511. ADR-0046 §4 also requires `require_absent` on the bucket's deletion fence
-    // (decision 5, `0046:104-121`). No fence key exists yet: decision 5 only sketches one and
-    // leaves the choice to #511, and nothing writes one, so nothing can put a bucket into the
-    // deleting state today. #511 adds the fence's `require_absent` here.
+/// The bucket precondition of ADR-0046 §4 and §5, kept in this one place: `require` on the
+/// record's exact bytes as read (`docs/design/adr/0046-bucket-model-real-namespace.md:93-95`),
+/// `require` on the creation identity as read ([`bucket_creation_key`]), and `require_absent` on
+/// the deletion fence ([`bucket_fence_key`]); for a name that had no bucket when it was read, the
+/// record and the creation identity required absent instead. Every commit made in a bucket
+/// reaches it: an object PUT's create or overwrite and a DeleteObject's unlink (through
+/// [`BucketPin::require`]), the buffered PUT and `write::write_new_object` (the one function both
+/// `wyrd put` compositions call), multipart Create's admission and multipart Complete's flip.
+///
+/// So the commit lands only while the bucket is the very creation the writer read and no delete
+/// holds it: a record removed or a creation replaced (even by a record of the same bytes) or a
+/// fence taken before the commit makes it lose with [`CommitOutcome::Conflict`] and change
+/// nothing. The record is immutable (decision 2), so the bytes a writer read are the bytes it
+/// pins. Each clause is in the writer's own commit, never in a read before it: the store checks
+/// preconditions against committed state at the commit (`crates/traits/src/lib.rs:1262-1269`),
+/// so the property holds whatever happens between the read and the commit.
+pub fn require_bucket(batch: WriteBatch, pin: &BucketPin) -> WriteBatch {
     // deferred: #1226 — seeded Tier-0 DST of the bucket precondition
-    batch.require(bucket_key.to_vec(), marker.clone())
+    require_creation(batch, pin).require_absent(bucket_fence_key(&pin.name))
 }
 
-/// A bucket's record as one read found it: its [`bucket_key`] and the record's exact bytes. An
-/// object write or delete made in the bucket carries [`require_bucket`] on these bytes in its own
-/// commit ([`BucketPin::require`]), so it lands only while the bucket exists (ADR-0046 §4).
+/// `batch` requiring the record and the creation identity as `pin` read them (each absent where
+/// the read found none), and nothing of the fence: [`require_bucket`]'s first two clauses, and
+/// what the fence's own commits ([`bucket_fence`]) carry beside their clause on it.
+fn require_creation(batch: WriteBatch, pin: &BucketPin) -> WriteBatch {
+    let batch = match &pin.marker {
+        Some(marker) => batch.require(bucket_key(&pin.name), marker.clone()),
+        None => batch.require_absent(bucket_key(&pin.name)),
+    };
+    match &pin.creation {
+        Some(creation) => batch.require(bucket_creation_key(&pin.name), creation.clone()),
+        None => batch.require_absent(bucket_creation_key(&pin.name)),
+    }
+}
+
+/// A bucket as one read found it: its name, the record's exact bytes, and its creation identity
+/// ([`bucket_creation_key`]), each as read. A write or a removal made in the bucket carries
+/// [`require_bucket`] on these in its own commit ([`BucketPin::require`]), so it lands only while
+/// the bucket is that creation and no delete holds it (ADR-0046 §4 and §5).
+///
+/// A pin of a name with **no** bucket ([`BucketPin::read_name`]) holds no record: a commit under
+/// it requires the record absent, so it lands only while the name still has no bucket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BucketPin {
-    key: Vec<u8>,
-    marker: Bytes,
+    name: String,
+    marker: Option<Bytes>,
+    creation: Option<Bytes>,
 }
 
 impl BucketPin {
-    /// Read the record of the bucket `name`: its pin, or `None` when the bucket has no record.
+    /// Read the bucket `name` as a write in it pins it: its pin, or `None` when the bucket has no
+    /// record **or a delete holds its fence**. A write refused by a standing fence is refused as a
+    /// write into a missing bucket is (ADR-0046 decisions 4 and 5).
     pub async fn read(store: &impl MetadataStore, name: &str) -> Result<Option<Self>> {
-        let key = bucket_key(name);
-        Ok(store.get(&key).await?.map(|marker| Self { key, marker }))
+        Ok(Self::read_name(store, name)
+            .await?
+            .filter(|pin| pin.marker.is_some()))
     }
 
-    /// `batch` with this bucket's existence precondition ([`require_bucket`]).
-    pub fn require(&self, batch: WriteBatch) -> WriteBatch {
-        require_bucket(batch, &self.key, &self.marker)
+    /// Read the name `name` as a write that may be made outside any bucket pins it: the bucket's
+    /// pin when it has a record, as [`read`](Self::read) gives it; a pin that requires the record
+    /// absent when it has none, so a write made under it lands only while the name still has no
+    /// bucket; and `None` when a delete holds the name's fence.
+    pub async fn read_name(store: &impl MetadataStore, name: &str) -> Result<Option<Self>> {
+        let marker = store.get(&bucket_key(name)).await?;
+        let creation = store.get(&bucket_creation_key(name)).await?;
+        if store.get(&bucket_fence_key(name)).await?.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            name: name.to_owned(),
+            marker,
+            creation,
+        }))
     }
+
+    /// Read the bucket `name` as its delete pins it: the record and the creation identity as
+    /// read, whatever its fence holds (the delete reads the fence itself). `None` when the bucket
+    /// has no record.
+    pub async fn read_held(store: &impl MetadataStore, name: &str) -> Result<Option<Self>> {
+        let Some(marker) = store.get(&bucket_key(name)).await? else {
+            return Ok(None);
+        };
+        let creation = store.get(&bucket_creation_key(name)).await?;
+        Ok(Some(Self {
+            name: name.to_owned(),
+            marker: Some(marker),
+            creation,
+        }))
+    }
+
+    /// The bucket's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The record's exact bytes as read: `None` for a name that had no bucket.
+    pub fn marker(&self) -> Option<&Bytes> {
+        self.marker.as_ref()
+    }
+
+    /// `batch` with this bucket's precondition ([`require_bucket`]).
+    pub fn require(&self, batch: WriteBatch) -> WriteBatch {
+        require_bucket(batch, self)
+    }
+}
+
+/// The bucket deletion fence's commits (ADR-0046 decision 5, #1224), each built here so the keys
+/// they name are the ones [`require_bucket`] requires absent. `fence` is always the exact bytes
+/// the holder wrote; no step names a fence it does not hold.
+pub mod bucket_fence {
+    use super::*;
+
+    /// Take `pin`'s fence, writing `fence`: one commit requiring the record and the creation as
+    /// read, the fence epoch as read (`epoch`, absent where the read found none,
+    /// [`bucket_fence_epoch_key`]), and the fence either absent (`stale: None`) or still the exact
+    /// bytes `stale` that an older attempt left (a take-over). Of two attempts racing for one
+    /// fence, one lands and the other loses with `Conflict`; a take-over atomically invalidates
+    /// every later step of the attempt that wrote `stale`, since each of those requires `stale`
+    /// there. A [`void`] committed after the epoch was read makes the take lose too, however late
+    /// the store applies it.
+    pub fn take(
+        pin: &BucketPin,
+        epoch: Option<&Bytes>,
+        stale: Option<&Bytes>,
+        fence: &Bytes,
+    ) -> WriteBatch {
+        // deferred: #1226 — seeded Tier-0 DST of the bucket deletion fence
+        let batch = require_creation(WriteBatch::new(), pin);
+        let batch = match epoch {
+            Some(epoch) => batch.require(bucket_fence_epoch_key(&pin.name), epoch.clone()),
+            None => batch.require_absent(bucket_fence_epoch_key(&pin.name)),
+        };
+        let key = bucket_fence_key(&pin.name);
+        let batch = match stale {
+            Some(stale) => batch.require(key.clone(), stale.clone()),
+            None => batch.require_absent(key.clone()),
+        };
+        batch.put(key, fence.clone())
+    }
+
+    /// Remove the bucket under its fence: one commit requiring the fence's exact bytes and the
+    /// record and creation as read, deleting the record, the creation identity, the fence and the
+    /// fence epoch (whether or not one was read: a void may land at any time before this). Lands
+    /// only for the fence's holder; any other answers `Conflict` and removes nothing.
+    pub fn remove_bucket(pin: &BucketPin, fence: &Bytes) -> WriteBatch {
+        let batch = require_creation(WriteBatch::new(), pin)
+            .require(bucket_fence_key(&pin.name), fence.clone())
+            .delete(bucket_key(&pin.name));
+        let batch = match pin.creation {
+            Some(_) => batch.delete(bucket_creation_key(&pin.name)),
+            None => batch,
+        };
+        batch
+            .delete(bucket_fence_key(&pin.name))
+            .delete(bucket_fence_epoch_key(&pin.name))
+    }
+
+    /// Void every take of `pin`'s fence still in flight, by writing `epoch`, a value fresh to
+    /// this call, as the fence epoch ([`bucket_fence_epoch_key`]): one commit requiring the
+    /// record and the creation as read, as the takes it voids do. It touches no fence, so it
+    /// refuses no write and removes no holder's fence.
+    ///
+    /// `Committed` voids every take that read the epoch before: each requires a value the key
+    /// never holds again while the bucket is this creation (the key goes absent only with the
+    /// record and the creation identity), and each requires this creation. `Conflict` means the record or the creation identity is no longer the
+    /// one read, which voids those takes too: the record is removed only with its creation
+    /// identity, and a creation draws a fresh identity, so neither comes back.
+    pub fn void(pin: &BucketPin, epoch: &Bytes) -> WriteBatch {
+        require_creation(WriteBatch::new(), pin)
+            .put(bucket_fence_epoch_key(&pin.name), epoch.clone())
+    }
+
+    /// Release the fence, keeping the bucket and re-opening writes: one commit requiring the
+    /// fence's exact bytes and deleting it. Lands only for the fence's holder.
+    pub fn release(name: &str, fence: &Bytes) -> WriteBatch {
+        WriteBatch::new()
+            .require(bucket_fence_key(name), fence.clone())
+            .delete(bucket_fence_key(name))
+    }
+}
+
+/// A write refused because a delete holds the bucket its name is in (ADR-0046 decision 5): the
+/// bucket's deletion fence stood when the write read it, so nothing was written. A writer outside
+/// the S3 surface (`write::write_new_object`) answers it; the S3 writers answer `NoSuchBucket`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BucketDeleting {
+    /// The bucket the write named.
+    pub bucket: String,
+}
+
+impl fmt::Display for BucketDeleting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the bucket `{}` is being deleted, so nothing was written to it",
+            self.bucket
+        )
+    }
+}
+
+impl std::error::Error for BucketDeleting {}
+
+/// The inode every bucket's objects are bound under: the flat `{bucket}/{key}` dirents of
+/// ADR-0046 decision 3 sit under the root inode, `0`.
+pub const BUCKET_ROOT: InodeId = 0;
+
+/// The bucket a dirent `name` under `parent` is stored in by the flat `{bucket}/{key}` encoding
+/// (ADR-0046 decision 3): the segment of `name` before its first `/`, for a name under
+/// [`BUCKET_ROOT`]. `None` for a name with no `/` or under another parent, which is in no bucket.
+pub fn bucket_of(parent: InodeId, name: &str) -> Option<&str> {
+    if parent != BUCKET_ROOT {
+        return None;
+    }
+    name.split_once('/').map(|(bucket, _)| bucket)
 }
 
 /// Key prefix for the **orphan ledger** — the reader-safe grace record an orphaning

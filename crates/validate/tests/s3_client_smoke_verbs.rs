@@ -1059,13 +1059,15 @@ fn not_implemented() -> ErrorCode {
     ErrorCode::Code("NotImplemented".to_string())
 }
 
-fn invalid_request() -> ErrorCode {
-    ErrorCode::Code("InvalidRequest".to_string())
-}
-
 /// What `CreateBucket` answers a name S3's bucket-naming rules forbid (#1221).
 fn invalid_bucket_name() -> ErrorCode {
     ErrorCode::Code("InvalidBucketName".to_string())
+}
+
+/// What `DeleteBucket` answers a bucket that has no record (#1224): a name S3's rules forbid has
+/// none, and no naming rule applies to a delete.
+fn no_such_bucket() -> ErrorCode {
+    ErrorCode::Code("NoSuchBucket".to_string())
 }
 
 /// What `CreateMultipartUpload` and `AbortMultipartUpload` (#668), `ListMultipartUploads`
@@ -1201,6 +1203,7 @@ fn probe_cases() -> Vec<ProbeCase> {
             400,
             invalid_bucket_name(),
         ),
+        // Served since #1224: a name S3's rules forbid has no record, so it is no bucket.
         case(
             Probe::DeleteBucket {
                 bucket: FORBIDDEN_BUCKET.to_string(),
@@ -1208,8 +1211,8 @@ fn probe_cases() -> Vec<ProbeCase> {
             "DELETE",
             &forbidden_path,
             &[],
-            400,
-            invalid_request(),
+            404,
+            no_such_bucket(),
         ),
         // Served since #1222: the one seeded bucket, listed.
         ProbeCase {
@@ -1357,7 +1360,7 @@ fn bucket_probes(bucket: &str) -> [(Probe, &'static str); 2] {
 
 /// The names in [`MORE_FORBIDDEN_BUCKETS`] that S3's bucket-naming rules allow: there for the
 /// SDK's endpoint rules, which would not send them as one path segment, not for the naming
-/// rules. Since #1221 the gateway creates a bucket by such a name.
+/// rules. Since #1221 the gateway creates a bucket by such a name, and since #1224 deletes it.
 const S3_ALLOWED_BUCKETS: [&str; 2] = ["wyrd-validate--xa-s3", OUTPOSTS_ALIAS];
 
 #[tokio::test]
@@ -1365,9 +1368,6 @@ async fn bucket_probes_send_every_name_as_one_path_segment_on_an_ip_or_a_host_na
     let gateway = start_gateway().await;
     let relay = Relay::start(gateway.addr).await;
     let mut failures = Vec::new();
-    // The names a `CreateBucket` here has created: the second endpoint form's create of one is
-    // answered as a create of an existing bucket.
-    let mut created = std::collections::BTreeSet::new();
     for (endpoint, host) in endpoint_forms(relay.addr) {
         let client = client_at(&endpoint, deadlines());
         for (bucket, segment) in
@@ -1410,7 +1410,10 @@ async fn bucket_probes_send_every_name_as_one_path_segment_on_an_ip_or_a_host_na
                 }
                 // The gateway judged the operation: a signature it refused would be a 403. Since
                 // #1221 it serves `CreateBucket`: a name S3's rules forbid is `InvalidBucketName`,
-                // and a name they allow is created, once. `DeleteBucket` is still refused (#1224).
+                // and a name they allow is created. Since #1224 it serves `DeleteBucket`, which
+                // follows each create: the bucket just created is empty and is removed, so the
+                // next endpoint form's create of it creates it again, and a name with no record
+                // is `NoSuchBucket`.
                 let error = |status, code| {
                     let outcome = Outcome::Error {
                         code,
@@ -1418,16 +1421,16 @@ async fn bucket_probes_send_every_name_as_one_path_segment_on_an_ip_or_a_host_na
                     };
                     (status, outcome)
                 };
+                let allowed = S3_ALLOWED_BUCKETS.contains(&bucket);
                 let expected = match &probe {
-                    Probe::CreateBucket { .. } if S3_ALLOWED_BUCKETS.contains(&bucket) => {
-                        if created.insert(bucket) {
-                            (200, Outcome::Success { body: Bytes::new() })
-                        } else {
-                            error(409, ErrorCode::Code("BucketAlreadyOwnedByYou".to_string()))
-                        }
+                    Probe::CreateBucket { .. } if allowed => {
+                        (200, Outcome::Success { body: Bytes::new() })
                     }
                     Probe::CreateBucket { .. } => error(400, invalid_bucket_name()),
-                    _ => error(400, invalid_request()),
+                    Probe::DeleteBucket { .. } if allowed => {
+                        (204, Outcome::Success { body: Bytes::new() })
+                    }
+                    _ => error(404, no_such_bucket()),
                 };
                 if (answer.head.status, &answer.outcome) != (expected.0, &expected.1) {
                     failures.push(format!("{case}: not the gateway's own answer: {answer:?}"));

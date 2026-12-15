@@ -370,6 +370,17 @@ pub async fn release(meta: &impl MetadataStore, plan: &WritePlan) -> Result<()> 
 /// matter how long the data phase or the caller stalled, and the helper would publish
 /// over bytes the custodian GC is already free to reclaim. The ledger is released only
 /// on a winning commit; a losing commit leaves leased garbage for the sweep.
+///
+/// **The bucket.** A `name` under the bucket root names a bucket by its first segment
+/// ([`metadata::bucket_of`]), and the create carries that bucket's precondition in its own
+/// commit (ADR-0046 §4 and §5, [`metadata::require_bucket`]), read before the data phase
+/// ([`pin_name`]). Both `wyrd put` compositions call this function (`cli/store.rs`
+/// `cluster_store_put` with `--endpoints`, `cli/put_get.rs` `local_store_put` without), so the pin
+/// holds for both. A name whose bucket has a record lands only in that creation of it, never once
+/// a delete holds it; a name whose bucket has no record is written as named, but lands only while
+/// that name still has no bucket. A name whose bucket a delete holds at the read is refused with
+/// [`metadata::BucketDeleting`] before anything is written; one fenced, removed or created after
+/// the read answers `Conflict` and publishes nothing.
 #[allow(clippy::too_many_arguments)]
 pub async fn write_new_object(
     meta: &impl MetadataStore,
@@ -384,14 +395,44 @@ pub async fn write_new_object(
     lease_ttl_millis: u64,
     next_id: impl FnMut() -> ChunkId,
 ) -> Result<CommitOutcome> {
+    let bucket = pin_name(meta, parent, name).await?;
     let plan = plan_write(data, chunk_size, scheme, next_id)?;
     intent(meta, &plan, now_fn() + lease_ttl_millis).await?;
     write_fragments(chunks, &plan).await?;
-    let outcome = commit_create(meta, None, parent, name, inode_id, &plan, now_fn()).await?;
+    let outcome = commit_create(
+        meta,
+        bucket.as_ref(),
+        parent,
+        name,
+        inode_id,
+        &plan,
+        now_fn(),
+    )
+    .await?;
     if outcome == CommitOutcome::Committed {
         release(meta, &plan).await?;
     }
     Ok(outcome)
+}
+
+/// The pin a write of `name` under `parent` commits under (ADR-0046 §4 and §5): `None` for a name
+/// in no bucket ([`metadata::bucket_of`]); the bucket's pin, or the pin of a name with no bucket,
+/// as [`BucketPin::read_name`] reads them; and [`metadata::BucketDeleting`] when a delete holds
+/// the bucket's fence, so the write is refused before anything is written.
+async fn pin_name(
+    meta: &impl MetadataStore,
+    parent: InodeId,
+    name: &str,
+) -> Result<Option<BucketPin>> {
+    let Some(bucket) = metadata::bucket_of(parent, name) else {
+        return Ok(None);
+    };
+    match BucketPin::read_name(meta, bucket).await? {
+        Some(pin) => Ok(Some(pin)),
+        None => Err(Box::new(metadata::BucketDeleting {
+            bucket: bucket.to_owned(),
+        })),
+    }
 }
 
 /// Write a brand-new object **placing its fragments across distinct failure
@@ -405,7 +446,8 @@ pub async fn write_new_object(
 /// the write fails closed rather than collide domains.
 ///
 /// `now_fn` is read twice — lease stamp, then commit instant — for the same
-/// lease-liveness reason as [`write_new_object`].
+/// lease-liveness reason as [`write_new_object`], and the create carries the bucket precondition
+/// of `name`'s bucket as [`write_new_object`]'s does.
 #[allow(clippy::too_many_arguments)]
 pub async fn write_new_object_placed(
     meta: &impl MetadataStore,
@@ -421,11 +463,21 @@ pub async fn write_new_object_placed(
     lease_ttl_millis: u64,
     next_id: impl FnMut() -> ChunkId,
 ) -> Result<CommitOutcome> {
+    let bucket = pin_name(meta, parent, name).await?;
     let mut plan = plan_write(data, chunk_size, scheme, next_id)?;
     plan.place(topology)?;
     intent(meta, &plan, now_fn() + lease_ttl_millis).await?;
     write_fragments(chunks, &plan).await?;
-    let outcome = commit_create(meta, None, parent, name, inode_id, &plan, now_fn()).await?;
+    let outcome = commit_create(
+        meta,
+        bucket.as_ref(),
+        parent,
+        name,
+        inode_id,
+        &plan,
+        now_fn(),
+    )
+    .await?;
     if outcome == CommitOutcome::Committed {
         release(meta, &plan).await?;
     }
