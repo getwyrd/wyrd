@@ -47,7 +47,9 @@
 //!   delete has fired. **Late landing:** a wrapper publishes a fragment right after the record's
 //!   deletion, after the listing. For E2, at a position the entry names: it finds the walk's mark
 //!   and is gone after the grace. For E3: it stays on disk across GC passes, none failing — the
-//!   stated residual.
+//!   stated residual. **Landing past every deadline:** for E2, GC passes run far past the
+//!   late-write deadline and the grace before a fragment lands at a position the entry names; the
+//!   walk's mark is still there, byte-identical, and the fragment is gone after the grace (#975).
 //! * **(E, controls)** An `Open` session's records of the same kinds, and every fragment of their
 //!   chunks, stay; so do a `Completed` session's untrusted owned entries, past its tombstone
 //!   window, each held. A server left out at startup and a server unreachable this pass each leave
@@ -1772,6 +1774,66 @@ async fn e3_an_aborted_sessions_undecodable_entry_is_retired_by_its_keys_chunk_i
         rig.mark_at(late).await.is_none(),
         "no mark: kept, never reclaimed"
     );
+}
+
+/// **(E2, landing past every deadline)** The E2 entry retired by the walk, its marks over the five
+/// positions it names — 3 and 4 with nothing under them — and the setup's past-grace GC pass run;
+/// then more GC passes with the clock far past the late-write deadline and the grace, before
+/// anything lands. Only then does a fragment land at position 3, a position the entry named: no
+/// `W_write` bound covers a delay this long (the fragment-write deadline bounds a write's
+/// *acceptance*, not when a straddling publication lands — `WriteEffect::Unknown`). It finds the
+/// walk's mark, byte-identical through every pass: GC's fragment-less sweep keeps, however old, a
+/// mark that is not `reclaiming` and carries an event other than a retirement token, and the
+/// walk's `<upload-id>:<epoch>` is not one (`event-may-await-write`, `gc_mark_sweep.rs` B(viii)).
+/// So the fragment is gone after the grace, and the committed object's fragments on the same
+/// servers stay. This pins the covered case only, a position the entry names. A late fragment at a
+/// position the walk did not mark is unevidenced and kept — proposal 0016's residual (2), pinned
+/// for an undecodable entry by E3 and owned by #1225. Negation: drop the event-class arm of the
+/// fragment-less mark sweep — the setup's past-grace pass already runs past the late-write
+/// deadline, so it sweeps the marks at 3 and 4, and reading them back fails before the long
+/// passes run.
+#[tokio::test]
+async fn e2_a_fragment_landing_past_every_deadline_at_a_named_position_finds_the_walks_mark() {
+    const N: u64 = 24;
+    let late = (3, frag(untrusted_chunk(N), 3));
+    let rig = retire_by_chunk_id(Untrusted::Entry, N, &[0, 1, 2, 5], None).await;
+    let committed = positions(&[chunk(ChunkId::from(90 + N) * 1_000, RS21, vec![0, 1, 2])]);
+    let never_written = [late, (4, frag(untrusted_chunk(N), 4))];
+    let mut marks = Vec::new();
+    for &(dserver, frag) in &never_written {
+        let mark = rig.store.value(&orphan_key(dserver, frag)).await;
+        let mark = mark.unwrap_or_else(|| {
+            panic!(
+                "the walk's mark over {frag:?} on {dserver}, with nothing under it, survives the \
+                 setup's past-grace pass"
+            )
+        });
+        marks.push(mark);
+    }
+
+    for _ in 0..3 {
+        rig.clock.advance(LATE_WRITE + GRACE);
+        rig.gc().await;
+    }
+    for (&(dserver, frag), mark) in never_written.iter().zip(&marks) {
+        assert_eq!(
+            rig.store.value(&orphan_key(dserver, frag)).await.as_ref(),
+            Some(mark),
+            "the walk's mark over {frag:?} on {dserver}, with nothing under it, is kept \
+             byte-identical past the late-write deadline and the grace"
+        );
+    }
+
+    rig.fleet.store_at(&[late]);
+    let found = rig.mark_at(late).await.expect("the late fragment's mark");
+    assert!(found.event().is_some(), "it carries the walk's event");
+    assert!(
+        found.retire_token().is_none(),
+        "and that event is not a retirement token"
+    );
+    rig.reclaim_past_grace().await;
+    rig.assert_gone(&[late]);
+    rig.assert_kept(&committed);
 }
 
 // ─────────────────────────────── (E, controls) ───────────────────────────────
