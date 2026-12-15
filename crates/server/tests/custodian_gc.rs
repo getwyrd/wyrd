@@ -578,7 +578,7 @@ async fn deployed_role_reclaims_orphaned_bytes_after_grace_elapses() {
     // DELETE the doomed object through the production write path: `unlink` removes its metadata
     // and, in the SAME atomic commit, writes an orphan grace record (keyed by the placed
     // D-server) for every fragment it placed — the marks GC reads (metadata.rs:369-415).
-    let unlinked = metadata::unlink(&meta, ROOT, "doomed", ORPHANED_AT)
+    let unlinked = metadata::unlink(&meta, None, ROOT, "doomed", ORPHANED_AT)
         .await
         .unwrap()
         .expect("the doomed object existed and was unlinked");
@@ -646,7 +646,7 @@ async fn deployed_role_keeps_orphaned_bytes_within_the_grace_window() {
         write_rs_2_1_as(&meta, &fleet, DOOMED_INODE, "doomed", DOOMED_CHUNK).await;
     }
 
-    let unlinked = metadata::unlink(&meta, ROOT, "doomed", ORPHANED_AT)
+    let unlinked = metadata::unlink(&meta, None, ROOT, "doomed", ORPHANED_AT)
         .await
         .unwrap()
         .expect("the doomed object existed and was unlinked");
@@ -856,7 +856,7 @@ async fn deployed_role_defers_gc_and_preserves_a_skipped_servers_evidence() {
         };
         write_rs_2_1_as(&meta, &fleet, DOOMED_INODE, "doomed", DOOMED_CHUNK).await;
     }
-    let unlinked = metadata::unlink(&meta, ROOT, "doomed", ORPHANED_AT)
+    let unlinked = metadata::unlink(&meta, None, ROOT, "doomed", ORPHANED_AT)
         .await
         .unwrap()
         .expect("the doomed object existed and was unlinked");
@@ -930,7 +930,7 @@ async fn deployed_role_reclaims_at_the_exact_grace_boundary() {
         };
         write_rs_2_1_as(&meta, &fleet, DOOMED_INODE, "doomed", DOOMED_CHUNK).await;
     }
-    let unlinked = metadata::unlink(&meta, ROOT, "doomed", ORPHANED_AT)
+    let unlinked = metadata::unlink(&meta, None, ROOT, "doomed", ORPHANED_AT)
         .await
         .unwrap()
         .expect("the doomed object existed and was unlinked");

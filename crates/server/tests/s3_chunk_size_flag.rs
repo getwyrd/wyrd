@@ -207,11 +207,17 @@ fn s3_args<'a>(data_dir: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
     args
 }
 
-/// Start a role that MUST come up serving; panic (killing the child) otherwise.
+/// Start a role that MUST come up serving, with `wyrd-bucket` created over the wire (an object
+/// verb in a bucket never created answers `404 NoSuchBucket`, #1223); panic (killing the
+/// child) otherwise.
 fn serve(data_dir: &Path, extra: &[&str]) -> (WyrdProcess, SocketAddr) {
     let data_dir = data_dir.to_str().expect("utf-8 path");
     match WyrdProcess::spawn(&s3_args(data_dir, extra)).launch() {
-        Launch::Serving { role, addr } => (role, addr),
+        Launch::Serving { role, addr } => {
+            let created = signed_request(addr, "PUT", "/wyrd-bucket", b"");
+            assert_eq!(created.status, 200, "CreateBucket wyrd-bucket");
+            (role, addr)
+        }
         Launch::Exited { status, stderr } => {
             panic!("`wyrd s3 {extra:?}` must start serving, but exited {status}:\n{stderr}")
         }

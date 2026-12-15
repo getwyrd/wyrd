@@ -96,6 +96,38 @@ async fn start_gateway() -> (SocketAddr, tempfile::TempDir) {
     tokio::spawn(async move {
         server.serve(listener).await.expect("serve");
     });
+    // The object verbs need their bucket's record (ADR-0046 decision 4, #1223): create it over
+    // S3, as a client does (CreateBucket, #1221).
+    let creds = Credentials {
+        access_key_id: ACCESS_KEY.to_string(),
+        secret_access_key: SECRET_KEY.to_string(),
+    };
+    let path = format!("/{BUCKET}");
+    let amz_date = format_amz_date(SystemTime::now());
+    let signed = sign(
+        "PUT",
+        &path,
+        "",
+        &addr.to_string(),
+        &amz_date,
+        b"",
+        &creds,
+        REGION,
+        "s3",
+    );
+    let headers = vec![
+        ("authorization".to_string(), signed.authorization),
+        ("x-amz-date".to_string(), signed.amz_date),
+        ("x-amz-content-sha256".to_string(), signed.content_sha256),
+    ];
+    // Held to a bound, so a gateway that never answers fails set-up instead of hanging it.
+    let (status, _, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        send(addr, "PUT", &path, &headers, b""),
+    )
+    .await
+    .expect("CreateBucket answered within 30s");
+    assert_eq!(status, 200, "CreateBucket {BUCKET}");
     (addr, dir)
 }
 

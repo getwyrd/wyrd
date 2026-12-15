@@ -75,7 +75,8 @@ use wyrd_chunkstore_fs::FsChunkStore;
 use wyrd_chunkstore_grpc::GrpcChunkStore;
 use wyrd_coordination_mem::MemCoordination;
 use wyrd_gateway_core::{
-    ContainerGateway, ContentHash, MultipartGateway, ObjectGateway, ObjectMeta, ObjectRead,
+    ContainerCreateAnswer, ContainerGateway, ContentHash, MultipartGateway, ObjectGateway,
+    ObjectMeta, ObjectRead,
 };
 use wyrd_gateway_s3::sigv4::{format_amz_date, sign, Credentials};
 use wyrd_gateway_s3::{S3Config, S3Gateway};
@@ -190,7 +191,13 @@ type Backend = Gateway<RedbMetadataStore, FsChunkStore, MemCoordination>;
 /// production: the test injects the fault, it does not assert the classification.
 struct FaultyGateway;
 
-impl ContainerGateway for FaultyGateway {}
+/// Every bucket exists for this gateway, so a bulk delete passes its bucket check (#1223) and
+/// reaches the per-key deletes whose faults it counts.
+impl ContainerGateway for FaultyGateway {
+    async fn head_container(&self, _container: &str) -> Result<bool> {
+        Ok(true)
+    }
+}
 
 impl MultipartGateway for FaultyGateway {}
 
@@ -522,7 +529,20 @@ async fn the_request_plane_records_per_op_latency_for_a_put_and_a_get() {
     enable_metric_callsites();
     let telemetry = prometheus_telemetry();
     let dir = tempfile::tempdir().expect("temp dir");
-    let addr = start_s3(build_gateway(dir.path()), &telemetry).await;
+    let gateway = build_gateway(dir.path());
+    // The object's bucket exists before the role serves (an object verb in a bucket never
+    // created answers `404 NoSuchBucket`, #1223). Created in-process, not by a wire
+    // CreateBucket: that request is a `PUT` on the request plane, and this test counts EXACTLY
+    // one `op="put"` sample.
+    assert_eq!(
+        gateway
+            .create_container("bucket")
+            .await
+            .expect("create bucket"),
+        ContainerCreateAnswer::Created,
+        "the bucket is created"
+    );
+    let addr = start_s3(gateway, &telemetry).await;
 
     let object = b"observe this object's request plane, every byte of it".to_vec();
     assert_eq!(

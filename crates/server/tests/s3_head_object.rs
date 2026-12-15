@@ -63,6 +63,22 @@ async fn start_gateway() -> (SocketAddr, tempfile::TempDir) {
     tokio::spawn(async move {
         server.serve(listener).await.expect("serve");
     });
+    // The object verbs need their bucket's record (ADR-0046 decision 4, #1223): create it over
+    // S3, as a client does (CreateBucket, #1221), held to a bound so a gateway that never
+    // answers fails set-up instead of hanging it.
+    let created = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        send(
+            addr,
+            "PUT",
+            "/wyrd-bucket",
+            &signed_headers("PUT", "/wyrd-bucket", &addr.to_string(), b""),
+            b"",
+        ),
+    )
+    .await
+    .expect("CreateBucket wyrd-bucket answered within 30s");
+    assert_eq!(created.status, 200, "CreateBucket wyrd-bucket");
     (addr, dir)
 }
 

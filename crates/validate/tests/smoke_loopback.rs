@@ -3,8 +3,8 @@
 //!
 //! Every leg runs the **real binary** (`CARGO_BIN_EXE_wyrd-validate`) against a real Wyrd S3
 //! gateway served in-process on loopback (redb + `MemCoordination` + a local `FsChunkStore`,
-//! the composition `s3_client_roundtrip.rs` uses, with the buckets' markers seeded as
-//! `crates/server/tests/s3_list_objects.rs` seeds them), through a **recording relay**: a
+//! the composition `s3_client_roundtrip.rs` uses, with the buckets created over the wire by
+//! S3 CreateBucket), through a **recording relay**: a
 //! loopback forwarder that reads each whole request (the client opens one connection per
 //! request), records it, and then forwards it and records the gateway's answer, edits that
 //! answer on its way back (one byte of a body, one header, its framing), or answers the request
@@ -129,9 +129,8 @@ use wyrd_gateway_s3::sigv4::Credentials as GatewayCredentials;
 use wyrd_gateway_s3::{S3Config, S3Gateway};
 use wyrd_metadata_redb::RedbMetadataStore;
 use wyrd_server::Gateway;
-use wyrd_traits::{MetadataStore, WriteBatch};
 use wyrd_validate::matrix::{DeclaredCode, Expected, Operation, PRE_0_1};
-use wyrd_validate::s3::{ListingError, NoResult, MAX_LISTING_PAGES};
+use wyrd_validate::s3::{ListingError, NoResult, Probe, MAX_LISTING_PAGES};
 use wyrd_validate::{resolve_config, Deadlines, PutSource, S3Client};
 
 const ACCESS_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
@@ -181,22 +180,11 @@ struct GatewayFixture {
     _dir: tempfile::TempDir,
 }
 
-/// Seed a `bucket:{name}` marker on the store, as `crates/server/tests/s3_list_objects.rs` does.
-async fn seed_bucket(meta: &RedbMetadataStore, name: &str) {
-    let key = format!("bucket:{name}").into_bytes();
-    let value = format!("{{\"name\":\"{name}\",\"created_millis\":0}}").into_bytes();
-    meta.commit(WriteBatch::new().put(key, value))
-        .await
-        .expect("commit bucket marker");
-}
-
 /// As `s3_client_roundtrip.rs`'s `start_gateway_with_chunk`, advertising `Server: wyrd/<version>`,
-/// with [`BUCKET`] and [`OTHER_BUCKET`] seeded and `run_id`'s [`planted`] objects written.
+/// with [`BUCKET`] and [`OTHER_BUCKET`] created over the wire (S3 CreateBucket) and `run_id`'s
+/// [`planted`] objects written.
 async fn start_gateway(version: &str, run_id: &str) -> GatewayFixture {
     let meta = RedbMetadataStore::in_memory().expect("redb");
-    for bucket in [BUCKET, OTHER_BUCKET] {
-        seed_bucket(&meta, bucket).await;
-    }
     let dir = tempfile::tempdir().expect("temp dir");
     let gateway = Arc::new(
         Gateway::new(
@@ -223,6 +211,18 @@ async fn start_gateway(version: &str, run_id: &str) -> GatewayFixture {
         addr,
         _dir: dir,
     };
+    for bucket in [BUCKET, OTHER_BUCKET] {
+        let created = direct(&fixture, bucket)
+            .probe(&Probe::CreateBucket {
+                bucket: bucket.to_string(),
+            })
+            .await
+            .unwrap_or_else(|e| panic!("CreateBucket {bucket}: {e:?}"));
+        assert_eq!(
+            created.head.status, 200,
+            "CreateBucket {bucket}: {created:?}"
+        );
+    }
     for (bucket, key, bytes) in planted(run_id) {
         put(&direct(&fixture, bucket), &key, &bytes).await;
     }

@@ -288,6 +288,22 @@ fn every_response_category_names_the_logged_build_identity() {
     let key = "/wyrd-bucket/server-version-object";
     let body = b"the build that wrote this names itself";
 
+    // The object's bucket, created over the wire first: an object verb in a bucket never
+    // created answers `404 NoSuchBucket` (#1223).
+    let created = send(
+        addr,
+        "PUT",
+        "/wyrd-bucket",
+        "",
+        &signed_headers("PUT", "/wyrd-bucket", "", &host, b""),
+        b"",
+    );
+    assert_eq!(
+        created.status, 200,
+        "CreateBucket wyrd-bucket; head:\n{}",
+        created.head
+    );
+
     // Leg 1 — success: a signed PUT.
     let put = send(
         addr,

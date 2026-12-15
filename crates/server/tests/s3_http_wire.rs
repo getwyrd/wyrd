@@ -41,7 +41,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use wyrd_chunkstore_fs::FsChunkStore;
 use wyrd_coordination_mem::MemCoordination;
-use wyrd_gateway_core::ObjectGateway;
+use wyrd_gateway_core::{ContainerCreateAnswer, ContainerGateway, ObjectGateway};
 use wyrd_gateway_s3::sigv4::{format_amz_date, sign, Credentials};
 use wyrd_gateway_s3::{S3Config, S3Gateway};
 use wyrd_metadata_redb::RedbMetadataStore;
@@ -88,6 +88,22 @@ async fn start_gateway_with_handle() -> (SocketAddr, tempfile::TempDir, Arc<Back
     tokio::spawn(async move {
         server.serve(listener).await.expect("serve");
     });
+    // The object verbs need their bucket's record (ADR-0046 decision 4, #1223): create it over
+    // S3, as a client does (CreateBucket, #1221), held to a bound so a gateway that never
+    // answers fails set-up instead of hanging it.
+    let created = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        send(
+            addr,
+            "PUT",
+            "/wyrd-bucket",
+            &signed_headers("PUT", "/wyrd-bucket", &addr.to_string(), b""),
+            b"",
+        ),
+    )
+    .await
+    .expect("CreateBucket wyrd-bucket answered within 30s");
+    assert_eq!(created.0, 200, "CreateBucket wyrd-bucket");
     (addr, dir, gateway)
 }
 
@@ -340,6 +356,15 @@ async fn wrong_signature_is_refused_and_stores_nothing() {
 async fn concurrent_delete_is_idempotent() {
     let dir = tempfile::tempdir().expect("temp dir");
     let gateway = build_gateway(dir.path());
+    // The object verbs need their bucket's record (ADR-0046 decision 4, #1223): create it
+    // through the gateway's CreateBucket (#1221), as the wire route does.
+    assert_eq!(
+        gateway
+            .create_container("wyrd-bucket")
+            .await
+            .expect("create"),
+        ContainerCreateAnswer::Created
+    );
 
     for round in 0..64 {
         let key = format!("wyrd-bucket/raced-delete-{round}");
@@ -393,6 +418,16 @@ async fn get_streaming_resolved_before_delete_is_not_truncated() {
 
     let dir = tempfile::tempdir().expect("temp dir");
     let gateway = build_gateway(dir.path()); // 8-byte chunks → a genuinely multi-chunk object
+
+    // The object verbs need their bucket's record (ADR-0046 decision 4, #1223): create it
+    // through the gateway's CreateBucket (#1221), as the wire route does.
+    assert_eq!(
+        gateway
+            .create_container("wyrd-bucket")
+            .await
+            .expect("create"),
+        ContainerCreateAnswer::Created
+    );
     let key = "wyrd-bucket/read-during-delete";
     let object = b"a multi-chunk object being read while it is concurrently deleted".to_vec();
     gateway.put_object(key, &object).await.expect("put");
@@ -785,6 +820,12 @@ async fn restart_recovers_id_allocators_over_orphan_ledger_no_reclaim_loss() {
             FsChunkStore::open(&frags).expect("fs store"),
             MemCoordination::new(),
         );
+        // The DELETE needs its bucket's record (ADR-0046 decision 4, #1223): create it through
+        // the gateway's CreateBucket (#1221).
+        assert_eq!(
+            g1.create_container("bucket").await.expect("create"),
+            ContainerCreateAnswer::Created
+        );
         g1.put_object("bucket/a", b"the deleted object's bytes")
             .await
             .expect("PUT A");
@@ -929,6 +970,15 @@ mod streaming_behaviour {
                 MemCoordination::new(),
             )
             .with_chunk_size(CHUNK),
+        );
+        // The PUT needs its bucket's record (ADR-0046 decision 4, #1223): create it through
+        // the gateway's CreateBucket (#1221).
+        assert_eq!(
+            gateway
+                .create_container("wyrd-bucket")
+                .await
+                .expect("create"),
+            ContainerCreateAnswer::Created
         );
 
         // A lazy body source: each pull bumps `pieces_pulled`, so the chunk store can see
@@ -1354,8 +1404,9 @@ async fn every_response_carries_a_request_id_header() {
     let (addr, _dir) = start_gateway().await;
     let body = b"trace me";
 
-    let headers = signed_headers("PUT", "/b/traced", &addr.to_string(), body);
-    let (status, head, _) = send_with_headers(addr, "PUT", "/b/traced", &headers, body).await;
+    let headers = signed_headers("PUT", "/wyrd-bucket/traced", &addr.to_string(), body);
+    let (status, head, _) =
+        send_with_headers(addr, "PUT", "/wyrd-bucket/traced", &headers, body).await;
     assert_eq!(status, 200, "the PUT succeeds");
     let put_id = header_value(&head, "x-amz-request-id")
         .expect("a 200 PUT must carry x-amz-request-id; pre-fix no response carries one");
@@ -1365,8 +1416,9 @@ async fn every_response_carries_a_request_id_header() {
         "the canonical 32-char hex rendering: {put_id}"
     );
 
-    let headers = signed_headers("GET", "/b/traced", &addr.to_string(), b"");
-    let (status, head, _) = send_with_headers(addr, "GET", "/b/traced", &headers, b"").await;
+    let headers = signed_headers("GET", "/wyrd-bucket/traced", &addr.to_string(), b"");
+    let (status, head, _) =
+        send_with_headers(addr, "GET", "/wyrd-bucket/traced", &headers, b"").await;
     assert_eq!(status, 200);
     let get_id = header_value(&head, "x-amz-request-id").expect("a 200 GET must carry one too");
 

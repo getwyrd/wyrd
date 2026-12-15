@@ -52,7 +52,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::net::SocketAddr;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -231,6 +231,29 @@ impl ObservableS3Client {
             region: region.into(),
             history: History::default(),
         }
+    }
+
+    /// Create this client's bucket with a signed `PUT /{bucket}` (S3 CreateBucket, #1221): the
+    /// set-up a workload needs before its first object PUT, since an object verb in a bucket
+    /// with no record answers `404 NoSuchBucket` (ADR-0046 decision 4, #1223).
+    ///
+    /// Set-up, not a workload op: it is **not** recorded into the [`History`], which holds the
+    /// register ops a checker judges. Any answer but `200` is an error carrying that answer, so
+    /// a workload never starts against a bucket it did not create. The whole round trip
+    /// (connect, send, read to the close) is held to `bound` — a tokio timer on the caller's
+    /// runtime, a set-up deadline that decides no lifecycle — so a gateway that never answers
+    /// fails set-up with [`std::io::ErrorKind::TimedOut`] instead of hanging it.
+    pub async fn create_bucket(&self, bound: Duration) -> std::io::Result<()> {
+        let path = format!("/{}", self.bucket);
+        let answer = tokio::time::timeout(bound, self.send("PUT", &path, &[])).await;
+        let (status, body) = answer.map_err(|_| std::io::ErrorKind::TimedOut)??;
+        if status == 200 {
+            return Ok(());
+        }
+        let body = String::from_utf8_lossy(&body);
+        Err(std::io::Error::other(format!(
+            "CreateBucket {path}: {status} {body}"
+        )))
     }
 
     /// Push one recorded op onto the history and hand the caller back its [`OpRecord`], so a

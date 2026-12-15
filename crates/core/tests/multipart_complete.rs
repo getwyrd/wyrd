@@ -3175,14 +3175,14 @@ impl Stager {
         let (id, outcome) = match dirent {
             None => (
                 fresh,
-                write::commit_create(store, ROOT, name, fresh, &plan, at)
+                write::commit_create(store, None, ROOT, name, fresh, &plan, at)
                     .await
                     .unwrap(),
             ),
             Some(dirent) => {
                 let DirentRecord { inode: id } = metadata::decode(&dirent).unwrap();
                 let prior = inode_at(store, id).await.expect("the bound inode");
-                let outcome = write::commit_overwrite(store, id, &prior, &plan, at)
+                let outcome = write::commit_overwrite(store, None, id, &prior, &plan, at)
                     .await
                     .unwrap();
                 (id, outcome)

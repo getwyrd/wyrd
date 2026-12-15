@@ -82,18 +82,25 @@ fn gateway_composes_the_coordination_backend() {
 async fn buffered_put_stamps_publication_metadata() {
     use sha2::{Digest, Sha256};
     use std::sync::Arc;
-    use wyrd_gateway_core::ObjectGateway;
+    use wyrd_gateway_core::{ContainerCreateAnswer, ContainerGateway, ObjectGateway};
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     let (gw, _dir) = gateway();
-    gw.put_object("obj", b"buffered bytes").await.unwrap();
+    // The streaming GET answers `NoSuchContainer` in a bucket with no record (ADR-0046
+    // decision 4, #1223): the object is read in bucket `b`, created through the gateway's
+    // CreateBucket (#1221).
+    assert_eq!(
+        gw.create_container("b").await.unwrap(),
+        ContainerCreateAnswer::Created
+    );
+    gw.put_object("b/obj", b"buffered bytes").await.unwrap();
 
     let gw = Arc::new(gw);
     let read = Arc::clone(&gw)
-        .get_object_streaming("obj")
+        .get_object_streaming("b/obj")
         .await
         .unwrap()
         .expect("the object just written reads back");
@@ -112,9 +119,9 @@ async fn buffered_put_stamps_publication_metadata() {
     );
 
     // A buffered overwrite is a FRESH publication: the digest tracks the new bytes.
-    gw.put_object("obj", b"replaced bytes").await.unwrap();
+    gw.put_object("b/obj", b"replaced bytes").await.unwrap();
     let read = Arc::clone(&gw)
-        .get_object_streaming("obj")
+        .get_object_streaming("b/obj")
         .await
         .unwrap()
         .expect("the overwritten object reads back");
