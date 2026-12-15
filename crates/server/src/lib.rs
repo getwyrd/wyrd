@@ -898,17 +898,72 @@ where
     /// record, a malformed placement) is refused with [`metadata::UnretirableGeneration`]:
     /// the delete fails and nothing changes.
     async fn delete_object(&self, key: &str) -> Result<bool> {
-        // Bound the retry so a pathological overwrite storm cannot spin forever; a
-        // genuine concurrent-delete race resolves on the first re-check.
-        const MAX_DELETE_RETRIES: usize = 8;
         // ADR-0046 decisions 4 and 5: the container as the first attempt reads it, and every
         // attempt's removal requires that creation of it in the same commit, so a DELETE in an
         // absent container answers `NoSuchContainer`, and one whose container is removed, created
         // again or held by a delete before its commit loses, removes nothing, and answers it on
         // the read after that loss.
         let bucket = self.container_pin(key).await?;
+        self.delete_pinned(&bucket, key).await
+    }
+
+    /// Bulk DELETE (#1224): every container the keys name is read once, before any removal, and
+    /// each key is removed by [`delete_pinned`](Gateway::delete_pinned) under its container's pin,
+    /// so no key of the request is removed from a creation of its container other than the one
+    /// read here, however long the fan-out runs. A container with no record, or held by a delete,
+    /// answers [`GatewayError::NoSuchContainer`] for each of its keys; a key in no container
+    /// answers it as [`delete_object`](Self::delete_object) does.
+    async fn delete_objects(&self, keys: &[String], fanout: usize) -> Result<Vec<Result<bool>>> {
+        let mut pins: Vec<(&str, Option<metadata::BucketPin>)> = Vec::new();
+        for key in keys {
+            if let Some((container, _)) = key.split_once('/') {
+                if !pins.iter().any(|(name, _)| *name == container) {
+                    let pin = metadata::BucketPin::read(&*self.meta, container).await?;
+                    pins.push((container, pin));
+                }
+            }
+        }
+        let pin_of = |key: &str| {
+            let container = key.split_once('/')?.0;
+            pins.iter()
+                .find(|(name, _)| *name == container)
+                .and_then(|(_, pin)| pin.as_ref())
+        };
+        // Made up front, as the seam's default makes them: a closure in the stream leaves this
+        // future's `Send` resting on a higher-ranked bound the compiler cannot prove.
+        let removals: Vec<_> = keys
+            .iter()
+            .map(|key| {
+                let pin = pin_of(key);
+                async move {
+                    match pin {
+                        Some(bucket) => self.delete_pinned(bucket, key).await,
+                        None => Err(GatewayError::NoSuchContainer.into()),
+                    }
+                }
+            })
+            .collect();
+        Ok(futures_util::stream::iter(removals)
+            .buffered(fanout.max(1))
+            .collect()
+            .await)
+    }
+}
+
+impl<M, C, Co> Gateway<M, C, Co>
+where
+    M: MetadataStore + Send + Sync + 'static,
+    C: PlacementChunkStore + Send + Sync + 'static,
+    Co: Coordination + Send + Sync + 'static,
+{
+    /// Remove `key` under `bucket`, the pin of its container as the request read it:
+    /// [`ObjectGateway::delete_object`]'s attempts, each requiring that creation of the container.
+    async fn delete_pinned(&self, bucket: &metadata::BucketPin, key: &str) -> Result<bool> {
+        // Bound the retry so a pathological overwrite storm cannot spin forever; a
+        // genuine concurrent-delete race resolves on the first re-check.
+        const MAX_DELETE_RETRIES: usize = 8;
         for _ in 0..MAX_DELETE_RETRIES {
-            match metadata::unlink(&*self.meta, Some(&bucket), ROOT, key, now_millis()).await? {
+            match metadata::unlink(&*self.meta, Some(bucket), ROOT, key, now_millis()).await? {
                 None => return Ok(false),
                 Some(metadata::Unlinked {
                     outcome: CommitOutcome::Committed,
@@ -927,7 +982,7 @@ where
                     // The container first: the creation this DELETE pinned gone, replaced or
                     // held by a delete is a container that is no more, whatever became of the
                     // key.
-                    if self.container(key).await?.as_ref() != Some(&bucket) {
+                    if self.container(key).await?.as_ref() != Some(bucket) {
                         return Err(GatewayError::NoSuchContainer.into());
                     }
                     if read::resolve(&*self.meta, ROOT, key).await?.is_none() {

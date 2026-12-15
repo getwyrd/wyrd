@@ -468,6 +468,37 @@ pub trait ObjectGateway: Send + Sync + 'static {
     /// Remove the object under `key`. **Idempotent**: `Ok(true)` if an object was removed,
     /// `Ok(false)` if `key` was already absent — deleting a missing key is a success.
     fn delete_object(&self, key: &str) -> impl Future<Output = Result<bool>> + Send;
+
+    /// Remove the object under each of `keys` as **one** request (a bulk delete): each key's
+    /// answer is [`delete_object`](Self::delete_object)'s, in `keys`' order, with at most
+    /// `fanout` removals in flight at once.
+    ///
+    /// An implementer that keeps containers reads each container the keys name **once**, before
+    /// any removal, and every key's removal requires that creation of its container in the same
+    /// commit, as one `delete_object`'s attempts do (#1224). A container removed and created
+    /// again while the request runs never loses an object to it: the keys still to go answer
+    /// [`GatewayError::NoSuchContainer`]. A key whose container had no record, or was held by a
+    /// delete, when it was read answers `NoSuchContainer` too. `Err` for the whole request means
+    /// that read itself failed, and no key was touched.
+    ///
+    /// The default makes one `delete_object` per key, each reading its container on its own:
+    /// enough for a gateway with no container concept.
+    fn delete_objects(
+        &self,
+        keys: &[String],
+        fanout: usize,
+    ) -> impl Future<Output = Result<Vec<Result<bool>>>> + Send {
+        use futures_util::StreamExt;
+        // The futures are made up front, not by a closure in the stream: a closure there leaves
+        // the future's `Send` resting on a higher-ranked bound the compiler cannot prove.
+        let removals: Vec<_> = keys.iter().map(|key| self.delete_object(key)).collect();
+        async move {
+            Ok(futures_util::stream::iter(removals)
+                .buffered(fanout.max(1))
+                .collect()
+                .await)
+        }
+    }
 }
 
 /// The answer to [`ContainerGateway::create_container`]: a value, never an error, naming no

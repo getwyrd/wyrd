@@ -2071,6 +2071,85 @@ async fn d2_a_write_to_a_name_with_no_bucket_never_lands_in_a_bucket_created_and
     }
 }
 
+/// **(D2)** A bulk delete reads `photos` once, before any removal, and removes every key under
+/// that creation of it (Codex review of PR #1236): with its first removal held after it landed,
+/// `photos` emptied, deleted and created again, and a key the request names still to go written
+/// into the new `photos`, the request, resumed, answers that key `NoSuchContainer` and leaves it
+/// in the new bucket. The keys between are absent, so the fan-out reaches the last key only once
+/// the held removal has answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d2_a_bulk_delete_never_removes_from_a_bucket_created_again_while_it_runs() {
+    use wyrd_gateway_core::{GatewayError, ObjectGateway};
+    const FANOUT: usize = 16;
+    let served = serve_with_bucket().await;
+    served
+        .put("/photos/first", BYTES)
+        .await
+        .expect(200, None, "PUT /photos/first");
+    let mut keys = vec!["photos/first".to_string()];
+    keys.extend((0..FANOUT - 1).map(|n| format!("photos/absent-{n}")));
+    keys.push("photos/last".to_string());
+
+    let mut held = served
+        .store
+        .hold(When::After, deletes(dirent_key(ROOT, "photos/first")));
+    let gateway = Arc::clone(&served.gateway);
+    let request = keys.clone();
+    let mut bulk = tokio::spawn(async move {
+        gateway
+            .delete_objects(&request, FANOUT)
+            .await
+            .map(|outcomes| {
+                outcomes
+                    .into_iter()
+                    .map(|outcome| {
+                        outcome.map_err(|err| {
+                            err.downcast_ref::<GatewayError>()
+                                .map_or_else(|| err.to_string(), |err| format!("{err:?}"))
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .map_err(|err| err.to_string())
+    });
+    held.reached(&mut bulk, "the bulk delete").await;
+
+    served.delete_bucket(BUCKET).await.expect(
+        204,
+        None,
+        "DELETE /photos, emptied by the bulk delete",
+    );
+    served.create_bucket(BUCKET).await;
+    served.put("/photos/last", BYTES).await.expect(
+        200,
+        None,
+        "PUT /photos/last into the new photos",
+    );
+
+    held.release();
+    let outcomes = joined(bulk, "the bulk delete")
+        .await
+        .expect("the bulk delete read photos");
+    assert_eq!(outcomes.len(), keys.len(), "one answer per key");
+    assert_eq!(outcomes[0], Ok(true), "photos/first was removed");
+    for (key, outcome) in keys.iter().zip(&outcomes).skip(1).take(FANOUT - 1) {
+        assert_eq!(*outcome, Ok(false), "{key} was absent");
+    }
+    assert_eq!(
+        outcomes[FANOUT],
+        Err(format!("{:?}", GatewayError::NoSuchContainer)),
+        "photos/last, in a creation of photos the request never read"
+    );
+    assert!(
+        served
+            .store
+            .read(&String::from_utf8_lossy(&dirent_key(ROOT, "photos/last")))
+            .await
+            .is_some(),
+        "photos/last is still in the new photos"
+    );
+}
+
 // ---- (E) one delete at a time -------------------------------------------------------------------
 
 /// **(E)** Racing deletes of an empty bucket answer exactly one `204`; every other answers

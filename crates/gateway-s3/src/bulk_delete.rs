@@ -246,9 +246,9 @@ where
 
     // The bucket must exist (ADR-0046 decision 4, #1223): a bulk delete in a bucket with no
     // record is S3's whole-request `404 NoSuchBucket`, not a `200` of per-key rows. A plain read,
-    // as HeadBucket makes; each per-key delete below still commits under the bucket record's
-    // exact bytes, so a bucket removed during the fan-out removes nothing more, and those keys
-    // answer per-key `NoSuchBucket` rows.
+    // as HeadBucket makes; the fan-out below reads the bucket's creation once and every per-key
+    // delete commits under it, so a bucket removed during the fan-out removes nothing more —
+    // even one created again under the name — and those keys answer per-key `NoSuchBucket` rows.
     match state.gateway.head_container(bucket).await {
         Ok(true) => {}
         Ok(false) => {
@@ -262,23 +262,28 @@ where
         Err(err) => return gateway_error_response(request_id, &err),
     }
 
-    // Fan out over the existing idempotent single-object delete seam (the object DELETE arm,
-    // :1755): `delete_object` returns `Ok(_)` for both a removed and an already-absent key (S3
-    // delete is idempotent — both are `<Deleted>`), and a per-key gateway error becomes a per-key
-    // `<Error>` via the shared [`classify`] rather than failing the whole batch.
-    // Bounded-concurrency fan-out ([`DELETE_FANOUT`]): `buffered` keeps at most N deletes in
-    // flight and yields their outcomes in REQUEST order, so the batch costs the slowest window
-    // rather than the sum of every key's latency while each row stays paired with its own key.
-    let outcomes = futures_util::stream::iter(request.keys.into_iter().map(|key| {
-        let object_key = format!("{bucket}/{key}");
-        async move {
-            let outcome = state.gateway.delete_object(&object_key).await;
-            (key, outcome)
-        }
-    }))
-    .buffered(DELETE_FANOUT)
-    .collect::<Vec<_>>()
-    .await;
+    // Fan out over the seam's bulk delete ([`ObjectGateway::delete_objects`]): it reads the
+    // bucket's creation ONCE and removes every key under it (#1224), so the request never reaches
+    // into a bucket deleted and created again while it runs. Each key answers as the single-object
+    // delete does: `Ok(_)` for both a removed and an already-absent key (S3 delete is idempotent —
+    // both are `<Deleted>`), and a per-key gateway error becomes a per-key `<Error>` via the
+    // shared [`classify`] rather than failing the whole batch.
+    // Bounded-concurrency fan-out ([`DELETE_FANOUT`]): at most N deletes in flight, outcomes in
+    // REQUEST order, so the batch costs the slowest window rather than the sum of every key's
+    // latency while each row stays paired with its own key.
+    let object_keys: Vec<String> = request
+        .keys
+        .iter()
+        .map(|key| format!("{bucket}/{key}"))
+        .collect();
+    let outcomes = match state
+        .gateway
+        .delete_objects(&object_keys, DELETE_FANOUT)
+        .await
+    {
+        Ok(outcomes) => request.keys.into_iter().zip(outcomes).collect::<Vec<_>>(),
+        Err(err) => return gateway_error_response(request_id, &err),
+    };
 
     let mut deleted: Vec<String> = Vec::new();
     let mut errors: Vec<(String, &'static str, String)> = Vec::new();
