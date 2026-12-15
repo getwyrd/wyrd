@@ -68,6 +68,12 @@
 //! check here although core makes it again, so that a Complete on another target is answered
 //! before its ETags are judged or an inode is minted for it.
 //!
+//! Abort and Complete read the bucket's record before that check, as ListMultipartUploads does
+//! (#1224): a bucket with no record answers `NoSuchBucket`, whatever state the upload is in. An
+//! `Aborting` or `Completed` upload does not keep its bucket from being deleted and outlives it
+//! until the reaper retires it, so a replay of either in that window is answered as a request
+//! into a missing bucket, never as a success.
+//!
 //! **The fence is the whole of Abort here.** Once it lands ([`AbortOutcome::Fenced`]), or the
 //! session was already `Aborting`, the answer is `204` and the gateway sends nothing more: no
 //! drain, no teardown commit, and nothing started after the fence. The session and its
@@ -304,7 +310,7 @@ use wyrd_gateway_core::{
 use wyrd_testkit::Clock;
 use wyrd_traits::{BoxError, ChunkId, MetadataStore, PlacementChunkStore, Result};
 
-use crate::{now_millis, ChunkIds, ROOT};
+use crate::{now_millis, random_token, ChunkIds, ROOT};
 
 /// The target of every multipart signal this adapter raises on the audit seam.
 const AUDIT_TARGET: &str = "wyrd.gateway.multipart.audit";
@@ -408,6 +414,15 @@ where
             MultipartRefusal::NoSuchUpload,
         ));
     };
+    // The bucket's record, as ListMultipartUploads reads it (#1224): an upload outlives a deleted
+    // bucket while the reaper retires it, and a replay into a bucket with no record answers that
+    // the bucket is missing, never as if it were there.
+    // deferred: #1234 — an upload replayed into a re-created bucket
+    if !bucket_exists(&**meta, container).await? {
+        return Ok(MultipartAbortAnswer::Refused(
+            MultipartRefusal::NoSuchContainer,
+        ));
+    }
     // The target check (module doc). A read sends no commit, so a request dropped here leaves
     // nothing behind.
     let target = Target { container, key };
@@ -456,6 +471,15 @@ where
             MultipartRefusal::NoSuchUpload,
         ));
     };
+    // The bucket's record, as for Abort (#1224): a replay of a completed upload into a bucket
+    // with no record answers that the bucket is missing, never the recorded publication. A
+    // bucket a delete holds still has its record; core's validation refuses it.
+    // deferred: #1234 — an upload replayed into a re-created bucket
+    if !bucket_exists(&**meta, target.container).await? {
+        return Ok(MultipartCompleteAnswer::Refused(
+            MultipartRefusal::NoSuchContainer,
+        ));
+    }
     // The target check (module doc). A read sends no commit, so a request dropped here leaves
     // nothing behind.
     let Some(session) = session_on_target(&**meta, &upload_id, target, "complete").await? else {
@@ -726,7 +750,7 @@ pub(crate) async fn list_uploads<M>(meta: &M, container: &str) -> Result<Multipa
 where
     M: MetadataStore,
 {
-    if meta.get(&metadata::bucket_key(container)).await?.is_none() {
+    if !bucket_exists(meta, container).await? {
         return Ok(MultipartListUploadsAnswer::Refused(
             MultipartRefusal::NoSuchContainer,
         ));
@@ -785,6 +809,15 @@ where
             .then_with(|| a.upload_id.cmp(&b.upload_id))
     });
     Ok(MultipartListUploadsAnswer::Listed(uploads))
+}
+
+/// Whether `container` has a bucket record: the plain read ListMultipartUploads, Abort and
+/// Complete make before they read a session (ADR-0046 decision 4).
+async fn bucket_exists<M>(meta: &M, container: &str) -> Result<bool>
+where
+    M: MetadataStore,
+{
+    Ok(meta.get(&metadata::bucket_key(container)).await?.is_some())
 }
 
 /// The target check (module doc): the session `upload_id` names, if it is on `target`. `None`
@@ -1322,12 +1355,6 @@ impl StageRuntime for PartRuntime {
     fn wait(&self, millis: u64) -> impl Future<Output = ()> + Send {
         tokio::time::sleep(Duration::from_millis(millis))
     }
-}
-
-/// A fresh 128-bit token as 32 lowercase hex characters: two independent draws of
-/// [`crate::random_u64`].
-fn random_token() -> String {
-    format!("{:016x}{:016x}", crate::random_u64(), crate::random_u64())
 }
 
 #[cfg(test)]

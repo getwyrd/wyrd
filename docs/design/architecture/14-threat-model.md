@@ -116,6 +116,7 @@ Each defended attack maps to the decision that owns it.
 | Multi-language client divergence (corrupt / non-atomic data) | spec-first on-disk format + conformance vectors; a Rust core with FFI is the reserved alternative to reimplementation | ADR-0002, section 8.6, 8.7 |
 | Backup that cannot restore (recursive dependency) | backups must not depend on the system they back up; the recursion bottoms out in independent storage | section 8.2 |
 | Multipart publication from a restored metadata image (an upload the image still holds published over bytes GC reclaimed after the image was taken) | the deployment order: the post-restore pass (`wyrd custodian --reconcile-after-restore`) runs and completes before any gateway is re-enabled; in depth, the S3 front door refuses every multipart verb while the restore-fence record names a pass that has not completed, and on a record it cannot read | proposal 0016, section 6.5 |
+| A write racing a bucket's deletion (an object or upload published into a bucket after its emptiness check and stranded once the record is gone; a write landing in a later bucket of the same name; a second or stalled delete removing what another delete holds; a fence acquisition that lands after its delete gave up, leaving a bucket that refuses every write) | the deletion fence `bucket-deleting:{name}`, taken by a compare-and-set that requires it absent (or, once expired, its exact bytes); every bucket write requires, in its own commit, the record and the creation identity `bucket-creation:{name}` as read and the fence absent; every later step of a delete requires its own fence's exact bytes; a take whose outcome is unknown is voided through the fence epoch `bucket-fence-epoch:{name}` before the fence is released | ADR-0046 decisions 2 and 5, section 6.7 |
 
 ## 14.6 Abuse-case tests
 
@@ -155,6 +156,7 @@ section 13; "DST" is Tier 0, the correctness authority.
 | Supply-chain | `cargo-deny` advisory + license wall in CI | 0 | M0 |
 | Static-analysis findings | CodeQL (Rust), non-gating (planned, §14.9) | 0 | M0 → |
 | Multipart publication from a restored image | the S3 front door's restore gate: a record naming an unfinished pass, one that does not decode and a failed read of it each refuse all six multipart verbs; a complete or absent record serves them (`s3_multipart_complete`) | 0 | M4 |
+| A write racing a bucket's deletion | a writer held before its commit while a delete takes the fence, and one started while a fence stands, publishes or removes nothing; two takes racing for one fence, fresh or expired, land exactly one; a live delete whose fence is taken over completes no later step; a take that lands only after its delete answered leaves no fence; a writer pinned to a deleted bucket never lands in its re-creation, and a delete pinned to it never fences it (`s3_bucket_delete`); seeded DST of the fence is #1226 | 0 | M4 |
 
 ## 14.8 Residual and accepted risks
 

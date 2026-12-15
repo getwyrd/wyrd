@@ -265,17 +265,6 @@ const fn nimpl(operation: Operation, issue: u32, cites: &'static str) -> Row {
     )
 }
 
-/// `unsupported(#511)`: a bucket operation refused `400 InvalidRequest`.
-const fn invalid(operation: Operation, cites: &'static str) -> Row {
-    Row::unsupported(
-        operation,
-        511,
-        400,
-        DeclaredCode::Code("InvalidRequest"),
-        cites,
-    )
-}
-
 use Operation as Op;
 
 /// The multipart refusals came from the subresource denylist at `:410-422`.
@@ -285,8 +274,8 @@ use Operation as Op;
 /// children served them: `CreateMultipartUpload` and `AbortMultipartUpload` with #668,
 /// `ListMultipartUploads` with #1193, `UploadPart` and `ListParts` with #1194, and
 /// `CompleteMultipartUpload` with #670. `CreateBucket` and `HeadBucket` moved to `supported, not
-/// checked (#735)` when #1221 served them, by the same precedent, and `ListBuckets` and
-/// `GetBucketLocation` when #1222 served them.
+/// checked (#735)` when #1221 served them, by the same precedent, `ListBuckets` and
+/// `GetBucketLocation` when #1222 served them, and `DeleteBucket` when #1224 served it.
 const PRE_0_1_ROWS: &[Row] = &[
     Row::required(Op::PutObject, gw!("2008 (put_object_response :3401-3404)")),
     Row::required(Op::GetObject, gw!("2017 (serve_get :2469)")),
@@ -335,7 +324,11 @@ const PRE_0_1_ROWS: &[Row] = &[
         735,
         gw!("1809-1815 (bucket path, PUT: CreateBucket)"),
     ),
-    invalid(Op::DeleteBucket, gw!("1809-1815 (bucket path, DELETE)")),
+    Row::not_checked(
+        Op::DeleteBucket,
+        735,
+        gw!("1809-1815 (bucket path, DELETE: DeleteBucket)"),
+    ),
     Row::not_checked(
         Op::ListBuckets,
         735,

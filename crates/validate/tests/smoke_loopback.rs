@@ -80,10 +80,8 @@
 //!   ended), and nothing is deleted; the guard listing answered with a
 //!   `<CommonPrefixes>` page hiding a key is `protocol`, nothing written; a `--run-id` too long for
 //!   a key is refused with no connection, and a continuation token too long for a URI is
-//!   INCONCLUSIVE with the keys kept, never a panic; `DeleteBucket` answered
-//!   2xx by the relay is `unexpected-support`, naming a bucket S3's rules forbid that is not
-//!   `--bucket`, every test bucket intact; a `--bucket` equal to the probe name is refused with no
-//!   connection; a probe-bucket listing answered 200, `400 InvalidRequest`, `404 NoSuchKey` or `400
+//!   INCONCLUSIVE with the keys kept, never a panic; a `--bucket` equal to the probe name is
+//!   refused with no connection; a probe-bucket listing answered 200, `400 InvalidRequest`, `404 NoSuchKey` or `400
 //!   InvalidBucketName` stops the run before any write, and only `404 NoSuchBucket` lets it run; a
 //!   malformed `ETag` (`*`, `bare-etag`) on PUT and HEAD is `protocol` on `PutObject` and is never
 //!   sent back; every conditional GET answered 304 is `protocol` on the non-matching one.
@@ -3727,54 +3725,6 @@ async fn d_a_put_answered_before_its_upload_was_read_never_passes() {
         .collect();
     assert_eq!(stored.len(), 3, "{case}: the objects written before it");
     assert_still_there_and_listed(&ran, &record, &gateway, &stored, case).await;
-}
-
-/// One bucket-probe run: the relay answers `operation` (DeleteBucket; CreateBucket's probe is not
-/// sent since #1221 served it) with `status` and forwards everything else.
-async fn bucket_probe_answered_2xx(operation: Operation, status: &'static str, run_id: &str) {
-    let gateway = start_gateway(BUILD, run_id).await;
-    let before = outside_the_run(&gateway, run_id).await;
-    let policy: Policy = Arc::new(move |request: &Request| {
-        if request.operation() == operation {
-            Act::Answer(answer(status, &[], b""))
-        } else {
-            Act::Forward(Edit::None)
-        }
-    });
-    let relay = Relay::start(gateway.addr, policy).await;
-    let ran = smoke(&relay, run_id, &[], &[]).await;
-    let case = format!("(D) {operation:?} answered {status}");
-    let record = relay.exchanges();
-    let probe = record
-        .iter()
-        .find(|e| e.request.operation() == operation)
-        .unwrap_or_else(|| panic!("{case}: the targeted verb never reached the relay"));
-    ran.expect_code(EXIT_FAIL, &case);
-    ran.expect_in_output(
-        &format!("fatal: unexpected-support on {operation:?}"),
-        &case,
-    );
-    let (name, key) = probe.request.target();
-    assert!(
-        key.is_none(),
-        "{case}: the probe named a key: {:?}",
-        probe.request
-    );
-    assert_ne!(name, BUCKET, "{case}: the probe named --bucket");
-    assert!(
-        !s3_allows_bucket_name(name),
-        "{case}: the probe named {name:?}, which S3's bucket-naming rules allow"
-    );
-    assert_eq!(
-        outside_the_run(&gateway, run_id).await,
-        before,
-        "{case}: a test bucket or its objects changed"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d_delete_bucket_answered_2xx_is_unexpected_support_on_a_forbidden_name() {
-    bucket_probe_answered_2xx(Operation::DeleteBucket, "204 No Content", "smoke-d-delete").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

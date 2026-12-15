@@ -158,7 +158,7 @@
 //! | Precondition | Mutation |
 //! |---|---|
 //! | `require(mpu:<id> == Completing@E+1 at the cursor the segment phase leaves)`, 0 for a flat map | the session at `Completed@E+2`, recording the inode, the version, the multipart ETag, `completed_at_millis` and the list's `complete_fingerprint` |
-//! | `require(bucket:<name> == the marker bytes validated behind the fence)` (ADR-0046 §4) | none |
+//! | the bucket precondition on the bucket validated behind the fence: `require(bucket:<name> == the marker bytes)`, its creation identity as read, `require_absent` on its deletion fence (ADR-0046 §4 and §5, [`metadata::require_bucket`]) | none |
 //! | `require_absent(retire:records:s:<id>:<E+1>)` | `{parts}` naming the **published** parts only (`0016:910-925`) |
 //! | `require_absent(retire:bytes:s:<id>:<E+1>)`, when a frozen part is unnamed | `{parts}` naming the unnamed parts: their bytes, then their records |
 //! | `require_absent(retire:bytes:g:<inode>:<version>)`, when the flip supersedes a prior that names a chunk | `{generation}` naming that prior by its chunk list, or by its segment group |
@@ -183,7 +183,7 @@
 //! | Found | Then |
 //! |---|---|
 //! | the session is not this fence at any cursor | the answer for its new state, as a release that finds it moved gets; an `Open` session answers [`Refusal::OperationAborted`] |
-//! | the bucket marker absent, or not the bytes validated | release, then [`Refusal::NoSuchBucket`] |
+//! | the bucket marker absent, not the bytes validated, of another creation, or held by a delete (its deletion fence standing) | release, then [`Refusal::NoSuchBucket`] |
 //! | [`R_PUBLISH`] rounds sent | release, then [`Refusal::OperationAborted`]; the session is `Open` and the client may retry |
 //! | otherwise | read the target again and send the next round from the cursor found, the version recomputed from the prior read now (`0016:926-941`) |
 //!
@@ -389,9 +389,9 @@ impl NamedParts {
 /// name and reads no clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompleteRequest<'a> {
-    /// The bucket whose `bucket:<name>` marker must exist for the request to be valid
-    /// (ADR-0046 §4, `0016:1035`). The marker's bytes are handed on in the [`HeldFence`], for the
-    /// publication's precondition.
+    /// The bucket whose `bucket:<name>` marker must exist, with no delete holding it, for the
+    /// request to be valid (ADR-0046 §4 and §5, `0016:1035`). The bucket as validated is handed on
+    /// in the [`HeldFence`], for the publication's precondition.
     pub bucket: &'a str,
     /// The dirent parent the request names. It must be the session's own target
     /// ([`SessionRecord::parent`]), spelled as Create was given it ([`super::create::CreateRequest`]).
@@ -434,7 +434,8 @@ pub struct HeldFence {
     attempts_before: u32,
     named: NamedParts,
     frozen: BTreeMap<PartNumber, PartSummary>,
-    bucket_marker: Bytes,
+    /// The bucket as validated behind the fence: what the flip pins.
+    bucket: metadata::BucketPin,
     /// The flip's two part-set obligations, as validation measured them against the value
     /// ceiling: what the flip installs.
     retired: PartRetirement,
@@ -481,9 +482,9 @@ impl HeldFence {
     }
 
     /// The `bucket:<name>` marker bytes read behind the fence, for the publication's ADR-0046 §4
-    /// precondition.
-    pub const fn bucket_marker(&self) -> &Bytes {
-        &self.bucket_marker
+    /// precondition. Always present: validation refuses a bucket with no record.
+    pub fn bucket_marker(&self) -> Option<&Bytes> {
+        self.bucket.marker()
     }
 }
 
@@ -933,7 +934,6 @@ pub async fn fence_complete(
     request: &CompleteRequest<'_>,
 ) -> Result<FenceOutcome, CompleteError> {
     let session_key = mpu_key(upload_id);
-    let bucket_key = metadata::bucket_key(request.bucket);
     let named = request.parts.as_slice();
     // `Err` for a list that is not strictly ascending: no recorded fingerprint can match it, and
     // an `Open` session refuses it at the part it names.
@@ -988,7 +988,7 @@ pub async fn fence_complete(
         // answer names. The fence below settles the doubt instead, and the validation behind it
         // decides.
         if !doubt.holds() {
-            match validate(store, upload_id, placed.epoch(), &bucket_key, named).await {
+            match validate(store, upload_id, placed.epoch(), request.bucket, named).await {
                 Ok(Validation::Valid { .. }) => {}
                 Ok(Validation::Rejected(refusal)) => return Ok(refused(refusal)),
                 Err(cause) => return Err(stop(&doubt, cause)),
@@ -1038,10 +1038,10 @@ pub async fn fence_complete(
 
     // The fence is this Complete's: its commit answered `Committed`. A fence of this call held in
     // doubt required the bytes this one replaced, which never come back, so it can no longer land.
-    let why = match validate(store, upload_id, placed.epoch(), &bucket_key, named).await {
+    let why = match validate(store, upload_id, placed.epoch(), request.bucket, named).await {
         Ok(Validation::Valid {
             frozen,
-            marker,
+            bucket,
             retired,
         }) => {
             return Ok(FenceOutcome::Held(Box::new(HeldFence {
@@ -1050,7 +1050,7 @@ pub async fn fence_complete(
                 placed,
                 named: request.parts.clone(),
                 frozen,
-                bucket_marker: marker,
+                bucket,
                 retired: *retired,
             })))
         }
@@ -1122,13 +1122,13 @@ fn order_refusal(invalid: &RecordError) -> Result<Refusal, RecordError> {
 
 /// What a validation found.
 enum Validation {
-    /// Every named part is present with the named digest, the bucket marker is present, and the
-    /// flip's part-set obligations fit the value ceiling.
+    /// Every named part is present with the named digest, the bucket marker is present with no
+    /// delete holding the bucket, and the flip's part-set obligations fit the value ceiling.
     Valid {
         /// The part set read.
         frozen: BTreeMap<PartNumber, PartSummary>,
-        /// The bucket marker bytes read.
-        marker: Bytes,
+        /// The bucket as read: its marker bytes and its creation identity.
+        bucket: metadata::BucketPin,
         /// The flip's part-set obligations against `frozen`, measured.
         retired: Box<PartRetirement>,
     },
@@ -1137,7 +1137,9 @@ enum Validation {
 }
 
 /// Validate `named` against the bucket and the session's part set as the store holds them now
-/// (`0016:994-1000`): the bucket marker first, which is one read; then every `psum:` record of
+/// (`0016:994-1000`): the bucket first ([`metadata::BucketPin::read`]: its marker, its creation
+/// identity and its deletion fence, a bucket with no marker or with a delete holding it answering
+/// [`Refusal::NoSuchBucket`]); then every `psum:` record of
 /// the session; then each named part, in order, which must be present with the named digest.
 /// The first part that is not answers [`Refusal::InvalidPart`]. Last, the two part-set
 /// obligations a flip from fence epoch `epoch` would install against that set must each fit the
@@ -1147,10 +1149,11 @@ async fn validate(
     store: &impl MetadataStore,
     upload_id: &UploadId,
     epoch: u64,
-    bucket_key: &[u8],
+    bucket: &str,
     named: &[(PartNumber, Digest)],
 ) -> Result<Validation, Stop> {
-    let Some(marker) = store.get(bucket_key).await.map_err(Stop::Store)? else {
+    let read = metadata::BucketPin::read(store, bucket).await;
+    let Some(bucket) = read.map_err(Stop::Store)? else {
         return Ok(Validation::Rejected(Refusal::NoSuchBucket));
     };
     let frozen = read_part_set(store, upload_id).await?;
@@ -1172,7 +1175,7 @@ async fn validate(
     }
     Ok(Validation::Valid {
         frozen,
-        marker,
+        bucket,
         retired: Box::new(retired),
     })
 }
@@ -1506,7 +1509,7 @@ pub struct PublishRequest {
 /// * A flip that lands answers [`CompleteOutcome::Published`]. A later identical request answers
 ///   [`CompleteOutcome::AlreadyCompleted`] with that publication, from the `Completed` record.
 /// * A publication that loses for good answers [`Refusal::NoSuchBucket`] (the bucket marker is
-///   gone) or [`Refusal::OperationAborted`] (another writer took the fence, or [`R_PUBLISH`]
+///   gone or of another creation, or a delete holds the bucket) or [`Refusal::OperationAborted`] (another writer took the fence, or [`R_PUBLISH`]
 ///   rounds lost), with the fence released and the session `Open`, unless another writer moved
 ///   it. A fence whose segment batch landed stays charged, and its release installs the
 ///   attempt's `retire:records:{seg}` obligation (module doc, *The release once a segment
@@ -1525,7 +1528,7 @@ pub struct PublishRequest {
 /// segment batches, at most one per segment and at most
 /// [`crate::metadata::MAX_ROOT_SEGMENTS`] of them, its two reads of the attempt's bounded `seg:`
 /// range, and one flip. A round that loses or whose outcome is unknown is followed by one read
-/// of the session and one of the bucket marker, and a round the store refuses for good after a
+/// of the session and one of the bucket, and a round the store refuses for good after a
 /// segment batch may have landed by one read of the session. Then at most [`RELEASE_ROUNDS`]
 /// release commits that find the session unchanged, plus at most one per segment batch that
 /// landed, each followed by at most one read of the session. Each store call is bounded by the
@@ -1566,7 +1569,6 @@ async fn publish_held(
     clock: &mut (dyn FnMut() -> u64 + Send),
 ) -> Result<CompleteOutcome, CompleteError> {
     let session_key = mpu_key(&fence.upload_id);
-    let bucket_key = metadata::bucket_key(bucket);
     let placed = &fence.placed;
     let mut own = OwnFence::new(&fence.upload_id, &session_key, placed);
     // The list was validated behind the fence, so neither digest can refuse it.
@@ -1619,7 +1621,7 @@ async fn publish_held(
         // Every refusal of a flip is the target's or the session's, never its stamp's: decided
         // here, at the widest stamp the committer checks it at too. The flip sent is built again,
         // once, for the stamp the committer reads at the flip.
-        let flip_at = |stamp| plan.flip(fence, &bucket_key, &target, publish, stamp, identity);
+        let flip_at = |stamp| plan.flip(fence, &target, publish, stamp, identity);
         let Flip {
             root,
             contribution: widest,
@@ -1749,14 +1751,16 @@ async fn publish_held(
                 .map_err(|stop| doubt.end(&fence.upload_id, stop));
         }
         doubt.settle(&own.bytes);
-        let marker = match store.get(&bucket_key).await {
-            Ok(marker) => marker,
+        // The bucket as a write pins it: gone, of another creation, or held by a delete
+        // (ADR-0046 §5) is a flip that lost its bucket for good.
+        let current = match metadata::BucketPin::read(store, bucket).await {
+            Ok(current) => current,
             Err(failure) => {
                 let why = ReleaseFor::Fault(Stop::Store(failure));
                 return end_publication(store, &mut own, &doubt, why, &fingerprint).await;
             }
         };
-        if marker.as_ref() != Some(&fence.bucket_marker) {
+        if current.as_ref() != Some(&fence.bucket) {
             let why = lost(Refusal::NoSuchBucket);
             return end_publication(store, &mut own, &doubt, why, &fingerprint).await;
         }
@@ -1873,13 +1877,13 @@ impl FlipPlan {
     /// The flip onto `target`: version 1 under [`PublishRequest::fresh_inode`] for a free name, or
     /// the prior's version + 1 for a bound one, recomputed from the prior read for this flip
     /// (`0016:926-941`); the session required at the cursor the segment phase leaves and put at
-    /// `Completed` recording that publication, stamped `completed_at_millis`; the bucket marker
-    /// validated behind the fence pinned; and each obligation under `require_absent`, the part-set
+    /// `Completed` recording that publication, stamped `completed_at_millis`; the bucket
+    /// validated behind the fence pinned (its marker, its creation identity, and no deletion
+    /// fence); and each obligation under `require_absent`, the part-set
     /// ones as validation measured them ([`HeldFence`]). Nothing it refuses depends on the stamp.
     fn flip<'a>(
         &self,
         fence: &HeldFence,
-        bucket_key: &[u8],
         target: &'a Target,
         publish: &PublishRequest,
         completed_at_millis: u64,
@@ -1921,9 +1925,10 @@ impl FlipPlan {
         let obligations: Vec<&RetireObligation> =
             fence.retired.obligations().chain(&superseded).collect();
         let mut contribution = WriteBatch::new().require(session_key.clone(), self.ready.clone());
-        // ADR-0046 §4: the bucket is the one validated behind the fence, byte for byte, pinned
-        // through the one bucket precondition every commit made in a bucket shares.
-        contribution = metadata::require_bucket(contribution, bucket_key, &fence.bucket_marker);
+        // ADR-0046 §4 and §5: the bucket is the one validated behind the fence, byte for byte and
+        // creation for creation, with no delete holding it, pinned through the one bucket
+        // precondition every commit made in a bucket shares.
+        contribution = metadata::require_bucket(contribution, &fence.bucket);
         for obligation in &obligations {
             contribution = contribution.require_absent(obligation.key());
         }

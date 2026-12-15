@@ -591,7 +591,7 @@ fn fixed_width_key_byte_order_matches_numeric_order() {
 
 #[test]
 fn no_key_prefix_is_a_prefix_of_another() {
-    let prefixes: [&[u8]; 15] = [
+    let prefixes: [&[u8]; 18] = [
         MPU_PREFIX,
         SLOT_PREFIX,
         PART_PREFIX,
@@ -599,10 +599,13 @@ fn no_key_prefix_is_a_prefix_of_another() {
         SIDX_PREFIX,
         RETIRE_BYTES_PREFIX,
         RETIRE_RECORDS_PREFIX,
-        b"inode:",   // metadata.rs:34 (inode_key)
-        b"dirent:",  // metadata.rs:39 (dirent_key)
-        b"pending:", // metadata.rs:44 (pending_key)
-        b"bucket:",  // metadata.rs:52 (bucket_key)
+        b"inode:",              // metadata.rs:34 (inode_key)
+        b"dirent:",             // metadata.rs:39 (dirent_key)
+        b"pending:",            // metadata.rs:44 (pending_key)
+        b"bucket:",             // metadata.rs:52 (bucket_key)
+        b"bucket-creation:",    // metadata.rs (bucket_creation_key, #1224)
+        b"bucket-deleting:",    // metadata.rs (bucket_fence_key, #1224)
+        b"bucket-fence-epoch:", // metadata.rs (bucket_fence_epoch_key, #1224)
         metadata::ORPHAN_PREFIX,
         metadata::SEG_PREFIX,
         metadata::SEGGRP_PREFIX,

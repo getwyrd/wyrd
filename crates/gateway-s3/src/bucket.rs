@@ -1,14 +1,17 @@
-//! **CreateBucket** (`PUT /{bucket}`) and **HeadBucket** (`HEAD /{bucket}`) (#1221), and
-//! **ListBuckets** (`GET /`) and **GetBucketLocation** (`GET /{bucket}?location`) (#1222), on the
-//! S3 wire surface (ADR-0046 decisions 1, 2, 4 and 6). The bucket is the container the seam
-//! speaks of ([`ContainerGateway`]): this module alone holds the S3 projection — the naming
-//! rules, the `CreateBucketConfiguration` body and the S3 answers — and the composition root
-//! holds the record, which it creates once under `require_absent` and never changes.
+//! **CreateBucket** (`PUT /{bucket}`) and **HeadBucket** (`HEAD /{bucket}`) (#1221),
+//! **ListBuckets** (`GET /`) and **GetBucketLocation** (`GET /{bucket}?location`) (#1222), and
+//! **DeleteBucket** (`DELETE /{bucket}`, #1224), on the S3 wire surface (ADR-0046 decisions 1, 2,
+//! 4, 5 and 6). The bucket is the container the seam speaks of ([`ContainerGateway`]): this
+//! module alone holds the S3 projection — the naming rules, the `CreateBucketConfiguration` body
+//! and the S3 answers — and the composition root holds the record, which it creates once under
+//! `require_absent` and never changes, and removes only behind the bucket's deletion fence.
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
-use wyrd_gateway_core::{ContainerCreateAnswer, ContainerGateway, ListedContainer};
+use wyrd_gateway_core::{
+    ContainerCreateAnswer, ContainerDeleteAnswer, ContainerGateway, ListedContainer,
+};
 use wyrd_traits::BoxError;
 
 use crate::bulk_delete::{char_data, malformed_xml};
@@ -34,6 +37,19 @@ pub(crate) const MAX_CREATE_BUCKET_BODY_BYTES: usize = 4096;
 /// over time: `?metadataJournalTable`, `?abac`) is refused here, so it never creates a bucket
 /// the client did not ask for.
 const CREATE_BUCKET_QUERY_KEYS: &[&str] = &["x-id"];
+
+/// The most bytes a DeleteBucket request body may carry, as it arrives on the wire, `aws-chunked`
+/// framing included: CreateBucket's bound. DeleteBucket takes no body, so a client sends none or
+/// an empty one; the bound caps what the front door holds while it proves a body arrived whole
+/// and as signed, before anything changes.
+pub(crate) const MAX_DELETE_BUCKET_BODY_BYTES: usize = MAX_CREATE_BUCKET_BODY_BYTES;
+
+/// The query keys a DeleteBucket may carry: the operation's name an SDK may add (`x-id`), which
+/// selects nothing. A `DELETE /{bucket}` with any other key names another bucket operation
+/// (`?policy`, `?cors`, `?tagging` delete a bucket's configuration, never the bucket), so the
+/// route serves DeleteBucket only when every key is one of these, and refuses anything else as it
+/// did before DeleteBucket was served.
+pub(crate) const DELETE_BUCKET_QUERY_KEYS: &[&str] = &["x-id"];
 
 /// The header S3 creates a bucket with Object Lock by. Object Lock is not implemented, so a
 /// create that asks for it is refused, never served without it.
@@ -394,6 +410,71 @@ where
             StatusCode::NOT_IMPLEMENTED,
             "NotImplemented",
             "this gateway does not create buckets",
+        ),
+        Err(err) => gateway_error_response(request_id, &err),
+    }
+}
+
+/// **DeleteBucket**: `DELETE /{bucket}` (#1224, ADR-0046 decisions 4 and 5). The body is read
+/// whole, bounded by [`MAX_DELETE_BUCKET_BODY_BYTES`], and held to its signature first, as
+/// CreateBucket's is, so a torn, oversize or forged body is refused before the seam is asked
+/// anything. Then the seam's delete, behind the bucket's deletion fence
+/// ([`ContainerGateway::delete_container`]):
+///
+/// * removed, an empty bucket: `204`, no body;
+/// * no record: `404 NoSuchBucket`. No naming rule applies, as for HeadBucket: a name the rules
+///   refuse has no record, and answers as any missing bucket does;
+/// * an object, or an upload open or completing, in it: `409 BucketNotEmpty`, the bucket kept;
+/// * another delete holding its fence, or this delete's fence taken over before it finished:
+///   `409 OperationAborted`, nothing removed by this request.
+///
+/// The route sends this only a `DELETE /{bucket}` whose query keys are all in
+/// [`DELETE_BUCKET_QUERY_KEYS`].
+pub(crate) async fn delete_bucket<G>(
+    state: &AppState<G>,
+    request_id: RequestId,
+    bucket: &str,
+    payload: sigv4::PayloadHash,
+    body: Body,
+) -> Response
+where
+    G: ContainerGateway,
+{
+    // `x-amz-expected-bucket-owner` is not read, as no verb of this gateway reads it (Alpha has
+    // one owner, ADR-0046 decision 4).
+    // deferred: #513 — answer x-amz-expected-bucket-owner on every verb
+    // Nothing reaches the seam, which commits, until the body has arrived whole and as signed.
+    // deferred: #1191 — a request-body deadline, as for CreateBucket's read
+    if let Err(refused) =
+        read_intact_body(request_id, payload, body, MAX_DELETE_BUCKET_BODY_BYTES).await
+    {
+        return refused;
+    }
+    match state.gateway.delete_container(bucket).await {
+        Ok(ContainerDeleteAnswer::Deleted) => empty_response(StatusCode::NO_CONTENT),
+        Ok(ContainerDeleteAnswer::NotFound) => error_response(
+            request_id,
+            StatusCode::NOT_FOUND,
+            "NoSuchBucket",
+            "the specified bucket does not exist",
+        ),
+        Ok(ContainerDeleteAnswer::NotEmpty) => error_response(
+            request_id,
+            StatusCode::CONFLICT,
+            "BucketNotEmpty",
+            "the bucket you tried to delete is not empty",
+        ),
+        Ok(ContainerDeleteAnswer::Busy) => error_response(
+            request_id,
+            StatusCode::CONFLICT,
+            "OperationAborted",
+            "a conflicting delete of this bucket is in progress; try again",
+        ),
+        Ok(ContainerDeleteAnswer::Unsupported) => error_response(
+            request_id,
+            StatusCode::NOT_IMPLEMENTED,
+            "NotImplemented",
+            "this gateway does not delete buckets",
         ),
         Err(err) => gateway_error_response(request_id, &err),
     }

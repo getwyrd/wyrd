@@ -468,6 +468,37 @@ pub trait ObjectGateway: Send + Sync + 'static {
     /// Remove the object under `key`. **Idempotent**: `Ok(true)` if an object was removed,
     /// `Ok(false)` if `key` was already absent — deleting a missing key is a success.
     fn delete_object(&self, key: &str) -> impl Future<Output = Result<bool>> + Send;
+
+    /// Remove the object under each of `keys` as **one** request (a bulk delete): each key's
+    /// answer is [`delete_object`](Self::delete_object)'s, in `keys`' order, with at most
+    /// `fanout` removals in flight at once.
+    ///
+    /// An implementer that keeps containers reads each container the keys name **once**, before
+    /// any removal, and every key's removal requires that creation of its container in the same
+    /// commit, as one `delete_object`'s attempts do (#1224). A container removed and created
+    /// again while the request runs never loses an object to it: the keys still to go answer
+    /// [`GatewayError::NoSuchContainer`]. A key whose container had no record, or was held by a
+    /// delete, when it was read answers `NoSuchContainer` too. `Err` for the whole request means
+    /// that read itself failed, and no key was touched.
+    ///
+    /// The default makes one `delete_object` per key, each reading its container on its own:
+    /// enough for a gateway with no container concept.
+    fn delete_objects(
+        &self,
+        keys: &[String],
+        fanout: usize,
+    ) -> impl Future<Output = Result<Vec<Result<bool>>>> + Send {
+        use futures_util::StreamExt;
+        // The futures are made up front, not by a closure in the stream: a closure there leaves
+        // the future's `Send` resting on a higher-ranked bound the compiler cannot prove.
+        let removals: Vec<_> = keys.iter().map(|key| self.delete_object(key)).collect();
+        async move {
+            Ok(futures_util::stream::iter(removals)
+                .buffered(fanout.max(1))
+                .collect()
+                .await)
+        }
+    }
 }
 
 /// The answer to [`ContainerGateway::create_container`]: a value, never an error, naming no
@@ -488,10 +519,34 @@ pub enum ContainerCreateAnswer {
     Unsupported,
 }
 
+/// The answer to [`ContainerGateway::delete_container`] (#1224): a value, never an error, naming
+/// no HTTP status, as [`ContainerCreateAnswer`] is. Not `#[non_exhaustive]`, for the same reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerDeleteAnswer {
+    /// This call removed the container: it held the container's deletion fence, found the
+    /// container empty, and removed the record, its creation identity and the fence in one
+    /// commit.
+    Deleted,
+    /// The container has no record. Nothing was written. The wire layer maps it to its
+    /// protocol's missing container (S3: `404 NoSuchBucket`).
+    NotFound,
+    /// The container holds an object, or an upload that may still publish one (open, or
+    /// completing). Nothing was removed, and this call released the fence it took, so writes are
+    /// open again. S3: `409 BucketNotEmpty`.
+    NotEmpty,
+    /// Another delete of the container holds its fence, or this call's own fence was taken over
+    /// before it finished. Nothing was removed or released by this call. S3:
+    /// `409 OperationAborted`.
+    Busy,
+    /// This gateway has no container concept and deletes none: the trait's default. The
+    /// composition root's real gateway never answers it.
+    Unsupported,
+}
+
 /// The **container** side of the gateway seam — ADR-0046 decision 6: [`ObjectGateway`] stays
 /// object-only and bucket-free, and container operations arrive as this narrow companion
-/// trait speaking container vocabulary (create, head, list the containers and list one
-/// container's objects now; delete arrives with #1224).
+/// trait speaking container vocabulary (create, head, delete, list the containers and list one
+/// container's objects).
 /// Implemented by `wyrd-server` at the composition root per ADR-0010; the S3 crate alone
 /// projects containers as buckets.
 pub trait ContainerGateway: Send + Sync + 'static {
@@ -512,6 +567,53 @@ pub trait ContainerGateway: Send + Sync + 'static {
     ) -> impl Future<Output = Result<ContainerCreateAnswer>> + Send {
         let _ = container;
         std::future::ready(Ok(ContainerCreateAnswer::Unsupported))
+    }
+
+    /// Delete `container` (#1224, ADR-0046 decisions 4 and 5): only an empty container is
+    /// removed, and no object or upload can be published into it or removed from it while the
+    /// delete decides.
+    ///
+    /// The implementer takes the container's **deletion fence** first, exclusively, in one commit
+    /// gated on the record and on the fence being absent. While the fence stands, every write into
+    /// the container is refused as a write into a missing container
+    /// ([`GatewayError::NoSuchContainer`]). Then the emptiness check: no object, and no upload
+    /// that is open or completing. An empty container has its record, its creation identity and
+    /// the fence removed in one commit ([`ContainerDeleteAnswer::Deleted`]); a non-empty one has
+    /// the fence alone removed, re-opening writes ([`ContainerDeleteAnswer::NotEmpty`]). Each of
+    /// those commits requires the fence's exact bytes, so only the fence's holder can make it.
+    /// A container with no record is [`ContainerDeleteAnswer::NotFound`].
+    ///
+    /// A fence another delete holds answers [`ContainerDeleteAnswer::Busy`] and changes nothing,
+    /// **unless it is older than the implementer's take-over window**: ownership of the fence
+    /// expires, and a later delete takes an expired fence over by a compare-and-set on its exact
+    /// bytes. This is how a fence left by a delete that crashed is cleared: the store cannot tell
+    /// a crashed holder from a stalled one, so the window is sized so a live delete finishes well
+    /// inside it. A live delete that crosses the window anyway (a stall, or a forward step of the
+    /// wall clock) has its fence taken over, and then finds every later step refused: it removes
+    /// and releases nothing and answers [`ContainerDeleteAnswer::Busy`], never
+    /// [`ContainerDeleteAnswer::Deleted`]. It loses its answer, never the container's contents.
+    /// A fence stamped ahead of the clock is never taken over. A fence that does not decode is an
+    /// error and stays as it is.
+    ///
+    /// A delete that fails part-way after its fence may have landed (a store error, or a commit
+    /// whose outcome the store cannot report) cleans up before it answers the error, and does not
+    /// end that cleanup while a fence of it can still appear. A take of the fence whose outcome is
+    /// unknown may be applied by the store **after** the error (`CommitUnknownResult` with
+    /// `may_still_commit`), and a release sent before it lands finds nothing: so the implementer
+    /// first makes such a take unable to land (the composition root writes a fresh value the take
+    /// requires as read), then releases the fence by its exact bytes. Only a store that fails
+    /// every round of that cleanup leaves a fence, or a take that may still land; a later delete
+    /// takes that fence over once it expires. An implementer runs the delete to its end even
+    /// when the caller drops the future.
+    ///
+    /// The default answers [`ContainerDeleteAnswer::Unsupported`], as
+    /// [`create_container`](Self::create_container)'s default does.
+    fn delete_container(
+        &self,
+        container: &str,
+    ) -> impl Future<Output = Result<ContainerDeleteAnswer>> + Send {
+        let _ = container;
+        std::future::ready(Ok(ContainerDeleteAnswer::Unsupported))
     }
 
     /// Whether `container` exists: `true` exactly when its record does (ADR-0046 decision 4, a
