@@ -332,15 +332,16 @@ fn pre_0_1_declares_exactly_todays_rows() {
         (AbortMultipartUpload, served),
         (ListParts, served),
         (ListMultipartUploads, served),
-        (GetBucketLocation, unsupported(511, 501, NIMPL)),
+        (GetBucketLocation, bucket_served),
         (CreateBucket, bucket_served),
         (DeleteBucket, invalid),
-        (ListBuckets, invalid),
+        (ListBuckets, bucket_served),
         (HeadBucket, bucket_served),
     ];
     // Exactly these rows, in any order: `supported, not checked` the six multipart verbs, the
     // two session verbs #668 serves, the upload listing #1193 serves, the two part verbs #1194
-    // serves, and Complete #670 serves; and (#735) the two bucket verbs #1221 serves.
+    // serves, and Complete #670 serves; and (#735) the two bucket verbs #1221 serves and the two
+    // #1222 serves.
     let rows = PRE_0_1.rows();
     let mut got: Vec<_> = rows.iter().map(|r| (r.operation, r.expected)).collect();
     got.sort_by_key(|(op, _)| *op);
@@ -356,9 +357,7 @@ fn pre_0_1_declares_exactly_todays_rows() {
     }
     let refusals = [
         (CopyObject, ":1865-1871"),
-        (GetBucketLocation, ":1797-1804"),
         (DeleteBucket, ":1809-1815"),
-        (ListBuckets, ":1819-1826"),
         (DeleteObject, ":2026-2028"),
         (DeleteObjects, ":1766-1788"),
     ];
@@ -721,15 +720,10 @@ fn a_no_body_row_passes_on_its_status_with_no_body_only() {
 #[test]
 fn any_2xx_to_an_unsupported_row_is_unexpected_support() {
     // No multipart row is unsupported any more: since #670 serves `CompleteMultipartUpload`, the
-    // last of the six is `supported, not checked`, and `GetBucketLocation` is the `501` row here.
-    // Nor is `HeadBucket` since #1221: the no-body refusal is [`CHECKED`]'s row.
-    for r in [
-        row(CopyObject),
-        row(GetBucketLocation),
-        row(ListBuckets),
-        row(DeleteBucket),
-        no_body_row(),
-    ] {
+    // last of the six is `supported, not checked`, and `CopyObject` is the `501` row here.
+    // Nor is `HeadBucket` since #1221: the no-body refusal is [`CHECKED`]'s row. Nor are
+    // `GetBucketLocation` and `ListBuckets` since #1222.
+    for r in [row(CopyObject), row(DeleteBucket), no_body_row()] {
         let op = r.operation;
         // A 2xx head, whatever the body did after: nothing, cut, unreadable, a clean <Error>.
         for answer in [
@@ -752,7 +746,7 @@ fn any_2xx_to_an_unsupported_row_is_unexpected_support() {
             );
         }
     }
-    fails(other(GetBucketLocation, just(200)), UnexpectedSupport);
+    fails(other(DeleteBucket, just(200)), UnexpectedSupport);
     fails(other(CopyObject, body(200, cutn(3))), UnexpectedSupport);
     // A typed exercise of a row a profile declares `unsupported` is judged the same way.
     const PUT_UNSUPPORTED: Row = Row::unsupported(PutObject, 1, 501, NIMPL, "test");

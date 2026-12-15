@@ -1004,8 +1004,11 @@ struct ProbeCase {
     /// What the request's body must be, the framing off.
     body: SentBody,
     status: u16,
-    /// The S3 error code the answer carries; `None` for a success with no body.
+    /// The S3 error code the answer carries; `None` for a success.
     code: Option<ErrorCode>,
+    /// For a success with a document: text the document must contain. `None` for a success
+    /// with no body, or an error.
+    document: Option<String>,
 }
 
 impl ProbeCase {
@@ -1086,6 +1089,7 @@ fn probe_cases() -> Vec<ProbeCase> {
         body: SentBody::Empty,
         status,
         code: Some(code),
+        document: None,
     };
     let with_upload_id = [("uploadId", UPLOAD_ID)];
     vec![
@@ -1163,14 +1167,20 @@ fn probe_cases() -> Vec<ProbeCase> {
             503,
             service_unavailable(),
         ),
-        case(
-            Probe::GetBucketLocation,
-            "GET",
-            &bucket_path,
-            &[("location", "")],
-            501,
-            not_implemented(),
-        ),
+        // Served since #1222: the probed bucket's record is seeded, and the gateway is in
+        // `us-east-1`, which S3 renders as an empty constraint.
+        ProbeCase {
+            code: None,
+            document: Some("\"></LocationConstraint>".to_string()),
+            ..case(
+                Probe::GetBucketLocation,
+                "GET",
+                &bucket_path,
+                &[("location", "")],
+                200,
+                ErrorCode::NoBody,
+            )
+        },
         // Served since #1221: a name S3's rules forbid is refused by those rules.
         case(
             Probe::CreateBucket {
@@ -1192,7 +1202,12 @@ fn probe_cases() -> Vec<ProbeCase> {
             400,
             invalid_request(),
         ),
-        case(Probe::ListBuckets, "GET", "/", &[], 400, invalid_request()),
+        // Served since #1222: the one seeded bucket, listed.
+        ProbeCase {
+            code: None,
+            document: Some(format!("<Buckets><Bucket><Name>{BUCKET}</Name>")),
+            ..case(Probe::ListBuckets, "GET", "/", &[], 200, ErrorCode::NoBody)
+        },
         // Served since #1221: the probed bucket's record is seeded, so it exists, and the
         // answer is a `200` with no body.
         ProbeCase {
@@ -1279,14 +1294,21 @@ async fn probe_reaches_the_gateway(
                 assert_eq!(message, &None, "{name}: no body, so no message");
             }
         }
-        (None, Outcome::Success { body }) => {
-            assert!(
+        (None, Outcome::Success { body }) => match &case.document {
+            None => assert!(
                 body.is_empty(),
                 "{name}: a success with no body: {answer:?}"
-            );
-        }
+            ),
+            Some(text) => {
+                let document = String::from_utf8_lossy(body);
+                assert!(
+                    document.contains(text.as_str()),
+                    "{name}: the success document carries `{text}`: {document}"
+                );
+            }
+        },
         (Some(_), other) => panic!("{name}: not an S3 error response: {other:?}"),
-        (None, other) => panic!("{name}: not a success with no body: {other:?}"),
+        (None, other) => panic!("{name}: not a success: {other:?}"),
     }
     assert_gateway_answered(&answer, name);
 }

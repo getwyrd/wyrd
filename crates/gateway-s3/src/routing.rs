@@ -11,7 +11,7 @@ use crate::multipart::MultipartOp;
 /// operations, not a ban on all query strings.
 ///
 /// Keys are matched **percent-decoded**, on every route ([`DecodedQuery`]), so no spelling
-/// slips past. The three [`MULTIPART_KEYS`] are routed, not listed.
+/// slips past. The three [`MULTIPART_KEYS`] and [`LOCATION_KEY`] are routed, not listed.
 const UNSUPPORTED_SUBRESOURCES: &[&str] = &[
     "tagging",
     "acl",
@@ -21,7 +21,6 @@ const UNSUPPORTED_SUBRESOURCES: &[&str] = &[
     "lifecycle",
     "policy",
     "website",
-    "location",
     "delete",
     "restore",
     "select",
@@ -58,6 +57,25 @@ const UNSUPPORTED_SUBRESOURCES: &[&str] = &[
 /// [`classify_query`], never by the denylist; bulk delete refuses them by name
 /// ([`foreign_subresource_on_delete`]).
 const MULTIPART_KEYS: [&str; 3] = ["uploads", "uploadId", "partNumber"];
+
+/// The query key that selects **GetBucketLocation** (`GET /{bucket}?location`, #1222). Routed by
+/// [`classify_query`] after the denylist and the multipart keys, so it never outranks another
+/// operation's key; bulk delete refuses it by name ([`foreign_subresource_on_delete`]).
+const LOCATION_KEY: &str = "location";
+
+/// The query keys a GetBucketLocation may carry: [`LOCATION_KEY`] and the operation's name an SDK
+/// may add (`x-id`), which selects nothing. GetBucketLocation takes no parameter of its own, and
+/// any other key beside `location` may select an operation no list names (S3 adds bucket
+/// configurations over time: `?abac`, `?metadataConfiguration`), so [`classify_query`] serves
+/// `location` only when every key is one of these (#1222), as CreateBucket takes only
+/// `CREATE_BUCKET_QUERY_KEYS` (`bucket.rs`, #1221).
+const LOCATION_QUERY_KEYS: &[&str] = &[LOCATION_KEY, "x-id"];
+
+/// The query key that selects **ListObjectsV2** on `GET /{bucket}` (`?list-type=2`), an operation
+/// this gateway serves on the same route as GetBucketLocation. The listing reads it itself;
+/// [`classify_query`] reads it only to answer it beside [`LOCATION_KEY`] as two operations' keys
+/// at once, `400`, where any other key outside [`LOCATION_QUERY_KEYS`] is `501` (#1222).
+const LIST_TYPE_KEY: &str = "list-type";
 
 /// A request's query string with every parameter's key and value percent-decoded **exactly
 /// once**: `dispatch` builds it after SigV4, and every route chooses by it (issue #667). The
@@ -123,6 +141,8 @@ pub(crate) enum QueryTarget {
     Bucket,
     /// `/{bucket}/{key}` ([`split_bucket_key`]).
     Object,
+    /// `/`, the service: ListBuckets' path (#1222).
+    Service,
 }
 
 /// Where a request's query sends it, when not to the target's plain verb: the classification
@@ -130,7 +150,10 @@ pub(crate) enum QueryTarget {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum QueryRoute {
     /// A denylisted subresource ([`UNSUPPORTED_SUBRESOURCES`]), decoded: `501`, naming it.
-    /// Checked first, so it wins over any multipart key beside it.
+    /// Checked first, so it wins over any multipart key beside it. Also a key beside
+    /// `location` that GetBucketLocation does not take ([`LOCATION_QUERY_KEYS`]): that key is the
+    /// client's and may hold any character, so it is named only through
+    /// `bucket::unsupported_query_message`.
     Unsupported(String),
     /// A multipart key in a shape no S3 operation takes: a key missing or extra, a key
     /// repeated, a `partNumber` that is not canonical digits, or a method and path no
@@ -142,6 +165,9 @@ pub(crate) enum QueryRoute {
     PartRead,
     /// A well-formed multipart operation.
     Multipart(MultipartOp),
+    /// `GET /{bucket}?location` with no key outside [`LOCATION_QUERY_KEYS`]: GetBucketLocation
+    /// (#1222).
+    Location,
 }
 
 /// `partNumber` parsed as S3 numbers parts: canonical decimal digits that fit a `u32`. Strict
@@ -169,9 +195,17 @@ pub(crate) fn parse_part_number(value: &str) -> Option<u32> {
 /// 3. A multipart key that appears twice is refused, never first-wins: two `uploadId`s name
 ///    two uploads, and two `partNumber`s two parts.
 /// 4. `partNumber` must parse ([`parse_part_number`]).
-/// 5. The keys present must be exactly the set one operation takes, on that operation's
+/// 5. `location` beside a multipart key is two operations' keys at once:
+///    [`QueryRoute::IllFormed`], never either operation.
+/// 6. The keys present must be exactly the set one operation takes, on that operation's
 ///    method and path. Anything else is [`QueryRoute::IllFormed`], so no multipart key can
 ///    reach a plain verb or a listing.
+/// 7. With no multipart key, `location` on `GET /{bucket}` is GetBucketLocation
+///    ([`QueryRoute::Location`]) only when every key is one it takes ([`LOCATION_QUERY_KEYS`]).
+///    `list-type`, ListObjectsV2's key, beside it is two operations' keys at once,
+///    [`QueryRoute::IllFormed`]; any other key beside it is [`QueryRoute::Unsupported`], naming
+///    that key, as it was while `location` was denylisted. On any other method or path
+///    `location` is [`QueryRoute::Unsupported`] too.
 pub(crate) fn classify_query(
     method: &Method,
     target: QueryTarget,
@@ -192,8 +226,30 @@ pub(crate) fn classify_query(
             )));
         }
     }
+    let location = query.keys().any(|key| key == LOCATION_KEY);
     if found.iter().all(Option::is_none) {
-        return None;
+        return match (location, target, method) {
+            (false, _, _) => None,
+            (true, QueryTarget::Bucket, &Method::GET) => {
+                if query.keys().any(|key| key == LIST_TYPE_KEY) {
+                    Some(QueryRoute::IllFormed(format!(
+                        "the `{LOCATION_KEY}` query parameter selects GetBucketLocation and \
+                         cannot be combined with `{LIST_TYPE_KEY}`, which selects ListObjectsV2"
+                    )))
+                } else if let Some(key) = query.key_outside(LOCATION_QUERY_KEYS) {
+                    Some(QueryRoute::Unsupported(key.to_string()))
+                } else {
+                    Some(QueryRoute::Location)
+                }
+            }
+            (true, _, _) => Some(QueryRoute::Unsupported(LOCATION_KEY.to_string())),
+        };
+    }
+    if location {
+        return Some(QueryRoute::IllFormed(format!(
+            "the `{LOCATION_KEY}` query parameter selects GetBucketLocation and cannot be combined \
+             with a multipart query parameter"
+        )));
     }
     let [uploads, upload_id, part_number] = found;
     let part_number =
@@ -248,6 +304,7 @@ pub(crate) fn classify_query(
             let path = match target {
                 QueryTarget::Bucket => "a bucket",
                 QueryTarget::Object => "an object",
+                QueryTarget::Service => "the service",
             };
             QueryRoute::IllFormed(format!(
                 "the multipart query parameters {keys} are not a valid {method} request on {path}"
@@ -280,13 +337,17 @@ pub(crate) fn is_delete_subresource(query: &DecodedQuery) -> bool {
 /// the query spelling instead (PR #612 review).
 ///
 /// Only the `delete` marker is exempt; every other denylisted key still refuses, and so does each
-/// of the [`MULTIPART_KEYS`]. Those left the denylist for [`classify_query`], which this route
-/// never reaches, so they are refused here by name: `POST /bucket?delete&uploadId=U` must not run
-/// a bulk delete the client did not ask for (issue #667). Benign query params are untouched, so
+/// of the [`MULTIPART_KEYS`] and [`LOCATION_KEY`]. Those left the denylist for [`classify_query`],
+/// which this route never reaches, so they are refused here by name: `POST /bucket?delete&uploadId=U`
+/// must not run a bulk delete the client did not ask for (issue #667), nor
+/// `POST /bucket?delete&location` (#1222). Benign query params are untouched, so
 /// this narrows nothing a client legitimately sends.
 pub(crate) fn foreign_subresource_on_delete(query: &DecodedQuery) -> Option<&str> {
     query.keys().find(|key| {
-        *key != "delete" && (UNSUPPORTED_SUBRESOURCES.contains(key) || MULTIPART_KEYS.contains(key))
+        *key != "delete"
+            && (UNSUPPORTED_SUBRESOURCES.contains(key)
+                || MULTIPART_KEYS.contains(key)
+                || *key == LOCATION_KEY)
     })
 }
 

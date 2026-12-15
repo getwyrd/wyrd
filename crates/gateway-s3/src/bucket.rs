@@ -1,5 +1,6 @@
-//! **CreateBucket** (`PUT /{bucket}`) and **HeadBucket** (`HEAD /{bucket}`) on the S3 wire
-//! surface (#1221, ADR-0046 decisions 1, 2, 4 and 6). The bucket is the container the seam
+//! **CreateBucket** (`PUT /{bucket}`) and **HeadBucket** (`HEAD /{bucket}`) (#1221), and
+//! **ListBuckets** (`GET /`) and **GetBucketLocation** (`GET /{bucket}?location`) (#1222), on the
+//! S3 wire surface (ADR-0046 decisions 1, 2, 4 and 6). The bucket is the container the seam
 //! speaks of ([`ContainerGateway`]): this module alone holds the S3 projection — the naming
 //! rules, the `CreateBucketConfiguration` body and the S3 answers — and the composition root
 //! holds the record, which it creates once under `require_absent` and never changes.
@@ -7,14 +8,16 @@
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
-use wyrd_gateway_core::{ContainerCreateAnswer, ContainerGateway};
+use wyrd_gateway_core::{ContainerCreateAnswer, ContainerGateway, ListedContainer};
+use wyrd_traits::BoxError;
 
 use crate::bulk_delete::{char_data, malformed_xml};
-use crate::error::{error_response, gateway_error_response};
-use crate::multipart::read_intact_body;
+use crate::error::{error_response, gateway_error_response, xml_escape};
+use crate::listing::{iso8601, list_response};
+use crate::multipart::{read_intact_body, xml10_text};
 use crate::object::empty_response;
 use crate::request_id::RequestId;
-use crate::routing::DecodedQuery;
+use crate::routing::{parse_part_number, DecodedQuery};
 use crate::sigv4;
 use crate::AppState;
 
@@ -183,11 +186,14 @@ fn requested_region(body: &[u8]) -> Result<String, ConfigError> {
     Ok(constraint.unwrap_or_else(|| DEFAULT_LOCATION.to_string()))
 }
 
-/// The `501` message for a CreateBucket query key outside [`CREATE_BUCKET_QUERY_KEYS`]. The key
-/// is the client's, decoded, and may hold any character: it is named only when it is printable
-/// ASCII, so the error document never carries a character XML 1.0 cannot (`error_response`
-/// escapes markup, not control characters).
-fn unsupported_query_message(key: &str) -> String {
+/// The `501` message for a query key a route refuses as not supported: a CreateBucket key outside
+/// [`CREATE_BUCKET_QUERY_KEYS`], and every [`QueryRoute::Unsupported`](crate::routing::QueryRoute)
+/// the classifier answers, which since #1222 includes a key beside `location` that no list names.
+/// The key is the client's, decoded, and may hold any character: it is named only when it is
+/// printable ASCII, so the error document never carries a character XML 1.0 cannot
+/// (`error_response` escapes markup, not control characters). A denylisted key is printable
+/// ASCII, so its message is unchanged.
+pub(crate) fn unsupported_query_message(key: &str) -> String {
     if !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic()) {
         format!("the `{key}` S3 subresource/operation is not supported")
     } else {
@@ -422,9 +428,473 @@ where
     }
 }
 
+/// The S3 namespace every bucket document of this module is in.
+const S3_XMLNS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
+
+/// The `<Owner><ID>` of every ListBuckets answer. Alpha has one owner and no account id
+/// (ADR-0046 decision 4), so the owner is one fixed name: the same on every call and every node,
+/// and naming no credential.
+const OWNER_ID: &str = "wyrd";
+
+/// The most buckets one ListBuckets page may ask for (`max-buckets`), as S3 bounds it, and the
+/// size of a page that resumes from a `continuation-token` without naming one, as S3 sizes it.
+const MAX_BUCKETS_LIMIT: usize = 10_000;
+
+/// The ListBuckets filters this gateway does not implement. A request naming one is refused `501`,
+/// never answered with the unfiltered list.
+const UNSUPPORTED_LIST_BUCKETS_KEYS: [&str; 2] = ["prefix", "bucket-region"];
+
+/// The value of the ListBuckets query parameter `name`: `None` when it is not sent, `Err` when it
+/// is sent more than once (two values ask for two pages; neither is chosen).
+fn single_value<'q>(query: &'q DecodedQuery, name: &'q str) -> Result<Option<&'q str>, String> {
+    let mut values = query.values(name);
+    let first = values.next();
+    if values.next().is_some() {
+        return Err(format!(
+            "the `{name}` query parameter appears more than once; it may appear at most once"
+        ));
+    }
+    Ok(first)
+}
+
+/// `max-buckets` as S3 takes it: from 1 to [`MAX_BUCKETS_LIMIT`], in the canonical decimal
+/// grammar a part number is read by ([`parse_part_number`]: no sign, no leading zero, no
+/// whitespace), as the multipart listings read their page sizes.
+fn parse_max_buckets(value: &str) -> Option<usize> {
+    parse_part_number(value)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| (1..=MAX_BUCKETS_LIMIT).contains(n))
+}
+
+/// The longest bucket name, in bytes, a ListBuckets continuation token carries. The client sends
+/// the token back in the next request's query string, so what bounds it is what a request line
+/// can carry, not what the store holds. 1024 is the longest name S3 itself takes in a query
+/// string (an object key, as `start-after` or `marker`;
+/// [`MAX_KEY_BYTES`](crate::dispatch::MAX_KEY_BYTES)). Its token is at most
+/// [`MAX_BUCKET_TOKEN_CHARS`] base64 characters, and at most three times that with every
+/// character percent-encoded, so the whole replay request line stays within 8 KiB, the limit
+/// common HTTP front ends apply by default, and far within the 65,534-byte URI limit of the
+/// `http` crate that hyper and the AWS SDKs build on. CreateBucket creates no name past 63 bytes,
+/// but the container seam does not refuse one, and a restore or a hand edit can leave one.
+const MAX_BUCKET_TOKEN_NAME_BYTES: usize = 1024;
+
+/// The longest continuation token this gateway issues: base64 of a
+/// [`MAX_BUCKET_TOKEN_NAME_BYTES`] name.
+const MAX_BUCKET_TOKEN_CHARS: usize = MAX_BUCKET_TOKEN_NAME_BYTES.div_ceil(3) * 4;
+
+/// The opaque ListBuckets continuation token for a page that ended at bucket `last`: standard
+/// base64 of its name, as ListObjectsV2's tokens are. `None` for a name no token can resume
+/// after: the empty name, whose token would be empty, which a client reads as the end of the
+/// listing, and a name longer than [`MAX_BUCKET_TOKEN_NAME_BYTES`], whose token a client could
+/// not send back.
+fn encode_bucket_token(last: &str) -> Option<String> {
+    if last.is_empty() || last.len() > MAX_BUCKET_TOKEN_NAME_BYTES {
+        return None;
+    }
+    Some(crate::checksum::base64_encode(last.as_bytes()))
+}
+
+/// The bucket name a ListBuckets continuation token resumes after. `None` for a token this
+/// gateway cannot have issued — longer than [`MAX_BUCKET_TOKEN_CHARS`], not canonical base64, not
+/// UTF-8, or naming the empty name or one past [`MAX_BUCKET_TOKEN_NAME_BYTES`] — which is refused,
+/// never read as "start from the top". The length is checked before the token is decoded.
+fn decode_bucket_token(token: &str) -> Option<String> {
+    if token.len() > MAX_BUCKET_TOKEN_CHARS {
+        return None;
+    }
+    let bytes = crate::checksum::base64_decode(token)?;
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|name| !name.is_empty() && name.len() <= MAX_BUCKET_TOKEN_NAME_BYTES)
+}
+
+/// One ListBuckets page over `all`, the complete set sorted by name (the seam's contract,
+/// [`ContainerGateway::list_containers`]): the buckets strictly after `after` (every bucket when
+/// `None`), at most `max` of them (all when `None`), and the token that resumes after the last
+/// one when more remain. Resuming strictly after a NAME, not at an index, keeps a page whole
+/// when a bucket is created or deleted between pages: none is listed twice, and none that
+/// existed throughout is skipped.
+///
+/// `Err` names the page's last bucket when more remain but no token can resume after it
+/// ([`encode_bucket_token`]). That page is refused, never sent without a token (a client would
+/// read it as the last page and lose every bucket after it) or with one a client cannot send
+/// back. A page that ends the listing needs no token, so it is served whatever its last name is.
+fn bucket_page<'a>(
+    all: &'a [ListedContainer],
+    after: Option<&str>,
+    max: Option<usize>,
+) -> Result<(&'a [ListedContainer], Option<String>), &'a str> {
+    let start = after.map_or(0, |after| {
+        all.partition_point(|bucket| bucket.name.as_str() <= after)
+    });
+    let rest = &all[start..];
+    match max {
+        Some(max) if rest.len() > max => {
+            let page = &rest[..max];
+            let next = page
+                .last()
+                .map(|last| encode_bucket_token(&last.name).ok_or(last.name.as_str()))
+                .transpose()?;
+            Ok((page, next))
+        }
+        _ => Ok((rest, None)),
+    }
+}
+
+/// A listed bucket's `<Name>` text: its name, escaped as XML 1.0 character data ([`xml10_text`]),
+/// or `None` for a name no ListBuckets page can carry. That is a name holding a character XML 1.0
+/// cannot carry (a C0 control other than tab, line feed and carriage return, or U+FFFE /
+/// U+FFFF), which no escape makes legal, and the empty name: a page that ended on it would carry
+/// an empty `ContinuationToken`, which a client reads as the last page, so every bucket after it
+/// would be lost to the client. CreateBucket creates neither, but the container seam refuses
+/// neither, and a restore or a hand edit can leave such a record.
+fn bucket_name_text(name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    xml10_text(name)
+}
+
+/// Why a ListBuckets page fails when a bucket it would name has a name no page can carry
+/// ([`bucket_name_text`]): the name, Rust-escaped, for the operator's log. The wire answers it
+/// `500 InternalError`, as it answers a record that does not decode: the store holds a bucket
+/// this listing cannot show, and leaving it out would tell the client of a set that is not the
+/// store's.
+fn unlistable_bucket(name: &str) -> BoxError {
+    format!(
+        "ListBuckets: the bucket {name:?} has a name a ListBuckets page cannot carry (empty, or \
+         holding a character XML 1.0 cannot carry), so the page that would name it is refused"
+    )
+    .into()
+}
+
+/// How much of a bucket name [`unresumable_page`] puts in the log: enough to find the record,
+/// never the whole of a name that may run to megabytes.
+const LOGGED_NAME_CHARS: usize = 64;
+
+/// Why a truncated ListBuckets page fails when no token can resume after its last bucket `last`
+/// ([`encode_bucket_token`]): its length and the start of its name, Rust-escaped, for the
+/// operator's log. The wire answers it `500 InternalError`: the store holds a bucket this paging
+/// cannot step past. A request that does not page (no `max-buckets`, no token) still lists it,
+/// and so does any page it does not end.
+fn unresumable_page(last: &str) -> BoxError {
+    let shown = last
+        .char_indices()
+        .nth(LOGGED_NAME_CHARS)
+        .map_or(last, |(end, _)| &last[..end]);
+    format!(
+        "ListBuckets: the page ends at a bucket whose {}-byte name (starting {shown:?}) no \
+         continuation token can carry (empty, or longer than {MAX_BUCKET_TOKEN_NAME_BYTES} \
+         bytes), so the page is refused rather than sent with a token no client can send back",
+        last.len()
+    )
+    .into()
+}
+
+/// **ListBuckets**: `GET /` (#1222, ADR-0046 decision 4). `200` with a `ListAllMyBucketsResult`
+/// naming exactly the buckets whose records exist, sorted by name, each with the `CreationDate`
+/// its record holds, under one fixed [`OWNER_ID`].
+///
+/// Paging is served, never ignored: `max-buckets` (1 to [`MAX_BUCKETS_LIMIT`]) bounds the page
+/// and a truncated page carries a `ContinuationToken` that resumes strictly after its last
+/// bucket ([`bucket_page`]). A request that resumes from a token without a `max-buckets` is
+/// paged at [`MAX_BUCKETS_LIMIT`], as S3 pages it; one with neither is answered whole, within
+/// the seam's `SCAN_CAP` (S3 answers an unpaginated ListBuckets whole only up to 10,000 buckets,
+/// and refuses it for an account allowed more). A `max-buckets` S3 would not take, a token this
+/// gateway cannot have issued, or either parameter sent twice is `400 InvalidArgument`. The `prefix` and `bucket-region` filters are not implemented and are
+/// refused `501`, naming the parameter ([`UNSUPPORTED_LIST_BUCKETS_KEYS`]).
+///
+/// A page that would name a bucket whose name no page can carry ([`bucket_name_text`]) is
+/// `500 InternalError`, the bucket named in the log, never sent malformed or with the bucket left
+/// out. So is a truncated page that ends at a bucket no token can resume after
+/// ([`bucket_page`], [`MAX_BUCKET_TOKEN_NAME_BYTES`]): every page a client receives lets it
+/// resume, without loss or repetition, or is refused. Every name on the page is rendered before
+/// any of the document is.
+pub(crate) async fn list_buckets<G>(
+    state: &AppState<G>,
+    request_id: RequestId,
+    query: &DecodedQuery,
+) -> Response
+where
+    G: ContainerGateway,
+{
+    let invalid = |message: &str| {
+        error_response(
+            request_id,
+            StatusCode::BAD_REQUEST,
+            "InvalidArgument",
+            message,
+        )
+    };
+    if let Some(key) = UNSUPPORTED_LIST_BUCKETS_KEYS
+        .iter()
+        .find(|key| query.values(key).next().is_some())
+    {
+        return error_response(
+            request_id,
+            StatusCode::NOT_IMPLEMENTED,
+            "NotImplemented",
+            &format!("the ListBuckets `{key}` filter is not supported"),
+        );
+    }
+    let max = match single_value(query, "max-buckets") {
+        Ok(None) => None,
+        Ok(Some(value)) => match parse_max_buckets(value) {
+            Some(max) => Some(max),
+            None => {
+                return invalid(&format!(
+                    "max-buckets must be a whole number from 1 to {MAX_BUCKETS_LIMIT}"
+                ))
+            }
+        },
+        Err(why) => return invalid(&why),
+    };
+    let after = match single_value(query, "continuation-token") {
+        Ok(None) => None,
+        Ok(Some(token)) => match decode_bucket_token(token) {
+            Some(after) => Some(after),
+            None => return invalid("the continuation-token is not valid"),
+        },
+        Err(why) => return invalid(&why),
+    };
+    // A token without a `max-buckets` asks for S3's default page, not for the rest of the list.
+    let max = max.or(after.is_some().then_some(MAX_BUCKETS_LIMIT));
+    let all = match state.gateway.list_containers().await {
+        Ok(all) => all,
+        Err(err) => return gateway_error_response(request_id, &err),
+    };
+    let (page, next) = match bucket_page(&all, after.as_deref(), max) {
+        Ok(paged) => paged,
+        Err(last) => return gateway_error_response(request_id, &unresumable_page(last)),
+    };
+    let mut names = Vec::with_capacity(page.len());
+    for bucket in page {
+        match bucket_name_text(&bucket.name) {
+            Some(name) => names.push(name),
+            None => return gateway_error_response(request_id, &unlistable_bucket(&bucket.name)),
+        }
+    }
+    let region = xml_escape(&state.config.region);
+    let mut out = String::with_capacity(256 + page.len() * 160);
+    out.push_str(&format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <ListAllMyBucketsResult xmlns=\"{S3_XMLNS}\">\
+         <Owner><ID>{OWNER_ID}</ID><DisplayName>{OWNER_ID}</DisplayName></Owner><Buckets>"
+    ));
+    for (bucket, name) in page.iter().zip(&names) {
+        out.push_str(&format!("<Bucket><Name>{name}</Name>"));
+        // A creation time past year 9999 has no RFC 3339 form; the element is left out rather
+        // than rendered as a date a strict SDK parser refuses (the ADR-0047 degradation).
+        if let Some(created) = iso8601(bucket.created_millis) {
+            out.push_str(&format!("<CreationDate>{created}</CreationDate>"));
+        }
+        out.push_str(&format!("<BucketRegion>{region}</BucketRegion></Bucket>"));
+    }
+    out.push_str("</Buckets>");
+    if let Some(next) = next {
+        out.push_str(&format!(
+            "<ContinuationToken>{}</ContinuationToken>",
+            xml_escape(&next)
+        ));
+    }
+    out.push_str("</ListAllMyBucketsResult>");
+    list_response(out)
+}
+
+/// **GetBucketLocation**: `GET /{bucket}?location` (#1222, ADR-0046 decision 4). `200` with a
+/// `LocationConstraint` naming the configured region on an existing bucket — rendered empty for
+/// `us-east-1`, as S3 renders its default region — and `404 NoSuchBucket` on an absent one, the
+/// listing's answer to an absent bucket.
+pub(crate) async fn get_bucket_location<G>(
+    state: &AppState<G>,
+    request_id: RequestId,
+    bucket: &str,
+) -> Response
+where
+    G: ContainerGateway,
+{
+    match state.gateway.head_container(bucket).await {
+        Ok(true) => {
+            let region = if state.config.region == DEFAULT_LOCATION {
+                String::new()
+            } else {
+                xml_escape(&state.config.region)
+            };
+            list_response(format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                 <LocationConstraint xmlns=\"{S3_XMLNS}\">{region}</LocationConstraint>"
+            ))
+        }
+        Ok(false) => error_response(
+            request_id,
+            StatusCode::NOT_FOUND,
+            "NoSuchBucket",
+            "the specified bucket does not exist",
+        ),
+        Err(err) => gateway_error_response(request_id, &err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bucket(name: &str) -> ListedContainer {
+        ListedContainer {
+            name: name.to_string(),
+            created_millis: 0,
+        }
+    }
+
+    fn names(page: &[ListedContainer]) -> Vec<&str> {
+        page.iter().map(|bucket| bucket.name.as_str()).collect()
+    }
+
+    #[test]
+    fn max_buckets_is_strict() {
+        assert_eq!(parse_max_buckets("1"), Some(1));
+        assert_eq!(parse_max_buckets("10000"), Some(10_000));
+        for bad in [
+            "",
+            "0",
+            "00",
+            "01",
+            "+1",
+            "-1",
+            " 1",
+            "1 ",
+            "10001",
+            "1.0",
+            "x",
+            "99999999999999999999",
+        ] {
+            assert_eq!(parse_max_buckets(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_token_resumes_strictly_after_its_bucket() {
+        let all = [bucket("aaa"), bucket("abc"), bucket("abcd"), bucket("bbb")];
+        let (page, next) = bucket_page(&all, None, Some(2)).expect("every name has a token");
+        assert_eq!(names(page), ["aaa", "abc"]);
+        let next = next.expect("a truncated page carries a token");
+        let after = decode_bucket_token(&next).expect("the token decodes");
+        let (page, next) = bucket_page(&all, Some(&after), Some(2)).expect("the last page");
+        assert_eq!(names(page), ["abcd", "bbb"]);
+        assert_eq!(next, None, "the last page carries no token");
+        // A token naming a bucket deleted since resumes after where it stood.
+        let (page, _) = bucket_page(&all, Some("abca"), None).expect("unpaged");
+        assert_eq!(names(page), ["abcd", "bbb"]);
+        let (page, next) = bucket_page(&all, None, None).expect("unpaged");
+        assert_eq!((page.len(), next), (4, None));
+    }
+
+    /// A truncated page is refused when no token can resume after its last bucket, and only
+    /// then: the same bucket is served on a page it does not end, and on a page that ends the
+    /// listing, which needs no token. The longest name a token carries is served and resumed.
+    #[test]
+    fn a_page_ending_at_a_name_no_token_can_carry_is_refused() {
+        let longest = "a".repeat(MAX_BUCKET_TOKEN_NAME_BYTES);
+        let too_long = "b".repeat(MAX_BUCKET_TOKEN_NAME_BYTES + 1);
+        let all = [bucket(&longest), bucket(&too_long), bucket("zzz")];
+
+        let (page, next) = bucket_page(&all, None, Some(1)).expect("the longest name resumes");
+        assert_eq!(names(page), [longest.as_str()]);
+        let next = next.expect("a truncated page carries a token");
+        assert_eq!(next.len(), MAX_BUCKET_TOKEN_CHARS);
+        let after = decode_bucket_token(&next).expect("an issued token decodes");
+        assert_eq!(after, longest);
+
+        // The page that would end at the over-long name is refused, naming it.
+        assert_eq!(
+            bucket_page(&all, Some(&after), Some(1)),
+            Err(too_long.as_str())
+        );
+        assert_eq!(bucket_page(&all, None, Some(2)), Err(too_long.as_str()));
+        // On a page it does not end, or one that ends the listing, it is served.
+        let (page, next) = bucket_page(&all, Some(&after), Some(2)).expect("the last page");
+        assert_eq!(names(page), [too_long.as_str(), "zzz"]);
+        assert_eq!(next, None);
+        let (page, next) = bucket_page(&all, None, None).expect("unpaged");
+        assert_eq!((page.len(), next), (3, None));
+        let (page, next) = bucket_page(&all, None, Some(3)).expect("one whole page");
+        assert_eq!((page.len(), next), (3, None));
+
+        // The empty name has no token either: it would read as the last page.
+        let all = [bucket(""), bucket("aaa")];
+        assert_eq!(bucket_page(&all, None, Some(1)), Err(""));
+    }
+
+    /// The longest token, every character percent-encoded (the worst case: `+`, `/` and `=` are
+    /// each sent as three bytes), still fits the replay's request target in an 8 KiB request
+    /// line, beside every other ListBuckets parameter this gateway takes.
+    #[test]
+    fn the_longest_token_fits_a_replay_request_line() {
+        let longest = encode_bucket_token(&"a".repeat(MAX_BUCKET_TOKEN_NAME_BYTES))
+            .expect("a name of the longest length has a token");
+        assert_eq!(longest.len(), MAX_BUCKET_TOKEN_CHARS);
+        let worst_wire = "%2B".repeat(MAX_BUCKET_TOKEN_CHARS);
+        let target = format!(
+            "/?continuation-token={worst_wire}&max-buckets={MAX_BUCKETS_LIMIT}&x-id=ListBuckets"
+        );
+        let request_line = format!("GET {target} HTTP/1.1\r\n");
+        assert!(request_line.len() <= 8 * 1024, "{}", request_line.len());
+    }
+
+    #[test]
+    fn a_page_names_only_a_bucket_xml_can_carry_and_a_token_can_resume_after() {
+        assert_eq!(bucket_name_text("aaa").as_deref(), Some("aaa"));
+        // Escaped so it reads back as itself, carriage return included.
+        assert_eq!(
+            bucket_name_text("a&b<c>\r").as_deref(),
+            Some("a&amp;b&lt;c&gt;&#xD;")
+        );
+        assert_eq!(
+            bucket_name_text("tab\tand\nline").as_deref(),
+            Some("tab\tand\nline")
+        );
+        for unlistable in ["", "a\u{1}b", "\u{0}", "a\u{FFFE}", "\u{FFFF}"] {
+            assert_eq!(bucket_name_text(unlistable), None, "{unlistable:?}");
+        }
+        // Every name a page can carry, up to the longest a token carries, gives a token that is
+        // not empty and resumes after it.
+        let longest = "ü".repeat(MAX_BUCKET_TOKEN_NAME_BYTES / 2);
+        for name in ["a", "a&b", "ü", "a\rb", longest.as_str()] {
+            let token = encode_bucket_token(name).expect("a name a token carries");
+            assert!(!token.is_empty(), "{name:?}");
+            assert_eq!(decode_bucket_token(&token).as_deref(), Some(name));
+        }
+        // The empty name has no token, and neither has a name past the longest.
+        assert_eq!(encode_bucket_token(""), None);
+        let too_long = "a".repeat(MAX_BUCKET_TOKEN_NAME_BYTES + 1);
+        assert_eq!(encode_bucket_token(&too_long), None);
+    }
+
+    #[test]
+    fn a_token_this_gateway_cannot_have_issued_is_refused() {
+        assert_eq!(decode_bucket_token(""), None);
+        assert_eq!(decode_bucket_token("not base64!"), None);
+        assert_eq!(
+            decode_bucket_token(&encode_bucket_token("aaa").expect("a token")).as_deref(),
+            Some("aaa")
+        );
+        // Well-formed base64 of a name past the longest a token carries: never issued. A name
+        // one or two bytes past it has a token no longer than an issued one, which its decoded
+        // length refuses; three bytes past, the token is longer, which its length refuses before
+        // it is decoded.
+        for (past, chars) in [
+            (1, MAX_BUCKET_TOKEN_CHARS),
+            (2, MAX_BUCKET_TOKEN_CHARS),
+            (3, MAX_BUCKET_TOKEN_CHARS + 4),
+        ] {
+            let name = "a".repeat(MAX_BUCKET_TOKEN_NAME_BYTES + past);
+            let token = crate::checksum::base64_encode(name.as_bytes());
+            assert_eq!(token.len(), chars, "{past} past");
+            assert_eq!(decode_bucket_token(&token), None, "{past} past");
+        }
+        // A token longer than any issued one is refused before it is decoded.
+        assert_eq!(decode_bucket_token(&"A".repeat(1 << 20)), None);
+    }
 
     #[test]
     fn naming_rules_allow_and_refuse_as_s3_does() {

@@ -8,7 +8,9 @@ use futures_util::StreamExt;
 use wyrd_gateway_core::{ContainerGateway, ContentHash, MultipartGateway, ObjectGateway};
 use wyrd_traits::BoxError;
 
-use crate::bucket::{create_bucket, head_bucket};
+use crate::bucket::{
+    create_bucket, get_bucket_location, head_bucket, list_buckets, unsupported_query_message,
+};
 use crate::bulk_delete::delete_objects;
 use crate::error::{error_response, gateway_error_response};
 use crate::listing::list_objects;
@@ -96,6 +98,17 @@ where
     // ignored where `?list-type=3` is refused.
     let decoded = DecodedQuery::decode(&query);
 
+    // ListBuckets (#1222): `GET /`, the service path, which names no bucket and so is neither
+    // bucket-scoped nor an object path. Its query is classified like every other route's, so a
+    // denylisted or multipart key on `/` is refused as it is anywhere else, and `?location` on it
+    // is refused too. Other methods on `/` keep the object-path guard's `400` below.
+    if path == "/" && method == Method::GET {
+        return match classify_query(&method, QueryTarget::Service, &decoded) {
+            None => list_buckets(&state, request_id, &decoded).await,
+            Some(route) => service_route_refusal(request_id, route),
+        };
+    }
+
     // Bucket-scoped dispatch, split off BEFORE the object-path guard (issue #507, ADR-0046
     // routing decision). A path naming a bucket but no object (`/{bucket}` or `/{bucket}/`)
     // is a bucket-level request, not the malformed object path the guard below rejects —
@@ -130,11 +143,13 @@ where
         }
         // The bucket path MUST still classify its query first: only a listing form
         // (`?list-type=2`, the v1 bare / `marker` / `prefix` / `delimiter` / `max-keys` forms,
-        // and benign params) routes to listing. `GET /bucket?acl` / `?policy` / `?versions` /
-        // `?location` etc. stay `501 NotImplemented` so a bucket subresource op is never
-        // silently answered with a listing document (which would let `aws s3api
-        // get-bucket-acl` read a listing). `?uploads` is ListMultipartUploads, and
-        // `?uploadId` / `?partNumber` are refused `400`: no multipart key reaches the listing.
+        // and benign params) routes to listing. `GET /bucket?acl` / `?policy` / `?versions`
+        // etc. stay `501 NotImplemented` so a bucket subresource op is never silently answered
+        // with a listing document (which would let `aws s3api get-bucket-acl` read a listing).
+        // `?uploads` is ListMultipartUploads, and `?uploadId` / `?partNumber` are refused `400`:
+        // no multipart key reaches the listing. `GET /bucket?location` alone is
+        // GetBucketLocation (#1222); beside a denylisted key it is that key's `501`, beside a
+        // multipart key or ListObjectsV2's `list-type` `400`, and on any other method `501`.
         // The keys are DECODED before matching so a percent-encoded subresource (`?%61cl`,
         // `?upload%73`) cannot dodge the fence (issue #507 adversary).
         if let Some(route) = classify_query(&method, QueryTarget::Bucket, &decoded) {
@@ -417,7 +432,7 @@ async fn query_route_response<G>(
     route: QueryRoute,
 ) -> Response
 where
-    G: MultipartGateway,
+    G: ContainerGateway + MultipartGateway,
 {
     let bucket = target.bucket();
     match route {
@@ -425,7 +440,7 @@ where
             request_id,
             StatusCode::NOT_IMPLEMENTED,
             "NotImplemented",
-            &format!("the `{sub}` S3 subresource/operation is not supported"),
+            &unsupported_query_message(&sub),
         ),
         QueryRoute::PartRead => error_response(
             request_id,
@@ -443,6 +458,32 @@ where
         QueryRoute::Multipart(op) => {
             multipart_response(state, request_id, target, request, op).await
         }
+        // `classify_query` answers `Location` for `GET /{bucket}` only: the target is a bucket.
+        QueryRoute::Location => get_bucket_location(state, request_id, bucket).await,
+    }
+}
+
+/// Answer a `GET /` whose query [`classify_query`] routed away from ListBuckets (#1222). The
+/// service path takes no subresource and no multipart operation, so the classifier only ever
+/// answers it [`QueryRoute::Unsupported`] or [`QueryRoute::IllFormed`]; every other arm is
+/// refused `400` all the same, never served as a listing.
+fn service_route_refusal(request_id: RequestId, route: QueryRoute) -> Response {
+    match route {
+        QueryRoute::Unsupported(sub) => error_response(
+            request_id,
+            StatusCode::NOT_IMPLEMENTED,
+            "NotImplemented",
+            &unsupported_query_message(&sub),
+        ),
+        QueryRoute::IllFormed(why) => {
+            error_response(request_id, StatusCode::BAD_REQUEST, "InvalidArgument", &why)
+        }
+        QueryRoute::PartRead | QueryRoute::Multipart(_) | QueryRoute::Location => error_response(
+            request_id,
+            StatusCode::BAD_REQUEST,
+            "InvalidArgument",
+            "the query selects an operation the service path `/` does not take",
+        ),
     }
 }
 

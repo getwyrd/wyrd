@@ -705,6 +705,109 @@ fn bulk_delete_refuses_multipart_and_denylisted_keys_but_not_its_marker() {
         foreign("delete&part%4Eumber=1").as_deref(),
         Some("partNumber")
     );
+    assert_eq!(foreign("delete&l%6Fcation").as_deref(), Some("location"));
+}
+
+#[test]
+fn classify_query_routes_location_only_when_no_other_selector_is_present() {
+    use QueryTarget::{Bucket, Object, Service};
+    let location = Some(QueryRoute::Location);
+    // GetBucketLocation: `GET /{bucket}?location` in any spelling, benign keys beside it.
+    assert_eq!(route(Method::GET, Bucket, "location"), location);
+    assert_eq!(route(Method::GET, Bucket, "location="), location);
+    assert_eq!(route(Method::GET, Bucket, "%6Cocation"), location);
+    assert_eq!(
+        route(Method::GET, Bucket, "location&x-id=GetBucketLocation"),
+        location
+    );
+    // A denylisted key beside it wins, whichever comes first and however it is spelled.
+    for query in [
+        "location&acl",
+        "acl&location",
+        "location&%61cl",
+        "%6Cocation&policy",
+    ] {
+        let refused = route(Method::GET, Bucket, query);
+        assert!(
+            matches!(refused, Some(QueryRoute::Unsupported(ref key)) if key != "location"),
+            "{query}: {refused:?}"
+        );
+    }
+    // A multipart key beside it, or ListObjectsV2's `list-type`, is two operations at once:
+    // ill-formed, neither, whichever comes first and however either is spelled.
+    for query in [
+        "location&uploads",
+        "uploads&location",
+        "%6Cocation&upload%73",
+        "location&list-type=2",
+        "list-type=2&location",
+        "location&%6Cist-type=2",
+        "%6Cocation&list%2Dtype=2",
+        "location&list-type",
+    ] {
+        let refused = route(Method::GET, Bucket, query);
+        assert!(
+            matches!(refused, Some(QueryRoute::IllFormed(_))),
+            "{query}: {refused:?}"
+        );
+    }
+    // Any other key beside it, one no list names, is refused naming that key, whichever comes
+    // first and however it is spelled: GetBucketLocation takes no parameter of its own, and S3
+    // adds bucket configurations no list here names yet. `list-type` beside it stays two
+    // operations at once, wherever it comes.
+    for (query, key) in [
+        ("location&abac", "abac"),
+        ("abac&location", "abac"),
+        ("location&%73ession", "session"),
+        ("%6Cocation&metadataConfiguration", "metadataConfiguration"),
+        ("location&x-id=GetBucketLocation&abac", "abac"),
+        ("location&prefix=a", "prefix"),
+        ("location&a%01b", "a\u{1}b"),
+    ] {
+        assert_eq!(
+            route(Method::GET, Bucket, query),
+            unsupported(key),
+            "{query}"
+        );
+    }
+    for query in ["location&abac&list-type=2", "location&list-type=2&abac"] {
+        let refused = route(Method::GET, Bucket, query);
+        assert!(
+            matches!(refused, Some(QueryRoute::IllFormed(_))),
+            "{query}: {refused:?}"
+        );
+    }
+    // Any other method, an object path, or the service path: refused as before.
+    for method in [Method::PUT, Method::DELETE, Method::HEAD, Method::POST] {
+        assert_eq!(
+            route(method.clone(), Bucket, "location"),
+            unsupported("location"),
+            "{method}"
+        );
+    }
+    assert_eq!(
+        route(Method::GET, Object, "location"),
+        unsupported("location")
+    );
+    assert_eq!(
+        route(Method::GET, Object, "location&list-type=2"),
+        unsupported("location")
+    );
+    // `list-type` alone is the listing's own key: the classifier leaves it to the listing.
+    assert_eq!(route(Method::GET, Bucket, "list-type=2"), None);
+    assert_eq!(
+        route(Method::GET, Service, "location"),
+        unsupported("location")
+    );
+    // The service path classifies like the others: a denylisted key is refused, a multipart one
+    // is ill-formed, and no query is ListBuckets.
+    assert_eq!(route(Method::GET, Service, "acl"), unsupported("acl"));
+    assert!(matches!(
+        route(Method::GET, Service, "uploads"),
+        Some(QueryRoute::IllFormed(_))
+    ));
+    assert_eq!(route(Method::GET, Service, ""), None);
+    assert_eq!(route(Method::GET, Service, "max-buckets=1"), None);
 }
 
 /// The query routes through the REAL router, SigV4 included, against a backend that records
@@ -757,6 +860,11 @@ async fn the_router_answers_each_query_route_and_reaches_no_write() {
         ("POST", "/b", "d%65lete&part%4Eumber=1", 501, NOT_IMPL, "`partNumber`"),
         ("POST", "/b", "d%2565lete", 400, "InvalidRequest", "bucket-scoped"),
         ("POST", "/b/k", "d%65lete", 501, NOT_IMPL, "`delete`"),
+        // GetBucketLocation takes only `location` and `x-id` (#1222): another key beside it is
+        // refused naming that key, and one that is not printable ASCII is refused unnamed, so
+        // the error document stays well-formed XML.
+        ("GET", "/b", "location&abac", 501, NOT_IMPL, "`abac`"),
+        ("GET", "/b", "location&a%01b", 501, NOT_IMPL, "a query parameter names"),
     ];
     let gateway = Arc::new(RecordingGateway::default());
     for (method, path, query, status, code, text) in TABLE {

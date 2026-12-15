@@ -278,14 +278,15 @@ const fn invalid(operation: Operation, cites: &'static str) -> Row {
 
 use Operation as Op;
 
-/// The multipart and `?location` refusals come from the subresource denylist at `:410-422`.
+/// The multipart refusals came from the subresource denylist at `:410-422`.
 /// Until the first `0.1.0` release this profile describes `main` and is edited in place (0017
 /// §3; every untagged build reports `0.0.0+git.<sha>`, so no second pre-release profile could
 /// be selected). The six multipart rows moved to `supported, not checked (#750)` as #508's
 /// children served them: `CreateMultipartUpload` and `AbortMultipartUpload` with #668,
 /// `ListMultipartUploads` with #1193, `UploadPart` and `ListParts` with #1194, and
 /// `CompleteMultipartUpload` with #670. `CreateBucket` and `HeadBucket` moved to `supported, not
-/// checked (#735)` when #1221 served them, by the same precedent.
+/// checked (#735)` when #1221 served them, by the same precedent, and `ListBuckets` and
+/// `GetBucketLocation` when #1222 served them.
 const PRE_0_1_ROWS: &[Row] = &[
     Row::required(Op::PutObject, gw!("2008 (put_object_response :3401-3404)")),
     Row::required(Op::GetObject, gw!("2017 (serve_get :2469)")),
@@ -324,10 +325,10 @@ const PRE_0_1_ROWS: &[Row] = &[
         750,
         gw!("1797-1804 (bucket ?uploads)"),
     ),
-    nimpl(
+    Row::not_checked(
         Op::GetBucketLocation,
-        511,
-        gw!("1797-1804 (bucket ?location)"),
+        735,
+        gw!("1797-1804 (bucket ?location: GetBucketLocation)"),
     ),
     Row::not_checked(
         Op::CreateBucket,
@@ -335,7 +336,11 @@ const PRE_0_1_ROWS: &[Row] = &[
         gw!("1809-1815 (bucket path, PUT: CreateBucket)"),
     ),
     invalid(Op::DeleteBucket, gw!("1809-1815 (bucket path, DELETE)")),
-    invalid(Op::ListBuckets, gw!("1819-1826 (root path /)")),
+    Row::not_checked(
+        Op::ListBuckets,
+        735,
+        gw!("1819-1826 (root path /: ListBuckets)"),
+    ),
     Row::not_checked(
         Op::HeadBucket,
         735,
