@@ -964,6 +964,12 @@ where
         const MAX_DELETE_RETRIES: usize = 8;
         for _ in 0..MAX_DELETE_RETRIES {
             match metadata::unlink(&*self.meta, Some(bucket), ROOT, key, now_millis()).await? {
+                // An absent key commits nothing, so the pin's precondition never ran: the
+                // container is read again, and a creation gone, replaced or held by a delete since
+                // the pin was read is no more — the key was not absent in it, it is out of reach.
+                None if self.container(key).await?.as_ref() != Some(bucket) => {
+                    return Err(GatewayError::NoSuchContainer.into());
+                }
                 None => return Ok(false),
                 Some(metadata::Unlinked {
                     outcome: CommitOutcome::Committed,

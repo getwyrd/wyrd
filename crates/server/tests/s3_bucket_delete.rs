@@ -2076,7 +2076,8 @@ async fn d2_a_write_to_a_name_with_no_bucket_never_lands_in_a_bucket_created_and
 /// `photos` emptied, deleted and created again, and a key the request names still to go written
 /// into the new `photos`, the request, resumed, answers that key `NoSuchContainer` and leaves it
 /// in the new bucket. The keys between are absent, so the fan-out reaches the last key only once
-/// the held removal has answered.
+/// the held removal has answered. A key absent from both answers `NoSuchContainer` too: absent
+/// from a bucket that is gone is not deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn d2_a_bulk_delete_never_removes_from_a_bucket_created_again_while_it_runs() {
     use wyrd_gateway_core::{GatewayError, ObjectGateway};
@@ -2089,6 +2090,7 @@ async fn d2_a_bulk_delete_never_removes_from_a_bucket_created_again_while_it_run
     let mut keys = vec!["photos/first".to_string()];
     keys.extend((0..FANOUT - 1).map(|n| format!("photos/absent-{n}")));
     keys.push("photos/last".to_string());
+    keys.push("photos/never".to_string());
 
     let mut held = served
         .store
@@ -2139,6 +2141,11 @@ async fn d2_a_bulk_delete_never_removes_from_a_bucket_created_again_while_it_run
         outcomes[FANOUT],
         Err(format!("{:?}", GatewayError::NoSuchContainer)),
         "photos/last, in a creation of photos the request never read"
+    );
+    assert_eq!(
+        outcomes[FANOUT + 1],
+        Err(format!("{:?}", GatewayError::NoSuchContainer)),
+        "photos/never, absent in a creation of photos the request never read"
     );
     assert!(
         served
