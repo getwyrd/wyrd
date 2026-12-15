@@ -923,10 +923,26 @@ fn every_seeded_fault_keeps_the_record_stops_the_run_and_leaves_only_what_it_rep
         }
     }
     if std::env::var_os("WYRD_VALIDATE_SIM_SEED").is_none() {
+        // Every request kind the shipping profile's run sends. `ProbeBucket`, the listing after
+        // a refused `CreateBucket` probe, is not among them since #1221: the `CreateBucket` row is
+        // `supported, not checked (#735)`, so its probe is never sent (`Smoke::probes`).
+        let sent: BTreeSet<String> = [
+            Kind::Put,
+            Kind::Get,
+            Kind::Head,
+            Kind::Range,
+            Kind::IfNoneMatch,
+            Kind::List,
+            Kind::Probe,
+            Kind::DeleteOne,
+            Kind::DeleteMany,
+        ]
+        .iter()
+        .map(|kind| format!("{kind:?}"))
+        .collect();
         assert_eq!(
-            kinds.len(),
-            10,
-            "the sweep faulted only {kinds:?} of the ten request kinds"
+            kinds, sent,
+            "the sweep did not fault exactly the request kinds the run sends"
         );
         assert!(
             faults.len() >= 15,
@@ -1116,7 +1132,8 @@ fn the_profile_refuses_every_probe_the_simulation_answers() {
     // unsupported rows changed shape would make every clean run fail here first. A `supported,
     // not checked` row's probe is never sent (`Smoke::probes`), so the simulation never answers
     // it: `CreateMultipartUpload` and `AbortMultipartUpload` since #668, `ListMultipartUploads`
-    // since #1193, `UploadPart` and `ListParts` since #1194.
+    // since #1193, `UploadPart` and `ListParts` since #1194, `CreateBucket` and `HeadBucket`
+    // since #1221.
     let profile = profile();
     for probe in super::probes(PREFIX, "src", &super::probe_bucket("sim-run")) {
         let operation: Operation = super::operation_of(&probe);

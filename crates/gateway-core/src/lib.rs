@@ -441,12 +441,57 @@ pub trait ObjectGateway: Send + Sync + 'static {
     fn delete_object(&self, key: &str) -> impl Future<Output = Result<bool>> + Send;
 }
 
+/// The answer to [`ContainerGateway::create_container`]: a value, never an error, naming no
+/// HTTP status — the wire layer maps each arm onto its protocol's answer. Not
+/// `#[non_exhaustive]`, as the multipart answers below are not: a new arm must break every wire
+/// mapping at compile time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerCreateAnswer {
+    /// This call created the container: its record did not exist, and this call's commit wrote
+    /// it.
+    Created,
+    /// The container's record already exists — written earlier, or by a concurrent create that
+    /// committed first. Nothing was written. The wire layer maps it to S3's
+    /// `BucketAlreadyOwnedByYou` on the single-owner Alpha deployment.
+    AlreadyExists,
+    /// This gateway has no container concept and creates none: the trait's default. The
+    /// composition root's real gateway never answers it.
+    Unsupported,
+}
+
 /// The **container** side of the gateway seam — ADR-0046 decision 6: [`ObjectGateway`] stays
 /// object-only and bucket-free, and container operations arrive as this narrow companion
-/// trait speaking container vocabulary (list now; create/head/delete arrive with their
-/// issues, #511). Implemented by `wyrd-server` at the composition root per ADR-0010; the S3
-/// crate alone projects containers as buckets.
+/// trait speaking container vocabulary (create, head and list now; delete arrives with #1224).
+/// Implemented by `wyrd-server` at the composition root per ADR-0010; the S3 crate alone
+/// projects containers as buckets.
 pub trait ContainerGateway: Send + Sync + 'static {
+    /// Create `container`: commit its record, gated on the record being **absent** in the same
+    /// commit (ADR-0046 decisions 2 and 4), so of any number of concurrent creates of one name
+    /// exactly one answers [`ContainerCreateAnswer::Created`] and the rest
+    /// [`ContainerCreateAnswer::AlreadyExists`]. The record is immutable: a create of an
+    /// existing container changes nothing. `container` is the name as the wire layer validated
+    /// it; this seam applies no naming rules of its own.
+    ///
+    /// The default answers [`ContainerCreateAnswer::Unsupported`] — an explicit refusal, never a
+    /// silent success — so a gateway with no container concept (and the wire crate's own
+    /// object-focused test doubles) needs no bespoke impl; the composition root's real gateway
+    /// overrides it.
+    fn create_container(
+        &self,
+        container: &str,
+    ) -> impl Future<Output = Result<ContainerCreateAnswer>> + Send {
+        let _ = container;
+        std::future::ready(Ok(ContainerCreateAnswer::Unsupported))
+    }
+
+    /// Whether `container` exists: `true` exactly when its record does (ADR-0046 decision 4, a
+    /// plain read). The default answers `false`, as [`list_container`](Self::list_container)'s
+    /// default answers "no such container": a gateway with no container concept has none.
+    fn head_container(&self, container: &str) -> impl Future<Output = Result<bool>> + Send {
+        let _ = container;
+        std::future::ready(Ok(false))
+    }
+
     /// List `container`'s **complete**, lexicographically-sorted object set — each key
     /// (relative to the container) with its size/etag/modified — as one materialized,
     /// `SCAN_CAP`-bounded [`Vec`] (issue #507, ADR-0046). Grouping (`delimiter`), the

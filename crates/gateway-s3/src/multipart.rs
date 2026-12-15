@@ -509,19 +509,8 @@ fn multipart_not_implemented(request_id: RequestId, op: &MultipartOp) -> Respons
 
 /// Hold a served verb to the body its request carried, before any seam call (#668): nothing
 /// changes until the request has arrived whole and as signed, the rule bulk delete applies to its
-/// own body (`bulk_delete::delete_objects`). The body is read whole under
-/// [`MAX_SESSION_BODY_BYTES`], refused as it is read once it passes the cap, so an oversize body is
-/// never held whole. A read the transport ends in error is a torn body: fewer bytes than its
-/// `Content-Length`, or `chunked` framing that is malformed or stops before its last chunk. Then
-/// the body is checked against its payload mode, in a match with no default arm, so a new mode
-/// cannot skip the check:
-///
-/// * a signed digest must be the digest of the bytes delivered (`400 XAmzContentSHA256Mismatch`);
-/// * `UNSIGNED-PAYLOAD` leaves the bytes outside the signature by the client's choice, and these
-///   operations read none of them, so its HTTP framing, checked by the read, is its whole check;
-/// * an `aws-chunked` body is de-framed and verified by the decoder a streaming PUT uses, and its
-///   refusal answers as it does there (`400 InvalidRequest` for bad framing, `403
-///   SignatureDoesNotMatch` for a chunk signature that does not verify).
+/// own body (`bulk_delete::delete_objects`). The checks are [`read_intact_body`]'s, under
+/// [`MAX_SESSION_BODY_BYTES`]; the bytes themselves are not used.
 ///
 /// `Err` carries the response the request answers.
 async fn intact_body(
@@ -529,17 +518,43 @@ async fn intact_body(
     payload: sigv4::PayloadHash,
     body: Body,
 ) -> Result<(), Response> {
-    let bytes = match buffer_capped(body, MAX_SESSION_BODY_BYTES).await {
+    read_intact_body(request_id, payload, body, MAX_SESSION_BODY_BYTES)
+        .await
+        .map(drop)
+}
+
+/// Read a small request body whole and prove it arrived whole and as signed: the bytes it
+/// carries, de-framed. The body is read under `cap` bytes, counted on the wire (`aws-chunked`
+/// framing included), refused as it is read once it passes the cap, so an oversize body is
+/// never held whole. A read the transport ends in error is a torn body: fewer bytes than its
+/// `Content-Length`, or `chunked` framing that is malformed or stops before its last chunk. Then
+/// the body is checked against its payload mode, in a match with no default arm, so a new mode
+/// cannot skip the check:
+///
+/// * a signed digest must be the digest of the bytes delivered (`400 XAmzContentSHA256Mismatch`);
+/// * `UNSIGNED-PAYLOAD` leaves the bytes outside the signature by the client's choice, so its
+///   HTTP framing, checked by the read, is its whole check;
+/// * an `aws-chunked` body is de-framed and verified by the decoder a streaming PUT uses, and its
+///   refusal answers as it does there (`400 InvalidRequest` for bad framing, `403
+///   SignatureDoesNotMatch` for a chunk signature that does not verify).
+///
+/// Used by the multipart session verbs ([`intact_body`]) and by CreateBucket, which reads its
+/// `CreateBucketConfiguration` from the bytes (`bucket::create_bucket`, #1221). `Err` carries
+/// the response the request answers.
+pub(crate) async fn read_intact_body(
+    request_id: RequestId,
+    payload: sigv4::PayloadHash,
+    body: Body,
+    cap: usize,
+) -> Result<Vec<u8>, Response> {
+    let bytes = match buffer_capped(body, cap).await {
         Ok(bytes) => bytes,
         Err(BufferError::TooLarge) => {
             return Err(error_response(
                 request_id,
                 StatusCode::BAD_REQUEST,
                 "MaxMessageLengthExceeded",
-                &format!(
-                    "the request body is longer than the {MAX_SESSION_BODY_BYTES} bytes this \
-                     operation accepts"
-                ),
+                &format!("the request body is longer than the {cap} bytes this operation accepts"),
             ))
         }
         Err(BufferError::Read(_)) => {
@@ -558,19 +573,22 @@ async fn intact_body(
                 let mismatch: BoxError = Box::new(GatewayError::PayloadMismatch);
                 return Err(gateway_error_response(request_id, &mismatch));
             }
+            Ok(bytes)
         }
-        sigv4::PayloadHash::Unsigned => {}
+        sigv4::PayloadHash::Unsigned => Ok(bytes),
         sigv4::PayloadHash::Streaming(ctx) => {
             let framed = futures_util::stream::iter([Ok(Bytes::from(bytes))]);
             let mut decoded = streaming::decode(framed, ctx);
+            let mut content = Vec::new();
             while let Some(chunk) = decoded.next().await {
-                if let Err(refused) = chunk {
-                    return Err(gateway_error_response(request_id, &refused));
+                match chunk {
+                    Ok(chunk) => content.extend_from_slice(&chunk),
+                    Err(refused) => return Err(gateway_error_response(request_id, &refused)),
                 }
             }
+            Ok(content)
         }
     }
-    Ok(())
 }
 
 /// The reaper gate's refusal: `503 ServiceUnavailable`, with no `Retry-After` (no wait ends it,

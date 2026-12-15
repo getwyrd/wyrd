@@ -69,10 +69,35 @@ pub fn pending_key(chunk: ChunkId) -> Vec<u8> {
 
 /// Key for a **bucket record**: `bucket:<name>` (ADR-0046 decision 1) — disjoint from
 /// `inode:`/`dirent:`/`pending:`/`orphan:`. The record is the authority on bucket
-/// existence. CreateBucket (#511) **writes** it; ListObjectsV2 / GET / HEAD (#507) **read**
-/// it so an absent bucket answers `NoSuchBucket` rather than an empty listing or `NoSuchKey`.
+/// existence. CreateBucket (#1221) **writes** it, once, under `require_absent`; HeadBucket,
+/// ListObjectsV2 (#507) and multipart Create **read** it, so an absent bucket answers
+/// `NoSuchBucket` (or HeadBucket's `404`) rather than an empty listing.
 pub fn bucket_key(name: &str) -> Vec<u8> {
     format!("bucket:{name}").into_bytes()
+}
+
+/// The value of a [`bucket_key`] record (ADR-0046 decisions 1 and 2): the bucket's name and
+/// its creation time, and nothing else. The record is **immutable** — written once by
+/// CreateBucket and never rewritten — so a write that preconditions on its exact bytes
+/// (`WriteBatch::require`) can never lose that precondition to a change of the record itself.
+/// Mutable per-bucket state lives under keys of its own (decision 2).
+///
+/// Encoded as JSON by [`encode`] in field order, `{"name":…,"created_millis":…}`. A field it
+/// does not know is refused at decode (ADR-0045: a structural fault is an error, never a value).
+/// Decoding does not pin the bytes: serde accepts the fields in any order and with any
+/// whitespace, so only [`encode`]'s own output re-encodes to the bytes it was decoded from. A
+/// precondition on the record (`WriteBatch::require`) therefore names the bytes as read from the
+/// store, never [`encode`] of the decoded value — a record seeded or restored in another
+/// spelling would otherwise fail that precondition on every write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BucketRecord {
+    /// The bucket's name: the `<name>` of its [`bucket_key`].
+    pub name: String,
+    /// When the bucket was created, in milliseconds since the Unix epoch, on the access
+    /// layer's wall clock (the clock that stamps an object's publication time, ADR-0047). It
+    /// decides nothing: no lease, expiry or GC reads it, so it owns no correctness lifecycle.
+    pub created_millis: u64,
 }
 
 /// Key prefix for the **orphan ledger** — the reader-safe grace record an orphaning
