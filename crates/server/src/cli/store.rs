@@ -160,23 +160,13 @@ pub async fn alloc_inode<M: MetadataStore>(meta: &M) -> Result<u64, BoxError> {
 /// nothing yet. So this is the best answer available over bytes nobody can read, not a
 /// reconstruction of the lost counter — and that residual is not new: since #364 finding 1
 /// the absent-counter path below has seeded exactly this floor over a store with no counter
-/// at all. Two facts bound it. Re-issuing such an id cannot re-mint a *chunk* id on the path
-/// that calls this: the gateway's minter is a per-process random epoch and never derives an id
-/// from the inode (`crate::Gateway::mint_chunk_id`, `lib.rs:246-258`, ADR-0019), and this
-/// function's only production caller is `Gateway::recover` (`lib.rs:141`). The path that
-/// *does* derive chunk ids from the inode ([`chunk_id_minter`], below) allocates through
-/// [`alloc_inode`], which only ever reads-and-increments a readable counter and never seeds
-/// one, so it cannot be rewound by this repair — only by an operator pointing both
-/// compositions at one store, which is the pre-existing #364 residual and not this call's to
-/// close.
+/// at all. Re-issuing such an id re-mints no *chunk* id: every write path mints those from a
+/// random epoch, never the inode (`crate::ChunkIds`, ADR-0019; #1245).
 ///
 /// Closing that residual is **allocator-side** work rather than recovery's, and it is tracked
 /// as such. The two answers are a reservation the hand-out path honours, or an allocation that
-/// fails closed over an id whose inode key still exists (`require_absent(inode_key(…))`); and
-/// if a re-issued id must additionally never re-address a deleted object's still-live orphan
-/// fragments, that check belongs to the minter that derives chunk ids from the inode
-/// ([`chunk_id_minter`]), which allocates through [`alloc_inode`] and never reads this seed.
-/// All of it lives where ids are handed out, not where a floor is recovered —
+/// fails closed over an id whose inode key still exists (`require_absent(inode_key(…))`).
+/// Both live where ids are handed out, not where a floor is recovered —
 /// deferred: getwyrd/wyrd#687.
 ///
 /// Leaving the bytes in place instead is the quiet failure and a larger one: [`alloc_inode`]
@@ -296,17 +286,6 @@ fn attribute_unreadable_next_inode(value: &[u8], repair_to: u64, outcome: &str) 
     );
 }
 
-/// Mint chunk ids `inode_id << 64 | seq` — unique across objects and stable
-/// across processes.
-pub(super) fn chunk_id_minter(inode_id: u64) -> impl FnMut() -> ChunkId {
-    let mut seq: u128 = 0;
-    move || {
-        let id = ((inode_id as u128) << 64) | seq;
-        seq += 1;
-        id
-    }
-}
-
 // --- Static-endpoints gateway client mode (M2.8, issue #155, proposal 0004) ---
 //
 // The user-facing way to drive a local distributed cluster: `wyrd put`/`get
@@ -316,8 +295,8 @@ pub(super) fn chunk_id_minter(inode_id: u64) -> impl FnMut() -> ChunkId {
 // inode allocator locally under `--data-dir`.
 //
 // It deliberately reuses the SAME id machinery as the local-disk path
-// (`alloc_inode` + `chunk_id_minter`, above): the inode comes from the persisted
-// `meta:next_inode` counter and the chunk ids are derived from it. That is what
+// (`alloc_inode` + `crate::ChunkIds`): the inode comes from the persisted
+// `meta:next_inode` counter, the chunk ids from a random epoch (#1245). That is what
 // lets several distinct objects PUT across *separate* invocations over one
 // `--data-dir` each get a distinct, persisted inode and non-colliding chunk ids —
 // an in-process counter (reset every process) would re-allocate inode 1 on the
@@ -379,9 +358,9 @@ pub fn open_cluster_meta(data_dir: &str) -> Result<RedbMetadataStore, BoxError> 
 }
 
 /// Store an object through the gateway client mode over `chunks`, allocating the
-/// inode from the persisted `meta:next_inode` counter and deriving chunk ids from
-/// it — exactly the local-disk path's [`write::write_new_object`] composition,
-/// with the on-disk chunk store swapped for the gRPC fan-out. Persisting the ids
+/// inode from the persisted `meta:next_inode` counter and chunk ids from a random
+/// epoch (#1245) — exactly the local-disk path's [`write::write_new_object`] composition,
+/// with the on-disk chunk store swapped for the gRPC fan-out. Persisting the inode ids
 /// is what makes storing several distinct objects across separate invocations
 /// (fresh process / new composition over the same `data_dir`) work.
 pub async fn cluster_store_put<M: MetadataStore, C: PlacementChunkStore>(
@@ -393,7 +372,7 @@ pub async fn cluster_store_put<M: MetadataStore, C: PlacementChunkStore>(
     durability: EcScheme,
 ) -> Result<CommitOutcome, BoxError> {
     let inode_id = alloc_inode(meta).await?;
-    let next_id = chunk_id_minter(inode_id);
+    let next_id = crate::ChunkIds::new().minter();
     let outcome = write::write_new_object(
         meta,
         chunks,

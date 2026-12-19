@@ -19,7 +19,7 @@
 //! on the second PUT and fail it as a bogus `Conflict`, and would reuse chunk id
 //! 1 — clobbering the first object's fragments on the shared chunk store. Routing
 //! the cluster path through the persisted `meta:next_inode` allocator (and
-//! inode-derived chunk ids), exactly as the local-disk path does, is what makes
+//! random-epoch chunk ids, ADR-0019), exactly as the local-disk path does, is what makes
 //! both objects survive and round-trip byte-identically.
 
 #![forbid(unsafe_code)]

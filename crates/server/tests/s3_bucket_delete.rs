@@ -899,15 +899,16 @@ async fn run_writer(
         }
         Writer::LocalPut => {
             let chunks = FsChunkStore::open(dir.path()).expect("fs store");
-            // `local_store_put`'s composition (`put_get.rs:99-120`): the inode from the persisted
-            // counter, chunk ids minted from it, and the CLI's logical clock and lease TTL.
+            // `local_store_put`'s composition (`put_get.rs:99-128`): the inode from the persisted
+            // counter, random-epoch chunk ids as `ChunkIds` mints them, the CLI's clock and lease TTL.
             let inode_id = match alloc_inode(&store).await {
                 Ok(inode_id) => inode_id,
                 Err(e) => return Answer::Direct(Err(e.to_string())),
             };
+            let epoch = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), name);
             let mut seq: u128 = 0;
             let next_id = move || -> ChunkId {
-                let id = (u128::from(inode_id) << 64) | seq;
+                let id = (u128::from(epoch | (1 << 63)) << 64) | seq;
                 seq += 1;
                 id
             };
