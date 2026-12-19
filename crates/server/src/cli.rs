@@ -33,9 +33,7 @@ use wyrd_core::{read, write};
 use wyrd_custodian::{Custodian, ExpiredPendingPolicy, FencedZone, Reconciled};
 use wyrd_metadata_redb::{NoExistingStore, RedbMetadataStore};
 use wyrd_telemetry::{DurabilityTelemetry, ExporterConfig};
-use wyrd_traits::{
-    ChunkId, ChunkStore, CommitOutcome, MetadataStore, PlacementChunkStore, WriteBatch,
-};
+use wyrd_traits::{ChunkStore, CommitOutcome, MetadataStore, PlacementChunkStore, WriteBatch};
 
 use crate::custodian::{connect_fleet, ConfiguredDServer, CustodianService, DServerConnector};
 use crate::dserver::{self, DServer};

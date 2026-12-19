@@ -683,9 +683,8 @@ fn attribute_unaccounted_inode_row(action: &str, key: &[u8], detail: impl std::f
 /// `(epoch << 64) | seq` over a per-gateway random epoch whose top bit is set, so every
 /// minted id is ≥ 2^127, two processes draw disjoint ranges with no shared counter, and the
 /// sequence is seeded from nothing (`crates/server/src/lib.rs`, `ChunkIds`, ADR-0019).
-/// The cluster path never needed it either: `server::cli::chunk_id_minter` mints
-/// `(inode_id << 64) | seq` with `inode_id ≥ 1`, so every id it produces is ≥ 2^64
-/// (`crates/server/src/cli.rs:1809-1816`). Nothing in the tree mints into the `< 2^64` space
+/// The CLI `put` paths never needed it either: they mint through that same `ChunkIds` (#1245).
+/// Nothing in the tree mints into the `< 2^64` space
 /// the old mark recovered, so there is no consumer to wire it to — and a number nobody reads
 /// is not a safety property. Removing it also removes the two further complete scans
 /// (`pending:`, `orphan:`) whose only product was that discarded value, and with them the
