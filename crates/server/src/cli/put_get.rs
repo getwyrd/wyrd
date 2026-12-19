@@ -105,7 +105,7 @@ async fn local_store_put<M: MetadataStore>(
     durability: EcScheme,
 ) -> Result<ExitCode, BoxError> {
     let inode_id = alloc_inode(meta).await?;
-    let next_id = chunk_id_minter(inode_id);
+    let next_id = crate::ChunkIds::new().minter();
     let outcome = write::write_new_object(
         meta,
         chunks,

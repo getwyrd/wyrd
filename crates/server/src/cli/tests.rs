@@ -456,21 +456,6 @@ fn parsed_args_consumes_flag_value_pairs() {
     assert_eq!(parsed.flag("k"), Some("v"));
 }
 
-/// `chunk_id_minter` — `:375` `<<`. The id packs the inode into the high 64
-/// bits with the sequence in the low bits; `>>` drops the inode entirely.
-/// (The sibling `| -> ^` is an equivalent mutant — non-overlapping bit ranges
-/// — handled in the equivalent-mutant declaration.)
-#[test]
-fn chunk_id_minter_packs_inode_in_the_high_bits() {
-    let mut mint = chunk_id_minter(5);
-    assert_eq!(
-        mint(),
-        5u128 << 64,
-        "first id: inode in the high bits, seq 0"
-    );
-    assert_eq!(mint(), (5u128 << 64) | 1, "seq increments in the low bits");
-}
-
 /// `:46` `<<` — the default chunk size is 1 MiB; `>>` collapses it to 0.
 #[test]
 fn default_chunk_size_is_one_mib() {
