@@ -321,7 +321,11 @@ pub async fn commit_create(
 /// lease a racing sweep reclaimed) fails closed with `Conflict` rather than publishing over
 /// fragments the custodian GC is free to reclaim. `orphaned_at_millis` **is** the commit's own
 /// logical instant, so it doubles as the `now` the lease check is evaluated against (obligation
-/// (e), issue #490); its one production caller passes `now_millis()` (`server/src/lib.rs:184`).
+/// (e), issue #490); the gateway's overwrite ([`commit_named_overwrite`]) passes `now_millis()`.
+///
+/// This entry addresses the object by **id**. A caller that found the id through a name commits
+/// through [`commit_named_overwrite`] instead, or a name deleted and its id issued again between
+/// its lookup and this commit would have this write published over another object (#1246).
 ///
 /// The committed `modified` is ordered after the prior's ([`metadata::overwrite_modified`],
 /// #768): a plan with no `object_meta.modified` over a prior that has one is refused with
@@ -350,6 +354,35 @@ pub async fn commit_overwrite(
         orphaned_at_millis,
         // An overwrite is a fresh content publication (ADR-0047): stamp the plan's object
         // metadata onto the new version.
+        &plan.object_meta,
+    )
+    .await
+}
+
+/// Phase 3 — Commit (overwrite) of the object `name` binds: [`commit_overwrite`] with the
+/// name's dirent required as it was read, in the same batch
+/// ([`metadata::commit_named_chunk_map_superseding_leased`]). The overwrite lands only while
+/// the name still binds `name.inode()` and that id still holds `prior`; a name deleted, or its
+/// id issued to another object, since the lookup answers `Conflict` and writes nothing.
+pub async fn commit_named_overwrite(
+    meta: &impl MetadataStore,
+    bucket: Option<&BucketPin>,
+    name: &metadata::NamePin,
+    prior: &InodeRecord,
+    plan: &WritePlan,
+    orphaned_at_millis: u64,
+) -> Result<CommitOutcome> {
+    metadata::commit_named_chunk_map_superseding_leased(
+        meta,
+        bucket,
+        name,
+        prior,
+        plan.chunk_refs(),
+        plan.size,
+        orphaned_at_millis,
+        &plan.chunk_ids(),
+        orphaned_at_millis,
+        // A fresh content publication (ADR-0047), as for `commit_overwrite`.
         &plan.object_meta,
     )
     .await
