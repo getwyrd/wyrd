@@ -145,8 +145,8 @@ pub struct Gateway<M, C, Co> {
     // Id allocation is cluster-safe: several gateway processes may run active-active over one
     // shared fleet (M4, "one shared front door, N gateways", #465), so no id may be minted
     // from per-process state that two processes seeded identically. Inodes come from the
-    // SHARED store's `meta:next_inode` CAS allocator (`cli::alloc_inode`, the CLI cluster
-    // path's scheme), so two gateways never mint the same inode. Chunk ids are
+    // SHARED store's `meta:next_inode` CAS allocator (`wyrd_core::inode_alloc`, the CLI
+    // cluster path's scheme), so two gateways never mint the same inode. Chunk ids are
     // **coordination-free** (ADR-0019): a per-gateway random epoch (the high 64 bits) makes
     // two processes draw disjoint id ranges without any shared counter, and a per-gateway
     // monotonic sequence (the low 64 bits) never repeats within a process — so an
@@ -215,18 +215,18 @@ where
     /// serves anything, so an `Err` here costs *every healthy object* its availability and
     /// nothing but manual repair leaves that state (`docs/principles.md` §5 C-1). Neither a
     /// record [`metadata::high_water_marks`] cannot read nor a `meta:next_inode` counter
-    /// [`seed_next_inode_floor`](crate::cli::seed_next_inode_floor) cannot read ends it —
-    /// each is attributed on the `wyrd.metadata.recovery.audit` seam and recovery continues,
-    /// still seeding the allocator above every inode id whose bytes are on disk.
+    /// [`seed_floor`](wyrd_core::inode_alloc::seed_floor) cannot read ends it — each is
+    /// attributed on the `wyrd.metadata.recovery.audit` seam and recovery continues, still
+    /// seeding the allocator above every inode id whose bytes are on disk. The seed is
+    /// **bounded** too: a counter it keeps losing the compare-and-set on is left to the
+    /// allocator, which does not trust it (#1247).
     pub async fn recover(&self) -> Result<()> {
         let max_inode = metadata::high_water_marks(&*self.meta).await?;
-        // `saturating_add` only binds when the mark is already `u64::MAX` — an id space with
-        // no successor to seed, which is the exhausted allocator rather than an unreadable
-        // record, and is reachable on this tree today through an ordinary decodable record at
-        // that key (the mark has always come from the key). Making the hand-out side fail
-        // closed there instead of computing `id + 1` (`cli.rs:1662`) is allocator safety —
-        // deferred: getwyrd/wyrd#687.
-        crate::cli::seed_next_inode_floor(&*self.meta, max_inode.saturating_add(1)).await
+        // A mark of `u64::MAX - 1` (the last id handed out) or `u64::MAX` (a stray record;
+        // `saturating_add` binds only there) gives a floor of `u64::MAX`, an id with no
+        // successor. The seed reads that floor as naming no id to resume from, and the
+        // allocator starts again from 1 rather than overflowing (#1247).
+        wyrd_core::inode_alloc::seed_floor(&*self.meta, max_inode.saturating_add(1)).await
     }
 
     /// The generation of a post-restore pass this gateway's store records as begun and not
@@ -396,11 +396,12 @@ where
             },
             None => {
                 // Allocate the inode from the SHARED store's `meta:next_inode` CAS allocator,
-                // exactly as the CLI cluster path does (`cli::cluster_store_put`,
-                // `cli.rs:1158`; allocator body `cli.rs:1027`) — never a per-process counter,
-                // so two active-active gateways seeded from the same baseline mint DISTINCT
-                // inodes and the create CAS resolves any dirent race cleanly (issue #477).
-                let inode_id = crate::cli::alloc_inode(&*self.meta).await?;
+                // exactly as the CLI cluster path does (`cli::cluster_store_put`) — never a
+                // per-process counter, so two active-active gateways mint DISTINCT inodes and
+                // the create CAS resolves any dirent race cleanly (issue #477). It hands out
+                // no id an `inode:` record or a generation obligation is keyed by (#1247).
+                let inode_id =
+                    wyrd_core::inode_alloc::allocate(&*self.meta, &mut AllocClock::new()).await?;
                 write::commit_create(&*self.meta, bucket, ROOT, key, inode_id, plan, now_millis())
                     .await?
             }
@@ -1394,6 +1395,35 @@ where
             }
             other => other,
         }
+    }
+}
+
+/// What core's inode allocator asks of its caller's runtime (`wyrd_core::inode_alloc`): the
+/// clock its retry budget is measured on, and the wait between attempts.
+///
+/// **One clock per lifecycle** (ADR-0009): the budget of one allocation is read from tokio's
+/// monotonic clock and compared against that same clock, never the wall clock. Nothing the
+/// allocation stores is stamped with it. madsim virtualises it under DST, and a paused tokio
+/// runtime advances it in tests. One per allocation: its origin is the allocation's start.
+pub(crate) struct AllocClock {
+    origin: tokio::time::Instant,
+}
+
+impl AllocClock {
+    pub(crate) fn new() -> Self {
+        Self {
+            origin: tokio::time::Instant::now(),
+        }
+    }
+}
+
+impl wyrd_core::inode_alloc::AllocRuntime for AllocClock {
+    fn now_millis(&mut self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn wait(&mut self, millis: u64) -> impl std::future::Future<Output = ()> + Send {
+        tokio::time::sleep(Duration::from_millis(millis))
     }
 }
 

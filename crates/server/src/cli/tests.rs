@@ -1,4 +1,5 @@
 use super::*;
+use wyrd_traits::WriteBatch;
 
 /// The probe's default bind follows `--bind`'s interface at the stable probe port:
 /// a wildcard data bind must yield a wildcard probe (a container-loopback probe is

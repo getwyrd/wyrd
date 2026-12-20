@@ -219,10 +219,11 @@ Helsinki — pick one for M4; multi-location is M9). Within it:
   state** — object metadata lives in TiKV, chunks fan out to the D servers over gRPC,
   and coordination is in etcd (the gateway composes over the cluster backends, #454) —
   so a restarted or replaced gateway migrates nothing: on startup `recover()` re-seeds the
-  shared `meta:next_inode` allocator floor above the persisted high-water mark, and chunk
+  shared `meta:next_inode` allocator floor above the persisted high-water mark (a bounded
+  seed: a counter it keeps losing the compare-and-set on is left to the allocator), and chunk
   ids need no recovery (a fresh random epoch per process).
   **Active/active is safe (#477).** The gateway allocates inodes from the shared
-  `meta:next_inode` **CAS** allocator (`cli::alloc_inode`, the same cluster path the CLI
+  `meta:next_inode` **CAS** allocator (`wyrd_core::inode_alloc`, the same code the CLI
   uses) and mints chunk ids **coordination-free** — a per-process random 63-bit epoch as the
   high bits plus a monotonic sequence as the low bits (ADR-0019) — so two *active* gateways
   never mint a colliding inode, and collide on a chunk id only if they draw the same epoch
@@ -232,6 +233,26 @@ Helsinki — pick one for M4; multi-location is M9). Within it:
   for chunk ids — is tracked as #478.) Wyrd still ships **no** load balancer of its own: the
   S3 front door is a standard cloud LB (Hetzner LB / k8s Service / nginx / HAProxy), an
   operator concern, not a Wyrd component.
+  **The counter is a hint, not a fact (#1247).** The allocator hands out an id only when no
+  `inode:` record and no outstanding `retire:bytes:g:<id>:` obligation is keyed by it: the
+  allocation's commit requires the record absent beside the counter's compare-and-set, and the
+  obligation range is read empty before that commit. So an absent, lowered or unparsable
+  counter (a restore, an operator's edit, a damaged key) no longer fails a new-key write over an
+  id already committed: the allocator walks past occupied ids and writes its progress back to
+  the counter. It cannot see an id that was handed out but not yet created when the counter was
+  lowered: that id can be handed out again, and one of the two creates then answers `Conflict`
+  (the create requires the record absent, so the two never both commit).
+  The walk costs one read per occupied id, so a run of occupied ids longer than one budget can
+  walk fails the writes that meet it, until their progress writes have carried the counter past
+  it. Ids never wrap to 0: a counter at `u64::MAX` (left by a stray `inode:<u64::MAX>`) sends the
+  next allocation back to id 1, where it takes the first free id. The 2 s allocation budget is a
+  **retry** budget: no store call, commit or read, starts once it is spent, and the call in
+  flight runs to the backend's own deadline, so an allocation returns within the budget plus one
+  store call.
+  One interleaving is left open: after the counter is damaged, a writer handed the same id
+  earlier can create and delete it between the allocator's obligation read and its commit; the
+  reused object's own retirement then answers `Conflict` until the custodian drains the old
+  obligation, and nothing is lost (#1249).
 - **Custodian — co-locate with a gateway or a small dedicated server**; stateless. Run
   **one** against a distributed metadata store — cross-host single-active fencing is not
   enforced yet (#365; see B.5).

@@ -758,6 +758,24 @@ impl SimFdbMetadataStore {
         self.inner.lock().unwrap().settle_in_flight(true);
     }
 
+    /// The committed value at `key` as the model holds it **now**: no network hop, and no
+    /// settling of in-flight batches. An observer for assertions, never a seam call. Read in the
+    /// same poll as a store call's return, it sees exactly the state that call left (#1247).
+    pub fn peek(&self, key: &[u8]) -> Option<Bytes> {
+        self.inner.lock().unwrap().truth.get(key).cloned()
+    }
+
+    /// Every committed key under `prefix`, on the terms of [`Self::peek`].
+    pub fn peek_prefix(&self, prefix: &[u8]) -> Vec<Vec<u8>> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .truth
+            .range(prefix.to_vec()..)
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
     /// The optimistic commit: take a read version (a round-trip), send the commit RPC (a
     /// second round-trip), then let the resolver decide — atomically, no await.
     ///
