@@ -158,9 +158,9 @@
 //! other `NoSuchUpload`), checks the session's clock, validates the list against the part set it
 //! fences, and publishes. Before core, the task mints the inode a publication onto a free name
 //! creates, from the store's shared allocator, as a PUT that creates an object mints one
-//! (`crate::cli::alloc_inode`): core takes it before it fences, so one id is spent on every
-//! Complete that reaches core, whatever it answers, and an id no publication used is a gap in the
-//! counter, never reused.
+//! (`wyrd_core::inode_alloc::allocate`): core takes it before it fences, so one id is spent on
+//! every Complete that reaches core, whatever it answers. An id no publication used holds no
+//! record, so the allocator may hand it out again after a reset of the counter (#1247).
 //!
 //! No part size is checked here. A minimum part size is S3's rule, not Wyrd's (0016 sets none),
 //! and the S3 front door applies it before it calls the seam (`wyrd_gateway_s3`'s
@@ -310,7 +310,7 @@ use wyrd_gateway_core::{
 use wyrd_testkit::Clock;
 use wyrd_traits::{BoxError, ChunkId, MetadataStore, PlacementChunkStore, Result};
 
-use crate::{now_millis, random_token, ChunkIds, ROOT};
+use crate::{now_millis, random_token, AllocClock, ChunkIds, ROOT};
 
 /// The target of every multipart signal this adapter raises on the audit seam.
 const AUDIT_TARGET: &str = "wyrd.gateway.multipart.audit";
@@ -504,20 +504,21 @@ where
             // The inode a flip that finds the name free creates, minted as a PUT that creates an
             // object mints one (`Gateway::commit_written`): from the store's shared allocator,
             // never a per-process counter. Core takes it before its fence, so one id is spent on
-            // every Complete that gets this far, whatever it answers; an unused id is a gap.
-            let fresh_inode = match crate::cli::alloc_inode(&*meta).await {
-                Ok(fresh_inode) => fresh_inode,
-                Err(err) => {
-                    tracing::error!(
-                        target: "wyrd.gateway.multipart",
-                        upload_id = %upload_id,
-                        error = %err,
-                        "CompleteMultipartUpload could not mint the inode its publication may \
-                         create; answered 500 with nothing sent to the session",
-                    );
-                    return Err(err);
-                }
-            };
+            // every Complete that gets this far, whatever it answers; an unused id holds nothing.
+            let fresh_inode =
+                match wyrd_core::inode_alloc::allocate(&*meta, &mut AllocClock::new()).await {
+                    Ok(fresh_inode) => fresh_inode,
+                    Err(err) => {
+                        tracing::error!(
+                            target: "wyrd.gateway.multipart",
+                            upload_id = %upload_id,
+                            error = %err,
+                            "CompleteMultipartUpload could not mint the inode its publication may \
+                             create; answered 500 with nothing sent to the session",
+                        );
+                        return Err(err);
+                    }
+                };
             let request = CompleteRequest {
                 bucket: &bucket,
                 parent: ROOT,

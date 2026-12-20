@@ -33,7 +33,7 @@ use wyrd_core::{read, write};
 use wyrd_custodian::{Custodian, ExpiredPendingPolicy, FencedZone, Reconciled};
 use wyrd_metadata_redb::{NoExistingStore, RedbMetadataStore};
 use wyrd_telemetry::{DurabilityTelemetry, ExporterConfig};
-use wyrd_traits::{ChunkStore, CommitOutcome, MetadataStore, PlacementChunkStore, WriteBatch};
+use wyrd_traits::{ChunkStore, CommitOutcome, MetadataStore, PlacementChunkStore};
 
 use crate::custodian::{connect_fleet, ConfiguredDServer, CustodianService, DServerConnector};
 use crate::dserver::{self, DServer};
@@ -92,9 +92,6 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Every object key binds under the root inode (a flat namespace at M0).
 const ROOT: u64 = 0;
-/// The persisted, monotonic inode-id allocator, so `put` and `get` (separate
-/// processes) agree on ids across invocations.
-const NEXT_INODE_KEY: &[u8] = b"meta:next_inode";
 const DEFAULT_DATA_DIR: &str = "wyrd-data";
 const DEFAULT_CHUNK_SIZE: usize = 1 << 20;
 // `wyrd put` itself runs no custodian sweep, so its OWN lease expiry is moot once the
@@ -133,24 +130,6 @@ pub(crate) const LEASE_TTL_MILLIS: u64 = 60_000;
 /// that mechanism exists this is the honest floor: no shorter than the grace the write path
 /// already relies on.
 const RESTORE_GRACE_WINDOW_MILLIS: u64 = LEASE_TTL_MILLIS;
-
-// Bounded retry-with-backoff for [`alloc_inode`] (proposal 0015 §"Composition,
-// not refactor" item 3). Over embedded redb a conflicting commit is a sub-µs
-// local retry, so the old unbounded spin was harmless; over distributed TiKV
-// every attempt is a network round-trip, so the spin is a latency/load footgun.
-// The retries are therefore spaced with capped exponential backoff and bounded by
-// a WALL-CLOCK BUDGET rather than a fixed attempt count: the inode counter is a
-// single hot key, so a normal burst of N concurrent creates serialises one-per-round
-// against it, and a fixed count (say 8) would reject the (count+1)-th writer with a
-// spurious "persistent conflict" though the backend is healthy (Codex P2, #427). A
-// time budget instead retries a *contended* allocation until it succeeds and reserves
-// the error for a backend that genuinely cannot make progress within the budget.
-const ALLOC_INODE_BUDGET: Duration = Duration::from_secs(2);
-const ALLOC_INODE_BASE_BACKOFF: Duration = Duration::from_millis(2);
-const ALLOC_INODE_MAX_BACKOFF: Duration = Duration::from_millis(64);
-// Cap the backoff-exponent shift so `1u32 << attempt` can't overflow once the loop is
-// bounded by time (base 2ms << 5 == 64ms already saturates ALLOC_INODE_MAX_BACKOFF).
-const ALLOC_INODE_MAX_SHIFT: u32 = 5;
 
 /// Parse `args` (including argv[0]) and run the requested command, returning the
 /// process exit code.
