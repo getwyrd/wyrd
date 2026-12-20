@@ -3,7 +3,10 @@
 //!
 //! The gateway's streamed read (`get_object_streaming`, `crates/server/src/lib.rs`) owns
 //! the committed inode it just read and hands the resolved chunk list to its reader task.
-//! It resolves through [`resolve_chunk_map_owned`], so these tests drive that same path:
+//! It resolves by name (`resolve_named_chunk_map`, #1246), which serves each snapshot with the
+//! same owned step [`resolve_chunk_map_owned`] takes. These tests drive that step through
+//! [`resolve_chunk_map_owned`]; the move on the named path itself is pinned beside the lookup,
+//! where the record it decodes can be seen (`crates/core/src/metadata/named_resolution.rs`):
 //!
 //! * a **flat** record on a live snapshot answers with the record's OWN allocation — the
 //!   outer `Vec` buffer and the first chunk's `placement` buffer are the very pointers the

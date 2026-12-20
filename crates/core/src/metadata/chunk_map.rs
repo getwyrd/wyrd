@@ -351,9 +351,11 @@ pub enum ChunkMapError {
         /// What the decode could not do with the bytes.
         detail: String,
     },
-    /// The **root record itself** could not be decoded, on one of the re-reads a resolve
-    /// makes of it: the settle-read that decides whether an anomaly is a concurrent
-    /// retirement, or the re-read a restart begins with ([`resolve_current_chunk_map`]).
+    /// The **root record itself** could not be decoded, on a read a resolve makes of it for
+    /// itself: the settle-read that decides whether an anomaly is a concurrent retirement,
+    /// the re-read a restart begins with ([`resolve_current_chunk_map`]), or any read of the
+    /// root a lookup by name makes, its first included ([`resolve_named_chunk_map`],
+    /// [`resolve_named_record`]: no caller decodes that root before the lookup does).
     ///
     /// The [`Self::SegmentRecordUndecodable`] rule one level up, and it exists for the same
     /// reason: a record whose own bytes will not parse is **this object's** fault and no
@@ -364,9 +366,9 @@ pub enum ChunkMapError {
     /// which stops every *healthy* object's protection over one damaged record
     /// (`crates/custodian/src/gc.rs`'s reference build).
     ///
-    /// Fail closed, never "this object owns no bytes": the caller's own first decode of a
-    /// root is its own to classify, and this covers only the re-reads the resolver makes
-    /// underneath it.
+    /// Fail closed, never "this object owns no bytes": a by-id caller's own first decode of a
+    /// root is its own to classify, and this covers only the reads the resolver makes for
+    /// itself.
     RootRecordUndecodable {
         /// What the decode could not do with the bytes.
         detail: String,

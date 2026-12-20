@@ -511,11 +511,106 @@ pub async fn commit_chunk_map_superseding_leased(
     now_millis: u64,
     meta: &ObjectMeta,
 ) -> Result<CommitOutcome> {
+    let prepared = superseding_leased_batch(
+        store,
+        in_bucket(bucket, WriteBatch::new()),
+        id,
+        prior,
+        chunk_map,
+        size,
+        orphaned_at_millis,
+        pending_chunks,
+        now_millis,
+        meta,
+    )
+    .await?;
+    match prepared {
+        Some(batch) => store.commit(batch).await,
+        None => Ok(CommitOutcome::Conflict),
+    }
+}
+
+/// [`commit_chunk_map_superseding_leased`] for an object found by **name**: the same commit,
+/// with `name`'s dirent required as it was read ([`NamePin::require`]) in the same batch, so
+/// the overwrite lands only while the name still binds the id it replaces (#1246). The CAS on
+/// `prior` alone cannot hold that: a name deleted and its id issued to another object between
+/// the lookup and this commit leaves `prior` read from the other object, and the overwrite
+/// would publish over it. The pin counts toward the batch budget like the lease guards.
+///
+/// **A refusal is the name's only while the name binds `prior`.** The typed refusals
+/// [`commit_chunk_map_superseding_leased`] documents ([`UnretirableGeneration`],
+/// [`ChunkMapError::SegmentedMapUnsupported`], [`UnstampedOverwrite`]), and any error met while
+/// the batch is built, are judged on `prior` before anything is committed, and `prior` was read
+/// by id. So such an error is reported only once the name's dirent and `prior` are shown to hold
+/// together ([`NamePin::binds`]). If either has moved, the error was about an object the name
+/// no longer binds, and the commit could only have lost its pins: it answers that `Conflict`,
+/// with nothing written, and the caller's retry reads the name again. If that check fails, its
+/// own error is returned, never the refusal it could not confirm. An error from the commit
+/// itself is passed on as it is, since it may be an unknown result, never a `Conflict`.
+#[allow(clippy::too_many_arguments)]
+pub async fn commit_named_chunk_map_superseding_leased(
+    store: &impl MetadataStore,
+    bucket: Option<&BucketPin>,
+    name: &NamePin,
+    prior: &InodeRecord,
+    chunk_map: Vec<ChunkRef>,
+    size: u64,
+    orphaned_at_millis: u64,
+    pending_chunks: &[ChunkId],
+    now_millis: u64,
+    meta: &ObjectMeta,
+) -> Result<CommitOutcome> {
+    let prepared = superseding_leased_batch(
+        store,
+        name.require(in_bucket(bucket, WriteBatch::new())),
+        name.inode(),
+        prior,
+        chunk_map,
+        size,
+        orphaned_at_millis,
+        pending_chunks,
+        now_millis,
+        meta,
+    )
+    .await;
+    match prepared {
+        Ok(Some(batch)) => store.commit(batch).await,
+        Ok(None) => Ok(CommitOutcome::Conflict),
+        // A check that fails reports itself (`?`), never the refusal it could not confirm.
+        Err(refusal) => {
+            if name.binds(store, Some(&encode(prior))).await? {
+                Err(refusal)
+            } else {
+                Ok(CommitOutcome::Conflict)
+            }
+        }
+    }
+}
+
+/// Everything a leased overwrite does before its commit, shared by the overwrite by id and by
+/// name: judge `prior`, stamp the new record, read the lease guards and route `prior`'s
+/// evidence, and build the one batch from `pins`, the batch carrying the caller's own
+/// preconditions (the bucket's, and the name's for a named overwrite). `None` when the commit
+/// is already lost (a lapsed lease, or a prior the retirement found moved), so the caller
+/// answers `Conflict`. Nothing here writes.
+#[allow(clippy::too_many_arguments)]
+async fn superseding_leased_batch(
+    store: &impl MetadataStore,
+    pins: WriteBatch,
+    id: InodeId,
+    prior: &InodeRecord,
+    chunk_map: Vec<ChunkRef>,
+    size: u64,
+    orphaned_at_millis: u64,
+    pending_chunks: &[ChunkId],
+    now_millis: u64,
+    meta: &ObjectMeta,
+) -> Result<Option<WriteBatch>> {
     const OPERATION: &str = "commit_chunk_map_superseding_leased";
     let retirement = retirement::judge(store, OPERATION, id, prior).await?;
     let modified = overwrite_modified(id, prior.modified, meta.modified)?;
     let Some(guards) = live_lease_guards(store, pending_chunks, now_millis).await? else {
-        return Ok(CommitOutcome::Conflict);
+        return Ok(None);
     };
     let next = InodeRecord {
         size,
@@ -530,13 +625,13 @@ pub async fn commit_chunk_map_superseding_leased(
         modified,
     };
     let key = inode_key(id);
-    let mut batch = in_bucket(bucket, WriteBatch::new())
+    let mut batch = pins
         .require(key.clone(), encode(prior))
         .put(key, encode(&next));
     for (pk, pv) in guards {
         batch = batch.require(pk, pv);
     }
-    let retired = retirement::retire(
+    retirement::retire(
         store,
         OPERATION,
         id,
@@ -545,11 +640,7 @@ pub async fn commit_chunk_map_superseding_leased(
         batch,
         orphaned_at_millis,
     )
-    .await?;
-    match retired {
-        Some(batch) => store.commit(batch).await,
-        None => Ok(CommitOutcome::Conflict),
-    }
+    .await
 }
 
 /// `batch` with `bucket`'s existence precondition when the commit is made in a bucket

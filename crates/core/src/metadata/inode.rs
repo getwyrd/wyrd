@@ -68,8 +68,9 @@ pub struct InodeRecord {
     /// The ordered chunks making up the content — inline (**flat**) or named by a
     /// segment table (**segmented**, proposal 0016 decision 7). Read it through the
     /// resolver — [`resolve_chunk_map`], [`resolve_chunk_map_owned`] for a caller that owns
-    /// its snapshot and hands the list on, or [`resolve_current_chunk_map`] for a caller
-    /// whose own snapshot may already be stale: that is the ONE way a consumer able to
+    /// its snapshot and hands the list on, [`resolve_current_chunk_map`] for a caller
+    /// whose own snapshot may already be stale, or [`resolve_named_chunk_map`] for a caller
+    /// that came by a name: that is the ONE way a consumer able to
     /// reach the store turns this field into an ordered chunk list (decision 7(e)). A
     /// consumer that cannot — no store in hand — uses [`ChunkMap::as_flat`] and fails
     /// closed on a segmented map; never treat [`ChunkMap::Segmented`] as an empty list.
