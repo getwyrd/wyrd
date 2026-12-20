@@ -28,6 +28,7 @@ pub mod identity_marker;
 mod inode;
 mod ops;
 mod orphan;
+mod paging;
 mod pending;
 mod resolve;
 mod retirement;

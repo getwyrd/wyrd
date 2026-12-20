@@ -221,7 +221,11 @@ Helsinki — pick one for M4; multi-location is M9). Within it:
   so a restarted or replaced gateway migrates nothing: on startup `recover()` re-seeds the
   shared `meta:next_inode` allocator floor above the persisted high-water mark (a bounded
   seed: a counter it keeps losing the compare-and-set on is left to the allocator), and chunk
-  ids need no recovery (a fresh random epoch per process).
+  ids need no recovery (a fresh random epoch per process). It reads that mark from the
+  `inode:` records in bounded pages, so a store too large for one scan still starts. Paging
+  takes no snapshot, so the mark can miss a record another gateway writes meanwhile; that
+  is harmless, because the allocator skips every id whose `inode:` record exists, whatever
+  the counter says (#1247).
   **Active/active is safe (#477).** The gateway allocates inodes from the shared
   `meta:next_inode` **CAS** allocator (`wyrd_core::inode_alloc`, the same code the CLI
   uses) and mints chunk ids **coordination-free** — a per-process random 63-bit epoch as the
