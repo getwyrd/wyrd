@@ -337,7 +337,7 @@ dependencies = [
  "aws-smithy-types",
  "h2 0.4.19",
  "http 1.4.2",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-util",
  "pin-project-lite",
  "rustls-native-certs",
@@ -546,7 +546,7 @@ dependencies = [
  "http 1.4.2",
  "http-body 1.1.0",
  "http-body-util",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-util",
  "itoa",
  "matchit 0.8.4",
@@ -1699,9 +1699,9 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.13.0"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
+checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -1726,7 +1726,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33ca68d021ef39cf6463ab54c1d0f5daf03377b70561305bb89a8f83aab66e0f"
 dependencies = [
  "http 1.4.2",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-util",
  "rustls 0.23.45",
  "tokio",
@@ -1752,7 +1752,7 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b90d566bffbce6a75bd8b09a05aa8c2cb1fabb6cb348f8840c9e4c90a0d83b0"
 dependencies = [
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-util",
  "pin-project-lite",
  "tokio",
@@ -1767,7 +1767,7 @@ checksum = "70206fc6890eaca9fde8a0bf71caa2ddfc9fe045ac9e5c70df101a7dbde866e0"
 dependencies = [
  "bytes",
  "http-body-util",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-util",
  "native-tls",
  "tokio",
@@ -1788,7 +1788,7 @@ dependencies = [
  "http 1.4.2",
  "http-body 1.1.0",
  "httparse",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "ipnet",
  "libc",
  "percent-encoding",
@@ -2180,7 +2180,7 @@ dependencies = [
  "futures-util",
  "madsim",
  "tokio",
- "tonic 0.14.9",
+ "tonic 0.14.11",
  "tower 0.5.3",
  "tracing",
 ]
@@ -2437,7 +2437,7 @@ dependencies = [
  "prost 0.14.6",
  "thiserror 2.0.18",
  "tokio",
- "tonic 0.14.9",
+ "tonic 0.14.11",
  "tonic-types",
 ]
 
@@ -2463,7 +2463,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
  "prost 0.14.6",
- "tonic 0.14.9",
+ "tonic 0.14.11",
  "tonic-prost",
 ]
 
@@ -3190,7 +3190,7 @@ dependencies = [
  "http 1.4.2",
  "http-body 1.1.0",
  "http-body-util",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-rustls",
  "hyper-tls",
  "hyper-util",
@@ -4166,7 +4166,7 @@ dependencies = [
  "http 1.4.2",
  "http-body 1.1.0",
  "http-body-util",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-timeout 0.5.2",
  "hyper-util",
  "percent-encoding",
@@ -4183,9 +4183,9 @@ dependencies = [
 
 [[package]]
 name = "tonic"
-version = "0.14.9"
+version = "0.14.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2cdfc673aabd30fe8fee92e65837b644c37c5d47f0f97ae6d5e0f1237d15e1b"
+checksum = "1dfb7aff91a5e87d127cd57d64b28c318ecce73f8c494cdfa3dede165eaa5064"
 dependencies = [
  "async-trait",
  "axum 0.8.9",
@@ -4195,7 +4195,7 @@ dependencies = [
  "http 1.4.2",
  "http-body 1.1.0",
  "http-body-util",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-timeout 0.5.2",
  "hyper-util",
  "percent-encoding",
@@ -4239,26 +4239,26 @@ dependencies = [
 
 [[package]]
 name = "tonic-health"
-version = "0.14.9"
+version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc97d645691d64d96db1afe386d0d2918ac84ab56e2c91e153f22f6349a378cd"
+checksum = "2ea03605624f4bc66b3ba086f7454353276dcf0c99b56ebd6c282c3703e59a66"
 dependencies = [
  "prost 0.14.6",
  "tokio",
  "tokio-stream",
- "tonic 0.14.9",
+ "tonic 0.14.11",
  "tonic-prost",
 ]
 
 [[package]]
 name = "tonic-prost"
-version = "0.14.9"
+version = "0.14.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eba464054e2226f182a34489b8b079bf4c6e3e7ab5fd7fc30e024f24aa92a484"
+checksum = "8b9b1c05c69c6c411668895468406dc13fe15785ca349e50d3817ccc24b21dbc"
 dependencies = [
  "bytes",
  "prost 0.14.6",
- "tonic 0.14.9",
+ "tonic 0.14.11",
 ]
 
 [[package]]
@@ -4285,7 +4285,7 @@ checksum = "73ab1b02061f83d519bba3caa167f88f261ef05720ab8ebc954ade70de3348e8"
 dependencies = [
  "prost 0.14.6",
  "prost-types 0.14.4",
- "tonic 0.14.9",
+ "tonic 0.14.11",
 ]
 
 [[package]]
@@ -4898,7 +4898,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-stream",
- "tonic 0.14.9",
+ "tonic 0.14.11",
  "wyrd-chunk-format",
  "wyrd-chunkstore-fs",
  "wyrd-coordination-mem",
@@ -4961,7 +4961,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-stream",
- "tonic 0.14.9",
+ "tonic 0.14.11",
  "tracing",
  "tracing-subscriber",
  "wyrd-chunk-format",
@@ -5129,7 +5129,7 @@ dependencies = [
  "madsim-tonic-build",
  "prost 0.14.6",
  "protox",
- "tonic 0.14.9",
+ "tonic 0.14.11",
  "tonic-prost",
  "tonic-prost-build",
 ]
@@ -5154,7 +5154,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-stream",
- "tonic 0.14.9",
+ "tonic 0.14.11",
  "tonic-health",
  "tower 0.5.3",
  "tracing",
@@ -5221,7 +5221,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "http-body 1.1.0",
- "hyper 1.13.0",
+ "hyper 1.13.1",
  "hyper-util",
  "roxmltree",
  "sha2",
