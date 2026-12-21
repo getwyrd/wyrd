@@ -721,14 +721,13 @@ fn attribute_unaccounted_inode_row(action: &str, key: &[u8], detail: impl std::f
 /// largest inode id the `inode:` namespace still names.
 ///
 /// A gateway allocates inode ids from the shared, persisted `meta:next_inode` counter
-/// (`server::cli::alloc_inode`); on a restart over a **non-empty** store — or an in-place
-/// upgrade from a store an older single-process gateway wrote with no such counter — that
-/// counter must resume *above* everything already on disk. Otherwise a new-key PUT reuses a
-/// committed inode id, which [`create`]'s `require_absent` on the inode key turns into a
-/// bogus "concurrent writer won" conflict (issue #364 durability finding 1). This walk
-/// supplies the mark so `Gateway::recover` can seed the counter
-/// (`crates/server/src/lib.rs:133-141`). An empty store yields `0` and allocation starts at
-/// 1, unchanged.
+/// ([`crate::inode_alloc::allocate`]). On a restart over a **non-empty** store — or an in-place
+/// upgrade from a store an older single-process gateway wrote with no such counter — the
+/// counter should resume *above* everything already on disk. The allocator no longer depends
+/// on that for safety: it never hands out an id whose `inode:` record exists, whatever the
+/// counter says (#1247). The seed saves it the walk past those ids. This walk supplies the
+/// mark so `Gateway::recover` can seed the counter ([`crate::inode_alloc::seed_floor`]). An
+/// empty store yields `0` and allocation starts at 1, unchanged.
 ///
 /// **It is total over the content it walks: no arrangement of stored records makes it
 /// refuse** (issue #652). `Gateway::recover` runs it *before the gateway serves anything*,
@@ -756,15 +755,13 @@ fn attribute_unaccounted_inode_row(action: &str, key: &[u8], detail: impl std::f
 ///   that as "one record is unreadable" would be the wrong answer for every record in it
 ///   (the split `gc.rs:355-359` already draws).
 ///
-/// One residual is **not** this walk's to close, and predates it: a store that already holds
-/// `inode:<u64::MAX>` names an id with **no successor**, so the floor its caller derives
-/// (`mark + 1`, `crates/server/src/lib.rs:141`) saturates and the allocator is left at the
-/// ceiling with `alloc_inode`'s `id + 1` unguarded (`crates/server/src/cli.rs:1662`). That is
-/// the *exhausted allocator*, not an unreadable record: the mark has always come from the key
-/// ([`parse_inode_key`]), so a perfectly decodable record at that key reaches the identical
-/// state on this tree today. Making the allocator fail closed there rather than wrap is
-/// allocator safety and belongs to the function that hands ids out —
-/// deferred: getwyrd/wyrd#687.
+/// A store that holds `inode:<u64::MAX>` names an id with **no successor**, so the floor the
+/// caller derives (`mark + 1`) saturates at `u64::MAX`. The mark has always come from the key
+/// ([`parse_inode_key`]), so a decodable record at that key reaches the same state. That stray
+/// record does not close the store for new objects (maintainer decision on #687, 2026-12-17):
+/// the seed reads a floor of `u64::MAX` as naming no id to resume from, and the allocator never
+/// hands out `u64::MAX`. A counter at `u64::MAX` sends it back to id 1, where it hands out the
+/// first free id ([`crate::inode_alloc::NO_SUCCESSOR`]; #1247).
 ///
 /// **There is no chunk-id mark, deliberately — it is not to be restored, re-derived or
 /// wired** (issue #652). This function used to return one beside the inode mark, and

@@ -707,6 +707,16 @@ pub fn retire_session_range(mode: RetireMode, upload_id: &UploadId) -> Vec<u8> {
     key
 }
 
+/// The obligation range of one inode's generations for one mode: `retire:<mode>:g:<inode>:`,
+/// every [`RetireToken::Generation`] of `inode` and no other inode's (the trailing `:` keeps
+/// `g:1:` from also matching `g:12:`). The inode allocator reads it to hand out no id an
+/// outstanding obligation is keyed by (`crate::inode_alloc`, #1247).
+pub fn retire_generation_range(mode: RetireMode, inode: InodeId) -> Vec<u8> {
+    let mut key = mode.prefix().to_vec();
+    key.extend_from_slice(format!("g:{inode}:").as_bytes());
+    key
+}
+
 /// Parse a [`retire_key`] back into `(mode, token)`, failing closed on any other spelling: an
 /// absent or truncated token, a trailing component, a non-canonical epoch/version/part-number
 /// (a `+` sign or a leading zero), a malformed upload/attempt id, or a token whose bytes are

@@ -3,8 +3,10 @@
 //! `Gateway::put_object`, where the pending lease is stamped at `now + ttl`.
 //!
 //! The expiry is only observable when a PUT LOSES its commit (a winning PUT
-//! releases the lease), so we pre-occupy the inode the create will allocate to
-//! force a conflict, then read the leftover lease. The gateway reads the real wall
+//! releases the lease), so the store refuses the create commit (the batch that binds
+//! the key) as a racing writer would, then the test reads the leftover lease. (It used
+//! to pre-occupy the inode the create would allocate; since #1247 the allocator never
+//! hands out an id whose record exists, so that no longer loses the PUT.) The gateway reads the real wall
 //! clock, so we pin the boundary by direction: `now + ttl` is in the FUTURE, while
 //! `now - ttl` lands in the PAST — asserting the lease expires no earlier than the
 //! instant the PUT started kills the mutant.
@@ -34,6 +36,9 @@ use wyrd_traits::{
 #[derive(Clone, Default)]
 struct MemMeta {
     kv: Arc<Mutex<HashMap<Vec<u8>, Bytes>>>,
+    /// A key whose put makes a conditional commit answer `Conflict`, as if a racing writer had
+    /// moved one of its preconditions first.
+    refuse: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 #[async_trait]
@@ -64,6 +69,12 @@ impl MetadataStore for MemMeta {
     }
 
     async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+        let refused = self.refuse.lock().unwrap().clone();
+        if !batch.preconditions.is_empty()
+            && batch.puts.iter().any(|(k, _)| Some(k) == refused.as_ref())
+        {
+            return Ok(CommitOutcome::Conflict);
+        }
         let mut kv = self.kv.lock().unwrap();
         for pre in &batch.preconditions {
             if kv.get(&pre.key).cloned() != pre.expected {
@@ -121,7 +132,7 @@ fn now_millis() -> u64 {
 }
 
 /// `lib.rs:118` `+ -> -`/`*` — `put_object` stamps its pending lease at `now + ttl`,
-/// a FUTURE instant. Force a losing PUT (pre-occupy the inode the create allocates)
+/// a FUTURE instant. Force a losing PUT (the store refuses the commit that binds the key)
 /// and assert the leftover lease expires no earlier than the moment the PUT began;
 /// `now - ttl` lands in the past and `now * ttl` overshoots wildly, so both fail.
 #[tokio::test]
@@ -130,18 +141,14 @@ async fn losing_put_leaves_a_future_dated_lease() {
     let probe = meta.clone();
     let gw = Gateway::new(meta, MemChunks::default(), MemCoordination::new());
 
-    // Inode 1 is the id the first create allocates; occupying it forces a conflict.
-    probe
-        .kv
-        .lock()
-        .unwrap()
-        .insert(metadata::inode_key(1), Bytes::from_static(b"occupied"));
+    // The create commit binds `obj`; refusing it loses the PUT as a racing writer would.
+    *probe.refuse.lock().unwrap() = Some(metadata::dirent_key(0, "obj"));
 
     let started = now_millis();
     let err = gw.put_object("obj", b"a losing put").await.unwrap_err();
     assert!(
         err.to_string().contains("concurrent writer"),
-        "the pre-occupied inode makes the PUT lose: {err}"
+        "the refused create commit makes the PUT lose: {err}"
     );
 
     let finished = now_millis();

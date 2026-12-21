@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod erasure;
+pub mod inode_alloc;
 pub mod metadata;
 pub mod multipart;
 pub mod placement;

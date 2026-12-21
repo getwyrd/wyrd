@@ -677,19 +677,19 @@ async fn restart_without_recover_is_safe_when_prior_process_persisted_the_alloca
     );
 }
 
-/// `recover` is **load-bearing for the migration case it exists for** (issue #477, iteration-2
-/// carry-forward). A store an *older single-process gateway* wrote carries committed objects
-/// under `inode:` keys but **no** persisted `meta:next_inode` counter — that gateway minted
-/// inodes from an in-process counter and never persisted one. A new gateway started over such a
-/// legacy store:
+/// A gateway over a **legacy store** migrates whether or not `recover` ran (issue #477,
+/// iteration-2 carry-forward; #1247). A store an *older single-process gateway* wrote carries
+/// committed objects under `inode:` keys but **no** persisted `meta:next_inode` counter — that
+/// gateway minted inodes from an in-process counter and never persisted one. A new gateway
+/// started over such a legacy store:
 ///
-/// * **WITHOUT `recover`** re-mints inode 1 for a new key and collides with the legacy inode
-///   (`metadata::create` is `require_absent` on the inode key), so the new-key PUT is spuriously
-///   rejected — exactly the corruption finding 1 closes, and precisely why the plain
-///   restart-without-recover safety claim does *not* extend to a legacy store; but
+/// * **WITHOUT `recover`** used to re-mint inode 1 for a new key and collide with the legacy
+///   inode, so the new-key PUT was spuriously rejected. Since #1247 the allocator never hands
+///   out an id whose `inode:` record exists, whatever the counter holds: it walks past the
+///   legacy inode, and the migrating PUT commits with the legacy object intact; and
 /// * **WITH `recover`** (`seed_next_inode_floor` over `high_water_marks`) seeds the persisted
-///   allocator strictly above every legacy inode, so the migrating PUT commits and both objects
-///   round-trip byte-identical.
+///   allocator strictly above every legacy inode *before* any PUT, so the migrating PUT commits
+///   without that walk and both objects round-trip byte-identical.
 ///
 /// The legacy on-disk shape is reproduced faithfully by storing an object through the current
 /// gateway (which writes `inode:1` **and** advances `meta:next_inode`) and then deleting the
@@ -731,8 +731,8 @@ async fn recover_seeds_the_allocator_over_a_legacy_store_without_meta_next_inode
             .expect("strip meta:next_inode to model a legacy single-process store");
     }
 
-    // (1) Over a legacy store WITHOUT recover, the migrating new-key PUT collides — `recover` is
-    //     load-bearing here (unlike the persisted-counter restart above).
+    // (1) Over a legacy store WITHOUT recover, the allocator walks past the legacy inode: the
+    //     migrating new-key PUT commits and the legacy object survives (#1247).
     {
         let dir = tempfile::tempdir().expect("temp dir");
         let db_path = dir.path().join("meta.redb");
@@ -744,30 +744,58 @@ async fn recover_seeds_the_allocator_over_a_legacy_store_without_meta_next_inode
             FsChunkStore::open(&frags).expect("fs reopen"),
             MemCoordination::new(),
         );
-        let collided = g.put_object("bucket/b", b"second").await;
-        assert!(
-            collided.is_err(),
-            "over a legacy store WITHOUT recover, a new-key PUT re-mints inode 1 and collides \
-             with the legacy inode — recover is load-bearing for the migration finding 1 closes",
+        g.put_object("bucket/b", b"second").await.expect(
+            "over a legacy store WITHOUT recover, a new-key PUT must still commit: the allocator \
+             never hands out the legacy object's inode id, whatever the counter holds",
+        );
+        assert_eq!(
+            g.get_object("bucket/a").await.expect("get A").as_deref(),
+            Some(&b"first"[..]),
+            "legacy object A survives a PUT made without recover, byte-identical",
+        );
+        assert_eq!(
+            g.get_object("bucket/b").await.expect("get B").as_deref(),
+            Some(&b"second"[..]),
+            "object B stored under a fresh inode id without recover",
         );
     }
 
     // (2) Over the same legacy shape WITH recover, the allocator is seeded above the legacy
-    //     inode, so the migrating PUT commits and both objects round-trip byte-identical.
+    //     inode before any PUT, so the migrating PUT commits and both objects round-trip
+    //     byte-identical.
     {
         let dir = tempfile::tempdir().expect("temp dir");
         let db_path = dir.path().join("meta.redb");
         let frags = dir.path().join("frags");
         seed_legacy_store(&db_path, &frags).await;
 
+        {
+            let g = Gateway::new(
+                RedbMetadataStore::open(&db_path).expect("redb reopen"),
+                FsChunkStore::open(&frags).expect("fs reopen"),
+                MemCoordination::new(),
+            );
+            g.recover()
+                .await
+                .expect("recover seeds meta:next_inode above the legacy inodes");
+        }
+        // redb locks its file, so the gateway is dropped before the counter is read.
+        let seeded = RedbMetadataStore::open(&db_path)
+            .expect("redb reopen to read the counter")
+            .get(NEXT_INODE_KEY)
+            .await
+            .expect("get counter")
+            .and_then(|bytes| std::str::from_utf8(&bytes).ok()?.parse::<u64>().ok());
+        assert!(
+            seeded.is_some_and(|next| next > 1),
+            "recover must seed meta:next_inode above the legacy inode (1) before any PUT, got \
+             {seeded:?}",
+        );
         let g = Gateway::new(
             RedbMetadataStore::open(&db_path).expect("redb reopen"),
             FsChunkStore::open(&frags).expect("fs reopen"),
             MemCoordination::new(),
         );
-        g.recover()
-            .await
-            .expect("recover seeds meta:next_inode above the legacy inodes");
         g.put_object("bucket/b", b"second").await.expect(
             "after recover, a new-key PUT over the legacy store must commit — the allocator is \
              seeded above the legacy inode",
