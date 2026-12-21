@@ -729,6 +729,16 @@ fn attribute_unaccounted_inode_row(action: &str, key: &[u8], detail: impl std::f
 /// mark so `Gateway::recover` can seed the counter ([`crate::inode_alloc::seed_floor`]). An
 /// empty store yields `0` and allocation starts at 1, unchanged.
 ///
+/// **It reads `inode:` in bounded pages** ([`INODE_WALK_PAGE`] rows, each checked by
+/// [`paging::checked_page`]), never one `scan`, which past the store's cap answers
+/// `ScanCapExceeded` and kept a gateway over a merely large store from starting (#1248). The
+/// mark is the largest id named on **any** page, not the last key read: pages arrive in byte
+/// order, where `inode:9` sorts after `inode:12`. Paging takes no snapshot (`scan_page` clause
+/// 4), so a record another gateway creates behind the cursor can be missed and the mark land
+/// below a live id. That is harmless: the mark is a starting point, not a safety property. The
+/// allocator skips every id whose `inode:` record exists ([`crate::inode_alloc::allocate`],
+/// #1247), and the seed never lowers a readable counter.
+///
 /// **It is total over the content it walks: no arrangement of stored records makes it
 /// refuse** (issue #652). `Gateway::recover` runs it *before the gateway serves anything*,
 /// so an `Err` here is not one damaged object's failure — it costs **every healthy object**
@@ -750,10 +760,11 @@ fn attribute_unaccounted_inode_row(action: &str, key: &[u8], detail: impl std::f
 ///   (`crates/custodian/src/gc.rs:378-382`), for the reason its module doc gives at
 ///   `gc.rs:22-31`: "the one object's fault is contained: it is attributed, and the walk —
 ///   and every other object's protection — continues".
-/// * A fault that is **not** a record's own — the `scan` itself failing — still propagates
+/// * A fault that is **not** a record's own — reading a page failing — still propagates
 ///   (`?`). A walk that cannot read the metadata store has no mark at all, and containing
 ///   that as "one record is unreadable" would be the wrong answer for every record in it
-///   (the split `gc.rs:355-359` already draws).
+///   (the split `gc.rs:355-359` already draws). So does a page that breaks `scan_page`'s
+///   contract, before any of its rows is read: the walk only moves forward, a page at a time.
 ///
 /// A store that holds `inode:<u64::MAX>` names an id with **no successor**, so the floor the
 /// caller derives (`mark + 1`) saturates at `u64::MAX`. The mark has always come from the key
@@ -779,7 +790,26 @@ fn attribute_unaccounted_inode_row(action: &str, key: &[u8], detail: impl std::f
 /// last reason for this walk to resolve any record's chunk map at all.
 pub async fn high_water_marks(store: &impl MetadataStore) -> Result<InodeId> {
     let mut max_inode: InodeId = 0;
-    for (key, value) in store.scan(b"inode:").await? {
+    // The rows of the page in hand, and `Some(after)` while there is a page left to ask for.
+    let (mut rows, mut cursor) = (Vec::new().into_iter(), Some(None));
+    loop {
+        let Some((key, value)) = rows.next() else {
+            let Some(after) = cursor.take() else {
+                break;
+            };
+            let (page, next) = paging::checked_page(
+                store,
+                b"inode:",
+                "startup recovery's inode walk",
+                after.as_deref(),
+                INODE_WALK_PAGE,
+            )
+            .await?;
+            // `checked_page` held `next` to `None` or this page's last key, so the walk
+            // resumes strictly past every row it was handed, and an empty page ends it.
+            (rows, cursor) = (page.into_iter(), next.map(Some));
+            continue;
+        };
         // The KEY first and unconditionally: the mark must never depend on anything this
         // walk might fail to read out of the value beside it.
         let Some(id) = parse_inode_key(&key) else {
@@ -818,3 +848,7 @@ pub async fn high_water_marks(store: &impl MetadataStore) -> Result<InodeId> {
     }
     Ok(max_inode)
 }
+
+/// The most `inode:` rows one page of [`high_water_marks`]' walk asks for: 1,024 round trips
+/// at [`SCAN_CAP`](wyrd_traits::SCAN_CAP). A store with a lower cap clamps the page to it.
+const INODE_WALK_PAGE: usize = 1024;
