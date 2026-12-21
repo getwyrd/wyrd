@@ -115,8 +115,9 @@ async fn local_store_put<M: MetadataStore>(
         data,
         chunk_size,
         durability,
-        // Both clock reads return the CLI's fixed logical zero, so the commit-instant
-        // lease check is inert ON THIS PATH BY DESIGN: the logical-zero stamp is a
+        // Every clock read (each chunk's lease, each completed chunk, the commit) returns the
+        // CLI's fixed logical zero, so no lease renewal ever comes due (#560) and the
+        // commit-instant lease check is inert ON THIS PATH BY DESIGN: the logical-zero stamp is a
         // recorded, NEEDS-HUMAN-flagged deferral (see NOW_MILLIS above) whose closure
         // (a CLI wall-clock stamp) the maintainer declined on the #554/#559 review;
         // the residual hazard is tracked (#557). The seam itself is fixed: any caller

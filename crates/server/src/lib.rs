@@ -284,6 +284,15 @@ where
     /// [`max_single_put_bytes`] at this gateway's chunk size is refused with
     /// [`GatewayError::EntityTooLarge`] before any chunk is planned or written (#671).
     ///
+    /// Its data phase keeps its pending leases live by the rule every PUT path shares
+    /// ([`write::lease_and_write`], #560): a PUT whose chunks complete less than half a lease TTL
+    /// apart, and whose renewals each land before the earliest lease lapses, keeps every lease
+    /// live however long the data phase runs, and its last chunk
+    /// completes with more than half a TTL left on every lease, the margin its commit runs in.
+    /// One that goes a TTL or more without completing a chunk, or whose renewal lands at or past
+    /// the earliest lease's expiry, stops there: it dispatches no further chunk, waits out the
+    /// writes already in flight, and loses as its commit would have.
+    ///
     /// The buffered PUT serves the CLI demo and in-process callers, not the S3 front door, and
     /// writes its key as it is named whether or not the container the key names has a record. Its
     /// commit is pinned all the same (ADR-0046 §4 and §5, #1224), on the key's container as read
@@ -298,9 +307,24 @@ where
         let mut plan = write::plan_write(data, self.chunk_size, self.durability, || {
             self.mint_chunk_id()
         })?;
-        let lease_expiry = now_millis() + self.lease_ttl_millis;
-        write::intent(&*self.meta, &plan, lease_expiry).await?;
-        write::write_fragments(&*self.chunks, &plan).await?;
+        // Intent + Data through the helper `wyrd put` runs (`write::lease_and_write`), keeping the
+        // pending leases live by the rule every PUT path shares, the streaming PUT included
+        // (#560), on the gateway's one clock, `now_millis`, which the commit reads too. A renewal
+        // that found a lease already lapsed, or landed too late to count, stopped the write, and
+        // the PUT must not commit after it: it answers as a lost commit would, leaving its leases
+        // for the sweep.
+        if write::lease_and_write(
+            &*self.meta,
+            &*self.chunks,
+            &plan,
+            now_millis,
+            self.lease_ttl_millis,
+        )
+        .await?
+            != CommitOutcome::Committed
+        {
+            return self.lost_write(bucket.as_ref()).await;
+        }
         // A buffered PUT is a content publication like any other (ADR-0047): stamp the
         // digest and the publication instant so the S3 surface serves an ETag and
         // Last-Modified for buffered writes too — and so a buffered OVERWRITE of an
@@ -411,15 +435,23 @@ where
                 write::release(&*self.meta, plan).await?;
                 Ok(())
             }
-            CommitOutcome::Conflict => match bucket {
-                // The commit lost its container precondition if the record is gone or a delete
-                // holds it: the container was removed (or is being removed) under the write,
-                // which names it missing rather than a racing writer.
-                Some(bucket) if self.container_lost(bucket).await? => {
-                    Err(GatewayError::NoSuchContainer.into())
-                }
-                _ => Err(GatewayError::Conflict.into()),
-            },
+            CommitOutcome::Conflict => self.lost_write(bucket).await,
+        }
+    }
+
+    /// The answer of a PUT that lost its commit, or stopped because it could only lose it:
+    /// [`GatewayError::NoSuchContainer`] when `bucket`, the container it was written in, has no
+    /// record by now or a delete holds it ([`container_lost`](Self::container_lost)), and
+    /// [`GatewayError::Conflict`] otherwise.
+    async fn lost_write(&self, bucket: Option<&metadata::BucketPin>) -> Result<()> {
+        match bucket {
+            // The commit lost its container precondition if the record is gone or a delete
+            // holds it: the container was removed (or is being removed) under the write,
+            // which names it missing rather than a racing writer.
+            Some(bucket) if self.container_lost(bucket).await? => {
+                Err(GatewayError::NoSuchContainer.into())
+            }
+            _ => Err(GatewayError::Conflict.into()),
         }
     }
 
@@ -1505,5 +1537,272 @@ mod tests {
         let (passed, err) = drain(DeclaredLengthSource::new(frames(&[4, 4]), 10));
         assert_eq!(passed, 8);
         assert!(is_mismatch(&err.expect("refused"), 10));
+    }
+
+    /// An in-memory chunk store whose fragment writes each take real time, the clock the gateway
+    /// reads: the first takes `first` and every later one `step`. It counts the writes it is
+    /// asked for.
+    struct Slow {
+        frags: std::sync::Mutex<std::collections::HashMap<wyrd_traits::FragmentId, Bytes>>,
+        first: Duration,
+        step: Duration,
+        puts: AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl wyrd_traits::ChunkStore for Slow {
+        async fn put_fragment(
+            &self,
+            id: wyrd_traits::FragmentId,
+            fragment: Bytes,
+            _deadline_millis: Option<u64>,
+        ) -> Result<()> {
+            let took = if self.puts.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.first
+            } else {
+                self.step
+            };
+            std::thread::sleep(took);
+            self.frags.lock().unwrap().insert(id, fragment);
+            Ok(())
+        }
+
+        async fn get_fragment(&self, id: wyrd_traits::FragmentId) -> Result<Option<Bytes>> {
+            Ok(self.frags.lock().unwrap().get(&id).cloned())
+        }
+
+        async fn list_fragments(&self) -> Result<Vec<wyrd_traits::FragmentId>> {
+            Ok(self.frags.lock().unwrap().keys().copied().collect())
+        }
+
+        async fn delete_fragment(&self, id: wyrd_traits::FragmentId) -> Result<()> {
+            self.frags.lock().unwrap().remove(&id);
+            Ok(())
+        }
+
+        async fn health(&self) -> Result<wyrd_traits::Health> {
+            Ok(wyrd_traits::Health::Healthy)
+        }
+    }
+
+    impl PlacementChunkStore for Slow {}
+
+    /// A gateway over [`Slow`], storing 16-byte one-fragment chunks under a lease of
+    /// `lease_ttl_millis` (the gateway's own is 30 s).
+    fn slow_gateway(
+        first: Duration,
+        step: Duration,
+        lease_ttl_millis: u64,
+    ) -> Gateway<wyrd_metadata_redb::RedbMetadataStore, Slow, wyrd_coordination_mem::MemCoordination>
+    {
+        slow_gateway_over(
+            wyrd_metadata_redb::RedbMetadataStore::in_memory().unwrap(),
+            first,
+            step,
+            lease_ttl_millis,
+        )
+    }
+
+    /// [`slow_gateway`] over the metadata store `meta`.
+    fn slow_gateway_over<M: MetadataStore>(
+        meta: M,
+        first: Duration,
+        step: Duration,
+        lease_ttl_millis: u64,
+    ) -> Gateway<M, Slow, wyrd_coordination_mem::MemCoordination> {
+        let chunks = Slow {
+            frags: std::sync::Mutex::new(std::collections::HashMap::new()),
+            first,
+            step,
+            puts: AtomicU64::new(0),
+        };
+        let mut gateway = Gateway::new(meta, chunks, wyrd_coordination_mem::MemCoordination::new())
+            .with_chunk_size(16)
+            .with_durability(EcScheme::None);
+        gateway.lease_ttl_millis = lease_ttl_millis;
+        gateway
+    }
+
+    /// #560: the buffered PUT keeps its leases through a data phase longer than two TTLs, on the
+    /// gateway's own wall clock, while its chunks keep completing an eighth of a TTL apart: it
+    /// commits, reads back byte-identical, and releases its pending entries. A single stamp at the
+    /// start lapsed after one TTL and lost the commit. A completion gap would have to reach half a
+    /// TTL (500 ms) for the renewal to be at risk, so a loaded runner does not make it flaky.
+    #[test]
+    fn a_buffered_put_that_keeps_progressing_past_its_lease_commits() {
+        pollster::block_on(async {
+            const CHUNKS: usize = 17;
+            let step = Duration::from_millis(125);
+            let gateway = slow_gateway(step, step, 1_000);
+            let data: Vec<u8> = (0..16 * CHUNKS).map(|i| i as u8).collect();
+
+            let started = std::time::Instant::now();
+            gateway
+                .put_object("obj", &data)
+                .await
+                .expect("a PUT that keeps completing chunks keeps its leases and commits");
+            assert!(
+                started.elapsed() >= Duration::from_millis(2_000),
+                "the data phase ran past two TTLs, which no single stamp covers"
+            );
+            assert_eq!(
+                gateway.chunks.puts.load(Ordering::SeqCst),
+                CHUNKS as u64,
+                "every chunk was written once"
+            );
+            assert_eq!(gateway.get_object("obj").await.unwrap(), Some(data));
+            assert!(
+                gateway.meta.scan(b"pending:").await.unwrap().is_empty(),
+                "the winning commit released every pending entry"
+            );
+        });
+    }
+
+    /// #560: the buffered PUT keeps its leases by the rule every PUT path shares
+    /// (`write::lease_and_write`), on the gateway's own clock and lease TTL. Its first chunk's
+    /// write stalls twice the TTL, so the renewal when that chunk completes finds its lease
+    /// lapsed: the PUT stops there, leasing and writing no chunk past its first window and waiting
+    /// out the window's writes, answers `Conflict` as its commit would have, publishes nothing, and
+    /// leaves its leases for the sweep. The stall is real time, the clock the gateway reads; load
+    /// only lengthens it, so the lapse is certain.
+    #[test]
+    fn a_buffered_put_stalled_past_its_lease_stops_writing_and_loses() {
+        pollster::block_on(async {
+            const CHUNKS: usize = 3 * write::BUFFERED_WRITE_WINDOW;
+            let gateway = slow_gateway(Duration::from_millis(100), Duration::ZERO, 50);
+
+            let err = gateway
+                .put_object("obj", &[7u8; 16 * CHUNKS])
+                .await
+                .expect_err("the stalled PUT lost its lease");
+            assert_eq!(
+                err.downcast_ref::<GatewayError>(),
+                Some(&GatewayError::Conflict)
+            );
+            assert_eq!(
+                gateway.chunks.puts.load(Ordering::SeqCst),
+                write::BUFFERED_WRITE_WINDOW as u64,
+                "the PUT stops at the lapsed lease: the window in flight is written out, and no \
+                 chunk past it"
+            );
+            assert_eq!(
+                gateway.meta.scan(b"pending:").await.unwrap().len(),
+                write::BUFFERED_WRITE_WINDOW,
+                "only the first window's chunks were leased, and their leases are left for the sweep"
+            );
+            assert_eq!(
+                read::resolve(&*gateway.meta, ROOT, "obj").await.unwrap(),
+                None
+            );
+        });
+    }
+
+    /// A redb store whose first lease **renewal** takes `delay` of real time, the clock the
+    /// gateway reads, to land, as a slow metadata commit lands after the instant it was issued at.
+    /// A renewal is the one batch whose every put rewrites a `pending:` entry it also requires as
+    /// read (`metadata::renew_pending`): a lease is a blind put, and the create puts the inode. It
+    /// counts the renewals that applied.
+    struct LateRenewal {
+        inner: wyrd_metadata_redb::RedbMetadataStore,
+        delay: Duration,
+        renewed: AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl MetadataStore for LateRenewal {
+        async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+            self.inner.get(key).await
+        }
+
+        async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+            self.inner.scan(prefix).await
+        }
+
+        async fn scan_page(
+            &self,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: usize,
+        ) -> Result<wyrd_traits::ScanPage> {
+            self.inner.scan_page(prefix, after, limit).await
+        }
+
+        async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+            let renewal = !batch.puts.is_empty()
+                && batch.deletes.is_empty()
+                && batch.puts.iter().all(|(key, _)| {
+                    key.starts_with(b"pending:")
+                        && batch
+                            .preconditions
+                            .iter()
+                            .any(|pre| &pre.key == key && pre.expected.is_some())
+                });
+            if renewal && self.renewed.load(Ordering::SeqCst) == 0 {
+                std::thread::sleep(self.delay);
+            }
+            let outcome = self.inner.commit(batch).await?;
+            if renewal && outcome == CommitOutcome::Committed {
+                self.renewed.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(outcome)
+        }
+    }
+
+    /// #560: a renewal that lands at or past the earliest lease's expiry stops the buffered PUT,
+    /// and the PUT must not commit after it. The first chunk's write takes 0.6 TTL, so the renewal
+    /// comes due when it completes, with every lease live, and its batch takes another 0.6 TTL to
+    /// land, past the first lease's expiry: by then the custodian GC may have read that lease as
+    /// expired and begun deleting its fragments. The object is one window of chunks, all leased
+    /// before the renewal and written by the time the PUT answers, and the late batch left every
+    /// lease live: a commit there would pass its lease guard and publish. The PUT answers
+    /// `Conflict` instead, publishes nothing, and leaves its leases for the sweep. Each timing
+    /// margin is 0.4 TTL (800 ms), and a real-time sleep never ends early, so load does not flip
+    /// the outcome.
+    #[test]
+    fn a_buffered_put_whose_renewal_lands_past_its_deadline_does_not_commit() {
+        pollster::block_on(async {
+            const TTL: u64 = 2_000;
+            const CHUNKS: usize = write::BUFFERED_WRITE_WINDOW;
+            let meta = LateRenewal {
+                inner: wyrd_metadata_redb::RedbMetadataStore::in_memory().unwrap(),
+                delay: Duration::from_millis(TTL * 3 / 5),
+                renewed: AtomicU64::new(0),
+            };
+            let gateway = slow_gateway_over(
+                meta,
+                Duration::from_millis(TTL * 3 / 5),
+                Duration::ZERO,
+                TTL,
+            );
+
+            let err = gateway
+                .put_object("obj", &[7u8; 16 * CHUNKS])
+                .await
+                .expect_err("a renewal that landed past its deadline does not count");
+            assert_eq!(
+                err.downcast_ref::<GatewayError>(),
+                Some(&GatewayError::Conflict)
+            );
+            assert_eq!(
+                gateway.meta.renewed.load(Ordering::SeqCst),
+                1,
+                "the renewal landed, late, rather than being refused"
+            );
+            assert_eq!(
+                gateway.chunks.puts.load(Ordering::SeqCst),
+                CHUNKS as u64,
+                "every chunk was leased and written before the PUT answered"
+            );
+            assert_eq!(
+                read::resolve(&*gateway.meta, ROOT, "obj").await.unwrap(),
+                None,
+                "the PUT publishes nothing"
+            );
+            assert_eq!(
+                gateway.meta.scan(b"pending:").await.unwrap().len(),
+                CHUNKS,
+                "its leases are left for the sweep"
+            );
+        });
     }
 }

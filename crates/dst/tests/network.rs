@@ -21,6 +21,12 @@
 //!   5. commit suite over the network — concurrent-writer-one-wins re-runs
 //!      unchanged with the gRPC `ChunkStore`, proving the trait seam is real.
 //!
+//! Properties 6–8 (issue #638) pin the D server's write-deadline enforcement, and
+//! property 9 (issue #560) races a slow buffered PUT's lease renewals against the
+//! custodian GC reclaiming expired-lease garbage, over D servers that publish each
+//! write on their own schedule, on the simulated-TiKV metadata model
+//! (`support/mod.rs`).
+//!
 //! Determinism holds despite the parallel fan-out: `try_join_all` /
 //! `FuturesUnordered` poll cooperatively on one task, so completion ordering is
 //! decided by madsim's seed-driven scheduler, not the wall clock.
@@ -31,8 +37,9 @@
 #![forbid(unsafe_code)]
 #![cfg(madsim)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -45,11 +52,19 @@ use madsim::time::{sleep, timeout};
 use tonic::transport::Server;
 use wyrd_chunk_format::{decode, encode, FragmentHeader};
 use wyrd_chunkstore_grpc::{ChunkStoreServer, ChunkStoreService, FanoutChunkStore, GrpcChunkStore};
-use wyrd_core::metadata::EcScheme;
+use wyrd_coordination_mem::MemCoordination;
+use wyrd_core::metadata::{self, EcScheme};
 use wyrd_core::{read, write};
+use wyrd_custodian::{reconcile_step, Custodian, ExpiredPendingPolicy, FencedZone, GcContext};
 use wyrd_metadata_redb::RedbMetadataStore;
 use wyrd_testkit::{NetFault, SeededNetFaults};
-use wyrd_traits::{ChunkStore, FragmentId, Health, Result};
+use wyrd_traits::{
+    ChunkStore, CommitOutcome, DServerId, FragmentId, Health, MetadataStore, Result, ScanPage,
+    WriteBatch,
+};
+
+#[path = "support/mod.rs"]
+mod support;
 
 /// RS(6,3): `k = 6` data + `m = 3` parity = `n = 9` fragments per chunk — the
 /// default erasure-coded data path (proposal 0004 graduation criteria).
@@ -220,14 +235,19 @@ impl Cluster {
     /// Stand up `N` D servers (D server `i` applies `faults[i]`) and a client
     /// node. Returns once every server is bound and accepting.
     async fn start(faults: [StoreFault; N]) -> Self {
+        Self::start_serving(faults.map(|fault| Arc::new(DStore::new(fault)))).await
+    }
+
+    /// Stand up `N` D servers, D server `i` serving `stores[i]` over the real gRPC
+    /// service, and a client node. Returns once every server is bound and accepting.
+    async fn start_serving<S: ChunkStore + 'static>(stores: [Arc<S>; N]) -> Self {
         let handle = Handle::current();
         let mut server_ids = Vec::with_capacity(N);
         let mut endpoints = Vec::with_capacity(N);
 
-        for (i, fault) in faults.into_iter().enumerate() {
+        for (i, store) in stores.into_iter().enumerate() {
             let ip: IpAddr = format!("10.0.0.{}", i + 2).parse().unwrap();
             let node = handle.create_node().name(format!("d{i}")).ip(ip).build();
-            let store = Arc::new(DStore::new(fault));
             let addr = format!("{ip}:{PORT}").parse().unwrap();
             node.spawn(async move {
                 Server::builder()
@@ -1056,6 +1076,1053 @@ async fn a_publication_the_d_server_could_not_verify_is_reported_not_acknowledge
         })
         .await
         .expect("client task");
+}
+
+// ---- Property 9 (issue #560): a buffered PUT keeps its pending leases across a slow data
+// phase, with several chunks in flight, racing the custodian GC ----
+
+/// The pending-lease TTL of property 9's buffered PUTs.
+const PACED_TTL: u64 = 10_000;
+/// Property 9's chunk size: small, so one object spans many RS(6,3) chunks.
+const PACED_CHUNK: usize = 64;
+/// Chunks per property-9 object: three windows of [`write::BUFFERED_WRITE_WINDOW`], so the write
+/// slides its window past the first and a stall leaves chunks it never dispatched. In the steady
+/// leg every D server takes at least `PACED_TTL / 8` per fragment write, so the data phase takes
+/// at least two TTLs: no single lease stamp covers it.
+const PACED_CHUNKS: usize = 3 * write::BUFFERED_WRITE_WINDOW;
+/// The brink leg's chunk whose writes are held to just before the first lease's deadline: the
+/// first chunk dispatched past the first window. Every other chunk is written in milliseconds and
+/// none is renewed before it, so the renewal when it completes re-reads all the object's leases,
+/// one metadata round trip each, before its batch lands.
+const BRINK_CHUNK: usize = write::BUFFERED_WRITE_WINDOW;
+/// Seeds the plain-`#[test]` sweep of the brink leg drives.
+const PACED_SEEDS: u64 = 64;
+/// How often the gate leg's GC starts a pass while the parked fragments land.
+const GATE_GC_EVERY: u64 = 50;
+
+/// Property 9's one clock: milliseconds of simulated time since the cluster was built. madsim
+/// virtualises it, so it is seed-deterministic (ADR-0009). The write stamps, renews and commits
+/// its leases on it, the D servers schedule their publications on it, and the custodian GC
+/// classifies expired leases on it: one clock for the whole lease lifecycle.
+#[derive(Debug, Clone, Copy)]
+struct PacedClock {
+    origin: madsim::time::Instant,
+}
+
+impl PacedClock {
+    fn now(self) -> u64 {
+        self.origin.elapsed().as_millis() as u64
+    }
+}
+
+/// When property 9's D servers publish the fragment writes they receive, on [`PacedClock`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pace {
+    /// Throughput-bound: each D server publishes its writes one at a time, in the order they
+    /// reach it, each taking a seed-chosen `[PACED_TTL/8, PACED_TTL/5]`. So a chunk's fragments
+    /// complete out of order, and while one chunk completes the others in the window are still
+    /// queued on the D servers.
+    Steady,
+    /// Latency-bound, a seed-chosen 1–5 ms per write, except from object chunk `from` on: the D
+    /// servers park those writes on receipt and publish each at its own seed-chosen instant in
+    /// `opens_at..=opens_at + spread`, past the chunks' leases. So the fragments of one chunk land
+    /// apart from each other, with the custodian GC running between them.
+    Gate {
+        from: usize,
+        opens_at: u64,
+        spread: u64,
+    },
+    /// Latency-bound, except [`BRINK_CHUNK`]'s writes, which publish at `hold_until`, just before
+    /// the first lease's deadline.
+    Brink { hold_until: u64 },
+}
+
+/// A value in `lo..=hi`, drawn from `rng`.
+fn between(rng: &mut rand_chacha::ChaCha8Rng, lo: u64, hi: u64) -> u64 {
+    lo + rng_u64(rng) % (hi - lo + 1)
+}
+
+/// An RNG for one stream of a property-9 run, drawn from the madsim run seed.
+fn paced_rng(stream: u64) -> rand_chacha::ChaCha8Rng {
+    use rand::SeedableRng;
+    rand_chacha::ChaCha8Rng::seed_from_u64(Handle::current().seed() ^ stream)
+}
+
+/// What property 9's D servers did with the object's fragment writes, shared by all of them.
+struct Pacer {
+    clock: PacedClock,
+    state: Mutex<PacerState>,
+}
+
+struct PacerState {
+    pace: Pace,
+    /// The id minted just before the object's chunk 0: chunk `i` is `base + 1 + i`.
+    base: u128,
+    /// When each D server is next free under [`Pace::Steady`].
+    free_at: [u64; N],
+    rng: rand_chacha::ChaCha8Rng,
+    /// Every object chunk a D server received a fragment write for, by index.
+    asked: BTreeSet<usize>,
+    received: usize,
+    landed: usize,
+    /// The latest instant a received write is scheduled to publish at.
+    last_publish_at: u64,
+    /// When the PUT returned, once it has.
+    returned_at: Option<u64>,
+    /// The object's fragments that landed after the PUT returned.
+    late: Vec<FragmentId>,
+    /// Every fragment of the object that landed, and when.
+    landings: Vec<(FragmentId, u64)>,
+    /// When the custodian GC deleted each of the object's fragments it reclaimed.
+    reclaimed: Vec<u64>,
+}
+
+impl Pacer {
+    fn new(clock: PacedClock) -> Self {
+        Self {
+            clock,
+            state: Mutex::new(PacerState {
+                pace: Pace::Steady,
+                base: 0,
+                free_at: [0; N],
+                rng: paced_rng(0),
+                asked: BTreeSet::new(),
+                received: 0,
+                landed: 0,
+                last_publish_at: 0,
+                returned_at: None,
+                late: Vec::new(),
+                landings: Vec::new(),
+                reclaimed: Vec::new(),
+            }),
+        }
+    }
+
+    /// Pace the object whose chunk ids follow `base` by `pace`, drawing from `rng`.
+    fn arm(&self, pace: Pace, base: u128, rng: rand_chacha::ChaCha8Rng) {
+        let mut state = self.state.lock().unwrap();
+        state.pace = pace;
+        state.base = base;
+        state.rng = rng;
+    }
+
+    /// The object chunk `id` belongs to, if it is one.
+    fn chunk_of(state: &PacerState, id: FragmentId) -> Option<usize> {
+        let chunk = id.chunk.checked_sub(state.base + 1)?;
+        usize::try_from(chunk)
+            .ok()
+            .filter(|&chunk| chunk < PACED_CHUNKS)
+    }
+
+    /// D server `dserver` received the fragment write `id`: when it publishes it.
+    fn received(&self, dserver: usize, id: FragmentId) -> u64 {
+        let now = self.clock.now();
+        let mut guard = self.state.lock().unwrap();
+        let state = &mut *guard;
+        let Some(chunk) = Self::chunk_of(state, id) else {
+            return now;
+        };
+        state.asked.insert(chunk);
+        state.received += 1;
+        let publish_at = match state.pace {
+            Pace::Steady => {
+                let start = state.free_at[dserver].max(now);
+                state.free_at[dserver] =
+                    start + between(&mut state.rng, PACED_TTL / 8, PACED_TTL / 5);
+                state.free_at[dserver]
+            }
+            Pace::Gate { from, .. } if chunk < from => now + between(&mut state.rng, 1, 5),
+            Pace::Gate {
+                opens_at, spread, ..
+            } => (opens_at + between(&mut state.rng, 0, spread)).max(now),
+            Pace::Brink { hold_until } if chunk == BRINK_CHUNK => hold_until.max(now),
+            Pace::Brink { .. } => now + between(&mut state.rng, 1, 5),
+        };
+        state.last_publish_at = state.last_publish_at.max(publish_at);
+        publish_at
+    }
+
+    /// A D server published the fragment write `id`.
+    fn landed(&self, id: FragmentId) {
+        let now = self.clock.now();
+        let mut state = self.state.lock().unwrap();
+        if Self::chunk_of(&state, id).is_some() {
+            state.landed += 1;
+            state.landings.push((id, now));
+            if state.returned_at.is_some() {
+                state.late.push(id);
+            }
+        }
+    }
+
+    /// A D server deleted the fragment `id`: the custodian GC reclaimed it.
+    fn deleted(&self, id: FragmentId) {
+        let now = self.clock.now();
+        let mut state = self.state.lock().unwrap();
+        if Self::chunk_of(&state, id).is_some() {
+            state.reclaimed.push(now);
+        }
+    }
+
+    /// The PUT returned at `at`: how many of the writes it dispatched the D servers had received
+    /// and not yet published.
+    fn returned(&self, at: u64) -> usize {
+        let mut state = self.state.lock().unwrap();
+        state.returned_at = Some(at);
+        state.received - state.landed
+    }
+
+    fn outstanding(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        state.received - state.landed
+    }
+}
+
+/// A property-9 D server: the in-memory [`DStore`] behind the real gRPC service, publishing each
+/// write it receives when the [`Pacer`] says. The publication runs as its own task on the D
+/// server, as the production store's blocking write runs on to its publish point after a client
+/// reset drops the RPC handler (`chunkstore-grpc` `server.rs`, `0016` decision 5): a write whose
+/// RPC the client dropped after the D server received it still lands.
+struct PacedDServer {
+    index: usize,
+    store: Arc<DStore>,
+    pacer: Arc<Pacer>,
+}
+
+#[async_trait]
+impl ChunkStore for PacedDServer {
+    async fn put_fragment(
+        &self,
+        id: FragmentId,
+        fragment: Bytes,
+        deadline_millis: Option<u64>,
+    ) -> Result<()> {
+        let publish_at = self.pacer.received(self.index, id);
+        let store = Arc::clone(&self.store);
+        let pacer = Arc::clone(&self.pacer);
+        madsim::task::spawn(async move {
+            sleep(Duration::from_millis(
+                publish_at.saturating_sub(pacer.clock.now()),
+            ))
+            .await;
+            let put = store.put_fragment(id, fragment, deadline_millis).await;
+            pacer.landed(id);
+            put
+        })
+        .await
+        .map_err(|err| wyrd_traits::BoxError::from(format!("publication task: {err:?}")))?
+    }
+
+    async fn get_fragment(&self, id: FragmentId) -> Result<Option<Bytes>> {
+        self.store.get_fragment(id).await
+    }
+
+    async fn list_fragments(&self) -> Result<Vec<FragmentId>> {
+        self.store.list_fragments().await
+    }
+
+    async fn delete_fragment(&self, id: FragmentId) -> Result<()> {
+        self.pacer.deleted(id);
+        self.store.delete_fragment(id).await
+    }
+
+    async fn health(&self) -> Result<Health> {
+        self.store.health().await
+    }
+}
+
+/// A commit property 9's metadata store applied, in the order they applied.
+#[derive(Debug, Clone)]
+enum Applied {
+    /// The custodian GC retired these `pending:` keys.
+    Retired(Vec<Vec<u8>>),
+    /// The write leased these `pending:` keys.
+    Leased(Vec<Vec<u8>>),
+    /// The write renewed these `pending:` keys. The batch had applied by `at`; the earliest lease
+    /// it renewed lapsed at `deadline`, as the batch read it.
+    Renewed {
+        keys: Vec<Vec<u8>>,
+        at: u64,
+        deadline: u64,
+    },
+    /// The write published its object.
+    Published,
+}
+
+/// Whether `batch` is a lease renewal: it puts only `pending:` entries, each required as read
+/// (`metadata::renew_pending`). A lease is a blind put, and the create puts the inode.
+fn is_renewal(batch: &WriteBatch) -> bool {
+    !batch.puts.is_empty()
+        && batch.deletes.is_empty()
+        && batch.puts.iter().all(|(key, _)| {
+            key.starts_with(b"pending:")
+                && batch
+                    .preconditions
+                    .iter()
+                    .any(|pre| &pre.key == key && pre.expected.is_some())
+        })
+}
+
+/// Property 9's metadata store: the simulated-TiKV model, whose reads and commits each span a
+/// network round trip, so GC can land between a renewal's read-back and its batch, or between the
+/// create's lease guard and its commit. A renewal's batch can be made to take `renewal_lag` longer
+/// to reach the store, as a slow metadata link delays it. It records every commit that applied,
+/// in apply order (nothing is awaited between the model's apply and the record), and counts the
+/// renewals that applied while D servers held writes of the object they had not yet published.
+/// It also keeps, for each `pending:` key the write leased, the latest expiry the write gave it.
+struct Ledger {
+    inner: support::SimTikvMetadataStore,
+    clock: PacedClock,
+    pacer: Arc<Pacer>,
+    renewal_lag: u64,
+    applied: Mutex<Vec<Applied>>,
+    renewed_while_writing: AtomicU64,
+    expiries: Mutex<HashMap<Vec<u8>, u64>>,
+}
+
+impl Ledger {
+    async fn apply(&self, batch: WriteBatch, by_gc: bool) -> Result<CommitOutcome> {
+        let pending = |key: &[u8]| key.starts_with(b"pending:");
+        let renewal = !by_gc && is_renewal(&batch);
+        let deadline = batch
+            .preconditions
+            .iter()
+            .filter(|pre| pending(&pre.key))
+            .filter_map(|pre| pre.expected.as_ref())
+            .map(|bytes| {
+                metadata::decode_pending_entry(bytes)
+                    .expect("a lease")
+                    .lease_expiry_millis
+            })
+            .min()
+            .unwrap_or(u64::MAX);
+        let leased: Vec<Vec<u8>> = batch
+            .puts
+            .iter()
+            .filter(|(key, _)| pending(key))
+            .map(|(key, _)| key.clone())
+            .collect();
+        let stamped: Vec<(Vec<u8>, u64)> = batch
+            .puts
+            .iter()
+            .filter(|(key, _)| !by_gc && pending(key))
+            .map(|(key, value)| {
+                let entry = metadata::decode_pending_entry(value).expect("a lease");
+                (key.clone(), entry.lease_expiry_millis)
+            })
+            .collect();
+        let publishes = batch.puts.iter().any(|(key, _)| !pending(key));
+        let retired: Vec<Vec<u8>> = batch
+            .deletes
+            .iter()
+            .filter(|key| pending(key))
+            .cloned()
+            .collect();
+        if renewal && self.renewal_lag > 0 {
+            sleep(Duration::from_millis(self.renewal_lag)).await;
+        }
+        let outcome = self.inner.commit(batch).await?;
+        let at = self.clock.now();
+        if outcome == CommitOutcome::Conflict {
+            return Ok(outcome);
+        }
+        let mut expiries = self.expiries.lock().unwrap();
+        for (key, expiry) in stamped {
+            let latest = expiries.entry(key).or_insert(expiry);
+            *latest = (*latest).max(expiry);
+        }
+        drop(expiries);
+        let mut applied = self.applied.lock().unwrap();
+        if by_gc {
+            if !retired.is_empty() {
+                applied.push(Applied::Retired(retired));
+            }
+        } else if renewal {
+            if self.pacer.outstanding() > 0 {
+                self.renewed_while_writing.fetch_add(1, Ordering::SeqCst);
+            }
+            applied.push(Applied::Renewed {
+                keys: leased,
+                at,
+                deadline,
+            });
+        } else {
+            if !leased.is_empty() {
+                applied.push(Applied::Leased(leased));
+            }
+            if publishes {
+                applied.push(Applied::Published);
+            }
+        }
+        Ok(outcome)
+    }
+}
+
+#[async_trait]
+impl MetadataStore for Ledger {
+    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        self.inner.get(key).await
+    }
+
+    async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+        self.inner.scan(prefix).await
+    }
+
+    async fn scan_page(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<ScanPage> {
+        self.inner.scan_page(prefix, after, limit).await
+    }
+
+    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+        self.apply(batch, false).await
+    }
+}
+
+/// The custodian GC's handle on the [`Ledger`]: the same store, its commits recorded as GC's.
+struct GcSide(Arc<Ledger>);
+
+#[async_trait]
+impl MetadataStore for GcSide {
+    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        self.0.inner.get(key).await
+    }
+
+    async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+        self.0.inner.scan(prefix).await
+    }
+
+    async fn scan_page(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<ScanPage> {
+        self.0.inner.scan_page(prefix, after, limit).await
+    }
+
+    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+        self.0.apply(batch, true).await
+    }
+}
+
+/// The custodian GC over property 9's cluster: the real fenced [`reconcile_step`] running a GC
+/// pass that reclaims expired-lease garbage ([`ExpiredPendingPolicy::Reclaim`]), deleting the
+/// fragments over gRPC before it retires their `pending:` entries, on the write's clock.
+struct Gc {
+    meta: GcSide,
+    fleet: Vec<GrpcChunkStore>,
+    zone: FencedZone,
+    custodian: Custodian,
+    _coord: MemCoordination,
+}
+
+impl Gc {
+    async fn new(meta: GcSide, endpoints: &[String]) -> Self {
+        let mut fleet = Vec::new();
+        for endpoint in endpoints {
+            fleet.push(
+                GrpcChunkStore::connect(endpoint.clone())
+                    .await
+                    .expect("connect"),
+            );
+        }
+        let coord = MemCoordination::new();
+        let custodian = Custodian::elect(&coord, "zone-gc").await.unwrap();
+        let mut zone = FencedZone::new();
+        zone.install(custodian.leadership());
+        Self {
+            meta,
+            fleet,
+            zone,
+            custodian,
+            _coord: coord,
+        }
+    }
+
+    /// One GC pass at `now_millis`. Returns whether it ran to its end: on the simulated-TiKV
+    /// model, as on the real adapter, a blind batch that meets a key an in-flight commit holds
+    /// locked (a renewal, the create) is an error, never a silent conflict, and the next pass
+    /// retries.
+    async fn pass(&self, now_millis: u64) -> bool {
+        let fleet: Vec<(DServerId, &dyn ChunkStore)> = self
+            .fleet
+            .iter()
+            .enumerate()
+            .map(|(index, store)| (index as DServerId, store as &dyn ChunkStore))
+            .collect();
+        let ctx = GcContext {
+            meta: &self.meta,
+            fleet: &fleet,
+            grace_window_millis: PACED_TTL,
+            expired_pending: ExpiredPendingPolicy::Reclaim,
+        };
+        match reconcile_step(
+            &self.zone,
+            &self.custodian,
+            Some(&ctx),
+            None,
+            None,
+            None,
+            None,
+            now_millis,
+        )
+        .await
+        {
+            Ok(_) => true,
+            Err(err) => {
+                assert!(
+                    err.to_string().contains("lock race"),
+                    "the GC pass failed for another reason: {err}"
+                );
+                false
+            }
+        }
+    }
+}
+
+/// When the GC passes beside the write run: at a seed-chosen cadence of
+/// `[PACED_TTL/20, PACED_TTL/4]`, except inside `dense = (from, to, every)`, where a pass starts
+/// `every` ms after the last one ended.
+#[derive(Debug, Clone, Copy)]
+struct GcPlan {
+    dense: Option<(u64, u64, u64)>,
+}
+
+/// GC passes beside the write until `done`, by `plan`. Returns how many ran to their end, and the
+/// instant each pass started.
+async fn gc_beside(
+    gc: Gc,
+    clock: PacedClock,
+    mut rng: rand_chacha::ChaCha8Rng,
+    plan: GcPlan,
+    done: Arc<AtomicBool>,
+) -> (u64, Vec<u64>) {
+    let (mut passes, mut starts) = (0, Vec::new());
+    while !done.load(Ordering::SeqCst) {
+        let now = clock.now();
+        let mut next = now + between(&mut rng, PACED_TTL / 20, PACED_TTL / 4);
+        if let Some((from, to, every)) = plan.dense {
+            if now < from {
+                next = next.min(from);
+            } else if now < to {
+                next = now + every;
+            }
+        }
+        sleep(Duration::from_millis(next - now)).await;
+        if done.load(Ordering::SeqCst) {
+            break;
+        }
+        starts.push(clock.now());
+        if gc.pass(clock.now()).await {
+            passes += 1;
+        }
+    }
+    (passes, starts)
+}
+
+/// Which property-9 leg a PUT runs: the [`Pace`] and the GC plan, relative to its start.
+#[derive(Debug, Clone, Copy)]
+enum Leg {
+    /// [`Pace::Steady`], GC at its cadence throughout.
+    Steady,
+    /// [`Pace::Gate`] from chunk `from`: each fragment of the parked chunks publishes at its own
+    /// instant in the half TTL from two TTLs in. GC runs at its cadence throughout, and starts a
+    /// pass every [`GATE_GC_EVERY`] ms across those landings.
+    Gate { from: usize },
+    /// [`Pace::Brink`]: [`BRINK_CHUNK`] publishes `early` ms before one TTL in, and the renewal
+    /// when it completes takes `renewal_lag` ms longer to reach the store. GC runs every
+    /// millisecond from 50 ms before one TTL in to 100 ms after it.
+    Brink { early: u64, renewal_lag: u64 },
+}
+
+/// What one property-9 PUT did.
+#[derive(Debug)]
+struct PacedRun {
+    outcome: CommitOutcome,
+    /// How long the PUT ran.
+    took: u64,
+    /// GC passes that ran to their end beside it.
+    gc_passes: u64,
+    /// Whether a GC pass started between the first and the last landing of one chunk's fragments.
+    gc_between_landings: bool,
+    /// The object chunks a D server received a fragment write for.
+    asked: BTreeSet<usize>,
+    /// The object's leases GC retired, and its fragments GC deleted, before the PUT returned.
+    retired: usize,
+    reclaimed: usize,
+    /// Fragment writes the D servers had received and not published when the PUT returned.
+    outstanding: usize,
+    /// The object's fragments that landed after the PUT returned.
+    late: usize,
+    /// Renewals that applied while D servers held unpublished writes of the object.
+    renewed_while_writing: u64,
+    /// The first renewal that applied at or past its deadline: `(at, deadline)`.
+    late_renewal: Option<(u64, u64)>,
+    /// Whether GC deleted a fragment of the object before that renewal applied.
+    reclaimed_before_late_renewal: bool,
+}
+
+/// Start a cluster of [`PacedDServer`]s sharing one [`Pacer`]. Returns the cluster, the pacer and
+/// each D server's store.
+async fn start_paced() -> (Cluster, Arc<Pacer>, [Arc<DStore>; N]) {
+    let pacer = Arc::new(Pacer::new(PacedClock {
+        origin: madsim::time::Instant::now(),
+    }));
+    let stores: [Arc<DStore>; N] = std::array::from_fn(|_| Arc::new(DStore::new(StoreFault::None)));
+    let servers: [Arc<PacedDServer>; N] = std::array::from_fn(|index| {
+        Arc::new(PacedDServer {
+            index,
+            store: Arc::clone(&stores[index]),
+            pacer: Arc::clone(&pacer),
+        })
+    });
+    let cluster = Cluster::start_serving(servers).await;
+    (cluster, pacer, stores)
+}
+
+/// One buffered PUT of [`PACED_CHUNKS`] RS(6,3) chunks through `write::write_new_object`, over the
+/// cluster's real gRPC fan-out to D servers paced by `leg`, while the custodian GC runs beside it
+/// on the same clock. Chunk ids are minted above `base`. Once the PUT returns, any write the D
+/// servers still hold is let land.
+///
+/// Asserted at every seed, whichever way the race went, from the order the commits applied in:
+///  * **no lease is revived** — no `pending:` key GC retired is ever leased or renewed again;
+///  * **no publication over a lease GC retired**, nor **after a renewal that landed at or past
+///    its deadline** — by then GC may have read the lease as expired and deleted its fragments,
+///    the entry going last, so the renewal's preconditions still held;
+///  * **a published object is whole** — GC deleted none of its fragments, every one is on its D
+///    server, it reads back byte-identical, and its pending entries are released;
+///  * **a refused PUT publishes nothing**.
+///
+/// The gate leg also runs one more GC pass once every write has landed, and asserts what is left
+/// of the refused PUT: **no lease**, and **no fragment but one GC could not see** — a fragment of a
+/// chunk whose lease GC retired, which landed only after that chunk's last lease had expired. GC
+/// retires an expired chunk's `pending:` entry once it has reclaimed every fragment of the chunk
+/// its listing found (`custodian::gc::reconcile`), so a fragment that lands after that listing is
+/// left with no record naming it, and kept. The write cannot prevent that landing: it needs a
+/// chunk whose own fragment writes outlast its lease, a stall the write fails closed on, and a D
+/// server publishes a write it received however late. On `main` every buffered PUT whose data
+/// phase outlasted the TTL left its fragments landing past their leases, and a crashed writer
+/// still does. Bounding it is GC's: a late-write bound on retiring a `pending:` entry, as
+/// `LATE_WRITE_DEADLINE_MILLIS` bounds sweeping an orphan mark. That is the custodian sweep, which
+/// #560 leaves as it is.
+async fn paced_put(
+    cluster: &Cluster,
+    pacer: &Arc<Pacer>,
+    stores: &[Arc<DStore>; N],
+    leg: Leg,
+    base: u128,
+) -> PacedRun {
+    let endpoints = cluster.endpoints.clone();
+    let pacer = Arc::clone(pacer);
+    let stores = stores.clone();
+    let pace_rng = paced_rng(base as u64);
+    let gc_rng = paced_rng(!(base as u64));
+    on_client(cluster, move || async move {
+        let clock = pacer.clock;
+        let start = clock.now();
+        let (pace, plan, renewal_lag) = match leg {
+            Leg::Steady => (Pace::Steady, GcPlan { dense: None }, 0),
+            Leg::Gate { from } => {
+                let (opens_at, spread) = (start + 2 * PACED_TTL, PACED_TTL / 2);
+                (
+                    Pace::Gate {
+                        from,
+                        opens_at,
+                        spread,
+                    },
+                    GcPlan {
+                        dense: Some((opens_at - 100, opens_at + spread + 100, GATE_GC_EVERY)),
+                    },
+                    0,
+                )
+            }
+            Leg::Brink { early, renewal_lag } => (
+                Pace::Brink {
+                    hold_until: start + PACED_TTL - early,
+                },
+                GcPlan {
+                    dense: Some((start + PACED_TTL - 50, start + PACED_TTL + 250, 1)),
+                },
+                renewal_lag,
+            ),
+        };
+        pacer.arm(pace, base, pace_rng);
+        let mut clients = Vec::new();
+        for e in &endpoints {
+            clients.push(GrpcChunkStore::connect(e.clone()).await.expect("connect"));
+        }
+        let chunks = FanoutChunkStore::new(clients);
+        let meta = Arc::new(Ledger {
+            inner: support::SimTikvMetadataStore::new(),
+            clock,
+            pacer: Arc::clone(&pacer),
+            renewal_lag,
+            applied: Mutex::new(Vec::new()),
+            renewed_while_writing: AtomicU64::new(0),
+            expiries: Mutex::new(HashMap::new()),
+        });
+        let done = Arc::new(AtomicBool::new(false));
+        let gc = madsim::task::spawn(gc_beside(
+            Gc::new(GcSide(Arc::clone(&meta)), &endpoints).await,
+            clock,
+            gc_rng,
+            plan,
+            Arc::clone(&done),
+        ));
+        let payload: Vec<u8> = (0..PACED_CHUNK * PACED_CHUNKS)
+            .map(|i| (i * 7) as u8)
+            .collect();
+
+        let outcome = write::write_new_object(
+            &*meta,
+            &chunks,
+            0,
+            "obj",
+            1,
+            &payload,
+            PACED_CHUNK,
+            RS,
+            move || clock.now(),
+            PACED_TTL,
+            ids_from(base),
+        )
+        .await
+        .expect("the PUT answers Committed or Conflict, never an error");
+        let finished = clock.now();
+        let outstanding = pacer.returned(finished);
+        let reclaimed = pacer.state.lock().unwrap().reclaimed.len();
+        done.store(true, Ordering::SeqCst);
+        let (gc_passes, gc_starts) = gc.await.expect("GC task");
+
+        // Let any write the D servers still hold land.
+        let settle_at = pacer.state.lock().unwrap().last_publish_at + 10;
+        let now = clock.now();
+        sleep(Duration::from_millis(settle_at.saturating_sub(now))).await;
+        assert_eq!(
+            pacer.outstanding(),
+            0,
+            "every write a D server received has landed"
+        );
+
+        // The order the commits applied in, read for the ordering invariants.
+        let ours: BTreeSet<Vec<u8>> = (1..=PACED_CHUNKS as u128)
+            .map(|i| metadata::pending_key(base + i))
+            .collect();
+        let applied = meta.applied.lock().unwrap().clone();
+        let mut retired: BTreeSet<Vec<u8>> = Default::default();
+        let mut late_renewal = None;
+        for event in &applied {
+            match event {
+                Applied::Retired(keys) => retired.extend(keys.iter().cloned()),
+                Applied::Leased(keys) | Applied::Renewed { keys, .. } => {
+                    for key in keys {
+                        assert!(
+                            !retired.contains(key),
+                            "{} was leased again after GC retired it",
+                            key.escape_ascii()
+                        );
+                    }
+                    if let Applied::Renewed { at, deadline, .. } = *event {
+                        if at >= deadline && late_renewal.is_none() {
+                            late_renewal = Some((at, deadline));
+                        }
+                    }
+                }
+                Applied::Published => {
+                    let lost = retired.intersection(&ours).count();
+                    assert_eq!(
+                        lost, 0,
+                        "published over {lost} lease(s) GC had already retired"
+                    );
+                    assert_eq!(
+                        late_renewal, None,
+                        "published after a renewal that landed at or past its deadline: it may \
+                         have extended a lease GC had read as expired"
+                    );
+                }
+            }
+        }
+        let (first_reclaim, late) = {
+            let state = pacer.state.lock().unwrap();
+            (state.reclaimed.first().copied(), state.late.clone())
+        };
+        let reclaimed_before_late_renewal = matches!(
+            (first_reclaim, late_renewal),
+            (Some(reclaim), Some((at, _))) if reclaim < at
+        );
+
+        match outcome {
+            CommitOutcome::Committed => {
+                assert!(
+                    applied
+                        .iter()
+                        .any(|event| matches!(event, Applied::Published)),
+                    "a committed PUT applied its publication"
+                );
+                assert_eq!(
+                    first_reclaim, None,
+                    "GC deleted none of a published object's fragments"
+                );
+                let inode = read::read_inode(&*meta, 1)
+                    .await
+                    .unwrap()
+                    .expect("the committed inode");
+                let map = inode
+                    .chunk_map
+                    .as_flat()
+                    .expect("a single PUT is a flat map");
+                assert_eq!(map.len(), PACED_CHUNKS);
+                for chunk_ref in map {
+                    for index in 0..N as u16 {
+                        let id = FragmentId {
+                            chunk: chunk_ref.id,
+                            index,
+                        };
+                        assert!(
+                            chunks.get_fragment(id).await.unwrap().is_some(),
+                            "fragment {id:?} the committed map names survives on its D server"
+                        );
+                    }
+                }
+                assert_eq!(
+                    read::read_path(&*meta, &chunks, 0, "obj")
+                        .await
+                        .unwrap()
+                        .as_deref(),
+                    Some(&payload[..]),
+                    "the published object reads back byte-identical"
+                );
+                assert!(
+                    meta.scan(b"pending:").await.unwrap().is_empty(),
+                    "a winning commit releases every pending entry"
+                );
+            }
+            CommitOutcome::Conflict => {
+                assert_eq!(
+                    read::resolve(&*meta, 0, "obj").await.unwrap(),
+                    None,
+                    "a refused PUT publishes nothing"
+                );
+            }
+        }
+
+        // When each fragment of the object landed, and whether a GC pass started between the first
+        // and the last landing of one chunk's fragments.
+        let landed_at: HashMap<FragmentId, u64> = pacer
+            .state
+            .lock()
+            .unwrap()
+            .landings
+            .iter()
+            .copied()
+            .collect();
+        let mut spans: HashMap<u128, (u64, u64)> = HashMap::new();
+        for (frag, at) in &landed_at {
+            let span = spans.entry(frag.chunk).or_insert((*at, *at));
+            *span = (span.0.min(*at), span.1.max(*at));
+        }
+        let gc_between_landings = spans
+            .values()
+            .any(|&(first, last)| gc_starts.iter().any(|&at| first < at && at < last));
+
+        if matches!(leg, Leg::Gate { .. }) {
+            let gc = Gc::new(GcSide(Arc::clone(&meta)), &endpoints).await;
+            assert!(gc.pass(clock.now()).await, "the reclaiming GC pass ran");
+            // What the pass left of the object is only what GC could not see: a fragment of a
+            // chunk whose lease GC had already retired, which landed after the last expiry the
+            // write gave that chunk's lease ([`paced_put`]).
+            let expiries = meta.expiries.lock().unwrap().clone();
+            for (dserver, store) in stores.iter().enumerate() {
+                for frag in store.list_fragments().await.unwrap() {
+                    if !(base + 1..=base + PACED_CHUNKS as u128).contains(&frag.chunk) {
+                        continue;
+                    }
+                    let key = metadata::pending_key(frag.chunk);
+                    assert!(
+                        retired.contains(&key),
+                        "D server {dserver} still holds {frag:?}, whose lease GC never retired"
+                    );
+                    let expiry = expiries[&key];
+                    let landed = landed_at[&frag];
+                    assert!(
+                        landed >= expiry,
+                        "D server {dserver} still holds {frag:?}, which landed at {landed}, while \
+                         its chunk's lease was live until {expiry}"
+                    );
+                }
+            }
+            let leases_left = meta
+                .scan(b"pending:")
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|(key, _)| ours.contains(key))
+                .count();
+            assert_eq!(
+                leases_left, 0,
+                "GC retired every lease the refused PUT left"
+            );
+        }
+
+        let asked = pacer.state.lock().unwrap().asked.clone();
+        PacedRun {
+            outcome,
+            took: finished - start,
+            gc_passes,
+            gc_between_landings,
+            asked,
+            retired: applied
+                .iter()
+                .map(|event| match event {
+                    Applied::Retired(keys) => keys.iter().filter(|key| ours.contains(*key)).count(),
+                    _ => 0,
+                })
+                .sum(),
+            reclaimed,
+            outstanding,
+            late: late.len(),
+            renewed_while_writing: meta.renewed_while_writing.load(Ordering::SeqCst),
+            late_renewal,
+            reclaimed_before_late_renewal,
+        }
+    })
+    .await
+}
+
+/// The brink leg's seed-chosen timing: [`BRINK_CHUNK`] publishes up to 60 ms before one TTL in,
+/// and the renewal when it completes takes up to 40 ms longer to reach the store. Its re-read of
+/// the object's leases alone takes a round trip per lease, so its batch lands on either side of
+/// the first lease's deadline.
+fn brink() -> Leg {
+    let mut rng = rand_seed();
+    Leg::Brink {
+        early: between(&mut rng, 0, 80),
+        renewal_lag: between(&mut rng, 0, 160),
+    }
+}
+
+/// Property 9 (issue #560), steady leg — throughput-bound D servers take a data phase of at least
+/// two TTLs, each chunk completing well inside half a TTL of the last, while the custodian GC
+/// runs beside it reclaiming expired-lease garbage: the PUT commits with every fragment intact,
+/// and its renewals apply while other chunks' writes are still queued on the D servers.
+#[madsim::test]
+async fn buffered_put_keeps_its_leases_through_a_slow_data_phase_beside_gc() {
+    let (cluster, pacer, stores) = start_paced().await;
+
+    let run = paced_put(&cluster, &pacer, &stores, Leg::Steady, 0x560_000).await;
+    assert_eq!(
+        run.outcome,
+        CommitOutcome::Committed,
+        "a buffered PUT that keeps completing chunks keeps its leases through the commit"
+    );
+    assert!(
+        run.took >= 2 * PACED_TTL,
+        "the data phase ran {} ms, under the two TTLs no single stamp covers",
+        run.took
+    );
+    assert!(
+        run.gc_passes >= 4,
+        "GC ran beside the PUT ({} passes)",
+        run.gc_passes
+    );
+    assert!(
+        run.renewed_while_writing >= 1,
+        "a renewal applied while other chunks' writes were queued on the D servers"
+    );
+}
+
+/// Property 9 (issue #560), gate leg — the D servers park every write from a seed-chosen chunk
+/// on, and publish each of those fragments at its own instant in the half TTL from two TTLs in,
+/// while the custodian GC runs throughout, a pass every [`GATE_GC_EVERY`] ms across the landings.
+/// The leases lapse, and GC reclaims the chunks already written and retires their leases. When
+/// the first parked chunk completes, its renewal is refused: the PUT dispatches no chunk past the
+/// window it had in flight, waits out that window's writes, answers `Conflict` and publishes
+/// nothing, and none of its writes is still in flight once it has answered. With every write
+/// landed, one more GC pass reclaims the rest of the PUT but for what [`paced_put`] shows GC could
+/// not see.
+#[madsim::test]
+async fn a_stalled_put_waits_out_its_writes_and_fails_closed_beside_gc() {
+    let window = write::BUFFERED_WRITE_WINDOW;
+    let from = 1 + (rng_u64(&mut rand_seed()) as usize) % (PACED_CHUNKS - window - 1);
+    let (cluster, pacer, stores) = start_paced().await;
+
+    let run = paced_put(&cluster, &pacer, &stores, Leg::Gate { from }, 0x560_100).await;
+    assert_eq!(
+        run.outcome,
+        CommitOutcome::Conflict,
+        "a two-TTL stall at chunk {from} loses the leases"
+    );
+    assert!(
+        run.reclaimed >= 1 && run.retired >= 1,
+        "GC reclaimed the stalled PUT's written chunks while it waited ({} fragments, {} leases)",
+        run.reclaimed,
+        run.retired
+    );
+    assert_eq!(
+        run.asked.last().copied(),
+        Some(from + window - 1),
+        "the PUT stops at the lapsed lease: no chunk past the window in flight is dispatched"
+    );
+    assert_eq!(
+        (run.outstanding, run.late),
+        (0, 0),
+        "the PUT waited out every write it had dispatched: none was still in flight on a D server \
+         when it answered, and none landed after"
+    );
+    assert!(
+        run.gc_between_landings,
+        "a GC pass ran between two landings of one parked chunk's fragments"
+    );
+}
+
+/// Property 9 (issue #560), brink leg — one chunk completes just before the first lease's
+/// deadline, and the renewal it triggers lands on either side of that deadline while GC runs
+/// every millisecond across it, reading the leases as expired once it passes and deleting their
+/// fragments before it retires them. Whichever way the race goes, [`paced_put`]'s invariants hold:
+/// in particular, a renewal that lands at or past its deadline is never relied on to publish.
+#[madsim::test]
+async fn a_renewal_racing_gc_at_the_deadline_never_publishes_over_a_lapsed_lease() {
+    let (cluster, pacer, stores) = start_paced().await;
+    paced_put(&cluster, &pacer, &stores, brink(), 0x560_200).await;
+}
+
+/// The brink leg over [`PACED_SEEDS`] fixed seeds reaches every way the race can go, so the
+/// invariants [`paced_put`] asserts are tested against each: a renewal that landed in time and a
+/// PUT that committed; a renewal that landed at or past its deadline and a PUT that failed closed;
+/// and, among those, one where GC had already deleted some of the object's fragments when the late
+/// renewal landed, which a PUT relying on that renewal would have published over.
+#[test]
+fn the_brink_leg_reaches_every_outcome_of_the_race() {
+    let (mut committed, mut late_refused, mut reclaimed_first) = (0, 0, 0);
+    for seed in 0..PACED_SEEDS {
+        let rt = madsim::runtime::Runtime::with_seed_and_config(seed, madsim::Config::default());
+        let run = rt.block_on(async {
+            let (cluster, pacer, stores) = start_paced().await;
+            paced_put(&cluster, &pacer, &stores, brink(), 0x560_200).await
+        });
+        match run.outcome {
+            CommitOutcome::Committed => committed += 1,
+            CommitOutcome::Conflict if run.late_renewal.is_some() => late_refused += 1,
+            CommitOutcome::Conflict => {}
+        }
+        if run.reclaimed_before_late_renewal {
+            reclaimed_first += 1;
+        }
+    }
+    assert!(committed >= 1, "no seed's renewal landed in time");
+    assert!(
+        late_refused >= 1,
+        "no seed's renewal landed past its deadline"
+    );
+    assert!(
+        reclaimed_first >= 1,
+        "no seed's GC deleted a fragment before a late renewal landed"
+    );
 }
 
 /// A seed-derived RNG for the per-test fault selection, drawn from madsim's
