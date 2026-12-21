@@ -338,18 +338,25 @@ where
     /// Phase 3–4 (commit + release) shared by the buffered and streaming PUT paths:
     /// resolve the key, CAS the new chunk map onto the prior inode (overwrite) or
     /// create it, and release the ledger on a winning commit. A concurrent writer
-    /// loses with [`GatewayError::Conflict`] rather than corrupting the object.
+    /// loses with [`GatewayError::Conflict`] rather than corrupting the object. An overwrite
+    /// also requires the key's dirent as it was read ([`write::commit_named_overwrite`]), so a
+    /// key deleted, or its id issued to another object, since the lookup loses with
+    /// [`GatewayError::Conflict`] too: it never writes over that other object, and never
+    /// answers with an error about it (a refusal to retire it, a record that will not decode, no
+    /// record at all) unless one atomic check shows the key bound what was found
+    /// ([`metadata::NamePin::prior`], [`metadata::NamePin::binds`]); a check that fails answers
+    /// its own error.
     ///
     /// On an **overwrite** the prior object's fragments are superseded; they are orphaned in
-    /// the *same atomic commit* that swaps the chunk map ([`write::commit_overwrite`] →
-    /// [`metadata::commit_chunk_map_superseding`]) — a grace record each, or, past one batch's
-    /// budget or for a segmented prior, one retirement obligation the custodian drains into those
-    /// records — so the custodian GC reclaims them after the reader-safe grace window — an
-    /// overwrite neither leaks the old bytes (issue #364) nor tears a concurrent reader still
-    /// streaming the prior version. A prior that cannot be retired whole (a missing segment
-    /// record, a malformed placement), or whose obligation would not fit one batch beside the
-    /// overwrite's own lease guards, is refused with [`metadata::UnretirableGeneration`] and
-    /// nothing is written.
+    /// the *same atomic commit* that swaps the chunk map ([`write::commit_named_overwrite`] →
+    /// [`metadata::commit_named_chunk_map_superseding_leased`]) — a grace record each, or, past
+    /// one batch's budget or for a segmented prior, one retirement obligation the custodian
+    /// drains into those records — so the custodian GC reclaims them after the reader-safe
+    /// grace window — an overwrite neither leaks the old bytes (issue #364) nor tears a
+    /// concurrent reader still streaming the prior version. A prior that cannot be retired
+    /// whole (a missing segment record, a malformed placement), or whose obligation would not
+    /// fit one batch beside the overwrite's own lease guards, is refused with
+    /// [`metadata::UnretirableGeneration`] and nothing is written.
     ///
     /// `bucket` is the container the write is made in, as read before its data phase: the create
     /// or the overwrite requires, in its own commit, the container record's exact bytes, its
@@ -365,14 +372,28 @@ where
         plan: &write::WritePlan,
         bucket: Option<&metadata::BucketPin>,
     ) -> Result<()> {
-        let outcome = match read::resolve(&*self.meta, ROOT, key).await? {
-            Some(inode_id) => {
-                let prior = read::read_inode(&*self.meta, inode_id)
+        let outcome = match metadata::NamePin::read(&*self.meta, ROOT, key).await? {
+            // What the id holds is read by id, and the id may have been issued to another
+            // object since the key was read (#1246): a record is overwritten only under the
+            // key's pin, and no record, or one that will not decode, is the key's fault only
+            // if the key bound that very finding (`NamePin::prior`).
+            Some(name) => match name.prior(&*self.meta).await? {
+                metadata::NamedPrior::Record(prior) => {
+                    write::commit_named_overwrite(
+                        &*self.meta,
+                        bucket,
+                        &name,
+                        &prior,
+                        plan,
+                        now_millis(),
+                    )
                     .await?
-                    .ok_or(GatewayError::DanglingDirent)?;
-                write::commit_overwrite(&*self.meta, bucket, inode_id, &prior, plan, now_millis())
-                    .await?
-            }
+                }
+                // The key has moved: the overwrite could only lose its pin, so it answers as
+                // the lost commit it would be.
+                metadata::NamedPrior::Moved => CommitOutcome::Conflict,
+                metadata::NamedPrior::Dangling => return Err(GatewayError::DanglingDirent.into()),
+            },
             None => {
                 // Allocate the inode from the SHARED store's `meta:next_inode` CAS allocator,
                 // exactly as the CLI cluster path does (`cli::cluster_store_put`,
@@ -650,21 +671,17 @@ where
         // ADR-0046 decision 4: a plain read of the container record first, so an absent
         // container answers `NoSuchContainer`, never a missing object.
         self.container_exists(key).await?;
-        let Some((inode_id, inode)) = read::committed_inode(&*self.meta, ROOT, key).await? else {
-            return Ok(None);
-        };
-        // Resolve the map through the ONE resolver every store-holding consumer shares
-        // (proposal 0016 decision 7(e)): a flat map costs no extra read, a segmented one is
-        // read from its bounded `seg:` range. A generation retired mid-resolve restarts
-        // against the CURRENT root (decision 7(h)) — an overwrite is not a deletion, so a
-        // concurrent one serves the new generation rather than a spurious `NoSuchKey`.
-        // This read takes the OWNING entry because it hands the list on to its reader task:
-        // the inode is ours, so a flat map on a live snapshot MOVES its chunk list (and every
-        // placement vector in it) out of the record instead of deep-copying it on the
-        // primary read path (#686, restoring the #648 follow-up move of `bbdb7c5`).
-        let Some(resolved) =
-            metadata::resolve_chunk_map_owned(&*self.meta, &metadata::inode_key(inode_id), inode)
-                .await?
+        // Resolve the key to its generation through the ONE name-addressed lookup
+        // (`metadata::resolve_named_chunk_map`, #1246): a flat map costs no extra read, a
+        // segmented one is read from its bounded `seg:` range (proposal 0016 decision 7(e)).
+        // A generation retired mid-resolve restarts from the KEY (decision 7(h)) — an
+        // overwrite is not a deletion, so a concurrent one serves the new generation rather
+        // than a spurious `NoSuchKey`, and a key deleted with its id issued to another object
+        // answers `NoSuchKey` rather than that object. The answer is OWNED because this read
+        // hands the list on to its reader task: a flat map's chunk list (and every placement
+        // vector in it) is MOVED out of the record instead of deep-copied on the primary read
+        // path (#686, restoring the #648 follow-up move of `bbdb7c5`).
+        let Some(resolved) = metadata::resolve_named_chunk_map(&*self.meta, ROOT, key).await?
         else {
             return Ok(None);
         };
@@ -746,33 +763,27 @@ where
     ) -> Result<Option<RangeRead>> {
         // ADR-0046 decision 4, as for the whole-object GET: the container record first.
         self.container_exists(key).await?;
-        let Some((inode_id, inode)) = read::committed_inode(&*self.meta, ROOT, key).await? else {
-            return Ok(None);
-        };
-        // The ranged walk is its OWN `.chunk_map` consumer, so it resolves through the same
-        // shared resolver: a range spanning a SEGMENT boundary must see the chunks either
-        // side of it, which the root's segment table alone cannot give (decision 7(e)).
-        // Resolved FIRST, because a generation retired mid-resolve restarts against the
-        // current root (decision 7(h)) and the framing below — size, ETag, and the 416
-        // boundary — must describe the generation the bytes will actually come from.
-        let Some(resolved) =
-            metadata::resolve_chunk_map(&*self.meta, &metadata::inode_key(inode_id), &inode)
-                .await?
+        // The ranged walk is its OWN `.chunk_map` consumer, so it resolves the key through the
+        // same name-addressed lookup as the streamed GET (#1246): a range spanning a SEGMENT
+        // boundary must see the chunks either side of it, which the root's segment table alone
+        // cannot give (decision 7(e)). Resolved FIRST, because a generation retired mid-resolve
+        // restarts from the key (decision 7(h)) and the framing below — size, ETag, and the
+        // 416 boundary — must describe the generation the bytes will actually come from.
+        let Some(resolved) = metadata::resolve_named_chunk_map(&*self.meta, ROOT, key).await?
         else {
             return Ok(None);
         };
-        let served = &resolved.record;
         // Metadata from the SAME resolve as the stream below (ADR-0047), so the wire layer's
         // 206/416 headers name the version the bytes came from.
         let meta = ObjectMeta {
-            size: served.size,
-            etag: served.etag.clone(),
-            content_type: served.content_type.clone(),
-            modified: served.modified,
+            size: resolved.size,
+            etag: resolved.etag,
+            content_type: resolved.content_type,
+            modified: resolved.modified,
         };
         // Resolve the range against THAT generation's size. An unsatisfiable range costs no
         // chunk read — the wire layer maps it to a 416 carrying `meta.size`.
-        let Some((offset, len)) = resolve_byte_range(range, served.size) else {
+        let Some((offset, len)) = resolve_byte_range(range, meta.size) else {
             return Ok(Some(RangeRead {
                 meta,
                 outcome: RangeOutcome::Unsatisfiable,
@@ -787,7 +798,7 @@ where
         let end = offset.saturating_add(len); // exclusive
         let mut covering: Vec<(metadata::ChunkRef, usize, usize)> = Vec::new();
         let mut pos: u64 = 0;
-        for chunk in resolved.chunks.iter() {
+        for chunk in resolved.chunks {
             let chunk_start = pos;
             let chunk_end = pos.saturating_add(chunk.len);
             pos = chunk_end;
@@ -798,7 +809,7 @@ where
             let overlap_end = end.min(chunk_end);
             let skip = (overlap_start - chunk_start) as usize;
             let take = (overlap_end - overlap_start) as usize;
-            covering.push((chunk.clone(), skip, take));
+            covering.push((chunk, skip, take));
         }
         // Same bounded-channel backpressure and LAZY first-poll spawn as
         // `get_object_streaming` (peak resident bytes stay O(chunk_size); a 304/412
@@ -848,17 +859,18 @@ where
 
     /// HEAD, **metadata only**: resolve `key`'s committed inode and answer its size, ETag,
     /// content type, and publication time — without walking its `chunk_map` or reading any
-    /// fragment (issue #506). This is exactly the metadata-resolution half of
-    /// [`get_object_streaming`](Self::get_object_streaming) (the shared
-    /// [`read::committed_inode`] lookup above) with the fragment-streaming half
-    /// (channel + spawned reader task) omitted, so a HEAD of a large object costs one
-    /// metadata round-trip, not a chunk read.
+    /// fragment (issue #506). This is the metadata-resolution half of
+    /// [`get_object_streaming`](Self::get_object_streaming) — the same name-addressed lookup
+    /// ([`metadata::resolve_named_record`]), holding the key's binding over the record it
+    /// answers from (#1246) — with the chunk-map resolution and the fragment-streaming half
+    /// (channel + spawned reader task) omitted, so a HEAD of a large object costs a fixed few
+    /// metadata reads, never a chunk read.
     async fn head_object(&self, key: &str) -> Result<Option<ObjectMeta>> {
-        // The inode id is not needed here: HEAD never resolves the chunk map (a segmented
-        // root's own fields answer it), which is what keeps it one metadata round-trip beside the
-        // container record, read first (ADR-0046 decision 4).
+        // HEAD never resolves the chunk map (a segmented root's own fields answer it), which is
+        // what keeps it to metadata reads beside the container record, read first (ADR-0046
+        // decision 4).
         self.container_exists(key).await?;
-        let Some((_inode_id, inode)) = read::committed_inode(&*self.meta, ROOT, key).await? else {
+        let Some(inode) = metadata::resolve_named_record(&*self.meta, ROOT, key).await? else {
             return Ok(None);
         };
         Ok(Some(ObjectMeta {
@@ -1147,8 +1159,9 @@ where
             let dirent: metadata::DirentRecord = metadata::decode(value)?;
             // Resolve the inode for size/etag/modified. A dirent whose inode is missing (a
             // torn write) or still `Pending` (an in-flight streaming write not yet committed)
-            // is not a listable object — skip it, matching `committed_inode`'s "only committed
-            // content is readable" semantics on the GET path.
+            // is not a listable object — skip it, matching the GET path's "only committed
+            // content is readable" semantics. This read is by id with the name not held over
+            // it, unlike the GET path's (#1246) — deferred: #1244.
             let Some(inode) = read::read_inode(&*self.meta, dirent.inode).await? else {
                 continue;
             };

@@ -28,6 +28,11 @@ use crate::repair;
 
 /// Resolve `name` under `parent` to its inode id, or `None` if the name is
 /// unbound.
+///
+/// The id is only what the name bound at this read: once its object is gone the id is issued
+/// again. A read that answers for the name takes its record from
+/// [`metadata::resolve_named_record`] or [`metadata::resolve_named_chunk_map`], and a commit
+/// that acts on the object the name bound pins the name ([`metadata::NamePin`]).
 pub async fn resolve(
     meta: &impl MetadataStore,
     parent: InodeId,
@@ -61,7 +66,8 @@ pub async fn read_inode(
 /// Takes no [`MetadataStore`], so it **cannot** resolve a segmented map (whose chunks
 /// live in `seg:` records) and fails closed on one, exactly as it did before #649. The
 /// placement-aware entries below — [`read_object`] / [`read_path`] — hold the store and
-/// therefore resolve through [`metadata::resolve_chunk_map`] instead.
+/// therefore resolve through [`metadata::resolve_chunk_map`] (by id) and
+/// [`metadata::resolve_named_chunk_map`] (by name) instead.
 pub async fn read_object_from(
     chunks: &impl PlacementChunkStore,
     inode: &InodeRecord,
@@ -101,7 +107,7 @@ async fn read_object_collecting(
 
 /// The byte half of a read, over an **already-resolved** chunk list: the shared body of
 /// the snapshot-only entry above and the placement-aware entries below, which resolve
-/// through [`metadata::resolve_chunk_map`] first and so serve either map shape.
+/// through the shared resolver first and so serve either map shape.
 async fn read_chunks_collecting(
     chunks: &impl PlacementChunkStore,
     chunk_map: &[ChunkRef],
@@ -531,7 +537,20 @@ pub async fn read_object(
     };
     // The size framing comes from the generation the chunks were resolved FROM, or a
     // restart would check the new bytes against the retired root's length.
-    let size = resolved.record.size;
+    Ok(Some(
+        read_resolved(meta, chunks, &resolved.chunks, resolved.record.size).await?,
+    ))
+}
+
+/// The byte half of the store-holding reads ([`read_object`], [`read_path`]): read `chunk_map`
+/// — one resolved generation's list, framed by that generation's `size` — and record what the
+/// read found on the repair queue.
+async fn read_resolved(
+    meta: &impl MetadataStore,
+    chunks: &impl PlacementChunkStore,
+    chunk_map: &[ChunkRef],
+    size: u64,
+) -> Result<Vec<u8>> {
     // Read the object, collecting any chunk whose read excluded a checksum-failing
     // fragment or a permanent block-layer read fault, then enqueue each onto the SAME
     // repair queue scrub feeds (`0005:174-176`) — whether or not the read itself
@@ -542,14 +561,8 @@ pub async fn read_object(
     // queue either way.
     let mut corrupt = Vec::new();
     let mut block_fault = Vec::new();
-    let result = read_chunks_collecting(
-        chunks,
-        &resolved.chunks,
-        size,
-        &mut corrupt,
-        &mut block_fault,
-    )
-    .await;
+    let result =
+        read_chunks_collecting(chunks, chunk_map, size, &mut corrupt, &mut block_fault).await;
     corrupt.sort_unstable();
     corrupt.dedup();
     for chunk in corrupt {
@@ -560,36 +573,7 @@ pub async fn read_object(
     for chunk in block_fault {
         repair::enqueue_repair(meta, chunk, "read-block-fault").await?;
     }
-    Ok(Some(result?))
-}
-
-/// Resolve `name` under `parent` to its **committed** inode id and snapshot, or `None`
-/// if the name is unbound or its inode is not yet `COMMITTED`. The returned record
-/// carries only the chunk *map* (ids/scheme/len/placement) — small metadata, not the
-/// object bytes — so a caller can then stream the object one chunk at a time via
-/// [`read_chunk_verified`] without ever materialising the whole object (the
-/// "stream, don't buffer" invariant, issue #364 / `0015:789`).
-///
-/// The inode **id** rides out with the record because the map is not always inline: a
-/// segmented one (proposal 0016 decision 7) resolves through
-/// [`metadata::resolve_chunk_map`] (or [`metadata::resolve_chunk_map_owned`], for a caller
-/// that hands the list on), which needs the root's own key to settle a generation retired
-/// mid-resolve (decision 7(h)).
-pub async fn committed_inode(
-    meta: &impl MetadataStore,
-    parent: InodeId,
-    name: &str,
-) -> Result<Option<(InodeId, InodeRecord)>> {
-    let Some(inode_id) = resolve(meta, parent, name).await? else {
-        return Ok(None);
-    };
-    let Some(inode) = read_inode(meta, inode_id).await? else {
-        return Ok(None);
-    };
-    if inode.state != InodeState::Committed {
-        return Ok(None);
-    }
-    Ok(Some((inode_id, inode)))
+    result
 }
 
 /// Read and verify a **single** chunk of a committed object, enqueuing any chunk
@@ -622,16 +606,22 @@ pub async fn read_chunk_verified(
 
 /// Read a committed object by path. `None` if the name is unbound or its inode is
 /// not committed.
+///
+/// The generation comes from [`metadata::resolve_named_chunk_map`], which holds the name's
+/// binding over everything it returns, restarts included: a name deleted and its id issued
+/// to another object under this read never serves that object's bytes (#1246).
 pub async fn read_path(
     meta: &impl MetadataStore,
     chunks: &impl PlacementChunkStore,
     parent: InodeId,
     name: &str,
 ) -> Result<Option<Vec<u8>>> {
-    match resolve(meta, parent, name).await? {
-        Some(inode_id) => read_object(meta, chunks, inode_id).await,
-        None => Ok(None),
-    }
+    let Some(resolved) = metadata::resolve_named_chunk_map(meta, parent, name).await? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        read_resolved(meta, chunks, &resolved.chunks, resolved.size).await?,
+    ))
 }
 
 /// Errors specific to the read path; surfaced through the trait's boxed error.
