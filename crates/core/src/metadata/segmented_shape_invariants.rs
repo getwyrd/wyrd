@@ -742,7 +742,7 @@ fn unlink_refuses_a_segmented_inode_rather_than_unbind_fragments_it_cannot_orpha
 /// premise expired with #487 (`fdd34f1`, 2026-07-08, merged): the hazard needs a minter
 /// allocating in the `< 2^64` space that scan recovered, and #487 removed the last one —
 /// `mint_chunk_id` now mints ≥ 2^127 (`crates/server/src/lib.rs:246-258`) and the cluster
-/// path's `chunk_id_minter` ≥ 2^64 (`crates/server/src/cli.rs:1809-1816`), while the same
+/// path's minter ≥ 2^64 (from the inode, until `ChunkIds` replaced it in #1245), while the same
 /// commit rewrote `recover` to discard the floor. The chunk mark itself is now gone
 /// (issue #652) — a number nobody reads is not a safety property. Its live half is kept
 /// here, inverted to what totality requires: the segmented root must be **contained**,

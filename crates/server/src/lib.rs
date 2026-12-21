@@ -477,15 +477,16 @@ where
     }
 }
 
-/// The gateway's **coordination-free** chunk-id minter (ADR-0019). The per-gateway random
+/// The **coordination-free** chunk-id minter (ADR-0019) — the gateway's, and one per write on
+/// both CLI `put` paths, so no chunk id is derived from an inode (#1245). The per-minter random
 /// `epoch` ([`random_chunk_epoch`]) forms the high 64 bits, so two concurrently-active gateways
 /// over the same fleet draw disjoint id ranges without any shared counter — neither can write a
 /// fragment under a chunk id the other has committed or has in flight. The monotonic `next_seq`
-/// forms the low 64 bits, so an id never repeats within a process: an **overwrite** (which
+/// forms the low 64 bits, so an id never repeats within a minter: an **overwrite** (which
 /// reuses the inode but stores a new version's fragments) mints fresh ids rather than
 /// re-minting the prior version's. The epoch's top bit is set, so every id is ≥ 2^127 — clear
 /// of the `< 2^64` space no minter in this tree allocates from (which is why recovery computes
-/// no chunk-id floor at all, issue #652) and of the cluster path's `(inode << 64) | seq` ids.
+/// no chunk-id floor at all, issue #652).
 ///
 /// A clone shares the sequence, so a multipart part staged on a task of its own (#1194,
 /// `multipart::upload_part`) mints from the same sequence as the PUT paths, and the
@@ -510,16 +511,21 @@ impl ChunkIds {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         (u128::from(self.epoch) << 64) | u128::from(seq)
     }
+
+    /// This minter as the `next_id` closure [`write::write_new_object`] takes.
+    fn minter(self) -> impl FnMut() -> ChunkId {
+        move || self.mint()
+    }
 }
 
-/// Draw a per-gateway random 64-bit chunk-id epoch (top bit set) from OS entropy.
+/// Draw a per-minter random 64-bit chunk-id epoch (top bit set) from OS entropy.
 ///
 /// This is the coordination-free half of the chunk-id scheme (ADR-0019): two gateway
 /// **processes** seeded from the same persisted state still draw **independent** epochs, so
 /// their chunk-id ranges are disjoint and neither can overwrite a chunk the other committed —
 /// the multi-writer invariant (issue #477), without a shared allocator. Setting the top bit
 /// keeps every minted id ≥ 2^127, clear of the `< 2^64` space no minter in this tree
-/// allocates from (issue #652) and of the cluster path's `(inode << 64) | seq` ids.
+/// allocates from (issue #652).
 ///
 /// The entropy is [`random_u64`]'s.
 fn random_chunk_epoch() -> u64 {
