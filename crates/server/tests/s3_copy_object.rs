@@ -1263,3 +1263,26 @@ async fn a_copy_whose_source_fails_partway_leaves_the_destination_as_it_was() {
         assert_eq!(served.see(destination).await, before, "{destination}");
     }
 }
+
+/// A condition on the destination is refused, not ignored: ignored, the copy would overwrite the
+/// object the client asked to spare.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_with_a_destination_condition_is_refused_and_changes_nothing() {
+    let served = start().await;
+    for path in [format!("/{BUCKET}/src"), format!("/{BUCKET}/dst")] {
+        let reply = served
+            .send(Request::new("PUT", &path).body(path.as_bytes()))
+            .await;
+        assert_eq!(reply.status, 200, "{}", reply.text());
+    }
+    for (name, value) in [("if-none-match", "*"), ("if-match", "\"stale\"")] {
+        let copy =
+            Request::copy(&format!("/{BUCKET}/src"), &format!("/{BUCKET}/dst")).signed(name, value);
+        let reply = served.send(copy).await;
+        assert_eq!(reply.status, 501, "{name}: {}", reply.text());
+        let left = served
+            .send(Request::new("GET", &format!("/{BUCKET}/dst")))
+            .await;
+        assert_eq!(left.body, format!("/{BUCKET}/dst").as_bytes(), "{name}");
+    }
+}

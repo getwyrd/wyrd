@@ -137,6 +137,17 @@ pub enum RangeOutcome {
     Unsatisfiable,
 }
 
+/// What tells one published version of a key from another: its ETag and publication time. An
+/// overwrite's time is ordered after its predecessor's (#768), so equal bytes written again
+/// still differ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Generation {
+    /// [`ObjectRead::etag`].
+    pub etag: Option<String>,
+    /// [`ObjectRead::modified`].
+    pub modified: Option<u64>,
+}
+
 /// What one write committed ([`ObjectGateway::publish_object_streaming`]): the fields of the
 /// published object a caller cannot know before the commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -433,6 +444,28 @@ pub trait ObjectGateway: Send + Sync + 'static {
                 modified: None,
             })
         }
+    }
+
+    /// [`publish_object_streaming`](Self::publish_object_streaming), committing only while
+    /// `key` still holds the generation `read` describes: the write of a copy onto itself
+    /// (#766), whose bytes are that generation's. A key written or removed since answers
+    /// [`GatewayError::Conflict`] and nothing is published.
+    ///
+    /// The default refuses every call: an implementer that cannot make the check part of its
+    /// commit must not publish.
+    fn republish_object_streaming<S>(
+        &self,
+        key: &str,
+        source: S,
+        declared_len: u64,
+        content_type: Option<String>,
+        read: Generation,
+    ) -> impl Future<Output = Result<PublishedObject>> + Send
+    where
+        S: Stream<Item = Result<Bytes>> + Send + Unpin + 'static,
+    {
+        let _ = (key, source, declared_len, content_type, read);
+        async move { Err(GatewayError::Conflict.into()) }
     }
 
     /// Read the object under `key` as its total length plus a bounded, chunk-at-a-time body

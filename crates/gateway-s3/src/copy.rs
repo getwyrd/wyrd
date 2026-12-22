@@ -25,7 +25,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use wyrd_gateway_core::{ContentHash, GatewayError, ObjectGateway, PublishedObject};
+use wyrd_gateway_core::{ContentHash, GatewayError, Generation, ObjectGateway, PublishedObject};
 use wyrd_traits::BoxError;
 
 use crate::bulk_delete::{buffer_capped, BufferError};
@@ -61,6 +61,8 @@ const DATE_CONDITIONS: [(&str, &str); 2] = [
     (IF_MODIFIED_SINCE, IF_NONE_MATCH),
     (IF_UNMODIFIED_SINCE, IF_MATCH),
 ];
+/// The preconditions on the destination, none of which this gateway serves.
+const DESTINATION_CONDITIONS: [&str; 2] = ["if-match", "if-none-match"];
 /// Whether the destination takes the source's metadata (`COPY`) or the request's (`REPLACE`).
 const METADATA_DIRECTIVE: &str = "x-amz-metadata-directive";
 
@@ -100,6 +102,19 @@ pub(crate) async fn copy_object<G>(
 where
     G: ObjectGateway,
 {
+    // Conditions on the destination would have to hold at the commit, which takes none. Served
+    // without them, a copy asked to spare an existing object would overwrite it.
+    if let Some(name) = DESTINATION_CONDITIONS
+        .into_iter()
+        .find(|name| headers.contains_key(*name))
+    {
+        return error_response(
+            request_id,
+            StatusCode::NOT_IMPLEMENTED,
+            "NotImplemented",
+            &format!("the `{name}` header is not supported on CopyObject"),
+        );
+    }
     let source = match copy_source(headers) {
         Ok(source) => source,
         Err(refused) => return refused.response(request_id),
@@ -180,17 +195,36 @@ where
     // `read.size`, and a missing destination bucket, before it polls the stream, and holds the
     // stream to `read.size`. The store verified each chunk as it was read, so there is no
     // client digest left to check.
-    match state
-        .gateway
-        .publish_object_streaming(
-            object_key,
-            read.stream,
-            read.size,
-            ContentHash::Unverified,
-            content_type,
-        )
-        .await
-    {
+    // A copy onto itself writes back the bytes it read, so it may only replace the version they
+    // came from: over a newer one it would undo that write.
+    let published = if source == object_key {
+        let generation = Generation {
+            etag: read.etag,
+            modified: read.modified,
+        };
+        state
+            .gateway
+            .republish_object_streaming(
+                object_key,
+                read.stream,
+                read.size,
+                content_type,
+                generation,
+            )
+            .await
+    } else {
+        state
+            .gateway
+            .publish_object_streaming(
+                object_key,
+                read.stream,
+                read.size,
+                ContentHash::Unverified,
+                content_type,
+            )
+            .await
+    };
+    match published {
         Ok(published) => copy_result(&published),
         Err(err) => gateway_error_response(request_id, &source_fault(err)),
     }

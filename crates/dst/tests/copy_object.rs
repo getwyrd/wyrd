@@ -5,7 +5,7 @@
 //! Each run seeds a source and an existing destination, starts a copy, and lets the seed pick
 //! one disturbance and when it lands: nothing, a PUT over the source, a delete of the source, a
 //! delete followed by removal of its chunks, a PUT to the destination, or the copy's future
-//! dropped. Every metadata call sleeps a seeded interval, so the disturbance lands between the
+//! dropped, or, for a copy of the source onto itself, a PUT or a delete of it. Every metadata call sleeps a seeded interval, so the disturbance lands between the
 //! handler's steps.
 //!
 //! The property: the destination always reads back as one whole published object. A copy that
@@ -130,10 +130,12 @@ async fn read(gateway: &Arc<Served>, key: &str) -> (Vec<u8>, String) {
 }
 
 /// `PUT /bucket/dst` with `x-amz-copy-source: /bucket/src`, signed, through the router.
-async fn copy(gateway: Arc<Served>) -> (u16, String) {
+/// With `onto_itself`, the source onto itself with `x-amz-metadata-directive: REPLACE`.
+async fn copy(gateway: Arc<Served>, onto_itself: bool) -> (u16, String) {
     let router = S3Gateway::new(gateway, S3Config::new(vec![credentials()])).router();
     let source = format!("/{SRC}");
-    let path = format!("/{DST}");
+    let path = format!("/{}", if onto_itself { SRC } else { DST });
+    let directive = if onto_itself { "REPLACE" } else { "COPY" };
     // The SHA-256 of the empty body.
     let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     // madsim virtualises `SystemTime`, so this is the simulator's clock: the one the gateway
@@ -147,7 +149,10 @@ async fn copy(gateway: Arc<Served>) -> (u16, String) {
         HOST,
         &format_amz_date(now),
         empty,
-        &[("x-amz-copy-source", &source)],
+        &[
+            ("x-amz-copy-source", &source),
+            ("x-amz-metadata-directive", directive),
+        ],
         &credentials(),
         REGION,
         "s3",
@@ -160,6 +165,7 @@ async fn copy(gateway: Arc<Served>) -> (u16, String) {
         .header("x-amz-date", signed.amz_date)
         .header("x-amz-content-sha256", signed.content_sha256)
         .header("x-amz-copy-source", source)
+        .header("x-amz-metadata-directive", directive)
         .body(Body::empty())
         .expect("request");
     let response = router.oneshot(request).await.expect("infallible");
@@ -185,6 +191,8 @@ enum Disturbance {
     ReclaimSource,
     PutDestination,
     Cancel,
+    SelfCopyOverwritten,
+    SelfCopyDeleted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -207,7 +215,11 @@ async fn run() -> (Disturbance, Outcome) {
         D::ReclaimSource,
         D::PutDestination,
         D::Cancel,
-    ][(rng.next_u64() % 6) as usize];
+        D::SelfCopyOverwritten,
+        D::SelfCopyDeleted,
+    ][(rng.next_u64() % 8) as usize];
+    // A copy of the source onto itself, replacing its metadata.
+    let onto_itself = matches!(disturbance, D::SelfCopyOverwritten | D::SelfCopyDeleted);
     let start = Duration::from_millis(rng.next_u64() % START_MS);
 
     let dir = tempfile::tempdir().expect("temp dir");
@@ -235,7 +247,7 @@ async fn run() -> (Disturbance, Outcome) {
     let copier = Arc::clone(&gateway);
     let copying = madsim::task::spawn(async move {
         madsim::time::sleep(copy_start).await;
-        copy(copier).await
+        copy(copier, onto_itself).await
     });
     madsim::time::sleep(start).await;
     let mut put_won = false;
@@ -257,10 +269,32 @@ async fn run() -> (Disturbance, Outcome) {
         // A PUT that loses the race to the copy's commit answers an error, and changes nothing.
         D::PutDestination => put_won = put(&gateway, DST, DST_PUT).await.is_ok(),
         D::Cancel => copying.abort(),
+        D::SelfCopyOverwritten => put_won = put(&gateway, SRC, SRC_B).await.is_ok(),
+        D::SelfCopyDeleted => {
+            gateway.delete_object(SRC).await.expect("delete");
+        }
     }
     let answer = copying.await.ok();
     // Let anything a dropped copy left in flight finish before judging the destination.
     madsim::time::sleep(Duration::from_secs(1)).await;
+    if onto_itself {
+        // Whichever landed first, the other writer's change stands.
+        let at = format!("seed {seed}, {disturbance:?} at {start:?}, copy at {copy_start:?}");
+        let status = answer.as_ref().expect("the copy panicked").0;
+        if disturbance == D::SelfCopyOverwritten {
+            // A PUT that lost its commit to the copy was answered an error, and wrote nothing.
+            let kept = if put_won { SRC_B } else { SRC_A };
+            assert_eq!(read(&gateway, SRC).await.0, kept, "{at}: {answer:?}");
+        } else {
+            let left = Arc::clone(&gateway).get_object_streaming(SRC).await;
+            assert!(left.expect("resolve").is_none(), "{at}: {answer:?}");
+        }
+        let outcome = match status {
+            200 => Outcome::CopiedA,
+            _ => Outcome::Refused,
+        };
+        return (disturbance, outcome);
+    }
     let (bytes, etag) = read(&gateway, DST).await;
     let at =
         format!("seed {seed}, {disturbance:?} at {start:?}, copy at {copy_start:?}: {answer:?}");
@@ -330,6 +364,9 @@ fn the_copy_race_reaches_every_outcome_and_holds_on_each_seed() {
         (D::ReclaimSource, Outcome::Refused),
         (D::PutDestination, Outcome::CopiedA),
         (D::Cancel, Outcome::Cancelled),
+        (D::SelfCopyOverwritten, Outcome::CopiedA),
+        (D::SelfCopyOverwritten, Outcome::Refused),
+        (D::SelfCopyDeleted, Outcome::Refused),
     ] {
         assert!(
             reached.contains(&expected),

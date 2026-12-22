@@ -51,10 +51,10 @@ use wyrd_traits::{
 pub use wyrd_gateway_core::GatewayError;
 use wyrd_gateway_core::{
     resolve_byte_range, ByteRange, ContainerCreateAnswer, ContainerDeleteAnswer, ContainerGateway,
-    ContentHash, ListedContainer, ListedObject, MultipartAbortAnswer, MultipartCompleteAnswer,
-    MultipartCreateAnswer, MultipartGateway, MultipartListPartsAnswer, MultipartListUploadsAnswer,
-    MultipartUploadPartAnswer, NamedParts, ObjectGateway, ObjectMeta, ObjectRead, PublishedObject,
-    RangeOutcome, RangeRead,
+    ContentHash, Generation, ListedContainer, ListedObject, MultipartAbortAnswer,
+    MultipartCompleteAnswer, MultipartCreateAnswer, MultipartGateway, MultipartListPartsAnswer,
+    MultipartListUploadsAnswer, MultipartUploadPartAnswer, NamedParts, ObjectGateway, ObjectMeta,
+    ObjectRead, PublishedObject, RangeOutcome, RangeRead,
 };
 
 /// The root inode every object key is bound under — a flat namespace at M0.
@@ -344,7 +344,8 @@ where
             content_type: None,
             modified: Some(now_millis()),
         };
-        self.commit_written(key, &plan, bucket.as_ref()).await?;
+        self.commit_written(key, &plan, bucket.as_ref(), None)
+            .await?;
         Ok(())
     }
 
@@ -406,6 +407,7 @@ where
         key: &str,
         plan: &write::WritePlan,
         bucket: Option<&metadata::BucketPin>,
+        only: Option<&Generation>,
     ) -> Result<Option<u64>> {
         let proposed = plan.object_meta.modified;
         let (outcome, stored) = match metadata::NamePin::read(&*self.meta, ROOT, key).await? {
@@ -414,6 +416,15 @@ where
             // key's pin, and no record, or one that will not decode, is the key's fault only
             // if the key bound that very finding (`NamePin::prior`).
             Some(name) => match name.prior(&*self.meta).await? {
+                // The write was made from one version of the key and only replaces that one.
+                // The commit requires `prior` byte for byte, so this check holds through it.
+                metadata::NamedPrior::Record(prior)
+                    if only.is_some_and(|read| {
+                        read.etag != prior.etag || read.modified != prior.modified
+                    }) =>
+                {
+                    (CommitOutcome::Conflict, None)
+                }
                 metadata::NamedPrior::Record(prior) => {
                     let outcome = write::commit_named_overwrite(
                         &*self.meta,
@@ -434,6 +445,8 @@ where
                 metadata::NamedPrior::Moved => (CommitOutcome::Conflict, None),
                 metadata::NamedPrior::Dangling => return Err(GatewayError::DanglingDirent.into()),
             },
+            // The version the write was made from is gone: creating would bring it back.
+            None if only.is_some() => (CommitOutcome::Conflict, None),
             None => {
                 // Allocate the inode from the SHARED store's `meta:next_inode` CAS allocator,
                 // exactly as the CLI cluster path does (`cli::cluster_store_put`) — never a
@@ -635,6 +648,78 @@ fn random_u64() -> u64 {
         .finish()
 }
 
+impl<M, C, Co> Gateway<M, C, Co>
+where
+    M: MetadataStore + Send + Sync + 'static,
+    C: PlacementChunkStore + Send + Sync + 'static,
+    Co: Coordination + Send + Sync + 'static,
+{
+    /// The streaming PUT behind both publishing verbs of the [`ObjectGateway`] seam. `only` is
+    /// the version of `key` the commit may replace, `None` for whatever it holds.
+    async fn stream_publish<S>(
+        &self,
+        key: &str,
+        source: S,
+        declared_len: u64,
+        expected: ContentHash,
+        content_type: Option<String>,
+        only: Option<Generation>,
+    ) -> Result<PublishedObject>
+    where
+        S: futures_util::Stream<Item = Result<Bytes>> + Send + Unpin + 'static,
+    {
+        self.admit_single_put(declared_len)?;
+        // ADR-0046 decision 4: the container must exist. Read before the body is polled, so a
+        // PUT into an absent container is refused with nothing read and nothing written — no
+        // chunk, no write lease; the commit then requires these exact bytes, so a container
+        // removed while the body streams publishes nothing either.
+        let bucket = self.container_pin(key).await?;
+        let mut hashing = HashingSource::new(DeclaredLengthSource::new(source, declared_len));
+        let mut plan = write::stream_write_data(
+            &*self.meta,
+            &*self.chunks,
+            &mut hashing,
+            self.chunk_size,
+            self.durability,
+            // A clock closure, not a fixed instant: `stream_write_data` reads it per chunk so
+            // each chunk is leased from its own write time and the in-flight leases are renewed
+            // as a slow upload progresses (issue #364 finding 2).
+            now_millis,
+            self.lease_ttl_millis,
+            || self.mint_chunk_id(),
+        )
+        .await?;
+
+        // The object's ETag (ADR-0047) is the SHA-256 the write path already streamed through
+        // `HashingSource` — no second read of the body. Finalising consumes the hasher, so it
+        // is computed once here and used both for the `Expected` integrity check below and as
+        // the committed change-token.
+        let digest = hex(&hashing.finalize());
+        if let ContentHash::Expected(claimed) = expected {
+            if !constant_time_eq(claimed.as_bytes(), digest.as_bytes()) {
+                // Authenticated, but the delivered bytes are not the expected bytes:
+                // abort before the commit — the leased fragments are never published.
+                return Err(GatewayError::PayloadMismatch.into());
+            }
+        }
+        // Stamp the object metadata onto the plan so it commits ATOMICALLY with the chunk map
+        // (ADR-0047): the digest as the ETag, the client's declared content type verbatim, and
+        // the publication instant (the commit call site — madsim virtualises `now_millis`).
+        plan.object_meta = metadata::ObjectMeta {
+            etag: Some(digest.clone()),
+            content_type,
+            modified: Some(now_millis()),
+        };
+        let modified = self
+            .commit_written(key, &plan, Some(&bucket), only.as_ref())
+            .await?;
+        Ok(PublishedObject {
+            etag: digest,
+            modified,
+        })
+    }
+}
+
 /// `Gateway` **is** an [`ObjectGateway`] — the shared gateway seam (`wyrd-gateway-core`)
 /// the S3 wire surface (`wyrd-gateway-s3`) and any future front-door drive objects through
 /// (issue #364, T5-a). This impl maps the neutral seam onto the concrete write/read/delete
@@ -695,53 +780,31 @@ where
     where
         S: futures_util::Stream<Item = Result<Bytes>> + Send + Unpin + 'static,
     {
-        self.admit_single_put(declared_len)?;
-        // ADR-0046 decision 4: the container must exist. Read before the body is polled, so a
-        // PUT into an absent container is refused with nothing read and nothing written — no
-        // chunk, no write lease; the commit then requires these exact bytes, so a container
-        // removed while the body streams publishes nothing either.
-        let bucket = self.container_pin(key).await?;
-        let mut hashing = HashingSource::new(DeclaredLengthSource::new(source, declared_len));
-        let mut plan = write::stream_write_data(
-            &*self.meta,
-            &*self.chunks,
-            &mut hashing,
-            self.chunk_size,
-            self.durability,
-            // A clock closure, not a fixed instant: `stream_write_data` reads it per chunk so
-            // each chunk is leased from its own write time and the in-flight leases are renewed
-            // as a slow upload progresses (issue #364 finding 2).
-            now_millis,
-            self.lease_ttl_millis,
-            || self.mint_chunk_id(),
-        )
-        .await?;
+        self.stream_publish(key, source, declared_len, expected, content_type, None)
+            .await
+    }
 
-        // The object's ETag (ADR-0047) is the SHA-256 the write path already streamed through
-        // `HashingSource` — no second read of the body. Finalising consumes the hasher, so it
-        // is computed once here and used both for the `Expected` integrity check below and as
-        // the committed change-token.
-        let digest = hex(&hashing.finalize());
-        if let ContentHash::Expected(claimed) = expected {
-            if !constant_time_eq(claimed.as_bytes(), digest.as_bytes()) {
-                // Authenticated, but the delivered bytes are not the expected bytes:
-                // abort before the commit — the leased fragments are never published.
-                return Err(GatewayError::PayloadMismatch.into());
-            }
-        }
-        // Stamp the object metadata onto the plan so it commits ATOMICALLY with the chunk map
-        // (ADR-0047): the digest as the ETag, the client's declared content type verbatim, and
-        // the publication instant (the commit call site — madsim virtualises `now_millis`).
-        plan.object_meta = metadata::ObjectMeta {
-            etag: Some(digest.clone()),
+    async fn republish_object_streaming<S>(
+        &self,
+        key: &str,
+        source: S,
+        declared_len: u64,
+        content_type: Option<String>,
+        read: Generation,
+    ) -> Result<PublishedObject>
+    where
+        S: futures_util::Stream<Item = Result<Bytes>> + Send + Unpin + 'static,
+    {
+        let expected = ContentHash::Unverified;
+        self.stream_publish(
+            key,
+            source,
+            declared_len,
+            expected,
             content_type,
-            modified: Some(now_millis()),
-        };
-        let modified = self.commit_written(key, &plan, Some(&bucket)).await?;
-        Ok(PublishedObject {
-            etag: digest,
-            modified,
-        })
+            Some(read),
+        )
+        .await
     }
 
     /// GET, **streaming**: resolve the object and return a body stream that reads it one
