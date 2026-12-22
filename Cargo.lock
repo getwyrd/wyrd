@@ -4989,6 +4989,7 @@ name = "wyrd-dst"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "axum 0.8.9",
  "bytes",
  "futures-util",
  "madsim",
@@ -4998,6 +4999,7 @@ dependencies = [
  "rand 0.10.4",
  "rand_chacha 0.10.0",
  "tempfile",
+ "tower 0.5.3",
  "tracing",
  "tracing-subscriber",
  "wyrd-chunk-format",
@@ -5008,8 +5010,11 @@ dependencies = [
  "wyrd-coordination-mem",
  "wyrd-core",
  "wyrd-custodian",
+ "wyrd-gateway-core",
+ "wyrd-gateway-s3",
  "wyrd-metadata-conformance",
  "wyrd-metadata-redb",
+ "wyrd-server",
  "wyrd-testkit",
  "wyrd-traits",
 ]
@@ -5138,6 +5143,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "http-body 1.1.0",
+ "madsim-tokio",
  "pollster",
  "serde",
  "serde_json",

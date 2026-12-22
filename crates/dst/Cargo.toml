@@ -25,6 +25,13 @@ wyrd-metadata-redb.workspace = true
 # over BOTH backends — redb and the simulated-TiKV model in `tests/support/mod.rs`
 # — so the trait is pinned by two implementations (ADR-0006; proposal 0015 M4.7).
 wyrd-metadata-conformance.workspace = true
+wyrd-server = { path = "../server" }
+wyrd-gateway-core.workspace = true
+# The CopyObject race (tests/copy_object.rs) drives the production handler through the S3
+# router over the production gateway.
+wyrd-gateway-s3.workspace = true
+axum.workspace = true
+tower = { workspace = true, features = ["util"] }
 wyrd-chunkstore-fs.workspace = true
 tempfile.workspace = true
 # M2.6 network DST (tests/network.rs): the real gRPC ChunkStore over madsim's

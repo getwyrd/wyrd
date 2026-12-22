@@ -126,6 +126,7 @@ const GC_GRACE_WINDOW_MILLIS: u64 = wyrd_custodian::gc::G_ORPHAN_MILLIS;
 // `G_orphan` fails the build here, instead of leaving the deployed grace shorter than a lease
 // the write path relies on. The post-restore grace is the CLI TTL (`cli.rs`), so the first
 // assert also keeps it no longer than this one.
+#[cfg(not(madsim))]
 const _: () = assert!(crate::cli::LEASE_TTL_MILLIS <= GC_GRACE_WINDOW_MILLIS);
 const _: () = assert!(crate::DEFAULT_LEASE_TTL_MILLIS <= GC_GRACE_WINDOW_MILLIS);
 

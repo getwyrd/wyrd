@@ -12,12 +12,17 @@
 //! deferred.
 
 #![forbid(unsafe_code)]
+// The simulation build leaves out `cli` and `dserver` (they need real gRPC transport), so the
+// items only they call are unused there. The normal build still lints them.
+#![cfg_attr(madsim, allow(dead_code))]
 
+#[cfg(not(madsim))]
 pub mod cli;
 pub mod consistency_observable;
 pub mod consistency_workload;
 mod container_delete;
 pub mod custodian;
+#[cfg(not(madsim))]
 pub mod dserver;
 pub mod logging;
 mod multipart;

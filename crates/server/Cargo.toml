@@ -92,7 +92,6 @@ pollster.workspace = true
 # proposal 0005 "The placement record") is serialized into the coordination value.
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
 tokio-stream.workspace = true
 # The transport that hosts the gRPC ChunkStore service for the `d-server` role.
 tonic.workspace = true
@@ -110,6 +109,22 @@ tower.workspace = true
 # code, not a test double (the same reason `wyrd-chunkstore-fs` takes it,
 # `crates/chunkstore-fs/Cargo.toml:14-19`).
 wyrd-testkit.workspace = true
+
+# The runtime, cfg-aliased like `chunkstore-grpc`'s `tonic`: a `--cfg madsim` build links
+# `madsim-tokio` *as* `tokio`, so the gateway's spawned tasks run under the simulator's seeded
+# scheduler (ADR-0009).
+[target.'cfg(not(madsim))'.dependencies]
+tokio.workspace = true
+
+[target.'cfg(madsim)'.dependencies]
+tokio = { package = "madsim-tokio", version = "0.2.30", features = [
+    "rt",
+    "macros",
+    "net",
+    "time",
+    "signal",
+    "sync",
+] }
 
 [dev-dependencies]
 wyrd-chunk-format.workspace = true
