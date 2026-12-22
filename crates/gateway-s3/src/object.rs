@@ -362,7 +362,7 @@ pub(crate) fn not_modified_response(
 }
 
 /// A `412 Precondition Failed` for a failing `If-Match`/`If-Unmodified-Since` gate.
-fn precondition_failed(request_id: RequestId) -> Response {
+pub(crate) fn precondition_failed(request_id: RequestId) -> Response {
     error_response(
         request_id,
         StatusCode::PRECONDITION_FAILED,
@@ -387,8 +387,9 @@ fn range_not_satisfiable(request_id: RequestId, size: u64) -> Response {
     response
 }
 
-/// The `404 NoSuchKey` an absent object answers with, shared by the GET/HEAD paths.
-fn no_such_key(request_id: RequestId) -> Response {
+/// The `404 NoSuchKey` an absent object answers with, shared by the GET/HEAD paths and by a
+/// copy whose source is absent.
+pub(crate) fn no_such_key(request_id: RequestId) -> Response {
     error_response(
         request_id,
         StatusCode::NOT_FOUND,
@@ -485,17 +486,32 @@ pub(crate) struct Conditionals<'a> {
 
 impl<'a> Conditionals<'a> {
     pub(crate) fn from_headers(headers: &'a axum::http::HeaderMap) -> Self {
-        // Inlined rather than a closure so each borrow's lifetime ties cleanly to `headers` (a
-        // closure returning a reference derived from a captured borrow trips lifetime inference).
+        Self::from_named(
+            headers,
+            [
+                "if-match",
+                "if-none-match",
+                "if-modified-since",
+                "if-unmodified-since",
+            ],
+        )
+    }
+
+    /// The same four preconditions under other header names, in the order `if-match`,
+    /// `if-none-match`, `if-modified-since`, `if-unmodified-since`: a copy carries them for its
+    /// source as `x-amz-copy-source-if-*` ([`COPY_SOURCE_CONDITIONS`](crate::copy::COPY_SOURCE_CONDITIONS)).
+    pub(crate) fn from_named(
+        headers: &'a axum::http::HeaderMap,
+        [if_match, if_none_match, if_modified_since, if_unmodified_since]: [&str; 4],
+    ) -> Self {
+        fn value<'h>(headers: &'h axum::http::HeaderMap, name: &str) -> Option<&'h str> {
+            headers.get(name).and_then(|v| v.to_str().ok())
+        }
         Self {
-            if_match: headers.get("if-match").and_then(|v| v.to_str().ok()),
-            if_none_match: headers.get("if-none-match").and_then(|v| v.to_str().ok()),
-            if_modified_since: headers
-                .get("if-modified-since")
-                .and_then(|v| v.to_str().ok()),
-            if_unmodified_since: headers
-                .get("if-unmodified-since")
-                .and_then(|v| v.to_str().ok()),
+            if_match: value(headers, if_match),
+            if_none_match: value(headers, if_none_match),
+            if_modified_since: value(headers, if_modified_since),
+            if_unmodified_since: value(headers, if_unmodified_since),
         }
     }
 }
@@ -517,7 +533,8 @@ pub(crate) enum Precondition {
 /// with no stored ETag (`etag == None`) fails a specific `If-Match` (no current entity-tag) and a
 /// record with no stored `modified` ignores the date conditionals — degrade safely, never panic.
 /// An unparsable date header is ignored (RFC 9110). `None` ⇒ no precondition fired; serve the
-/// object.
+/// object. A copy writes on this verdict, so it refuses both of those date cases itself
+/// ([`copy_object`](crate::copy::copy_object), #766).
 ///
 /// `modified` is the **shown** time, not the stored one: the caller caps it at the same clock
 /// reading `now_secs` ([`shown_modified`], #768), so `If-Modified-Since` / `If-Unmodified-Since`
@@ -676,6 +693,16 @@ pub(crate) fn etag_header(etag: &str) -> Option<HeaderValue> {
     } else {
         None
     }
+}
+
+/// The `Content-Type` a request declares for the object it writes, round-tripped verbatim on GET
+/// (ADR-0047). `None` if the client sent none (or a non-ASCII value): GET then falls back to
+/// `application/octet-stream`. Read by the object PUT, and by a copy that replaces the metadata.
+pub(crate) fn declared_content_type(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.to_string())
 }
 
 /// The `Content-Type` header value for a GET response. The stored `content_type` is the

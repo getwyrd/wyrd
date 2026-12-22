@@ -254,17 +254,6 @@ macro_rules! gw {
     };
 }
 
-/// `unsupported`: refused `501 NotImplemented`.
-const fn nimpl(operation: Operation, issue: u32, cites: &'static str) -> Row {
-    Row::unsupported(
-        operation,
-        issue,
-        501,
-        DeclaredCode::Code("NotImplemented"),
-        cites,
-    )
-}
-
 use Operation as Op;
 
 /// The multipart refusals came from the subresource denylist at `:410-422`.
@@ -275,7 +264,9 @@ use Operation as Op;
 /// `ListMultipartUploads` with #1193, `UploadPart` and `ListParts` with #1194, and
 /// `CompleteMultipartUpload` with #670. `CreateBucket` and `HeadBucket` moved to `supported, not
 /// checked (#735)` when #1221 served them, by the same precedent, `ListBuckets` and
-/// `GetBucketLocation` when #1222 served them, and `DeleteBucket` when #1224 served it.
+/// `GetBucketLocation` when #1222 served them, `DeleteBucket` when #1224 served it, and
+/// `CopyObject`, the last `unsupported` row, when #766 served it: a run probes no operation
+/// against this profile.
 const PRE_0_1_ROWS: &[Row] = &[
     Row::required(Op::PutObject, gw!("2008 (put_object_response :3401-3404)")),
     Row::required(Op::GetObject, gw!("2017 (serve_get :2469)")),
@@ -299,7 +290,11 @@ const PRE_0_1_ROWS: &[Row] = &[
     ),
     Row::required(Op::ListObjectsV2, gw!("1806-1808 (list-type=2 :868)")),
     Row::required(Op::ListObjects, gw!("1806-1808 (v1 shim :855)")),
-    nimpl(Op::CopyObject, 766, gw!("1865-1871 (x-amz-copy-source)")),
+    Row::not_checked(
+        Op::CopyObject,
+        735,
+        gw!("1865-1871 (x-amz-copy-source: CopyObject)"),
+    ),
     Row::not_checked(Op::CreateMultipartUpload, 750, gw!("1842-1849 (?uploads)")),
     Row::not_checked(Op::UploadPart, 750, gw!("1842-1849 (?partNumber&uploadId)")),
     Row::not_checked(

@@ -137,6 +137,19 @@ pub enum RangeOutcome {
     Unsatisfiable,
 }
 
+/// What one write committed ([`ObjectGateway::publish_object_streaming`]): the fields of the
+/// published object a caller cannot know before the commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedObject {
+    /// The committed object's ETag, unquoted, as [`ObjectGateway::put_object_streaming`]
+    /// answers it.
+    pub etag: String,
+    /// The publication time the commit **stored**, in epoch milliseconds (ADR-0047). It can be
+    /// later than the writer's clock: an overwrite is ordered after the version it replaced
+    /// (#768). `None` when the gateway reports none.
+    pub modified: Option<u64>,
+}
+
 /// Resolve a [`ByteRange`] against a known object `size` into a concrete `(offset, len)`
 /// span, clamping to the object as RFC 9110 §14.1.2 requires (an end past the last byte is
 /// truncated; a suffix larger than the object is the whole object). `None` when the range is
@@ -390,6 +403,37 @@ pub trait ObjectGateway: Send + Sync + 'static {
     ) -> impl Future<Output = Result<String>> + Send
     where
         S: Stream<Item = Result<Bytes>> + Send + Unpin + 'static;
+
+    /// [`put_object_streaming`](Self::put_object_streaming), answering what the write
+    /// **committed** ([`PublishedObject`]): the ETag, and the publication time as it is stored.
+    /// For a caller whose answer must describe the object it wrote (an S3 `CopyObject`, #766).
+    ///
+    /// The time is the one this write's own commit stored, never one read back after it: by
+    /// then another writer may have published, and the answer would describe that writer's
+    /// object. An implementer that keeps publication times overrides this. The default answers
+    /// `None` for a time `put_object_streaming` does not report, which the wire layer omits; it
+    /// never invents one.
+    fn publish_object_streaming<S>(
+        &self,
+        key: &str,
+        source: S,
+        declared_len: u64,
+        expected: ContentHash,
+        content_type: Option<String>,
+    ) -> impl Future<Output = Result<PublishedObject>> + Send
+    where
+        S: Stream<Item = Result<Bytes>> + Send + Unpin + 'static,
+    {
+        async move {
+            let etag = self
+                .put_object_streaming(key, source, declared_len, expected, content_type)
+                .await?;
+            Ok(PublishedObject {
+                etag,
+                modified: None,
+            })
+        }
+    }
 
     /// Read the object under `key` as its total length plus a bounded, chunk-at-a-time body
     /// stream (so a GET never materialises the whole object), or `None` if `key` has no

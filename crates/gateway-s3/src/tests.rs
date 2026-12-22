@@ -27,6 +27,7 @@ use crate::routing::{
     split_bucket_key, QueryRoute, QueryTarget,
 };
 
+mod copy;
 mod responses;
 mod routing;
 
