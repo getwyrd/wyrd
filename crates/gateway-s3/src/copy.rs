@@ -62,7 +62,7 @@ const DATE_CONDITIONS: [(&str, &str); 2] = [
     (IF_UNMODIFIED_SINCE, IF_MATCH),
 ];
 /// The preconditions on the destination, none of which this gateway serves.
-const DESTINATION_CONDITIONS: [&str; 2] = ["if-match", "if-none-match"];
+const DESTINATION_CONDITIONS: [&str; 3] = ["if-match", "if-none-match", "if-unmodified-since"];
 /// Whether the destination takes the source's metadata (`COPY`) or the request's (`REPLACE`).
 const METADATA_DIRECTIVE: &str = "x-amz-metadata-directive";
 
@@ -184,6 +184,17 @@ where
         .is_some()
     {
         return precondition_failed(request_id);
+    }
+
+    // A copy onto itself is committed against the version it read, told apart by its ETag and
+    // publication time. An object stored without them cannot be told from its replacement.
+    if source == object_key && (read.etag.is_none() || read.modified.is_none()) {
+        return error_response(
+            request_id,
+            StatusCode::NOT_IMPLEMENTED,
+            "NotImplemented",
+            "this object stores no version to copy it onto itself by; upload it again",
+        );
     }
 
     let content_type = if replace {

@@ -152,11 +152,12 @@ impl ObjectGateway for CopyGateway {
     }
 }
 
-/// A signed `PUT /b/to` through the real router with `extra` headers signed too, and the body
+/// A signed `PUT` of `path` through the real router with `extra` headers signed too, and the body
 /// that `body` makes from the seed signature and date (an `aws-chunked` body is signed from
 /// them); answers the response's head and its body.
 async fn signed_put<G>(
     gateway: Arc<G>,
+    path: &str,
     extra: &[(&str, &str)],
     payload_hash: &str,
     body: impl FnOnce(&str, &str) -> Vec<u8>,
@@ -173,7 +174,7 @@ where
     let amz_date = crate::sigv4::format_amz_date(SystemTime::now());
     let signed = crate::sigv4::sign_with_payload_hash_and_headers(
         "PUT",
-        "/b/to",
+        path,
         "",
         HOST,
         &amz_date,
@@ -190,7 +191,7 @@ where
     let body = body(seed, &amz_date);
     let mut request = axum::http::Request::builder()
         .method("PUT")
-        .uri("/b/to")
+        .uri(path)
         .header("host", HOST)
         .header("authorization", &signed.authorization)
         .header("x-amz-date", &signed.amz_date)
@@ -218,7 +219,7 @@ where
     let mut headers = vec![("x-amz-copy-source", "/b/source")];
     headers.extend_from_slice(extra);
     let empty = crate::crypto::hex(&crate::crypto::sha256(b""));
-    signed_put(gateway, &headers, &empty, |_, _| Vec::new()).await
+    signed_put(gateway, "/b/to", &headers, &empty, |_, _| Vec::new()).await
 }
 
 /// §2 and §3: the bytes, length, content type and the conditionals' ETag and time all come from
@@ -556,6 +557,7 @@ async fn an_aws_chunked_copy_is_served_only_when_it_frames_nothing() {
         let length = content.len().to_string();
         let (head, body) = signed_put(
             Arc::clone(&gateway),
+            "/b/to",
             &[
                 ("content-encoding", "aws-chunked"),
                 ("x-amz-copy-source", "/b/source"),
@@ -610,4 +612,26 @@ fn a_copy_source_is_decoded_once_and_split_at_its_first_slash() {
             parse_copy_source(raw)
         );
     }
+}
+
+/// A copy onto itself is committed against the version it read. A source with no publication
+/// time has no version to hold the commit to, so it is refused and nothing is written.
+#[tokio::test]
+async fn a_self_copy_of_an_object_without_a_version_is_501_and_writes_nothing() {
+    let gateway = CopyGateway::of_a_source_stamped(None);
+    let headers = [
+        ("x-amz-copy-source", "/b/source"),
+        ("x-amz-metadata-directive", "REPLACE"),
+    ];
+    let empty = crate::crypto::hex(&crate::crypto::sha256(b""));
+    let (head, body) = signed_put(
+        Arc::clone(&gateway),
+        "/b/source",
+        &headers,
+        &empty,
+        |_, _| Vec::new(),
+    )
+    .await;
+    assert_eq!(head.status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert!(gateway.written.lock().unwrap().is_empty());
 }

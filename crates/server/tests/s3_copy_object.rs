@@ -1275,7 +1275,11 @@ async fn a_copy_with_a_destination_condition_is_refused_and_changes_nothing() {
             .await;
         assert_eq!(reply.status, 200, "{}", reply.text());
     }
-    for (name, value) in [("if-none-match", "*"), ("if-match", "\"stale\"")] {
+    for (name, value) in [
+        ("if-none-match", "*"),
+        ("if-match", "\"stale\""),
+        ("if-unmodified-since", "Tue, 14 Nov 2023 22:13:19 GMT"),
+    ] {
         let copy =
             Request::copy(&format!("/{BUCKET}/src"), &format!("/{BUCKET}/dst")).signed(name, value);
         let reply = served.send(copy).await;
