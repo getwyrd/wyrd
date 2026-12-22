@@ -139,6 +139,20 @@ where
             &format!("`{name}` is not an HTTP date, such as `Sun, 06 Nov 1994 08:49:37 GMT`"),
         );
     }
+    // The evaluator takes its value as one tag, whatever it holds: a list naming the source's
+    // tag would read as a miss, and `if-none-match` would let the copy overwrite on it.
+    if let Some(name) = [IF_MATCH, IF_NONE_MATCH].into_iter().find(|name| {
+        headers
+            .get(*name)
+            .is_some_and(|v| !one_entity_tag(v.as_bytes()))
+    }) {
+        return error_response(
+            request_id,
+            StatusCode::BAD_REQUEST,
+            "InvalidArgument",
+            &format!("`{name}` must be one entity tag, or `*`"),
+        );
+    }
     // Both names are decoded, so every spelling of the destination compares equal to it. A copy
     // onto itself that keeps the metadata asks for nothing; S3 refuses it, and so does this.
     if source == object_key && !replace {
@@ -239,6 +253,21 @@ where
         Ok(published) => copy_result(&published),
         Err(err) => gateway_error_response(request_id, &source_fault(err)),
     }
+}
+
+/// Whether an ETag condition names one tag: `*`, or a tag, quoted or bare, possibly weak. A
+/// list, a stray quote or an empty value is not one.
+pub(crate) fn one_entity_tag(value: &[u8]) -> bool {
+    let value = value.trim_ascii();
+    let value = value.strip_prefix(b"W/").unwrap_or(value);
+    let tag = match value {
+        [b'"', tag @ .., b'"'] => tag,
+        tag => tag,
+    };
+    !tag.is_empty()
+        && !tag
+            .iter()
+            .any(|b| matches!(b, b'"' | b',') || b.is_ascii_whitespace())
 }
 
 /// The first date condition of a copy that names no instant, if any: its value is not text, or

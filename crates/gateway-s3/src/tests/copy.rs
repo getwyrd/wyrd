@@ -635,3 +635,29 @@ async fn a_self_copy_of_an_object_without_a_version_is_501_and_writes_nothing() 
     assert_eq!(head.status, StatusCode::NOT_IMPLEMENTED, "{body}");
     assert!(gateway.written.lock().unwrap().is_empty());
 }
+
+/// An ETag condition that is not one tag is refused, not judged: judged as one, a list holding
+/// the source's tag would pass `if-none-match` and overwrite the destination.
+#[tokio::test]
+async fn a_source_etag_condition_that_is_not_one_tag_is_400_and_writes_nothing() {
+    for name in [
+        "x-amz-copy-source-if-match",
+        "x-amz-copy-source-if-none-match",
+    ] {
+        for value in [
+            "\"50f7ce\", \"other\"",
+            "\"\"50f7ce\"\"",
+            "\"50f7ce",
+            "\"\"",
+        ] {
+            let gateway = CopyGateway::published(None);
+            let (head, body) = copy(Arc::clone(&gateway), &[(name, value)]).await;
+            assert_eq!(
+                head.status,
+                StatusCode::BAD_REQUEST,
+                "{name} {value}: {body}"
+            );
+            assert!(gateway.written.lock().unwrap().is_empty(), "{name} {value}");
+        }
+    }
+}
