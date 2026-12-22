@@ -11,8 +11,11 @@
 //! they can only sample.
 //!
 //! Each seed draws how many sweeps the run asks for, whether a fault is injected, at which
-//! request, and which fault that request can take. The properties, checked on every request and
-//! at the end:
+//! request, and which fault that request can take, and runs against two profiles: the one the
+//! tool ships, and [`REFUSING`], a test-local one. The run probes only the operations its profile
+//! declares unsupported, and the shipped profile declares none since #766 served `CopyObject`, so
+//! only a run against [`REFUSING`] covers the probes. The properties, checked on every request
+//! and at the end:
 //!
 //! * **Record before write.** A PUT, and a probe that names a key, is sent only once its key is
 //!   in the run's record ([`Endpoint::witness`] shows the endpoint the record before every
@@ -46,7 +49,8 @@ use futures_util::FutureExt as _;
 
 use super::{End, Endpoint, ListForm, ProbeBucket, Report, Selected, Smoke, Source};
 use crate::matrix::{
-    self, Arrived, Body, DeclaredCode, DeleteResult, Expected, Listed, Operation, Profile, Response,
+    self, Arrived, Body, DeclaredCode, DeleteResult, Expected, Listed, Operation, Profile,
+    Response, Row, VersionRange,
 };
 use crate::payload::Payload;
 use crate::s3::{ErrorCode, Probe};
@@ -707,24 +711,70 @@ struct Outcomes {
     state: State,
 }
 
+/// The profile the tool ships for an untagged build.
 fn profile() -> &'static Profile {
     matrix::select_reported(matrix::PROFILES, "0.0.0+git.0123abc").expect("a profile")
 }
 
-/// Run up to `sweeps` sweeps of the real lifecycle against a [`Sim`] faulting `fault_at`.
-fn simulate(seed: u64, sweeps: u64, fault_at: Option<(usize, u64)>) -> Outcomes {
-    simulate_with(seed, sweeps, fault_at, None)
+const REFUSING_ROWS: &[Row] = &[
+    Row::required(Operation::PutObject, "test"),
+    Row::required(Operation::GetObject, "test"),
+    Row::required(Operation::GetObjectRanged, "test"),
+    Row::required(Operation::GetObjectIfNoneMatchHit, "test"),
+    Row::required(Operation::GetObjectIfNoneMatchMiss, "test"),
+    Row::required(Operation::HeadObject, "test"),
+    Row::required(Operation::DeleteObject, "test"),
+    Row::required(Operation::DeleteObjects, "test"),
+    Row::required(Operation::ListObjectsV2, "test"),
+    Row::required(Operation::ListObjects, "test"),
+    Row::unsupported(
+        Operation::CopyObject,
+        766,
+        501,
+        DeclaredCode::Code("NotImplemented"),
+        "test",
+    ),
+    Row::unsupported(
+        Operation::CreateBucket,
+        511,
+        400,
+        DeclaredCode::Code("InvalidRequest"),
+        "test",
+    ),
+];
+
+/// A profile that refuses two operations: `CopyObject`, whose probe names a key, and
+/// `CreateBucket`, whose probe names a bucket. A run against it sends every kind of request
+/// there is.
+static REFUSING: Profile = Profile::new(
+    "refusing",
+    VersionRange {
+        from: None,
+        below: None,
+    },
+    REFUSING_ROWS,
+);
+
+/// Run up to `sweeps` sweeps of the real lifecycle, judged by `profile`, against a [`Sim`]
+/// faulting `fault_at`.
+fn simulate(
+    profile: &'static Profile,
+    seed: u64,
+    sweeps: u64,
+    fault_at: Option<(usize, u64)>,
+) -> Outcomes {
+    simulate_with(profile, seed, sweeps, fault_at, None)
 }
 
 /// [`simulate`], with `foreign` in the bucket before the run: a key under the run prefix the
 /// listing before any write missed.
 fn simulate_with(
+    profile: &'static Profile,
     seed: u64,
     sweeps: u64,
     fault_at: Option<(usize, u64)>,
     foreign: Option<&str>,
 ) -> Outcomes {
-    let profile = profile();
     let endpoint = Sim::new(profile, fault_at);
     if let Some(key) = foreign {
         let mut state = endpoint.state.borrow_mut();
@@ -783,25 +833,30 @@ fn simulate_with(
     }
 }
 
-/// Every property a seed's run is held to; the first broken, if any, named with its seed.
-fn check(seed: u64) -> Result<(), String> {
+/// Every property a seed's run against `profile` is held to; the first broken, if any, named
+/// with its seed.
+fn check(profile: &'static Profile, seed: u64) -> Result<(), String> {
     let mut draws = Draws(seed);
     let sweeps = 1 + draws.below(3);
     // One seed in eight runs clean.
     let faulted = draws.below(8) != 0;
     let fault_at = if faulted {
-        let clean = simulate(seed, sweeps, None);
+        let clean = simulate(profile, seed, sweeps, None);
         let requests = clean.state.log.len() as u64;
         Some((draws.below(requests) as usize, draws.next()))
     } else {
         None
     };
-    let run = simulate(seed, sweeps, fault_at);
+    let run = simulate(profile, seed, sweeps, fault_at);
     let state = &run.state;
     let say = |what: String| {
         Err(format!(
-            "seed {seed} ({} sweeps asked, fault {:?}): {what}\nreport:\n{}\nrequests: {:#?}",
-            run.sweeps_asked, state.injected, run.report, state.log
+            "seed {seed} against {} ({} sweeps asked, fault {:?}): {what}\nreport:\n{}\nrequests: {:#?}",
+            profile.name(),
+            run.sweeps_asked,
+            state.injected,
+            run.report,
+            state.log
         ))
     };
     if let Some(breach) = state.breaches.first() {
@@ -904,52 +959,122 @@ fn seeds() -> Vec<u64> {
 
 #[test]
 fn every_seeded_fault_keeps_the_record_stops_the_run_and_leaves_only_what_it_reports() {
-    let mut kinds = BTreeSet::new();
-    let mut faults = BTreeSet::new();
-    for seed in seeds() {
-        if let Err(why) = check(seed) {
-            panic!("{why}\nreplay: WYRD_VALIDATE_SIM_SEED={seed}");
-        }
-        // What the sweep reached, so a sweep that stops covering a fault shape fails.
-        let mut draws = Draws(seed);
-        let sweeps = 1 + draws.below(3);
-        if draws.below(8) != 0 {
-            let requests = simulate(seed, sweeps, None).state.log.len() as u64;
-            let at = (draws.below(requests) as usize, draws.next());
-            if let Some(injected) = simulate(seed, sweeps, Some(at)).state.injected {
-                kinds.insert(format!("{:?}", injected.sent.kind));
-                faults.insert(format!("{:?}", injected.fault));
+    // Every request kind a run against the profile sends. The shipped profile's sends neither a
+    // probe nor `ProbeBucket`, the listing after a refused `CreateBucket`, since it declares no
+    // operation unsupported (`Smoke::probes`). Beside them, how many fault shapes (an answer and
+    // an effect) those requests can take between them: four of the sixteen are a probe's alone.
+    let shipped = [
+        Kind::Put,
+        Kind::Get,
+        Kind::Head,
+        Kind::Range,
+        Kind::IfNoneMatch,
+        Kind::List,
+        Kind::DeleteOne,
+        Kind::DeleteMany,
+    ];
+    let refusing = [&shipped[..], &[Kind::Probe, Kind::ProbeBucket]].concat();
+    for (profile, sends, shapes) in [(profile(), &shipped[..], 12), (&REFUSING, &refusing, 16)] {
+        let mut kinds = BTreeSet::new();
+        let mut faults = BTreeSet::new();
+        for seed in seeds() {
+            if let Err(why) = check(profile, seed) {
+                panic!("{why}\nreplay: WYRD_VALIDATE_SIM_SEED={seed}");
+            }
+            // What the sweep reached, so a sweep that stops covering a fault shape fails.
+            let mut draws = Draws(seed);
+            let sweeps = 1 + draws.below(3);
+            if draws.below(8) != 0 {
+                let requests = simulate(profile, seed, sweeps, None).state.log.len() as u64;
+                let at = (draws.below(requests) as usize, draws.next());
+                let run = simulate(profile, seed, sweeps, Some(at));
+                if let Some(injected) = run.state.injected {
+                    kinds.insert(format!("{:?}", injected.sent.kind));
+                    faults.insert(format!("{:?}", injected.fault));
+                }
             }
         }
+        if std::env::var_os("WYRD_VALIDATE_SIM_SEED").is_none() {
+            let sent: BTreeSet<String> = sends.iter().map(|kind| format!("{kind:?}")).collect();
+            assert_eq!(
+                kinds,
+                sent,
+                "the sweep did not fault exactly the request kinds a run against {} sends",
+                profile.name()
+            );
+            assert!(
+                faults.len() >= shapes,
+                "the sweep of {} reached only {} fault shapes: {faults:?}",
+                profile.name(),
+                faults.len()
+            );
+        }
     }
-    if std::env::var_os("WYRD_VALIDATE_SIM_SEED").is_none() {
-        // Every request kind the shipping profile's run sends. `ProbeBucket`, the listing after
-        // a refused `CreateBucket` probe, is not among them since #1221: the `CreateBucket` row is
-        // `supported, not checked (#735)`, so its probe is never sent (`Smoke::probes`).
-        let sent: BTreeSet<String> = [
-            Kind::Put,
-            Kind::Get,
-            Kind::Head,
-            Kind::Range,
-            Kind::IfNoneMatch,
-            Kind::List,
-            Kind::Probe,
-            Kind::DeleteOne,
-            Kind::DeleteMany,
-        ]
-        .iter()
-        .map(|kind| format!("{kind:?}"))
-        .collect();
-        assert_eq!(
-            kinds, sent,
-            "the sweep did not fault exactly the request kinds the run sends"
-        );
-        assert!(
-            faults.len() >= 15,
-            "the sweep reached only {} fault shapes: {faults:?}",
-            faults.len()
-        );
-    }
+}
+
+/// One run of one sweep against [`REFUSING`], its request at `at` (picked from a clean run's
+/// log) answered as `draw` picks: exit FAIL naming `fatal`, that request the last, and the key
+/// the `CopyObject` probe named reported as left in place.
+fn probe_faulted(at: fn(&[Sent]) -> Option<usize>, draw: u64, fault: Fault, fatal: &str) {
+    let clean = simulate(&REFUSING, 0, 1, None);
+    assert_eq!(clean.status, EXIT_OK, "{}", clean.report);
+    let at = at(&clean.state.log).expect("a clean run sends the request");
+    let run = simulate(&REFUSING, 0, 1, Some((at, draw)));
+    let case = format!("{fault:?}\nreport:\n{}", run.report);
+    let injected = run.state.injected.as_ref().map(|i| (i.index, i.fault));
+    assert_eq!(injected, Some((at, fault)), "{case}");
+    assert_eq!(run.status, EXIT_FAIL, "{case}");
+    assert!(run.report.contains(&format!("fatal: {fatal}")), "{case}");
+    assert!(run.report.contains(&format!("FAIL — {fatal}")), "{case}");
+    assert_eq!(
+        run.state.log.len(),
+        at + 1,
+        "{case}: a request was sent after"
+    );
+    // Recorded before the probe, and never forgotten unproved.
+    assert!(run.left.contains(PROBED), "{case}: {:?}", run.left);
+}
+
+/// The key a run's first `CopyObject` probe names.
+const PROBED: &str = "sim-run/s1/probe-CopyObject";
+
+fn is_copy_probe(sent: &Sent) -> bool {
+    sent.kind == Kind::Probe && sent.keys == [PROBED]
+}
+
+#[test]
+fn a_refused_operation_answered_200_is_unexpected_support() {
+    probe_faulted(
+        |log| log.iter().position(is_copy_probe),
+        3,
+        (Says::Accepted, Does::Asked),
+        "unexpected-support on CopyObject: answered 200",
+    );
+}
+
+#[test]
+fn a_head_after_a_refused_probe_that_does_not_show_its_key_absent_is_fatal() {
+    // The `HEAD` after the probe, not the one before it that claimed the key: found there, the
+    // key was written though the run was told it was not; a 5xx is no answer about it.
+    let head_after = |log: &[Sent]| {
+        let probe = log.iter().position(is_copy_probe)?;
+        let after = log[probe..]
+            .iter()
+            .position(|sent| sent.kind == Kind::Head && sent.keys == [PROBED])?;
+        Some(probe + after)
+    };
+    probe_faulted(
+        head_after,
+        3,
+        (Says::Exists, Does::Asked),
+        "oracle on CopyObject: the key the refused CopyObject probe named: ",
+    );
+    probe_faulted(
+        head_after,
+        1,
+        (Says::ServerError, Does::Asked),
+        "protocol on CopyObject: the key the refused CopyObject probe named: ",
+    );
 }
 
 #[test]
@@ -958,7 +1083,8 @@ fn the_same_seed_replays_the_same_run() {
         let mut draws = Draws(seed);
         let sweeps = 1 + draws.below(3);
         let at = Some((draws.below(40) as usize, draws.next()));
-        let (one, two) = (simulate(seed, sweeps, at), simulate(seed, sweeps, at));
+        let run = || simulate(&REFUSING, seed, sweeps, at);
+        let (one, two) = (run(), run());
         assert_eq!(
             format!("{:?}{:?}", one.state.log, one.state.injected),
             format!("{:?}{:?}", two.state.log, two.state.injected),
@@ -1001,7 +1127,7 @@ fn a_key_already_there_that_the_guard_listing_missed_is_never_written_or_deleted
     for seed in 0..seeds {
         let mut draws = Draws(seed ^ 0xF0E1_D2C3);
         let sweeps = 1 + draws.below(3);
-        let clean = simulate(seed, sweeps, None);
+        let clean = simulate(&REFUSING, seed, sweeps, None);
         let creates = |sent: &Sent| matches!(sent.kind, Kind::Put | Kind::Probe);
         let written: Vec<String> = clean
             .state
@@ -1012,7 +1138,7 @@ fn a_key_already_there_that_the_guard_listing_missed_is_never_written_or_deleted
             .filter(|key| key.starts_with(PREFIX))
             .collect();
         let key = &written[draws.below(written.len() as u64) as usize];
-        let run = simulate_with(seed, sweeps, None, Some(key));
+        let run = simulate_with(&REFUSING, seed, sweeps, None, Some(key));
         let state = &run.state;
         let say = |what: &str| {
             format!(
@@ -1131,20 +1257,23 @@ fn the_profile_refuses_every_probe_the_simulation_answers() {
     // The simulation's right answer to a probe is its row's declared refusal; a profile whose
     // unsupported rows changed shape would make every clean run fail here first. A `supported,
     // not checked` row's probe is never sent (`Smoke::probes`), so the simulation never answers
-    // it: `CreateMultipartUpload` and `AbortMultipartUpload` since #668, `ListMultipartUploads`
-    // since #1193, `UploadPart` and `ListParts` since #1194, `CreateBucket` and `HeadBucket`
-    // since #1221, `ListBuckets` and `GetBucketLocation` since #1222.
-    let profile = profile();
-    for probe in super::probes(PREFIX, "src", &super::probe_bucket("sim-run")) {
-        let operation: Operation = super::operation_of(&probe);
-        let row = profile.row(operation).expect("a row");
+    // it: every probed operation of the shipped profile since #766 served `CopyObject`. The two
+    // [`REFUSING`] refuses are the ones the simulation does answer.
+    let probed = super::probes(PREFIX, "src", &super::probe_bucket("sim-run"));
+    let operations = || probed.iter().map(super::operation_of);
+    for operation in operations() {
+        let row = profile().row(operation).expect("a row");
         assert!(
             matches!(
                 row.expected,
                 Expected::Unsupported { .. } | Expected::SupportedNotChecked { .. }
             ),
             "{operation:?} is neither unsupported nor supported, not checked in {}",
-            profile.name()
+            profile().name()
         );
     }
+    let refused: Vec<Operation> = operations()
+        .filter(|&operation| REFUSING.row(operation).is_some())
+        .collect();
+    assert_eq!(refused, [Operation::CopyObject, Operation::CreateBucket]);
 }

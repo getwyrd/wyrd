@@ -1055,8 +1055,9 @@ impl ProbeCase {
     }
 }
 
-fn not_implemented() -> ErrorCode {
-    ErrorCode::Code("NotImplemented".to_string())
+/// What `CopyObject` answers a source that names no object (#766).
+fn no_such_key() -> ErrorCode {
+    ErrorCode::Code("NoSuchKey".to_string())
 }
 
 /// What `CreateBucket` answers a name S3's bucket-naming rules forbid (#1221).
@@ -1104,6 +1105,7 @@ fn probe_cases() -> Vec<ProbeCase> {
     };
     let with_upload_id = [("uploadId", UPLOAD_ID)];
     vec![
+        // Served since #766: the probed bucket exists, and holds no object at the source key.
         ProbeCase {
             copy_source: Some("validate/probe/source"),
             ..case(
@@ -1114,8 +1116,8 @@ fn probe_cases() -> Vec<ProbeCase> {
                 "PUT",
                 &object_path,
                 &[],
-                501,
-                not_implemented(),
+                404,
+                no_such_key(),
             )
         },
         case(

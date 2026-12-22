@@ -67,6 +67,7 @@ pub mod streaming;
 mod access_log;
 mod bucket;
 mod bulk_delete;
+mod copy;
 mod dates;
 mod dispatch;
 mod error;

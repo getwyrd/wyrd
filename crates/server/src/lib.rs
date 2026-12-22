@@ -12,12 +12,17 @@
 //! deferred.
 
 #![forbid(unsafe_code)]
+// The simulation build leaves out `cli` and `dserver` (they need real gRPC transport), so the
+// items only they call are unused there. The normal build still lints them.
+#![cfg_attr(madsim, allow(dead_code))]
 
+#[cfg(not(madsim))]
 pub mod cli;
 pub mod consistency_observable;
 pub mod consistency_workload;
 mod container_delete;
 pub mod custodian;
+#[cfg(not(madsim))]
 pub mod dserver;
 pub mod logging;
 mod multipart;
@@ -46,10 +51,10 @@ use wyrd_traits::{
 pub use wyrd_gateway_core::GatewayError;
 use wyrd_gateway_core::{
     resolve_byte_range, ByteRange, ContainerCreateAnswer, ContainerDeleteAnswer, ContainerGateway,
-    ContentHash, ListedContainer, ListedObject, MultipartAbortAnswer, MultipartCompleteAnswer,
-    MultipartCreateAnswer, MultipartGateway, MultipartListPartsAnswer, MultipartListUploadsAnswer,
-    MultipartUploadPartAnswer, NamedParts, ObjectGateway, ObjectMeta, ObjectRead, RangeOutcome,
-    RangeRead,
+    ContentHash, Generation, ListedContainer, ListedObject, MultipartAbortAnswer,
+    MultipartCompleteAnswer, MultipartCreateAnswer, MultipartGateway, MultipartListPartsAnswer,
+    MultipartListUploadsAnswer, MultipartUploadPartAnswer, NamedParts, ObjectGateway, ObjectMeta,
+    ObjectRead, PublishedObject, RangeOutcome, RangeRead,
 };
 
 /// The root inode every object key is bound under — a flat namespace at M0.
@@ -339,7 +344,9 @@ where
             content_type: None,
             modified: Some(now_millis()),
         };
-        self.commit_written(key, &plan, bucket.as_ref()).await
+        self.commit_written(key, &plan, bucket.as_ref(), None)
+            .await?;
+        Ok(())
     }
 
     /// The largest object one PUT can publish at this gateway's chunk size: one flat map of
@@ -390,20 +397,36 @@ where
     /// [`GatewayError::NoSuchContainer`] when the container has no record by then or a delete
     /// holds it ([`container_lost`](Self::container_lost)), and [`GatewayError::Conflict`]
     /// otherwise. `None` for a key in no container.
+    ///
+    /// Answers the `modified` the commit **stored**: the plan's own for a create, and for an
+    /// overwrite the plan's ordered after the prior's ([`metadata::ordered_modified`], #768). The
+    /// prior is the very record the winning commit required byte for byte, so this is the stored
+    /// value and needs no read after the commit, which could find a later writer's object.
     async fn commit_written(
         &self,
         key: &str,
         plan: &write::WritePlan,
         bucket: Option<&metadata::BucketPin>,
-    ) -> Result<()> {
-        let outcome = match metadata::NamePin::read(&*self.meta, ROOT, key).await? {
+        only: Option<&Generation>,
+    ) -> Result<Option<u64>> {
+        let proposed = plan.object_meta.modified;
+        let (outcome, stored) = match metadata::NamePin::read(&*self.meta, ROOT, key).await? {
             // What the id holds is read by id, and the id may have been issued to another
             // object since the key was read (#1246): a record is overwritten only under the
             // key's pin, and no record, or one that will not decode, is the key's fault only
             // if the key bound that very finding (`NamePin::prior`).
             Some(name) => match name.prior(&*self.meta).await? {
+                // The write was made from one version of the key and only replaces that one.
+                // The commit requires `prior` byte for byte, so this check holds through it.
+                metadata::NamedPrior::Record(prior)
+                    if only.is_some_and(|read| {
+                        read.etag != prior.etag || read.modified != prior.modified
+                    }) =>
+                {
+                    (CommitOutcome::Conflict, None)
+                }
                 metadata::NamedPrior::Record(prior) => {
-                    write::commit_named_overwrite(
+                    let outcome = write::commit_named_overwrite(
                         &*self.meta,
                         bucket,
                         &name,
@@ -411,13 +434,19 @@ where
                         plan,
                         now_millis(),
                     )
-                    .await?
+                    .await?;
+                    (
+                        outcome,
+                        metadata::ordered_modified(prior.modified, proposed),
+                    )
                 }
                 // The key has moved: the overwrite could only lose its pin, so it answers as
                 // the lost commit it would be.
-                metadata::NamedPrior::Moved => CommitOutcome::Conflict,
+                metadata::NamedPrior::Moved => (CommitOutcome::Conflict, None),
                 metadata::NamedPrior::Dangling => return Err(GatewayError::DanglingDirent.into()),
             },
+            // The version the write was made from is gone: creating would bring it back.
+            None if only.is_some() => (CommitOutcome::Conflict, None),
             None => {
                 // Allocate the inode from the SHARED store's `meta:next_inode` CAS allocator,
                 // exactly as the CLI cluster path does (`cli::cluster_store_put`) — never a
@@ -426,14 +455,23 @@ where
                 // no id an `inode:` record or a generation obligation is keyed by (#1247).
                 let inode_id =
                     wyrd_core::inode_alloc::allocate(&*self.meta, &mut AllocClock::new()).await?;
-                write::commit_create(&*self.meta, bucket, ROOT, key, inode_id, plan, now_millis())
-                    .await?
+                let outcome = write::commit_create(
+                    &*self.meta,
+                    bucket,
+                    ROOT,
+                    key,
+                    inode_id,
+                    plan,
+                    now_millis(),
+                )
+                .await?;
+                (outcome, proposed)
             }
         };
         match outcome {
             CommitOutcome::Committed => {
                 write::release(&*self.meta, plan).await?;
-                Ok(())
+                Ok(stored)
             }
             CommitOutcome::Conflict => self.lost_write(bucket).await,
         }
@@ -442,8 +480,9 @@ where
     /// The answer of a PUT that lost its commit, or stopped because it could only lose it:
     /// [`GatewayError::NoSuchContainer`] when `bucket`, the container it was written in, has no
     /// record by now or a delete holds it ([`container_lost`](Self::container_lost)), and
-    /// [`GatewayError::Conflict`] otherwise.
-    async fn lost_write(&self, bucket: Option<&metadata::BucketPin>) -> Result<()> {
+    /// [`GatewayError::Conflict`] otherwise. Always an `Err`, whatever the PUT would have
+    /// answered (`T`).
+    async fn lost_write<T>(&self, bucket: Option<&metadata::BucketPin>) -> Result<T> {
         match bucket {
             // The commit lost its container precondition if the record is gone or a delete
             // holds it: the container was removed (or is being removed) under the write,
@@ -609,41 +648,23 @@ fn random_u64() -> u64 {
         .finish()
 }
 
-/// `Gateway` **is** an [`ObjectGateway`] — the shared gateway seam (`wyrd-gateway-core`)
-/// the S3 wire surface (`wyrd-gateway-s3`) and any future front-door drive objects through
-/// (issue #364, T5-a). This impl maps the neutral seam onto the concrete write/read/delete
-/// paths; the wire layer never names `M`/`C`/`Co`. The `Send + Sync + 'static` bounds are
-/// what a networked front-door needs (it spawns the streaming-GET reader task).
-impl<M, C, Co> ObjectGateway for Gateway<M, C, Co>
+impl<M, C, Co> Gateway<M, C, Co>
 where
     M: MetadataStore + Send + Sync + 'static,
     C: PlacementChunkStore + Send + Sync + 'static,
     Co: Coordination + Send + Sync + 'static,
 {
-    /// PUT, **streaming**: store the object whose bytes arrive over `source` without ever
-    /// holding the whole object in memory — the "stream, don't buffer" invariant that closes
-    /// the `0015:789` OOM cliff on the wire surface (issue #364). Each `chunk_size` piece is
-    /// leased + written as it arrives ([`write::stream_write_data`]); only the
-    /// leased-but-uncommitted chunk **map** is retained until the final commit.
-    ///
-    /// `expected` is the content-integrity check the wire layer already authenticated the
-    /// body against (verified *before* this call runs, so a body is only ever read for an
-    /// authenticated request). The data phase is leased garbage until the commit, so a body
-    /// whose running SHA-256 does not match [`ContentHash::Expected`] is rejected **before**
-    /// it is published — the write never commits and the sweep reclaims it.
-    ///
-    /// `declared_len` is checked against the single-PUT ceiling **before `source` is polled**,
-    /// so an oversize PUT is refused from its headers with nothing read or written; the body
-    /// is then held to `declared_len` ([`DeclaredLengthSource`]), so no front door can stream
-    /// a flat map past `MAX_MAP_CHUNKS` refs by under-declaring (#671).
-    async fn put_object_streaming<S>(
+    /// The streaming PUT behind both publishing verbs of the [`ObjectGateway`] seam. `only` is
+    /// the version of `key` the commit may replace, `None` for whatever it holds.
+    async fn stream_publish<S>(
         &self,
         key: &str,
         source: S,
         declared_len: u64,
         expected: ContentHash,
         content_type: Option<String>,
-    ) -> Result<String>
+        only: Option<Generation>,
+    ) -> Result<PublishedObject>
     where
         S: futures_util::Stream<Item = Result<Bytes>> + Send + Unpin + 'static,
     {
@@ -689,8 +710,101 @@ where
             content_type,
             modified: Some(now_millis()),
         };
-        self.commit_written(key, &plan, Some(&bucket)).await?;
-        Ok(digest)
+        let modified = self
+            .commit_written(key, &plan, Some(&bucket), only.as_ref())
+            .await?;
+        Ok(PublishedObject {
+            etag: digest,
+            modified,
+        })
+    }
+}
+
+/// `Gateway` **is** an [`ObjectGateway`] — the shared gateway seam (`wyrd-gateway-core`)
+/// the S3 wire surface (`wyrd-gateway-s3`) and any future front-door drive objects through
+/// (issue #364, T5-a). This impl maps the neutral seam onto the concrete write/read/delete
+/// paths; the wire layer never names `M`/`C`/`Co`. The `Send + Sync + 'static` bounds are
+/// what a networked front-door needs (it spawns the streaming-GET reader task).
+impl<M, C, Co> ObjectGateway for Gateway<M, C, Co>
+where
+    M: MetadataStore + Send + Sync + 'static,
+    C: PlacementChunkStore + Send + Sync + 'static,
+    Co: Coordination + Send + Sync + 'static,
+{
+    /// PUT, **streaming**: store the object whose bytes arrive over `source` without ever
+    /// holding the whole object in memory — the "stream, don't buffer" invariant that closes
+    /// the `0015:789` OOM cliff on the wire surface (issue #364). Each `chunk_size` piece is
+    /// leased + written as it arrives ([`write::stream_write_data`]); only the
+    /// leased-but-uncommitted chunk **map** is retained until the final commit.
+    ///
+    /// `expected` is the content-integrity check the wire layer already authenticated the
+    /// body against (verified *before* this call runs, so a body is only ever read for an
+    /// authenticated request). The data phase is leased garbage until the commit, so a body
+    /// whose running SHA-256 does not match [`ContentHash::Expected`] is rejected **before**
+    /// it is published — the write never commits and the sweep reclaims it.
+    ///
+    /// `declared_len` is checked against the single-PUT ceiling **before `source` is polled**,
+    /// so an oversize PUT is refused from its headers with nothing read or written; the body
+    /// is then held to `declared_len` ([`DeclaredLengthSource`]), so no front door can stream
+    /// a flat map past `MAX_MAP_CHUNKS` refs by under-declaring (#671).
+    ///
+    /// This is [`publish_object_streaming`](Self::publish_object_streaming), answering its ETag.
+    async fn put_object_streaming<S>(
+        &self,
+        key: &str,
+        source: S,
+        declared_len: u64,
+        expected: ContentHash,
+        content_type: Option<String>,
+    ) -> Result<String>
+    where
+        S: futures_util::Stream<Item = Result<Bytes>> + Send + Unpin + 'static,
+    {
+        let published = self
+            .publish_object_streaming(key, source, declared_len, expected, content_type)
+            .await?;
+        Ok(published.etag)
+    }
+
+    /// The streaming PUT itself ([`put_object_streaming`](Self::put_object_streaming) states its
+    /// contract), answering the time its commit stored beside the ETag
+    /// ([`commit_written`](Self::commit_written)).
+    async fn publish_object_streaming<S>(
+        &self,
+        key: &str,
+        source: S,
+        declared_len: u64,
+        expected: ContentHash,
+        content_type: Option<String>,
+    ) -> Result<PublishedObject>
+    where
+        S: futures_util::Stream<Item = Result<Bytes>> + Send + Unpin + 'static,
+    {
+        self.stream_publish(key, source, declared_len, expected, content_type, None)
+            .await
+    }
+
+    async fn republish_object_streaming<S>(
+        &self,
+        key: &str,
+        source: S,
+        declared_len: u64,
+        content_type: Option<String>,
+        read: Generation,
+    ) -> Result<PublishedObject>
+    where
+        S: futures_util::Stream<Item = Result<Bytes>> + Send + Unpin + 'static,
+    {
+        let expected = ContentHash::Unverified;
+        self.stream_publish(
+            key,
+            source,
+            declared_len,
+            expected,
+            content_type,
+            Some(read),
+        )
+        .await
     }
 
     /// GET, **streaming**: resolve the object and return a body stream that reads it one
@@ -1621,6 +1735,141 @@ mod tests {
             .with_durability(EcScheme::None);
         gateway.lease_ttl_millis = lease_ttl_millis;
         gateway
+    }
+
+    /// A redb store under which a rival overtakes each publication the gateway makes: as soon as a
+    /// batch that writes an `inode:` record with an ETag commits, that record is stamped `RIVAL`
+    /// ms, as a later writer's object would be. Off until `armed`.
+    struct Overtaken {
+        inner: wyrd_metadata_redb::RedbMetadataStore,
+        armed: std::sync::atomic::AtomicBool,
+        /// The `modified` of each record the gateway committed, before the rival's.
+        committed: std::sync::Mutex<Vec<Option<u64>>>,
+    }
+
+    impl Overtaken {
+        const RIVAL: u64 = 4_102_444_800_000; // 2100-01-01
+    }
+
+    #[async_trait::async_trait]
+    impl MetadataStore for Overtaken {
+        async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+            self.inner.get(key).await
+        }
+
+        async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+            self.inner.scan(prefix).await
+        }
+
+        async fn scan_page(
+            &self,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: usize,
+        ) -> Result<wyrd_traits::ScanPage> {
+            self.inner.scan_page(prefix, after, limit).await
+        }
+
+        async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+            let published = batch
+                .puts
+                .iter()
+                .find(|(key, _)| key.starts_with(b"inode:"))
+                .cloned();
+            let outcome = self.inner.commit(batch).await?;
+            if let Some((key, value)) = published {
+                if outcome == CommitOutcome::Committed && self.armed.load(Ordering::SeqCst) {
+                    let mut record = metadata::decode::<metadata::InodeRecord>(&value)?;
+                    self.committed.lock().unwrap().push(record.modified);
+                    record.modified = Some(Self::RIVAL);
+                    let rival = WriteBatch::new().put(key, metadata::encode(&record));
+                    assert_eq!(self.inner.commit(rival).await?, CommitOutcome::Committed);
+                }
+            }
+            Ok(outcome)
+        }
+    }
+
+    /// #766 §3: a copy answers the time its own commit **stored**, which the wire cannot show (a
+    /// future time is shown as the present, in whole seconds). Over a prior stamped an hour ahead
+    /// that is `prior + 1`, not the time the write proposed; for a create it is the write's own
+    /// time. And it is never read back: here another writer overtakes each object the moment it
+    /// is committed, and its time is not the one answered.
+    #[test]
+    fn a_published_object_answers_the_time_its_own_commit_stored() {
+        pollster::block_on(async {
+            let store = Overtaken {
+                inner: wyrd_metadata_redb::RedbMetadataStore::in_memory().unwrap(),
+                armed: false.into(),
+                committed: Default::default(),
+            };
+            let gateway = slow_gateway_over(store, Duration::ZERO, Duration::ZERO, 30_000);
+            assert_eq!(
+                gateway.create_container("b").await.unwrap(),
+                ContainerCreateAnswer::Created
+            );
+            let publish = |key: &'static str, data: &'static [u8]| {
+                gateway.publish_object_streaming(
+                    key,
+                    futures_util::stream::iter([Ok(Bytes::from_static(data))]),
+                    data.len() as u64,
+                    ContentHash::Unverified,
+                    None,
+                )
+            };
+
+            // The prior: `b/over` as a gateway whose clock ran an hour ahead left it.
+            publish("b/over", b"the prior version").await.unwrap();
+            let prior = now_millis() + 60 * 60 * 1_000;
+            let name = metadata::NamePin::read(&*gateway.meta, ROOT, "b/over")
+                .await
+                .unwrap()
+                .expect("the prior is bound");
+            let metadata::NamedPrior::Record(mut record) =
+                name.prior(&*gateway.meta).await.unwrap()
+            else {
+                panic!("the prior has a record");
+            };
+            record.modified = Some(prior);
+            gateway
+                .meta
+                .commit(
+                    WriteBatch::new()
+                        .put(metadata::inode_key(name.inode()), metadata::encode(&record)),
+                )
+                .await
+                .unwrap();
+
+            gateway.meta.armed.store(true, Ordering::SeqCst);
+            let over = publish("b/over", b"copied").await.unwrap();
+            let before = now_millis();
+            let created = publish("b/new", b"copied").await.unwrap();
+            let after = now_millis();
+
+            let digest = hex(&Sha256::digest(b"copied"));
+            assert_eq!((over.etag, created.etag.clone()), (digest.clone(), digest));
+            assert_eq!(over.modified, Some(prior + 1), "ordered after the prior");
+            let stamp = created.modified.expect("a create is stamped");
+            assert!(
+                (before..=after).contains(&stamp),
+                "a create answers its own clock: {stamp} in {before}..={after}"
+            );
+            assert_eq!(
+                *gateway.meta.committed.lock().unwrap(),
+                [over.modified, created.modified],
+                "each answer is the `modified` of the record that write committed"
+            );
+            assert_eq!(
+                gateway
+                    .head_object("b/new")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .modified,
+                Some(Overtaken::RIVAL),
+                "the rival's object is what a read after the commit would have answered"
+            );
+        });
     }
 
     /// #560: the buffered PUT keeps its leases through a data phase longer than two TTLs, on the

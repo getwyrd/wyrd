@@ -450,7 +450,23 @@ pub fn overwrite_modified(
              until real time passes it or an operator corrects it",
         );
     }
-    Ok(Some(published.max(prior.saturating_add(1))))
+    Ok(ordered_modified(Some(prior), Some(published)))
+}
+
+/// The time an overwrite that **committed** over a version stamped `prior` has stored, from its
+/// publisher's `published`: the rule of [`overwrite_modified`], which commits by it, without
+/// that function's refusal and warning. It is for the caller that must report the stored time of
+/// its own commit (an S3 CopyObject answers `LastModified`, #766): given the `prior` the commit
+/// required and the time it proposed, this is what the commit stored, with no read after it that
+/// could show a later writer's object, and no second warning for a prior far ahead.
+///
+/// It judges nothing. An unstamped overwrite of a stamped version never commits
+/// ([`UnstampedOverwrite`]), so its `None` here is a time no record holds.
+pub fn ordered_modified(prior: Option<u64>, published: Option<u64>) -> Option<u64> {
+    match (prior, published) {
+        (Some(prior), Some(published)) => Some(published.max(prior.saturating_add(1))),
+        (_, published) => published,
+    }
 }
 
 /// Like [`commit_chunk_map_superseding`], but the overwrite CAS lands only if every chunk in
