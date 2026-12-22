@@ -266,7 +266,7 @@ The store's **read surface is two operations**, and the split is a durability re
 The same collaboration described in §5.1 as actor interaction, here in terms of
 the L4 mechanics it touches:
 
-1. **Intent** — client registers chunk IDs in the pending-chunk ledger with a lease. The chunks exist nowhere in the namespace.
+1. **Intent** — client registers chunk IDs in the pending-chunk ledger with a lease. The chunks exist nowhere in the namespace. Each chunk is leased as its data is dispatched, and the leases are renewed as the data path completes chunks, so a slow write that keeps progressing does not lose them mid-write (§6.1).
 2. **Data path** — client erasure-codes and writes fragments directly to D servers, which verify checksums. Failures here are harmless garbage.
 3. **Commit** — one atomic metadata mutation writes the chunk map + sets state `COMMITTED` + bumps the version, conditional on the prior version. **This is the atomicity.** Concurrent writers conflict here; exactly one wins.
 4. **Release** — delete the ledger entries. Crash between 3 and 4 leaves the ledger to a custodian sweep; crash before 3 leaves leased garbage for GC.

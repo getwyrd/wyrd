@@ -9,6 +9,16 @@
 //!    concurrent writers conflict here and exactly one wins.
 //! 4. **Release** — delete the ledger entries.
 //!
+//! The PUT paths run steps 1–2 **chunk by chunk**: each chunk is leased as its fragments are
+//! dispatched, and the in-flight leases are renewed as chunks complete, by one rule
+//! (`InFlightLeases`) shared by the buffered paths ([`lease_and_write`], at most
+//! [`BUFFERED_WRITE_WINDOW`] chunks at once) and the streaming path ([`stream_write_data`], one
+//! chunk at a time). A writer whose chunks keep completing less than half a TTL apart, and whose
+//! renewals each land before the earliest lease lapses, keeps its leases however long its data
+//! phase runs (issue #560); one that goes a TTL or more without completing a chunk loses them and
+//! fails closed, as does a buffered writer whose renewal lands at or past the earliest lease's
+//! expiry.
+//!
 //! A crash before step 3 leaves leased garbage; a crash between 3 and 4 leaves
 //! ledger entries. Both are reclaimed by [`sweep_expired_leases`], the
 //! test-invoked stand-in for the custodian GC. The steps are exposed
@@ -236,24 +246,37 @@ pub async fn intent(
 /// (committing with fewer than `n` and letting custodians backfill) is deferred to
 /// M3; M2 commits only after **all `n`** ack.
 pub async fn write_fragments(chunks: &impl PlacementChunkStore, plan: &WritePlan) -> Result<()> {
-    let puts = plan.chunks.iter().flat_map(|chunk| {
-        chunk.fragments.iter().map(move |(index, fragment)| {
-            let id = FragmentId {
-                chunk: chunk.id,
-                index: *index,
-            };
-            // Place the fragment at the D server its placement record names — the
-            // selector's distinct-domain choice once `place` has run, or the identity
-            // route otherwise. The default `put_fragment_at` of a single-authority
-            // store delegates to `put_fragment` (index-routed), so M0–M2 behaviour is
-            // preserved; a placement-aware fleet honours the chosen id.
-            let dserver = chunk
-                .placement
-                .get(*index as usize)
-                .copied()
-                .unwrap_or_else(|| DServerId::from(*index));
-            chunks.put_fragment_at(dserver, id, fragment.clone(), None)
-        })
+    let puts = plan
+        .chunks
+        .iter()
+        .map(|chunk| write_chunk_fragments(chunks, chunk));
+    futures_util::future::try_join_all(puts).await?;
+    Ok(())
+}
+
+/// Phase 2 for **one** chunk: write its fragments as a concurrent fan-out and join on every
+/// one, failing on the first put that fails ([`write_fragments`] runs this for every chunk at
+/// once; the PUT paths run it chunk by chunk).
+async fn write_chunk_fragments(
+    chunks: &impl PlacementChunkStore,
+    chunk: &PlannedChunk,
+) -> Result<()> {
+    let puts = chunk.fragments.iter().map(|(index, fragment)| {
+        let id = FragmentId {
+            chunk: chunk.id,
+            index: *index,
+        };
+        // Place the fragment at the D server its placement record names — the
+        // selector's distinct-domain choice once `place` has run, or the identity
+        // route otherwise. The default `put_fragment_at` of a single-authority
+        // store delegates to `put_fragment` (index-routed), so M0–M2 behaviour is
+        // preserved; a placement-aware fleet honours the chosen id.
+        let dserver = chunk
+            .placement
+            .get(*index as usize)
+            .copied()
+            .unwrap_or_else(|| DServerId::from(*index));
+        chunks.put_fragment_at(dserver, id, fragment.clone(), None)
     });
     futures_util::future::try_join_all(puts).await?;
     Ok(())
@@ -394,15 +417,109 @@ pub async fn release(meta: &impl MetadataStore, plan: &WritePlan) -> Result<()> 
     Ok(())
 }
 
+/// How many chunks a buffered PUT's data phase writes at once ([`lease_and_write`]).
+///
+/// The bound is what lets a slow write's progress reach the lease rule. A backend that shares
+/// its bandwidth between every write in flight finishes them together, so an unbounded fan-out
+/// completes its first chunk only when nearly the whole object is written: no renewal can run
+/// before then, and an object that takes longer than the TTL loses its leases however steadily
+/// its bytes move (issue #560). With eight chunks in flight, a chunk completes at least every
+/// time the backend moves eight chunks. At the gateway's 1 MiB chunk, RS(6,3) and 30 s lease,
+/// eight chunks are 12 MiB on the wire, so a backend sustaining about 0.8 MiB/s completes them
+/// inside the half TTL the rule needs.
+///
+/// The cost is latency: each chunk's fragments still fan out at once, but the chunks go out in
+/// windows, so a latency-bound backend takes about `⌈chunks / 8⌉` round trips instead of one.
+/// At the largest single PUT the gateway publishes, 158 chunks (`MAX_MAP_CHUNKS`), that is 20
+/// round trips.
+pub const BUFFERED_WRITE_WINDOW: usize = 8;
+
+/// Phases 1–2 (Intent + Data) of a buffered `plan`, keeping the write's pending leases live by
+/// the rule every PUT path keeps them by (`InFlightLeases`).
+///
+/// At most [`BUFFERED_WRITE_WINDOW`] chunks are written at once. Each chunk is leased from its
+/// own dispatch instant just before its fragments fan out, and the next chunk is dispatched as
+/// one completes. A chunk whose fragments are all acknowledged is a **progress point**: there,
+/// once half a TTL has passed since the leases were last stamped, every lease the write holds
+/// (the chunks written and the chunks still in flight) is renewed a fresh `lease_ttl_millis`
+/// ahead.
+///
+/// So a write whose chunks complete less than half a TTL apart, and whose renewals each land
+/// before the earliest lease it holds lapses, keeps every lease live through its data phase,
+/// however long that runs, and its last chunk completes with at least half a TTL
+/// left on every lease (issue #560). A write that goes a TTL or more without completing a chunk
+/// loses its leases: renewal never revives a lapsed or swept lease ([`metadata::renew_pending`],
+/// issue #490), and a renewal counts only if `now_fn` still reads short of the earliest lease's
+/// expiry once it has landed. A gap between half a TTL and a TTL may lose them.
+///
+/// `now_fn` is the write's one clock. It is read at each lease, at each completed chunk, and
+/// again after each renewal lands, and the caller commits at its next reading. Returns
+/// [`CommitOutcome::Committed`] once every chunk is leased and written. Returns
+/// [`CommitOutcome::Conflict`] when a renewal found a lease already lapsed or swept, or landed at
+/// or past the earliest lease's expiry. The write stops there: it leases and dispatches no
+/// further chunk, and it waits out the chunks already in flight before it answers. The leases it
+/// took are left for the sweep, and the caller must not commit after a `Conflict`.
+///
+/// Waiting them out keeps the end of the write where it was before #560: when this returns, no
+/// fragment write it started is still running, as when every chunk completes, and as on the
+/// streaming path, which has nothing in flight between two chunks. Each of those writes was
+/// already sent when the renewal ran, and the wait is bounded as every fragment write's await is,
+/// by the chunk store. A fragment write that fails is returned as its error, at once, as
+/// [`write_fragments`] returns it.
+pub async fn lease_and_write(
+    meta: &impl MetadataStore,
+    chunks: &impl PlacementChunkStore,
+    plan: &WritePlan,
+    mut now_fn: impl FnMut() -> u64,
+    lease_ttl_millis: u64,
+) -> Result<CommitOutcome> {
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+
+    let mut leases = InFlightLeases::new(lease_ttl_millis);
+    let mut queued = plan.chunks.iter();
+    // The chunks being written, polled together on this one task (no spawn), so the order they
+    // complete in is the backend's, and seed-driven under simulation (ADR-0009).
+    let mut writing = FuturesUnordered::new();
+    loop {
+        // Fill the window: lease each next chunk, then start its fan-out.
+        while writing.len() < BUFFERED_WRITE_WINDOW {
+            let Some(chunk) = queued.next() else {
+                break;
+            };
+            leases.lease(meta, chunk.id, now_fn()).await?;
+            writing.push(write_chunk_fragments(chunks, chunk));
+        }
+        let Some(written) = writing.next().await else {
+            return Ok(CommitOutcome::Committed);
+        };
+        written?;
+        // A chunk completed: the progress point at which the leases are renewed, if due. A
+        // refusal, or a renewal that landed too late to count, stops the write before another
+        // chunk is leased or dispatched. The chunks already in flight are waited out rather than
+        // dropped, so none of their writes is still running once the write has answered.
+        let now = now_fn();
+        if leases.renew_if_due(meta, now, &mut now_fn).await? != CommitOutcome::Committed {
+            while let Some(written) = writing.next().await {
+                written?;
+            }
+            return Ok(CommitOutcome::Conflict);
+        }
+    }
+}
+
 /// Write a brand-new object end to end (the four phases in order). `now_fn` is the
-/// caller's clock (a closure, exactly as [`stream_write_data`] takes one): it is read
-/// once to stamp the lease (expiring `lease_ttl_millis` later) and read AGAIN at the
+/// caller's clock (a closure, exactly as [`stream_write_data`] takes one): the data
+/// phase ([`lease_and_write`]) reads it to lease each chunk (expiring `lease_ttl_millis`
+/// later) and to renew the leases as chunks complete, and it is read AGAIN at the
 /// commit point, so the lease-conditional create (issue #490) is evaluated against the
 /// commit's own instant. A single fixed instant would make the guard a tautology —
 /// `lease_expiry = t + ttl` compared against the same `t` can never read as lapsed, no
 /// matter how long the data phase or the caller stalled, and the helper would publish
-/// over bytes the custodian GC is already free to reclaim. The ledger is released only
-/// on a winning commit; a losing commit leaves leased garbage for the sweep.
+/// over bytes the custodian GC is already free to reclaim. A write that goes a TTL or
+/// more without completing a chunk, or whose renewal lands at or past the earliest
+/// lease's expiry, stops there and answers [`CommitOutcome::Conflict`] without
+/// committing. The ledger is released only on a winning commit; a losing commit leaves
+/// leased garbage for the sweep.
 ///
 /// **The bucket.** A `name` under the bucket root names a bucket by its first segment
 /// ([`metadata::bucket_of`]), and the create carries that bucket's precondition in its own
@@ -430,8 +547,11 @@ pub async fn write_new_object(
 ) -> Result<CommitOutcome> {
     let bucket = pin_name(meta, parent, name).await?;
     let plan = plan_write(data, chunk_size, scheme, next_id)?;
-    intent(meta, &plan, now_fn() + lease_ttl_millis).await?;
-    write_fragments(chunks, &plan).await?;
+    if lease_and_write(meta, chunks, &plan, &mut now_fn, lease_ttl_millis).await?
+        != CommitOutcome::Committed
+    {
+        return Ok(CommitOutcome::Conflict);
+    }
     let outcome = commit_create(
         meta,
         bucket.as_ref(),
@@ -478,9 +598,9 @@ async fn pin_name(
 /// the boxed `Result`) when the topology offers fewer than `n` distinct domains —
 /// the write fails closed rather than collide domains.
 ///
-/// `now_fn` is read twice — lease stamp, then commit instant — for the same
-/// lease-liveness reason as [`write_new_object`], and the create carries the bucket precondition
-/// of `name`'s bucket as [`write_new_object`]'s does.
+/// `now_fn` is read by the data phase ([`lease_and_write`]) to lease and renew, then again at
+/// the commit instant, for the same lease-liveness reason as [`write_new_object`], and the create
+/// carries the bucket precondition of `name`'s bucket as [`write_new_object`]'s does.
 #[allow(clippy::too_many_arguments)]
 pub async fn write_new_object_placed(
     meta: &impl MetadataStore,
@@ -499,8 +619,11 @@ pub async fn write_new_object_placed(
     let bucket = pin_name(meta, parent, name).await?;
     let mut plan = plan_write(data, chunk_size, scheme, next_id)?;
     plan.place(topology)?;
-    intent(meta, &plan, now_fn() + lease_ttl_millis).await?;
-    write_fragments(chunks, &plan).await?;
+    if lease_and_write(meta, chunks, &plan, &mut now_fn, lease_ttl_millis).await?
+        != CommitOutcome::Committed
+    {
+        return Ok(CommitOutcome::Conflict);
+    }
     let outcome = commit_create(
         meta,
         bucket.as_ref(),
@@ -517,70 +640,151 @@ pub async fn write_new_object_placed(
     Ok(outcome)
 }
 
-/// Intent + Data for **one** chunk, streaming: lease the chunk id then fan its
-/// fragments out (the same per-chunk `intent`→`write_fragments` the whole-object path
-/// runs, `write.rs`). Returns the chunk's metadata with its fragment **bytes dropped**
-/// — they are already written, so only the id/scheme/len/placement is retained for the
-/// commit, keeping the streaming write's resident footprint at one chunk (issue #364,
-/// `0015:789`).
-async fn intent_and_write_chunk(
-    meta: &impl MetadataStore,
-    chunks: &impl PlacementChunkStore,
-    scheme: EcScheme,
-    id: ChunkId,
-    piece: &[u8],
-    lease_expiry_millis: u64,
-) -> Result<PlannedChunk> {
-    let fragments = encode_chunk(scheme, id, piece)?;
-    // Identity placement (`index` → D-server `index`), the M0–M2 `index % n` route —
-    // the streaming path does not run the failure-domain selector (a later refinement).
-    let placement: Vec<DServerId> = (0..fragments.len() as u64).collect();
-    metadata::put_pending(
-        meta,
-        id,
-        &PendingEntry {
-            lease_expiry_millis,
-            owner: None,
-            staged: None,
-        },
-    )
-    .await?;
-    let puts = fragments.iter().map(|(index, fragment)| {
-        let frag_id = FragmentId {
-            chunk: id,
-            index: *index,
-        };
-        let dserver = placement
-            .get(*index as usize)
-            .copied()
-            .unwrap_or_else(|| DServerId::from(*index));
-        chunks.put_fragment_at(dserver, frag_id, fragment.clone(), None)
-    });
-    futures_util::future::try_join_all(puts).await?;
-    Ok(PlannedChunk {
-        id,
-        scheme,
-        len: piece.len() as u64,
-        // Bytes already written and dropped — the commit needs only `chunk_refs()`.
-        fragments: Vec::new(),
-        placement,
-    })
+/// The pending leases one PUT's data phase holds, and the **one rule** every PUT path keeps
+/// them by: the buffered paths ([`lease_and_write`], behind [`write_new_object`],
+/// [`write_new_object_placed`] and the gateway's buffered PUT) and the streaming path
+/// ([`stream_write_data`]) alike.
+///
+/// Because a PUT commits only after its *last* chunk is written, an early chunk's fragments are
+/// protected from the custodian **GC** solely by its pending lease — they are in no committed
+/// chunk map yet, so GC's committed reference set does not cover them
+/// (`custodian::gc::reconcile`). A single start-of-upload deadline stamped on every chunk let a
+/// slow upload run past it: the GC would reclaim the early chunks as *expired* garbage before
+/// the commit (issue #364 durability finding 2), and the lease-conditional commit (issue #490)
+/// refused every such write however steadily it progressed (issue #560). So each chunk is
+/// leased from its own write instant ([`lease`](Self::lease)), and at each **progress point**
+/// the leases are renewed a fresh TTL ahead once half a TTL has passed since they were last
+/// stamped ([`renew_if_due`](Self::renew_if_due)). A progress point is a chunk the write is done
+/// with: the buffered paths renew as each chunk's fragments are all acknowledged, the streaming
+/// path as each next chunk arrives (its previous chunk written).
+///
+/// Progress points less than half a TTL apart therefore keep every lease live, provided each
+/// renewal lands before the earliest lease lapses (below). A stall of a TTL
+/// or more between two of them always lapses the leases — a genuinely dead upload the sweep
+/// should reap — and a stall between half a TTL and a TTL may.
+///
+/// A renewal counts only if it **landed while every lease was still live**. The renewal judges
+/// the leases at the progress point's instant, but its reads and its batch take time, and the
+/// batch may land after the earliest lease lapsed: by then the custodian GC may have read that
+/// lease as expired and begun deleting the chunk's fragments, and because GC deletes a chunk's
+/// pending entry only after its fragments, the batch's preconditions still hold and it lands.
+/// So once a renewal has applied, the write's clock is read again: a reading still short of the
+/// earliest deadline proves every lease was live when the batch landed, and any later reading
+/// fails the write closed, exactly as a refused renewal does. The entries the late batch extended
+/// are left for the sweep, which reaps them once their new expiry passes. The buffered paths
+/// read their clock again there. The streaming path, which reads its clock once per chunk, passes
+/// the progress point's own instant instead, so it does not catch a late renewal yet.
+///
+/// It owns no clock: each caller passes instants from, and the reading after a renewal is taken
+/// on, the one clock its write stamps, renews and commits on (`now_fn`).
+struct InFlightLeases {
+    /// The chunk ids leased-but-not-yet-committed by this PUT.
+    leased: Vec<ChunkId>,
+    /// The instant at or after which the next progress point renews them: half a TTL after they
+    /// were last stamped.
+    renew_at: u64,
+    /// The earliest expiry among the leases this PUT holds: the instant at which the first of
+    /// them lapses, and the deadline a renewal must land before.
+    lapses_at: u64,
+    lease_ttl_millis: u64,
 }
 
-/// Lease + write one streaming chunk, first **renewing the in-flight leases** written so
-/// far if the clock has advanced past `renew_at`.
+impl InFlightLeases {
+    fn new(lease_ttl_millis: u64) -> Self {
+        Self {
+            leased: Vec::new(),
+            renew_at: 0,
+            lapses_at: u64::MAX,
+            lease_ttl_millis,
+        }
+    }
+
+    /// At a progress point at `now_millis`: once the renewal clock has come due, renew every
+    /// lease this PUT holds to expire `lease_ttl_millis` after `now_millis`; before then, do
+    /// nothing.
+    ///
+    /// Renewal is CONDITIONAL: it refuses ([`CommitOutcome::Conflict`], nothing written) if a
+    /// lease was swept or has already lapsed. A lapsed lease is dead — resurrecting it would let
+    /// this PUT commit an inode over fragments the GC is free to reclaim (issue #490) — so on a
+    /// `Conflict` the caller stops BEFORE anything more is written toward the commit.
+    ///
+    /// `then` reads the same clock as `now_millis` came from, once the renewal has applied. A
+    /// reading at or past the earliest lease's expiry also answers `Conflict`: the renewal may
+    /// have landed on a lease that had already lapsed (see [`InFlightLeases`]), so the caller
+    /// stops just as it does at a refusal.
+    async fn renew_if_due(
+        &mut self,
+        meta: &impl MetadataStore,
+        now_millis: u64,
+        then: impl FnOnce() -> u64,
+    ) -> Result<CommitOutcome> {
+        if self.leased.is_empty() || now_millis < self.renew_at {
+            return Ok(CommitOutcome::Committed);
+        }
+        let renewed_to = now_millis + self.lease_ttl_millis;
+        let outcome = metadata::renew_pending(
+            meta,
+            &self.leased,
+            now_millis,
+            &PendingEntry {
+                lease_expiry_millis: renewed_to,
+                owner: None,
+                staged: None,
+            },
+        )
+        .await?;
+        if outcome != CommitOutcome::Committed {
+            return Ok(outcome);
+        }
+        // The batch applied at some instant before this reading. Still short of the earliest
+        // deadline, every lease was live when it landed; at or past it (the sweep reaps at
+        // `expiry <= now`), the batch may have extended a lease that had lapsed under it.
+        if then() >= self.lapses_at {
+            return Ok(CommitOutcome::Conflict);
+        }
+        self.renew_at = now_millis + self.lease_ttl_millis / 2;
+        self.lapses_at = renewed_to;
+        Ok(CommitOutcome::Committed)
+    }
+
+    /// Phase 1 for one chunk: lease `id` from its own write instant `now_millis`, before its
+    /// fragments are written. The PUT's first lease arms the renewal clock half a TTL out.
+    async fn lease(
+        &mut self,
+        meta: &impl MetadataStore,
+        id: ChunkId,
+        now_millis: u64,
+    ) -> Result<()> {
+        let expiry = now_millis + self.lease_ttl_millis;
+        metadata::put_pending(
+            meta,
+            id,
+            &PendingEntry {
+                lease_expiry_millis: expiry,
+                owner: None,
+                staged: None,
+            },
+        )
+        .await?;
+        if self.leased.is_empty() {
+            self.renew_at = now_millis + self.lease_ttl_millis / 2;
+        }
+        // The earliest expiry is the first lease's, unless the caller's clock stepped back.
+        self.lapses_at = self.lapses_at.min(expiry);
+        self.leased.push(id);
+        Ok(())
+    }
+}
+
+/// Lease + write one streaming chunk at `now_millis`, the arrival of a chunk being the
+/// streaming path's progress point: first **renew the in-flight leases** written so far if
+/// they are due ([`InFlightLeases`]), then lease this chunk and fan its fragments out. A
+/// refused renewal aborts the upload with [`WriteError::LeaseLapsed`] before this chunk is
+/// encoded or written.
 ///
-/// Because a streaming PUT commits only after its *last* chunk arrives, an early chunk's
-/// fragments are protected from the custodian **GC** solely by its pending lease — they are
-/// in no committed chunk map yet, so GC's committed reference set does not cover them
-/// (`custodian::gc::reconcile`). A single start-of-upload deadline stamped on every chunk
-/// (the prior behaviour) let a slow authenticated upload run past it, so the GC would reclaim
-/// the early chunks as *expired* garbage before the commit and publish an object with missing
-/// fragments (issue #364 durability finding 2). Renewing keeps every in-flight lease a fresh
-/// TTL ahead of the most recent write, and the new chunk is stamped from its own write time.
-/// A stall longer than the TTL *between* two chunks still lapses — a genuinely dead upload the
-/// sweep should reap.
-#[allow(clippy::too_many_arguments)]
+/// Returns the chunk's metadata with its fragment **bytes dropped** — they are already
+/// written, so only the id/scheme/len/placement is retained for the commit, keeping the
+/// streaming write's resident footprint at one chunk (issue #364, `0015:789`).
 async fn lease_write_chunk(
     meta: &impl MetadataStore,
     chunks: &impl PlacementChunkStore,
@@ -588,48 +792,33 @@ async fn lease_write_chunk(
     id: ChunkId,
     piece: &[u8],
     now_millis: u64,
-    lease_ttl_millis: u64,
-    leased: &mut Vec<ChunkId>,
-    renew_at: &mut u64,
+    leases: &mut InFlightLeases,
 ) -> Result<PlannedChunk> {
-    if !leased.is_empty() && now_millis >= *renew_at {
-        // Renewal is CONDITIONAL: it refuses (Conflict) if an in-flight lease was swept or has
-        // already lapsed. A lapsed lease is dead — resurrecting it would let this upload commit
-        // an inode over fragments the GC is free to reclaim (issue #490). Abort the upload
-        // BEFORE the next chunk is written toward commit, rather than publish missing fragments.
-        let outcome = metadata::renew_pending(
-            meta,
-            leased,
-            now_millis,
-            &PendingEntry {
-                lease_expiry_millis: now_millis + lease_ttl_millis,
-                owner: None,
-                staged: None,
-            },
-        )
-        .await?;
-        if outcome != CommitOutcome::Committed {
-            return Err(WriteError::LeaseLapsed {
-                chunks: leased.clone(),
-            }
-            .into());
+    // The streaming path reads its clock once per chunk, as it did before #560, which leaves it
+    // unchanged: the reading a renewal is checked against is this progress point's own instant,
+    // which `renew_pending` has just judged short of every expiry. So, unlike the buffered paths
+    // (`lease_and_write`), it does not yet catch a renewal that lands after its deadline.
+    if leases.renew_if_due(meta, now_millis, || now_millis).await? != CommitOutcome::Committed {
+        return Err(WriteError::LeaseLapsed {
+            chunks: leases.leased.clone(),
         }
-        *renew_at = now_millis + lease_ttl_millis / 2;
+        .into());
     }
-    let planned = intent_and_write_chunk(
-        meta,
-        chunks,
-        scheme,
+    let fragments = encode_chunk(scheme, id, piece)?;
+    // Identity placement (`index` → D-server `index`), the M0–M2 `index % n` route —
+    // the streaming path does not run the failure-domain selector (a later refinement).
+    let placement: Vec<DServerId> = (0..fragments.len() as u64).collect();
+    let mut planned = PlannedChunk {
         id,
-        piece,
-        now_millis + lease_ttl_millis,
-    )
-    .await?;
-    if leased.is_empty() {
-        // First chunk of the upload: arm the renewal clock half a TTL out.
-        *renew_at = now_millis + lease_ttl_millis / 2;
-    }
-    leased.push(id);
+        scheme,
+        len: piece.len() as u64,
+        fragments,
+        placement,
+    };
+    leases.lease(meta, id, now_millis).await?;
+    write_chunk_fragments(chunks, &planned).await?;
+    // Bytes already written and dropped — the commit needs only `chunk_refs()`.
+    planned.fragments = Vec::new();
     Ok(planned)
 }
 
@@ -672,10 +861,8 @@ where
 
     let chunk_size = chunk_size.max(1);
     let mut planned: Vec<PlannedChunk> = Vec::new();
-    // The chunk ids leased-but-not-yet-committed by this upload, and the next logical
-    // instant at which to renew their leases (half a TTL ahead of the most recent write).
-    let mut leased: Vec<ChunkId> = Vec::new();
-    let mut renew_at: u64 = 0;
+    // The chunk ids leased-but-not-yet-committed by this upload, and when to renew them.
+    let mut leases = InFlightLeases::new(lease_ttl_millis);
     let mut size: u64 = 0;
     let mut buf: Vec<u8> = Vec::with_capacity(chunk_size);
 
@@ -689,18 +876,8 @@ where
             if buf.len() == chunk_size {
                 let id = next_id();
                 planned.push(
-                    lease_write_chunk(
-                        meta,
-                        chunks,
-                        scheme,
-                        id,
-                        &buf,
-                        now_fn(),
-                        lease_ttl_millis,
-                        &mut leased,
-                        &mut renew_at,
-                    )
-                    .await?,
+                    lease_write_chunk(meta, chunks, scheme, id, &buf, now_fn(), &mut leases)
+                        .await?,
                 );
                 size += buf.len() as u64;
                 buf.clear();
@@ -709,20 +886,8 @@ where
     }
     if !buf.is_empty() {
         let id = next_id();
-        planned.push(
-            lease_write_chunk(
-                meta,
-                chunks,
-                scheme,
-                id,
-                &buf,
-                now_fn(),
-                lease_ttl_millis,
-                &mut leased,
-                &mut renew_at,
-            )
-            .await?,
-        );
+        planned
+            .push(lease_write_chunk(meta, chunks, scheme, id, &buf, now_fn(), &mut leases).await?);
         size += buf.len() as u64;
     }
 
@@ -849,3 +1014,135 @@ impl std::fmt::Display for WriteError {
 }
 
 impl std::error::Error for WriteError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use wyrd_traits::{ChunkStore, Health};
+
+    const TTL: u64 = 1_000;
+
+    /// A chunk store whose writes each take logical time on one shared clock: the first takes
+    /// `first`, every later one `step`. It counts the writes and keeps no bytes.
+    struct Ticking {
+        clock: Arc<AtomicU64>,
+        first: u64,
+        step: u64,
+        puts: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ChunkStore for Ticking {
+        async fn put_fragment(
+            &self,
+            _id: FragmentId,
+            _fragment: Bytes,
+            _deadline_millis: Option<u64>,
+        ) -> Result<()> {
+            let took = if self.puts.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.first
+            } else {
+                self.step
+            };
+            self.clock.fetch_add(took, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn get_fragment(&self, _id: FragmentId) -> Result<Option<Bytes>> {
+            Ok(None)
+        }
+
+        async fn list_fragments(&self) -> Result<Vec<FragmentId>> {
+            Ok(Vec::new())
+        }
+
+        async fn delete_fragment(&self, _id: FragmentId) -> Result<()> {
+            Ok(())
+        }
+
+        async fn health(&self) -> Result<Health> {
+            Ok(Health::Healthy)
+        }
+    }
+
+    impl PlacementChunkStore for Ticking {}
+
+    /// Lease and write a plan of three windows of one-fragment chunks over [`Ticking`], on its
+    /// clock. Returns the answer, the store and the clock's reading when it returned.
+    fn lease_and_write_ticking(first: u64, step: u64) -> (CommitOutcome, Ticking, u64) {
+        let meta = wyrd_metadata_redb::RedbMetadataStore::in_memory().expect("in-memory redb");
+        let clock = Arc::new(AtomicU64::new(0));
+        let store = Ticking {
+            clock: Arc::clone(&clock),
+            first,
+            step,
+            puts: AtomicUsize::new(0),
+        };
+        let mut next = 0;
+        let plan = plan_write(&[7; 3 * BUFFERED_WRITE_WINDOW], 1, EcScheme::None, || {
+            next += 1;
+            next
+        })
+        .expect("plan");
+        let outcome = pollster::block_on(async {
+            let outcome =
+                lease_and_write(&meta, &store, &plan, || clock.load(Ordering::SeqCst), TTL)
+                    .await
+                    .expect("no store error");
+            let now = clock.load(Ordering::SeqCst);
+            let leases = meta.scan(b"pending:").await.expect("scan");
+            match outcome {
+                CommitOutcome::Committed => {
+                    assert_eq!(leases.len(), plan.chunks.len(), "every chunk was leased");
+                    for (key, value) in &leases {
+                        let entry = metadata::decode_pending_entry(value).expect("a lease");
+                        assert!(
+                            entry.lease_expiry_millis > now + TTL / 2,
+                            "{} has {} ms left when the last chunk completed: under half a TTL",
+                            key.escape_ascii(),
+                            entry.lease_expiry_millis.saturating_sub(now),
+                        );
+                    }
+                }
+                CommitOutcome::Conflict => assert_eq!(
+                    leases.len(),
+                    BUFFERED_WRITE_WINDOW,
+                    "only the window in flight when the lease lapsed was leased"
+                ),
+            }
+            outcome
+        });
+        let now = clock.load(Ordering::SeqCst);
+        (outcome, store, now)
+    }
+
+    /// Chunks completing a quarter TTL apart, through six TTLs of data phase: `lease_and_write`
+    /// answers `Committed` with every chunk leased and written, and the last chunk completes with
+    /// more than half a TTL left on every lease, the margin its caller's commit runs in.
+    #[test]
+    fn a_write_that_keeps_progressing_answers_committed_with_its_leases_live() {
+        let (outcome, store, now) = lease_and_write_ticking(TTL / 4, TTL / 4);
+        assert_eq!(outcome, CommitOutcome::Committed);
+        assert_eq!(store.puts.load(Ordering::SeqCst), 3 * BUFFERED_WRITE_WINDOW);
+        assert!(now >= 2 * TTL, "the data phase outran any single stamp");
+    }
+
+    /// The first chunk's write takes a full TTL: the renewal when it completes finds its lease
+    /// lapsed, and `lease_and_write` itself answers `Conflict` — the answer its callers rely on not
+    /// to commit. It dispatched no chunk past the window it had in flight, and it waited that
+    /// window's writes out before answering: every chunk it leased was written, none left running.
+    #[test]
+    fn a_refused_renewal_answers_conflict_and_stops_the_write() {
+        let (outcome, store, _) = lease_and_write_ticking(TTL, TTL / 4);
+        assert_eq!(outcome, CommitOutcome::Conflict);
+        assert_eq!(
+            store.puts.load(Ordering::SeqCst),
+            BUFFERED_WRITE_WINDOW,
+            "the window in flight is written out, and no chunk past it is dispatched"
+        );
+    }
+}
