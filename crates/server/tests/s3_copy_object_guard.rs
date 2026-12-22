@@ -1,10 +1,14 @@
 //! CopyObject-as-PutObject data-loss guard (issue #504).
 //!
 //! `CopyObject` is a `PUT /dst-bucket/key` carrying an `x-amz-copy-source` header. Before
-//! this fix, the gateway never read that header (zero mentions anywhere in
-//! `crates/gateway-s3/`), so the PUT arm streamed the request **body** — which a real copy
-//! request sends empty — into the destination key and answered `200`: a client asking for a
-//! copy got a success response and a destroyed destination object.
+//! #504, the gateway never read that header, so the PUT arm streamed the request **body** —
+//! which a real copy request sends empty — into the destination key and answered `200`: a
+//! client asking for a copy got a success response and a destroyed destination object.
+//!
+//! #766 serves CopyObject (`s3_copy_object.rs`), but only for a copy header the request's
+//! signature covers. The request here carries it **unsigned**, as someone on the path could add
+//! it to a signed PUT, so it is refused `403 AccessDenied`: still never a copy, and never an
+//! empty object.
 //!
 //! This test drives the real wire path over an in-process loopback TCP listener (the
 //! `crates/server/tests/s3_http_wire.rs` pattern: redb in-memory metadata + an fs chunk
@@ -12,11 +16,9 @@
 //! helpers (`start_gateway`, `signed_headers`, `send`, `parse_response`) since each
 //! `tests/*.rs` file compiles as its own crate and cannot import them.
 //!
-//! RED on the base today: PUT an object, then a signed PUT of the same path carrying
-//! `x-amz-copy-source` and an empty body returns `200`, and a subsequent GET returns zero
-//! bytes (the destination was overwritten). GREEN once the guard refuses that form with
-//! `501 NotImplemented` before touching the body, leaving the destination untouched, while
-//! an ordinary PUT (no such header) still stores normally.
+//! It pins that a signed PUT with an unsigned `x-amz-copy-source` and an empty body is refused
+//! before its body is touched, leaving the destination as it was, while an ordinary PUT (no such
+//! header) still stores normally.
 
 #![forbid(unsafe_code)]
 // wall-clock exempt (test crate): SigV4 request dates / lease stamps against a
@@ -184,9 +186,9 @@ fn dechunk(mut raw: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The core repro (brief §Repro instruction): a signed PUT carrying `x-amz-copy-source` and
-/// an empty body must be REFUSED (501, S3 `NotImplemented`), and the destination object's
-/// prior content must survive byte-identical — not the pre-fix `200` + destroyed object.
+/// A signed PUT carrying an `x-amz-copy-source` outside its signature, and an empty body, must
+/// be REFUSED (403, S3 `AccessDenied`, #766), and the destination object's prior content must
+/// survive byte-identical — not the pre-#504 `200` + destroyed object.
 #[tokio::test]
 async fn copy_source_put_is_refused_and_destination_survives() {
     let (addr, _dir) = start_gateway().await;
@@ -204,9 +206,8 @@ async fn copy_source_put_is_refused_and_destination_survives() {
     .await;
     assert_eq!(status, 200, "the initial signed PUT must be accepted");
 
-    // A CopyObject request: same signed headers an ordinary empty-body PUT would carry,
-    // plus `x-amz-copy-source` — which need not be in the signed-header set for the guard
-    // to apply (brief: "detect it on the request headers regardless").
+    // The signed headers an ordinary empty-body PUT would carry, plus `x-amz-copy-source`,
+    // which is not among them: the guard applies to the header, signed or not.
     let mut copy_headers = signed_headers("PUT", path, &host, b"");
     copy_headers.push((
         "x-amz-copy-source".to_string(),
@@ -214,13 +215,14 @@ async fn copy_source_put_is_refused_and_destination_survives() {
     ));
     let (status, body) = send(addr, "PUT", path, &copy_headers, b"").await;
     assert_eq!(
-        status, 501,
-        "an x-amz-copy-source PUT must be refused (NotImplemented), not stored as an empty body"
+        status, 403,
+        "an unsigned x-amz-copy-source must be refused (AccessDenied), not served or stored as \
+         an empty body"
     );
     let xml = String::from_utf8_lossy(&body);
     assert!(
-        xml.contains("<Code>NotImplemented</Code>"),
-        "the 501 body must carry the S3 NotImplemented error code, got: {xml}"
+        xml.contains("<Code>AccessDenied</Code>"),
+        "the 403 body must carry the S3 AccessDenied error code, got: {xml}"
     );
 
     // The destination must be untouched by the refused request.

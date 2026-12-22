@@ -196,7 +196,8 @@ fn typed(answer: Answer) -> Vec<Exercise> {
     ]
 }
 
-/// Each `unsupported` row of `profile` answered exactly as declared.
+/// Each `unsupported` row of `profile` answered exactly as declared. A profile declaring none
+/// (`pre-0.1` since #766) is a panic: a test asking for its refusals would check nothing.
 fn declared_refusals(profile: &Profile) -> Vec<Exercise> {
     let mut run = Vec::new();
     for r in profile.rows() {
@@ -208,6 +209,7 @@ fn declared_refusals(profile: &Profile) -> Vec<Exercise> {
             run.push(other(r.operation, ans(response)));
         }
     }
+    assert!(!run.is_empty(), "{} declares no refusal", profile.name());
     run
 }
 
@@ -256,11 +258,6 @@ fn no_answer(exercise: Exercise) {
     unproved_as(exercise, |u| matches!(u, Unproved::NoAnswer { .. }));
 }
 
-/// Against `pre-0.1`, `exercise` alone passes and proves its row.
-fn proves(exercise: Exercise) {
-    proves_in(&PRE_0_1, exercise);
-}
-
 /// Against `profile`, `exercise` alone passes and proves its row.
 fn proves_in(profile: &Profile, exercise: Exercise) {
     let op = exercise.operation();
@@ -294,9 +291,15 @@ fn not_checked_row() -> &'static Row {
     CHECKED.row(UploadPart).expect("declared")
 }
 
-/// An `unsupported` row refused with no body: [`CHECKED`]'s `HeadBucket` row. `pre-0.1` declared
-/// its own `HeadBucket` so until #1221 served the operation; no shipped row has the shape now, so
-/// the tests of it judge against [`CHECKED`].
+/// An `unsupported` row refused with an S3 code: [`CHECKED`]'s `CopyObject` row. `pre-0.1`
+/// declared its own `CopyObject` so, its last `unsupported` row, until #766 served the operation.
+/// No shipped row is `unsupported` now, so the tests of a refusal judge against [`CHECKED`].
+fn refused_row() -> &'static Row {
+    CHECKED.row(CopyObject).expect("declared")
+}
+
+/// An `unsupported` row refused with no body: [`CHECKED`]'s `HeadBucket` row, as `pre-0.1`
+/// declared its own until #1221 served the operation.
 fn no_body_row() -> &'static Row {
     CHECKED.row(HeadBucket).expect("declared")
 }
@@ -305,14 +308,9 @@ fn no_body_row() -> &'static Row {
 
 #[test]
 fn pre_0_1_declares_exactly_todays_rows() {
-    let unsupported = |issue, status, code| Expected::Unsupported {
-        issue,
-        status,
-        code,
-    };
     let r = Expected::Required;
     let served = Expected::SupportedNotChecked { issue: 750 };
-    let bucket_served = Expected::SupportedNotChecked { issue: 735 };
+    let served_735 = Expected::SupportedNotChecked { issue: 735 };
     let mut want: Vec<(Operation, Expected)> = vec![
         (PutObject, r),
         (GetObject, r),
@@ -324,23 +322,24 @@ fn pre_0_1_declares_exactly_todays_rows() {
         (DeleteObjects, r),
         (ListObjectsV2, r),
         (ListObjects, r),
-        (CopyObject, unsupported(766, 501, NIMPL)),
+        (CopyObject, served_735),
         (CreateMultipartUpload, served),
         (UploadPart, served),
         (CompleteMultipartUpload, served),
         (AbortMultipartUpload, served),
         (ListParts, served),
         (ListMultipartUploads, served),
-        (GetBucketLocation, bucket_served),
-        (CreateBucket, bucket_served),
-        (DeleteBucket, bucket_served),
-        (ListBuckets, bucket_served),
-        (HeadBucket, bucket_served),
+        (GetBucketLocation, served_735),
+        (CreateBucket, served_735),
+        (DeleteBucket, served_735),
+        (ListBuckets, served_735),
+        (HeadBucket, served_735),
     ];
     // Exactly these rows, in any order: `supported, not checked` the six multipart verbs, the
     // two session verbs #668 serves, the upload listing #1193 serves, the two part verbs #1194
     // serves, and Complete #670 serves; and (#735) the two bucket verbs #1221 serves, the two
-    // #1222 serves and DeleteBucket, which #1224 serves.
+    // #1222 serves, DeleteBucket, which #1224 serves, and CopyObject, which #766 serves. No row
+    // is `unsupported`: a run against this profile sends no probe.
     let rows = PRE_0_1.rows();
     let mut got: Vec<_> = rows.iter().map(|r| (r.operation, r.expected)).collect();
     got.sort_by_key(|(op, _)| *op);
@@ -354,12 +353,12 @@ fn pre_0_1_declares_exactly_todays_rows() {
             "{r:?}"
         );
     }
-    let refusals = [
+    let cited = [
         (CopyObject, ":1865-1871"),
         (DeleteObject, ":2026-2028"),
         (DeleteObjects, ":1766-1788"),
     ];
-    for (op, lines) in refusals {
+    for (op, lines) in cited {
         assert!(row(op).cites.contains(lines), "{op:?}: {}", row(op).cites);
     }
 }
@@ -399,7 +398,7 @@ fn an_exercise_of_another_row_is_unsettled_on_every_row_state() {
     // Step 1 comes before every fact: even a 5xx or a 2xx shows nothing about another row.
     for r in [
         row(PutObject),
-        row(CopyObject),
+        refused_row(),
         no_body_row(),
         not_checked_row(),
     ] {
@@ -409,7 +408,7 @@ fn an_exercise_of_another_row_is_unsettled_on_every_row_state() {
         }
     }
     assert_eq!(
-        classify(row(CopyObject), &other(UploadPart, just(200))),
+        classify(refused_row(), &other(UploadPart, just(200))),
         RowResult::Unsettled {
             why: "an exercise of UploadPart cannot settle the CopyObject row".to_string()
         }
@@ -421,7 +420,7 @@ fn no_response_head_is_no_verdict_on_every_row_state() {
     let no_head = |r: &Row| classify(r, &other(r.operation, none()));
     for r in [
         row(PutObject),
-        row(CopyObject),
+        refused_row(),
         no_body_row(),
         not_checked_row(),
     ] {
@@ -442,13 +441,15 @@ fn no_response_head_is_no_verdict_on_every_row_state() {
         assert!(matches!(result, RowResult::NoAnswer { .. }), "{result:?}");
         no_answer(ex);
     }
-    no_answer(other(CopyObject, none()));
+    unproved_as_in(&CHECKED, other(CopyObject, none()), |u| {
+        matches!(u, Unproved::NoAnswer { .. })
+    });
     no_answer(other(PutObject, none()));
 }
 
 #[test]
 fn the_first_failing_check_in_message_order_names_the_class() {
-    let copy = row(CopyObject);
+    let copy = refused_row();
     let hb = no_body_row();
     // The status comes before the body: a 2xx is support whatever the body was.
     assert_eq!(
@@ -495,7 +496,7 @@ fn the_first_failing_check_in_message_order_names_the_class() {
 
 #[test]
 fn nothing_that_leaves_an_exercise_unproved_stops_a_later_check() {
-    let copy = row(CopyObject);
+    let copy = refused_row();
     // A cut after the head never hides the status that arrived before it.
     for (answer, class) in [
         (body(200, cutn(3)), UnexpectedSupport),
@@ -505,7 +506,7 @@ fn nothing_that_leaves_an_exercise_unproved_stops_a_later_check() {
     ] {
         let ex = other(CopyObject, answer);
         assert_eq!(class_of(&classify(copy, &ex)), Some(class), "{ex:?}");
-        fails(ex, class);
+        fails_in(&CHECKED, ex, class);
     }
     // Nor a code that was read before it: the code check still runs after the cut.
     let wrong_then_cut = refusal_with(501, "InvalidRequest", cutn(40));
@@ -516,7 +517,7 @@ fn nothing_that_leaves_an_exercise_unproved_stops_a_later_check() {
             "answered 501 with code InvalidRequest; declared 501 NotImplemented"
         )
     );
-    fails(other(CopyObject, wrong_then_cut), Protocol);
+    fails_in(&CHECKED, other(CopyObject, wrong_then_cut), Protocol);
     // Nor, on a row declaring no body, a byte that arrived or a code that was read.
     fails_in(&CHECKED, hb400(cutn(1)), Protocol);
     fails_in(&CHECKED, hb400(cutb(b"x")), Protocol);
@@ -527,11 +528,11 @@ fn nothing_that_leaves_an_exercise_unproved_stops_a_later_check() {
         Protocol,
     );
     // With nothing wrong before the cut, it is unsettled.
-    unproved(other(
-        CopyObject,
-        refusal_with(501, "NotImplemented", cutn(40)),
-    ));
-    unproved(other(CopyObject, body(501, cutn(7))));
+    unproved_in(
+        &CHECKED,
+        other(CopyObject, refusal_with(501, "NotImplemented", cutn(40))),
+    );
+    unproved_in(&CHECKED, other(CopyObject, body(501, cutn(7))));
     unproved_in(&CHECKED, hb400(cutn(0)));
 }
 
@@ -559,13 +560,13 @@ fn a_5xx_is_protocol_on_every_row_unless_the_row_declares_that_status() {
         fails(other(PutObject, just(status)), Protocol);
     }
     // An `unsupported` row: a 5xx it does not declare, with any code or none.
-    let copy = row(CopyObject);
+    let copy = refused_row();
     for answer in [
         refusal(500, "InternalError"),
         refusal(503, "SlowDown"),
         just(502),
     ] {
-        fails(other(CopyObject, answer), Protocol);
+        fails_in(&CHECKED, other(CopyObject, answer), Protocol);
     }
     assert_eq!(
         classify(copy, &other(CopyObject, refusal(500, "InternalError"))),
@@ -577,7 +578,7 @@ fn a_5xx_is_protocol_on_every_row_unless_the_row_declares_that_status() {
     );
     fails_in(&CHECKED, other(HeadBucket, just(500)), Protocol);
     // The 5xx it declares is its answer.
-    proves(other(CopyObject, refusal(501, "NotImplemented")));
+    proves_in(&CHECKED, other(CopyObject, refusal(501, "NotImplemented")));
     const SLOW: Row = Row::unsupported(
         GetBucketLocation,
         1,
@@ -621,10 +622,13 @@ fn a_required_rows_exercise_with_a_head_and_no_check_of_its_own_is_unsettled() {
 
 #[test]
 fn unsupported_row_passes_only_on_the_declared_status_and_code() {
-    let copy = row(CopyObject);
+    let copy = refused_row();
     let ex = |answer| other(CopyObject, answer);
-    proves(ex(refusal(501, "NotImplemented")));
-    proves(ex(refusal_with(501, "NotImplemented", bytes(b"<Error/>"))));
+    proves_in(&CHECKED, ex(refusal(501, "NotImplemented")));
+    proves_in(
+        &CHECKED,
+        ex(refusal_with(501, "NotImplemented", bytes(b"<Error/>"))),
+    );
     for wrong in [
         refusal(501, "InvalidRequest"),
         refusal(501, "notimplemented"),
@@ -639,7 +643,7 @@ fn unsupported_row_passes_only_on_the_declared_status_and_code() {
             Some(Protocol),
             "{wrong:?}"
         );
-        fails(ex(wrong), Protocol);
+        fails_in(&CHECKED, ex(wrong), Protocol);
     }
     assert_eq!(
         classify(copy, &ex(refusal(501, "InvalidRequest"))),
@@ -655,21 +659,6 @@ fn unsupported_row_passes_only_on_the_declared_status_and_code() {
             "answered 501 with no error code; declared 501 NotImplemented"
         )
     );
-    // Every shipped refusal passes only on its own code.
-    for r in PRE_0_1.rows() {
-        if let Expected::Unsupported {
-            status,
-            code: DeclaredCode::Code(c),
-            ..
-        } = r.expected
-        {
-            proves(other(r.operation, refusal(status, c)));
-            fails(
-                other(r.operation, refusal(status, "AccessDenied")),
-                Protocol,
-            );
-        }
-    }
 }
 
 #[test]
@@ -717,11 +706,9 @@ fn a_no_body_row_passes_on_its_status_with_no_body_only() {
 
 #[test]
 fn any_2xx_to_an_unsupported_row_is_unexpected_support() {
-    // No multipart row is unsupported any more: since #670 serves `CompleteMultipartUpload`, the
-    // last of the six is `supported, not checked`, and `CopyObject` is the `501` row here.
-    // Nor is `HeadBucket` since #1221: the no-body refusal is [`CHECKED`]'s row. Nor are
-    // `GetBucketLocation` and `ListBuckets` since #1222, nor `DeleteBucket` since #1224.
-    for r in [row(CopyObject), no_body_row()] {
+    // No shipped row is unsupported since #766 served `CopyObject`: both are [`CHECKED`]'s, one
+    // refused with a code and one with no body.
+    for r in [refused_row(), no_body_row()] {
         let op = r.operation;
         // A 2xx head, whatever the body did after: nothing, cut, unreadable, a clean <Error>.
         for answer in [
@@ -744,8 +731,12 @@ fn any_2xx_to_an_unsupported_row_is_unexpected_support() {
             );
         }
     }
-    fails(other(CopyObject, just(200)), UnexpectedSupport);
-    fails(other(CopyObject, body(200, cutn(3))), UnexpectedSupport);
+    fails_in(&CHECKED, other(CopyObject, just(200)), UnexpectedSupport);
+    fails_in(
+        &CHECKED,
+        other(CopyObject, body(200, cutn(3))),
+        UnexpectedSupport,
+    );
     // A typed exercise of a row a profile declares `unsupported` is judged the same way.
     const PUT_UNSUPPORTED: Row = Row::unsupported(PutObject, 1, 501, NIMPL, "test");
     let put = Exercise::PutObject {
@@ -762,7 +753,7 @@ fn any_2xx_to_an_unsupported_row_is_unexpected_support() {
 fn unsupported_row_with_its_error_body_cut_off_is_unsettled() {
     // Cut off before its code was read, after some or no bytes, on the declared status.
     for n in [7, 0] {
-        let result = classify(row(CopyObject), &other(CopyObject, body(501, cutn(n))));
+        let result = classify(refused_row(), &other(CopyObject, body(501, cutn(n))));
         assert_eq!(
             result,
             RowResult::Unsettled {
@@ -771,8 +762,8 @@ fn unsupported_row_with_its_error_body_cut_off_is_unsettled() {
                     .to_string()
             }
         );
-        unproved(other(CopyObject, body(501, cutn(n))));
-        unproved(other(CopyObject, body(501, cutb(b"<Err"))));
+        unproved_in(&CHECKED, other(CopyObject, body(501, cutn(n))));
+        unproved_in(&CHECKED, other(CopyObject, body(501, cutb(b"<Err"))));
     }
 }
 
@@ -780,20 +771,22 @@ fn unsupported_row_with_its_error_body_cut_off_is_unsettled() {
 fn unsupported_row_with_an_unreadable_error_body_is_protocol() {
     // Arrived whole and not an <Error> document: an answer, not a cut. So is another document.
     assert_eq!(
-        classify(row(CopyObject), &other(CopyObject, body(501, bad()))),
+        classify(refused_row(), &other(CopyObject, body(501, bad()))),
         fatal(
             Protocol,
             "501 error body is not an <Error> document: not an XML document"
         )
     );
-    fails(other(CopyObject, body(501, bad())), Protocol);
+    fails_in(&CHECKED, other(CopyObject, body(501, bad())), Protocol);
     let listing = Body::Listing(vec![listed("p/a", 1)]);
-    fails(
+    fails_in(
+        &CHECKED,
         other(CopyObject, refusal_with(501, "NotImplemented", listing)),
         Protocol,
     );
     let deleted = Body::DeleteResult(DeleteResult::default());
-    fails(
+    fails_in(
+        &CHECKED,
         other(CopyObject, refusal_with(501, "NotImplemented", deleted)),
         Protocol,
     );
@@ -808,10 +801,13 @@ fn an_unsupported_row_reads_no_header() {
             .with_content_range("items */0")
             .with_content_length(999)
     };
-    proves(other(
-        CopyObject,
-        ans(odd(501).with_error_code(code("NotImplemented"))),
-    ));
+    proves_in(
+        &CHECKED,
+        other(
+            CopyObject,
+            ans(odd(501).with_error_code(code("NotImplemented"))),
+        ),
+    );
     proves_in(
         &CHECKED,
         other(HeadBucket, ans(odd(400).with_error_code(ErrorCode::NoBody))),
@@ -1085,16 +1081,16 @@ fn a_run_proving_every_checked_row_passes_and_lists_the_not_checked_row() {
 
 #[test]
 fn any_fatal_fails_the_run_naming_every_fatal_row() {
-    let mut run = declared_refusals(&PRE_0_1);
-    run.retain(|e| !matches!(e.operation(), CopyObject));
-    // `CopyObject` is the one unsupported row since #1224 served `DeleteBucket`: two exercises
-    // of it, one answered 2xx and one answered the wrong refusal, are two fatal results.
-    run.push(other(CopyObject, body(200, cutn(3))));
-    run.push(other(CopyObject, refusal(400, "AccessDenied")));
-    // A required row's 5xx, and an unproved row, which does not soften a fatal one.
-    run.push(other(PutObject, just(503)));
-    run.push(other(ListObjects, none()));
-    let v = verdict(&PRE_0_1, &run);
+    let run = [
+        // Two exercises of one unsupported row, one answered 2xx and one answered the wrong
+        // refusal, are two fatal results.
+        other(CopyObject, body(200, cutn(3))),
+        other(CopyObject, refusal(400, "AccessDenied")),
+        // A required row's 5xx, and an unproved row, which does not soften a fatal one.
+        other(PutObject, just(503)),
+        other(HeadBucket, none()),
+    ];
+    let v = verdict(&WITH_REQUIRED, &run);
     assert_eq!(v.outcome, Outcome::Fail, "{v:?}");
     let fatal: Vec<_> = v.fatal.iter().map(|f| (f.operation, f.class)).collect();
     assert_eq!(
@@ -1105,12 +1101,10 @@ fn any_fatal_fails_the_run_naming_every_fatal_row() {
             (PutObject, Protocol)
         ]
     );
-    for op in [CopyObject, PutObject, ListObjects] {
-        assert!(!v.proved.contains(&op), "{op:?}: {v:?}");
-    }
-    let listed = v.unproved.iter().find(|(op, _)| *op == ListObjects);
+    assert!(v.proved.is_empty(), "{v:?}");
+    let unanswered = v.unproved.iter().find(|(op, _)| *op == HeadBucket);
     assert!(
-        matches!(listed, Some((_, Unproved::NoAnswer { .. }))),
+        matches!(unanswered, Some((_, Unproved::NoAnswer { .. }))),
         "{v:?}"
     );
 }
