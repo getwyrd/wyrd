@@ -13,10 +13,13 @@ use crate::bucket::{
     unsupported_query_message, DELETE_BUCKET_QUERY_KEYS,
 };
 use crate::bulk_delete::delete_objects;
+use crate::copy::{copy_object, unsigned_copy_header, COPY_SOURCE};
 use crate::error::{error_response, gateway_error_response};
 use crate::listing::list_objects;
 use crate::multipart::{multipart_response, MultipartTarget};
-use crate::object::{empty_response, put_object_response, serve_get, serve_head};
+use crate::object::{
+    declared_content_type, empty_response, put_object_response, serve_get, serve_head,
+};
 use crate::request_id::RequestId;
 use crate::routing::{
     bucket_scoped_path, classify_query, foreign_subresource_on_delete, is_delete_subresource,
@@ -247,44 +250,44 @@ where
 
     // A decoded bucket containing `/` names no bucket, and `/b%2Fa/k` names the same flat object
     // as `/b/a/k`. GET, HEAD and DELETE refuse it here, before the gateway is asked anything; the
-    // PUT arm refuses it after its CopyObject guard (#620). The gateway finds an object's bucket
-    // at the key's first `/` (#1223; ADR-0046 decision 6 keeps buckets off the object seam), so
-    // without this a read or delete of `/b%2Fa/k` would act in bucket `b` while bulk
-    // DeleteObjects on `/b%2Fa` refuses bucket `b/a`. The object stays reachable as `/b/a/k`.
+    // PUT arm refuses it after its signed-copy-header check (#620, #766). The gateway finds an
+    // object's bucket at the key's first `/` (#1223; ADR-0046 decision 6 keeps buckets off the
+    // object seam), so without this a read or delete of `/b%2Fa/k` would act in bucket `b` while
+    // bulk DeleteObjects on `/b%2Fa` refuses bucket `b/a`. The object stays reachable as `/b/a/k`.
     if bucket_name.contains('/') && matches!(method, Method::GET | Method::HEAD | Method::DELETE) {
         return invalid_bucket_name(request_id);
     }
 
     match method {
         Method::PUT => {
-            // `x-amz-copy-source` marks this PUT as a CopyObject request (issue #504), not an
-            // ordinary object PUT. Dispatch below streams the request BODY into the
-            // destination key — but a copy request's payload IS the copy-source reference,
-            // so its body is empty; falling through here would silently overwrite the
-            // destination with zero bytes and answer 200 (data loss). Refuse it before any
-            // body byte is read, mirroring the query classifier above and its
-            // rationale — a form this floor does not implement is refused, never silently
-            // mishandled. The header need not be part of the client's SigV4 signed-header
-            // set for this guard to apply, so it is read directly off the request headers.
-            // Server-side copy (resolving the source dirent/inode and aliasing its chunk
-            // map, returning the source's ETag) is issue #504 step 2 — gated on #503's
-            // metadata model — and out of scope here.
-            if parts.headers.contains_key("x-amz-copy-source") {
+            // A header that turns this PUT into a copy, or changes the copy it makes, counts
+            // only if the client signed it (#766): SigV4 leaves an unlisted header out of the
+            // signature, so served unsigned, someone on the path could add one to a signed PUT
+            // and overwrite its destination with another object. Checked first, before the
+            // request is taken for either kind of PUT.
+            if let Some(name) = unsigned_copy_header(&parts.headers) {
+                tracing::warn!(
+                    target: "wyrd.gateway.s3.auth",
+                    request_id = %request_id,
+                    s3_code = "AccessDenied",
+                    header = name,
+                    "refused a PUT carrying a copy header its signature does not cover",
+                );
                 return error_response(
                     request_id,
-                    StatusCode::NOT_IMPLEMENTED,
-                    "NotImplemented",
-                    "CopyObject (x-amz-copy-source) is not supported",
+                    StatusCode::FORBIDDEN,
+                    "AccessDenied",
+                    &format!("the `{name}` header must be signed, and sent once"),
                 );
             }
             // Refuse an object this PUT would store under a name S3 cannot express (issue
-            // #620), before any body byte is read — the same placement as the CopyObject
-            // guard above, and BEFORE the payload-form dispatch below, so the refusal holds
-            // alike for a single-shot signed body, an `aws-chunked` stream (the stock-SDK
-            // form) and an `UNSIGNED-PAYLOAD` body. Only the CREATING path refuses: GET,
-            // HEAD, single-object DELETE and bulk DeleteObjects stay open on any key, so an
-            // over-limit object stored before this check (or written outside the S3 surface)
-            // is still removable and never stranded (see [`MAX_KEY_BYTES`]).
+            // #620), before any body byte is read, and BEFORE the copy and the payload-form
+            // dispatch below, so the refusal holds alike for a copy's destination, a
+            // single-shot signed body, an `aws-chunked` stream (the stock-SDK form) and an
+            // `UNSIGNED-PAYLOAD` body. Only the CREATING path refuses: GET, HEAD, single-object
+            // DELETE and bulk DeleteObjects stay open on any key, so an over-limit object stored
+            // before this check (or written outside the S3 surface) is still removable and never
+            // stranded (see [`MAX_KEY_BYTES`]).
             //
             // The path is split on its first LITERAL `/` and only then decoded, and bucket +
             // key are joined into one flat key. So `/b%2Fa/k` would store the same object as
@@ -306,15 +309,23 @@ where
                     "your key is too long: an object key is at most 1024 bytes of UTF-8",
                 );
             }
-            // The client's declared `Content-Type`, round-tripped verbatim on GET (ADR-0047).
-            // Read from the request head BEFORE the body stream is consumed. `None` if the
-            // client sent none (or a non-ASCII value) — GET then falls back to
-            // `application/octet-stream`.
-            let content_type = parts
-                .headers
-                .get("content-type")
-                .and_then(|value| value.to_str().ok())
-                .map(|value| value.to_string());
+            // `x-amz-copy-source` makes this PUT a CopyObject (#766): its bytes are the source
+            // object's, read and rewritten through the same write path as any PUT's. It leaves
+            // the ordinary PUT here, before the request body can be taken for the object: a
+            // copy's body is empty, and storing it would destroy the destination (#504).
+            if parts.headers.contains_key(COPY_SOURCE) {
+                return copy_object(
+                    &state,
+                    request_id,
+                    &object_key,
+                    &parts.headers,
+                    payload,
+                    body,
+                )
+                .await;
+            }
+            // Read from the request head BEFORE the body stream is consumed.
+            let content_type = declared_content_type(&parts.headers);
             // The object length the PUT declares, read from the head before any body byte
             // (#671): `x-amz-decoded-content-length` for an `aws-chunked` upload (its
             // `Content-Length` counts the framing), `Content-Length` for a single-shot body.

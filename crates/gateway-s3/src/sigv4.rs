@@ -533,6 +533,18 @@ pub fn verify(
     Ok(payload)
 }
 
+/// Whether the signature [`verify`] accepted covers the request's `name` header (lower-case): it
+/// is in `SignedHeaders`, and it was sent once, since a repeated header is signed by its first
+/// value alone. `verify` requires only `host` and `x-amz-date` to be signed, so a header that
+/// changes what a request does is checked here before it is acted on (CopyObject's, #766). Call
+/// it only on a request `verify` accepted; it checks no signature itself.
+pub(crate) fn signature_covers(headers: &HeaderMap, name: &str) -> bool {
+    header(headers, "authorization")
+        .and_then(|value| parse_authorization(value).ok())
+        .is_some_and(|authz| authz.signed_headers.iter().any(|signed| signed == name))
+        && headers.get_all(name).iter().count() == 1
+}
+
 /// The `aws-chunked` streaming sentinels the decoder ([`super::streaming`]) can actually
 /// de-frame, each mapped to `(signed, has_trailer)`. A **closed** set: `signed` — data
 /// chunks are per-chunk signed, each frame carries a chained `chunk-signature=` the decoder

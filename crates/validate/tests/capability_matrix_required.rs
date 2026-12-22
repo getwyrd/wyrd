@@ -1,8 +1,8 @@
 //! The capability matrix's `required` rows (proposal 0017 §3, §7; #937, second slice): the
 //! closed table of what each row reads, the failure classes as one rule over every row, the asks
-//! that cannot test their row, the 404 fact, and the full `pre-0.1` run. Pure: every leg calls
-//! the production `wyrd_validate::matrix` functions with a fixed input. No network, no second
-//! process.
+//! that cannot test their row, the 404 fact, the full `pre-0.1` run, and the same run beside
+//! `unsupported` rows. Pure: every leg calls the production `wyrd_validate::matrix` functions with
+//! a fixed input. No network, no second process.
 //!
 //! Fixtures are chosen per class and per precedence pair: the pair puts the fact that only leaves
 //! the exercise unproved first in message order and the fatal one later, and asserts the fatal
@@ -12,8 +12,8 @@
 
 use wyrd_validate::matrix::{
     classify, verdict, Answer, Arrived, Body, DeclaredCode, DeleteFailure, DeleteResult, Exercise,
-    Expected, FailureClass, Listed, Operation, Outcome, Response, Row, RowResult, Unproved,
-    PRE_0_1,
+    Expected, FailureClass, Listed, Operation, Outcome, Profile, Response, Row, RowResult,
+    Unproved, VersionRange, PRE_0_1,
 };
 use wyrd_validate::ErrorCode;
 use FailureClass::{Integrity, Oracle, Protocol, UnexpectedSupport};
@@ -341,9 +341,41 @@ fn defined_required() -> Vec<Exercise> {
     ]
 }
 
-/// Every `unsupported` row with its declared refusal.
+const REFUSING_ROWS: &[Row] = &[
+    Row::required(PutObject, "test"),
+    Row::required(GetObject, "test"),
+    Row::required(GetObjectRanged, "test"),
+    Row::required(GetObjectIfNoneMatchHit, "test"),
+    Row::required(GetObjectIfNoneMatchMiss, "test"),
+    Row::required(HeadObject, "test"),
+    Row::required(DeleteObject, "test"),
+    Row::required(DeleteObjects, "test"),
+    Row::required(ListObjectsV2, "test"),
+    Row::required(ListObjects, "test"),
+    Row::unsupported(
+        CopyObject,
+        766,
+        501,
+        DeclaredCode::Code("NotImplemented"),
+        "test",
+    ),
+    Row::unsupported(HeadBucket, 511, 400, DeclaredCode::NoBody, "test"),
+];
+/// `pre-0.1`'s `required` rows beside two `unsupported` ones, one refused with a code and one
+/// with no body. `pre-0.1` itself declares no `unsupported` row since #766 served `CopyObject`,
+/// so a run against it cannot show that a refused row counts.
+const REFUSING: Profile = Profile::new(
+    "refusing",
+    VersionRange {
+        from: None,
+        below: None,
+    },
+    REFUSING_ROWS,
+);
+
+/// Every `unsupported` row of [`REFUSING`] with its declared refusal.
 fn declared_refusals() -> Vec<Exercise> {
-    PRE_0_1
+    REFUSING
         .rows()
         .iter()
         .filter_map(|r| match r.expected {
@@ -362,6 +394,7 @@ fn declared_refusals() -> Vec<Exercise> {
         .collect()
 }
 
+/// Every row of [`REFUSING`] exercised with the answer that proves it.
 fn full_run() -> Vec<Exercise> {
     let mut run = defined_required();
     run.extend(declared_refusals());
@@ -381,18 +414,31 @@ fn replacing(replacement: &Exercise) -> Vec<Exercise> {
 
 #[test]
 fn a_full_defined_run_against_pre_0_1_passes() {
-    let run = full_run();
-    for exercise in &run {
-        let result = classify(row(exercise.operation()), exercise);
-        assert_eq!(result, RowResult::Pass, "{exercise:?}");
+    full_run_passes(&PRE_0_1, &defined_required());
+}
+
+#[test]
+fn a_full_defined_run_with_every_declared_refusal_passes() {
+    assert_eq!(declared_refusals().len(), 2, "REFUSING declares two");
+    full_run_passes(&REFUSING, &full_run());
+}
+
+/// `run`, every exercise of it passing its row, PASSes against `profile` and proves every row a
+/// run must prove. A `supported, not checked` row (in `pre-0.1` the six multipart verbs, the five
+/// bucket verbs and `CopyObject`) is listed as not covered, and a run passes without it.
+fn full_run_passes(profile: &Profile, run: &[Exercise]) {
+    for exercise in run {
+        let declared = profile.row(exercise.operation()).expect("declared");
+        assert_eq!(
+            classify(declared, exercise),
+            RowResult::Pass,
+            "{exercise:?}"
+        );
     }
-    let v = verdict(&PRE_0_1, &run);
+    let v = verdict(profile, run);
     assert_eq!(v.outcome, Outcome::Pass, "{v:?}");
     assert!(v.fatal.is_empty() && v.unproved.is_empty(), "{v:?}");
-    // Every row a run must prove. A `supported, not checked` row (`CreateMultipartUpload` and
-    // `AbortMultipartUpload` since #668, `ListMultipartUploads` since #1193, `UploadPart` and
-    // `ListParts` since #1194) is listed as not covered, and a run passes without it.
-    let must_prove: Vec<Operation> = PRE_0_1
+    let must_prove: Vec<Operation> = profile
         .rows()
         .iter()
         .filter(|r| !matches!(r.expected, Expected::SupportedNotChecked { .. }))
@@ -426,7 +472,7 @@ fn replacing_any_exercise_with_a_fatal_one_fails_the_run_naming_row_and_class() 
     ];
     for (exercise, class) in fatal {
         let op = exercise.operation();
-        let v = verdict(&PRE_0_1, &replacing(&exercise));
+        let v = verdict(&REFUSING, &replacing(&exercise));
         assert_eq!(v.outcome, Outcome::Fail, "{exercise:?}: {v:?}");
         let named: Vec<_> = v.fatal.iter().map(|f| (f.operation, f.class)).collect();
         assert_eq!(named, [(op, class)], "{exercise:?}");
@@ -436,7 +482,7 @@ fn replacing_any_exercise_with_a_fatal_one_fails_the_run_naming_row_and_class() 
     for refusal in declared_refusals() {
         let operation = refusal.operation();
         let v = verdict(
-            &PRE_0_1,
+            &REFUSING,
             &replacing(&Exercise::Other {
                 operation,
                 answer: just(200),
@@ -468,7 +514,7 @@ fn replacing_any_exercise_with_an_unsettled_or_unanswered_one_is_inconclusive_na
     ];
     for exercise in unsettled {
         let op = exercise.operation();
-        let v = verdict(&PRE_0_1, &replacing(&exercise));
+        let v = verdict(&REFUSING, &replacing(&exercise));
         assert_eq!(v.outcome, Outcome::Inconclusive, "{exercise:?}: {v:?}");
         assert!(v.fatal.is_empty(), "{v:?}");
         assert!(
@@ -495,7 +541,7 @@ fn replacing_any_exercise_with_an_unsettled_or_unanswered_one_is_inconclusive_na
     ];
     for exercise in unanswered {
         let op = exercise.operation();
-        let v = verdict(&PRE_0_1, &replacing(&exercise));
+        let v = verdict(&REFUSING, &replacing(&exercise));
         assert_eq!(v.outcome, Outcome::Inconclusive, "{exercise:?}: {v:?}");
         assert!(v.fatal.is_empty(), "{v:?}");
         assert!(
@@ -515,7 +561,7 @@ fn a_row_with_one_passing_and_one_unsettled_exercise_is_not_proved() {
         let op = again.operation();
         let mut run = full_run();
         run.push(again);
-        let v = verdict(&PRE_0_1, &run);
+        let v = verdict(&REFUSING, &run);
         assert_eq!(v.outcome, Outcome::Inconclusive, "{v:?}");
         assert!(!v.proved.contains(&op), "{v:?}");
         assert!(
@@ -913,7 +959,7 @@ fn a_clean_404_never_erases_a_lost_or_cut_off_follow_up() {
             let op = exercise.operation();
             unsettled(exercise.clone());
             // And in a full run: the row is not proved, so the run cannot pass.
-            let v = verdict(&PRE_0_1, &replacing(&exercise));
+            let v = verdict(&REFUSING, &replacing(&exercise));
             assert_eq!(v.outcome, Outcome::Inconclusive, "{exercise:?}: {v:?}");
             assert!(
                 matches!(v.unproved[..], [(o, Unproved::Unsettled { .. })] if o == op),

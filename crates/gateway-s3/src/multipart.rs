@@ -288,9 +288,8 @@ where
         // `x-amz-copy-source` makes an UploadPart an UploadPartCopy: its part is a range of
         // another object, and its body is empty. Served as an UploadPart it would store that
         // empty body as the part, so it is refused here, before the gate, before any body byte
-        // is read and before the seam stages anything, as the object PUT arm refuses CopyObject
-        // (`dispatch.rs`). The header need not be signed for this to apply, so it is read
-        // straight off the request.
+        // is read and before the seam stages anything. The header need not be signed for this to
+        // apply, so it is read straight off the request.
         Served::Part(_) if headers.contains_key("x-amz-copy-source") => {
             return error_response(
                 request_id,
@@ -566,6 +565,17 @@ pub(crate) async fn read_intact_body(
             ))
         }
     };
+    verify_intact(request_id, payload, bytes).await
+}
+
+/// The check half of [`read_intact_body`], over a small body already read whole: the bytes it
+/// carries, de-framed, once they are proven as signed. CopyObject calls it on its own, since it
+/// answers a body past its cap as a body it must not have (`copy::copy_object`, #766).
+pub(crate) async fn verify_intact(
+    request_id: RequestId,
+    payload: sigv4::PayloadHash,
+    bytes: Vec<u8>,
+) -> Result<Vec<u8>, Response> {
     match payload {
         sigv4::PayloadHash::Signed(expected) => {
             let actual = crypto::hex(&crypto::sha256(&bytes));

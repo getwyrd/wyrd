@@ -409,6 +409,24 @@ pub(crate) fn query_param(query: &str, name: &str) -> Option<String> {
 /// key the client used, not its wire encoding (issue #364 carry-forward, real-SDK
 /// break 1). `+` is **not** treated as a space — S3 keys are path segments, not form data.
 pub(crate) fn percent_decode_utf8(s: &str) -> String {
+    String::from_utf8_lossy(&percent_decode(s)).into_owned()
+}
+
+/// [`percent_decode_utf8`] for a value that must be well formed: `None` when a `%` is not
+/// followed by two hex digits, or the decoded bytes are not UTF-8 (`x-amz-copy-source`, #766).
+pub(crate) fn percent_decode_strict(s: &str) -> Option<String> {
+    let escapes_are_whole = s.split('%').skip(1).all(|after| {
+        let digits = after.as_bytes();
+        digits.len() >= 2 && digits[..2].iter().all(u8::is_ascii_hexdigit)
+    });
+    if !escapes_are_whole {
+        return None;
+    }
+    String::from_utf8(percent_decode(s)).ok()
+}
+
+/// The one decoder behind both: each `%XX` to its byte, everything else as it is.
+fn percent_decode(s: &str) -> Vec<u8> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -425,5 +443,5 @@ pub(crate) fn percent_decode_utf8(s: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }

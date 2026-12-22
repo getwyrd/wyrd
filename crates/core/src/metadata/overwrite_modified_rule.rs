@@ -72,6 +72,11 @@ fn the_rule_orders_an_overwrite_after_the_prior() {
             Ok(want),
             "prior {prior:?}, publisher {publisher:?}"
         );
+        assert_eq!(
+            ordered_modified(prior, publisher),
+            want,
+            "what a commit under the rule stored: prior {prior:?}, publisher {publisher:?}"
+        );
     }
     let refused = overwrite_modified(7, Some(T + 5_000), None);
     assert_eq!(
@@ -305,6 +310,15 @@ fn a_prior_more_than_a_day_ahead_is_still_ordered_after_and_is_logged() {
             && log.contains(&format!(r#""published":{T}"#))
             && log.contains(r#""lead_millis":86400001"#),
         "a lead past a day names both readings and the lead: {log}"
+    );
+
+    // A committed overwrite reports that same value without judging it again, so the one clock
+    // that was wrong is named once per overwrite.
+    let (stored, log) = logged(|| ordered_modified(Some(T + 86_400_001), Some(T)));
+    assert_eq!(stored, Some(T + 86_400_002));
+    assert!(
+        log.is_empty(),
+        "reporting the stored time logs nothing: {log}"
     );
 
     // No heal at the top of the range either: logged, and still ordered after.

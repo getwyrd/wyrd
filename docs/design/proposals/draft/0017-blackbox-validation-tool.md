@@ -212,7 +212,7 @@ is the day you want to hear about it, not the day you find the empty objects.
 | `DeleteObject` | required | floor |
 | `DeleteObjects` (bulk `POST ?delete`) | required | [#509][i509]; body cap 8 MiB, `lib.rs:439` |
 | `ListObjectsV2` (+ v1 shim, prefix/delimiter/pagination) | required | [#507][i507] |
-| `CopyObject` | `unsupported(#766)` | rejected at `lib.rs:1730`; [#504][i504] closed the *reject*, [#766][i766] is the feature |
+| `CopyObject` | `supported, not checked (#735)` | served since [#766][i766], up to the single-PUT ceiling; until then rejected, which is what [#504][i504] closed. Its check in the tool is [#735][i735]'s |
 | `CreateMultipartUpload` | `unsupported(#508)` | via [#668][i668] |
 | `UploadPart` | `unsupported(#508)` | via [#669][i669] |
 | `CompleteMultipartUpload` | `unsupported(#508)` | via [#670][i670] |
@@ -228,14 +228,18 @@ is the day you want to hear about it, not the day you find the empty objects.
 | `ls` | `ListObjectsV2` with `delimiter=/` | required |
 | `rm --recursive` | paginated `ListObjectsV2` + `DeleteObjects` batched at 1000 | required |
 | `sync` | `ListObjectsV2` + size/mtime compare + `PutObject`/`GetObject` | required |
-| `mv` | `CopyObject` + `DeleteObject` | **blocked on [#766][i766]** |
+| `mv` | `CopyObject` + `DeleteObject` | served since [#766][i766] below aws-cli's 8 MiB multipart threshold; from there on **blocked on `UploadPartCopy`, [#1284][i1284]**, and on the tag read the cli makes before it |
 | `rb` | `DeleteBucket` | **blocked on [#511][i511]** |
 
 Two operations the Alpha bar names in everyday terms map onto gaps, and the matrix is where
 that becomes visible rather than surprising. **"Rename" is not an S3 operation** — it is
-copy-then-delete, so `mv` cannot work until [#766][i766] lands. [#504][i504] closed the
-*safety* half (stop the silent overwrite); the implementation was never filed until this review
-found the gap, so an earlier revision of this proposal named a closed issue as a live blocker.
+copy-then-delete, so `mv` could not work until [#766][i766] served `CopyObject`. [#504][i504] had
+closed the *safety* half (stop the silent overwrite); the implementation was never filed until this
+review found the gap, so an earlier revision of this proposal named a closed issue as a live
+blocker. `mv` works now for an object under 8 MiB. From there on aws-cli copies in parts unless its
+`multipart_threshold` is raised: it reads the source's tags (`GetObjectTagging`), then sends
+`UploadPartCopy` ([#1284][i1284]), and both are still refused `501`. A refused `mv` leaves the
+source where it was.
 **"Directory removal" is not one either** — it is list-then-bulk-delete, and both halves are
 built, so `rm --recursive` works today.
 
@@ -784,8 +788,11 @@ would fail the run before its verdict was trusted."
 that `unexpected-support` cannot be tested against a plain MinIO backend: MinIO genuinely
 *implements* the operations Wyrd marks unsupported, and §14's reference profile expects exactly
 those successes — so a real success proves nothing about detecting an unexpected one. That fixture
-therefore runs MinIO under the **Wyrd** profile, where `CopyObject` succeeding is a declared
-failure. The proxy is not needed for it; the profile mismatch is the fixture.
+therefore runs MinIO under a **Wyrd** profile that declares an operation MinIO serves
+`unsupported`, where its success is a declared failure. The proxy is not needed for it; the
+profile mismatch is the fixture. `CopyObject` was that operation until [#766][i766] served it, and
+it was the last: no shipped profile declares an `unsupported` row now, so the fixture needs a
+profile of its own that does.
 
 **It gates the build, not each run.** An earlier revision said the fixture set "executes before
 every live run, including the Alpha gating run". That is incompatible with keeping the fixtures
@@ -1030,9 +1037,10 @@ hourly-billed cloud.
    behaviour is red until #491 closes. "Passes" means: no failure outside the declared
    known-open set, and that set is named in the verdict. When #491 closes, the entry is removed
    and the criterion tightens automatically.
-2. The matrix asserts every `unsupported` row's declared status and error code — including
-   [#504][i504]'s `CopyObject` rejection, a standing regression guard against the
-   silent-overwrite class — and the auth-negative vectors under `smoke`.
+2. The matrix asserts every `unsupported` row's declared status and error code, and the
+   auth-negative vectors under `smoke`. [#504][i504]'s `CopyObject` rejection was the row that
+   guarded against the silent-overwrite class; since [#766][i766] serves the copy, that guard is
+   the check of its bytes [#735][i735] adds.
 3. **The §14 self-check passes**: `smoke` is clean against MinIO under the reference profile,
    and every corrupting-proxy fixture comes back as its matching failure class. Wired as a
    preflight that must pass before any live run, including the gating one.
@@ -1130,7 +1138,9 @@ Two forward couplings, both deliberate:
 [i671]: https://github.com/getwyrd/wyrd/issues/671
 [i635]: https://github.com/getwyrd/wyrd/issues/635
 [i674]: https://github.com/getwyrd/wyrd/issues/674
+[i735]: https://github.com/getwyrd/wyrd/issues/735
 [i766]: https://github.com/getwyrd/wyrd/issues/766
+[i1284]: https://github.com/getwyrd/wyrd/issues/1284
 [i767]: https://github.com/getwyrd/wyrd/issues/767
 [i768]: https://github.com/getwyrd/wyrd/issues/768
 [i736]: https://github.com/getwyrd/wyrd/issues/736

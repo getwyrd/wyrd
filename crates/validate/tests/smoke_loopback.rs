@@ -12,25 +12,23 @@
 //! the oracle: what reached the wire, and who answered it. One worker and a one-second
 //! `--duration`, unless a leg says otherwise.
 //!
-//! * **(A)** against the gateway as it is: exit 0; the summary names every `required` and
-//!   `unsupported` row of `pre-0.1` with at least one pass; the relay saw each unsupported
-//!   operation answered by the gateway with the row's declared status and code, and each required
-//!   row's wire forms answered by the gateway (a PUT under the run prefix; a whole GET, 200; a
-//!   ranged GET, 206, the one-byte object's included; each PUT, and each probe that names a key,
-//!   after a HEAD of the key, 404; a GET with `If-None-Match` of the object's `ETag`, 304, and of
+//! * **(A)** against the gateway as it is: exit 0; the summary names every row of `pre-0.1` a run
+//!   must prove with at least one pass; the relay saw no request but of an operation the profile
+//!   requires (it declares none `unsupported` since #766 served `CopyObject`, so no probe is
+//!   sent), and each required row's wire forms answered by the gateway (a PUT under the run
+//!   prefix; a whole GET, 200; a ranged GET, 206, the one-byte object's included; each PUT after a
+//!   HEAD of the key, 404; a GET with `If-None-Match` of the object's `ETag`, 304, and of
 //!   another strong tag, 200; a HEAD, 200; a single DELETE with no operation query, 204, then a
 //!   HEAD of that key, 404, and a GET of it, 404 `NoSuchKey`; a `POST ?delete`, 200, then the same
-//!   of each key it named; both listings of the run prefix, 200), and the same of each key a probe
-//!   named, after it. Afterwards nothing is under the run prefix, and every key outside it, in both
-//!   of the test's buckets, holds the bytes it held before. A run whose every HEAD answer states
-//!   its `Content-Length` as copies of the one length (`0, 0` and `N, N` on a line, or `N` on two
-//!   lines), the forms the client frames a body by, passes too.
-//! * **(B)** a wrong success fails the run (exit 4, FAIL): the relay answers `CopyObject` 200 with
-//!   a `<CopyObjectResult>` (the key it named left in place, nothing sent after it); answers
-//!   `CopyObject` with a 200 head and cuts the body; flips one byte of a whole GET's body;
-//!   flips one byte of a 206 body; answers the 64 KiB object's whole GET, and its ranged GET,
-//!   with a correctly framed 64 MiB body, which the client stops reading one byte past the
-//!   object or the span. After a wrong body the run sends nothing more, and every object it
+//!   of each key it named; both listings of the run prefix, 200). Afterwards nothing is under the
+//!   run prefix, and every key outside it, in both of the test's buckets, holds the bytes it held
+//!   before. A run whose every HEAD answer states its `Content-Length` as copies of the one length
+//!   (`0, 0` and `N, N` on a line, or `N` on two lines), the forms the client frames a body by,
+//!   passes too.
+//! * **(B)** a wrong success fails the run (exit 4, FAIL): the relay flips one byte of a whole
+//!   GET's body; flips one byte of a 206 body; answers the 64 KiB object's whole GET, and its
+//!   ranged GET, with a correctly framed 64 MiB body, which the client stops reading one byte past
+//!   the object or the span. After a wrong body the run sends nothing more, and every object it
 //!   wrote is still on the gateway, as it PUT it, listed as left in place. A sweep listing's
 //!   first page answered 201 (`ListObjectsV2` and v1 alike) is `protocol`, and the page after it
 //!   is never asked for; a later page answered 203 is `protocol`; a first page that already
@@ -66,9 +64,7 @@
 //!   request, with the keys left in place and named; a faked delete (bulk or single) whose
 //!   follow-up HEAD answers 404 with bytes after its head is `protocol`, the keys still listed,
 //!   never "nothing left"; a key a GET still serves after its delete and a HEAD found it gone is
-//!   `oracle` on `DeleteObject`, that GET the last request and the key left in place; a probe key's
-//!   HEAD answered 200 is `oracle`, and answered 500 or 404 with bytes after its head is
-//!   `protocol`, as a delete's follow-up would be, that HEAD the last request and the key listed; a
+//!   `oracle` on `DeleteObject`, that GET the last request and the key left in place; a
 //!   delete answered 500 gets no follow-up; a `<DeleteResult>` cut after the deadline, with every
 //!   key then proved deleted, is INCONCLUSIVE with nothing left; a PUT the gateway took whole and
 //!   answered `200` with its `ETag`, whose connection closes before the terminal chunk of a body
@@ -101,6 +97,10 @@
 //! back, so the client never sees one of its own as unfinished. Those tests give the client a
 //! source that stops half way.
 //!
+//! A probe of an operation the profile declares `unsupported` is not here either: the binary
+//! runs against the profiles it ships, and none declares one since #766. `src/smoke/sim.rs`
+//! drives the same lifecycle against a test-local profile that does.
+//!
 //! RED before #939: the binary resolves its configuration and exits 3 without a request, so
 //! every exit-0 and exit-4 assertion fails, as does every assertion on what the relay saw.
 
@@ -127,7 +127,7 @@ use wyrd_gateway_s3::sigv4::Credentials as GatewayCredentials;
 use wyrd_gateway_s3::{S3Config, S3Gateway};
 use wyrd_metadata_redb::RedbMetadataStore;
 use wyrd_server::Gateway;
-use wyrd_validate::matrix::{DeclaredCode, Expected, Operation, PRE_0_1};
+use wyrd_validate::matrix::{Expected, Operation, PRE_0_1};
 use wyrd_validate::s3::{ListingError, NoResult, Probe, MAX_LISTING_PAGES};
 use wyrd_validate::{resolve_config, Deadlines, PutSource, S3Client};
 
@@ -1586,38 +1586,19 @@ async fn a_smoke_run_passes_against_loopback_and_leaves_nothing_but_what_was_the
     let prefix = format!("{run_id}/");
     let under_run = |e: &Exchange| e.request.key().is_some_and(|key| key.starts_with(&prefix));
 
-    // Every unsupported operation, answered by the gateway as its row declares.
-    for row in PRE_0_1.rows() {
-        let Expected::Unsupported { status, code, .. } = row.expected else {
-            continue;
-        };
-        let sent: Vec<&Exchange> = record
-            .iter()
-            .filter(|e| e.request.operation() == row.operation)
-            .collect();
+    // No operation but the profile's `required` ones. It declares none `unsupported` since #766
+    // served `CopyObject`, so there is none to probe; and a `supported, not checked` one is never
+    // sent, for the run could not clean up what it created.
+    assert!(!record.is_empty(), "the relay saw no request");
+    for exchange in &record {
+        let operation = exchange.request.operation();
         assert!(
-            !sent.is_empty(),
-            "the relay saw no {:?} request",
-            row.operation
+            PRE_0_1
+                .row(operation)
+                .is_some_and(|row| row.expected == Expected::Required),
+            "the run sent {operation:?}, which pre-0.1 does not require: {:?}",
+            exchange.request
         );
-        for exchange in sent {
-            assert_eq!(exchange.by, By::Gateway, "{:?}", row.operation);
-            let got = reply(exchange);
-            assert_eq!(got.status, status, "{:?} status", row.operation);
-            match code {
-                DeclaredCode::Code(code) => {
-                    assert_eq!(
-                        got.code().as_deref(),
-                        Some(code),
-                        "{:?} code",
-                        row.operation
-                    )
-                }
-                DeclaredCode::NoBody => {
-                    assert!(got.body.is_empty(), "{:?} carried a body", row.operation)
-                }
-            }
-        }
     }
 
     // Every required row's wire forms, answered by the gateway.
@@ -1684,20 +1665,11 @@ async fn a_smoke_run_passes_against_loopback_and_leaves_nothing_but_what_was_the
     assert_gateway_answered(&record, "HEAD of a run key", 200, |e| {
         e.request.operation() == Operation::HeadObject && under_run(e)
     });
-    // Claimed: every request that could create a key under the run prefix (a PUT, a probe that
-    // names one) comes after a HEAD of that key the gateway answered 404, sent before any
-    // earlier request that names it.
+    // Claimed: every request that could create a key under the run prefix (a PUT: no probe is
+    // sent) comes after a HEAD of that key the gateway answered 404, sent before any earlier
+    // request that names it.
     for (i, e) in record.iter().enumerate() {
-        let creates = matches!(
-            e.request.operation(),
-            Operation::PutObject
-                | Operation::CopyObject
-                | Operation::CreateMultipartUpload
-                | Operation::UploadPart
-                | Operation::CompleteMultipartUpload
-                | Operation::AbortMultipartUpload
-                | Operation::ListParts
-        );
+        let creates = e.request.operation() == Operation::PutObject;
         let Some(key) = e.request.key().filter(|_| creates && under_run(e)) else {
             continue;
         };
@@ -1789,66 +1761,6 @@ async fn a_smoke_run_passes_against_loopback_and_leaves_nothing_but_what_was_the
                 && e.request.param("prefix") == Some(prefix.as_str())
         });
     }
-
-    // Every key a probe named is under the run prefix, and was proved absent: a HEAD of it after
-    // the probe, answered 404 by the gateway, then a GET of it answered 404 NoSuchKey. The
-    // CopyObject probe copies from an object the run wrote, named as sent.
-    let puts = put_keys(&record, run_id);
-    let names_a_key = |operation: Operation| {
-        matches!(
-            operation,
-            Operation::CopyObject
-                | Operation::CreateMultipartUpload
-                | Operation::UploadPart
-                | Operation::CompleteMultipartUpload
-                | Operation::AbortMultipartUpload
-                | Operation::ListParts
-        )
-    };
-    let mut named = 0;
-    for (i, exchange) in record.iter().enumerate() {
-        let operation = exchange.request.operation();
-        if !names_a_key(operation) {
-            continue;
-        }
-        named += 1;
-        let key = exchange
-            .request
-            .key()
-            .unwrap_or_else(|| panic!("the {operation:?} probe named no key in {BUCKET}"));
-        assert!(
-            key.starts_with(&prefix),
-            "the {operation:?} probe named {key:?}, outside the run prefix"
-        );
-        assert!(
-            gone_after(i, key),
-            "no HEAD of {key:?}, the key the {operation:?} probe named, was answered 404 after it, \
-             then a GET of it 404 NoSuchKey"
-        );
-        if operation == Operation::CopyObject {
-            let source = exchange
-                .request
-                .header("x-amz-copy-source")
-                .expect("CopyObject carries x-amz-copy-source");
-            assert!(
-                puts.iter().any(|put| source == format!("{BUCKET}/{put}")),
-                "CopyObject copies from {source:?}, not an object the run wrote ({puts:?})"
-            );
-        }
-    }
-    // Only a row the profile declares unsupported is probed, each once a sweep. Of those that
-    // name a key, CopyObject is the one left since #670 served CompleteMultipartUpload.
-    let probed = PRE_0_1
-        .rows()
-        .iter()
-        .filter(|row| {
-            matches!(row.expected, Expected::Unsupported { .. }) && names_a_key(row.operation)
-        })
-        .count();
-    assert!(
-        probed >= 1 && named >= probed,
-        "the relay saw {named} probes that name a key, of {probed} rows that a probe names one for"
-    );
 
     // Nothing is left under the run prefix, and nothing outside it changed.
     assert_eq!(
@@ -1942,78 +1854,6 @@ async fn a_a_head_stating_its_length_in_copies_of_one_value_still_passes() {
 }
 
 // --- (B) a wrong success fails the run -----------------------------------------------------
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn b_a_copy_object_answered_200_is_unexpected_support() {
-    let run_id = "smoke-b1";
-    let gateway = start_gateway(BUILD, run_id).await;
-    let body = format!(
-        "{XML_DECL}<CopyObjectResult xmlns=\"{S3_NS}\"><LastModified>2026-11-04T00:00:00.000Z\
-         </LastModified><ETag>\"d41d8cd98f00b204e9800998ecf8427e\"</ETag></CopyObjectResult>"
-    );
-    let policy: Policy = Arc::new(move |request: &Request| {
-        if request.operation() == Operation::CopyObject {
-            Act::Answer(answer(
-                "200 OK",
-                &[("Content-Type", "application/xml")],
-                body.as_bytes(),
-            ))
-        } else {
-            Act::Forward(Edit::None)
-        }
-    });
-    let relay = Relay::start(gateway.addr, policy).await;
-    let ran = smoke(&relay, run_id, &[], &[]).await;
-    ran.expect_code(EXIT_FAIL, "(B)(i)");
-    ran.expect_in_output("fatal: unexpected-support on CopyObject", "(B)(i)");
-    assert!(
-        ran.stderr
-            .contains("smoke FAIL — unexpected-support on CopyObject: answered 200"),
-        "(B)(i): the outcome line does not name the failure:\n{}",
-        ran.stderr
-    );
-    let record = relay.exchanges();
-    let copy = position(&record, "CopyObject answered by the relay", |e| {
-        e.request.operation() == Operation::CopyObject && e.by == By::Relay
-    });
-    assert_last(&record, copy, "(B)(i)");
-    // The key the copy named was recorded before the copy, and is never forgotten unproved.
-    let copied = format!("{run_id}/s1/probe-CopyObject");
-    assert_eq!(record[copy].request.key(), Some(copied.as_str()));
-    assert_left_in_place(&ran, &copied);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn b_a_document_probe_200_cut_mid_body_is_still_unexpected_support() {
-    // `CopyObject`, the `unsupported` row whose S3 success is a document. Until #1222 this leg cut
-    // `GetBucketLocation`'s answer; that row is `supported, not checked (#735)` now, so smoke no
-    // longer sends its probe.
-    let run_id = "smoke-b2";
-    let gateway = start_gateway(BUILD, run_id).await;
-    let policy: Policy = Arc::new(|request: &Request| {
-        if request.operation() == Operation::CopyObject {
-            // A 200 head declaring 200 bytes, 40 of them, then the connection closed.
-            let mut cut = answer(
-                "200 OK",
-                &[("Content-Type", "application/xml")],
-                &[b' '; 200],
-            );
-            cut.truncate(cut.len() - 160);
-            Act::Answer(cut)
-        } else {
-            Act::Forward(Edit::None)
-        }
-    });
-    let relay = Relay::start(gateway.addr, policy).await;
-    let ran = smoke(&relay, run_id, &[], &[]).await;
-    ran.expect_code(EXIT_FAIL, "(B)(ii)");
-    ran.expect_in_output("fatal: unexpected-support on CopyObject", "(B)(ii)");
-    assert!(
-        !ran.both().contains("INCONCLUSIVE"),
-        "(B)(ii): a 2xx head is never read as INCONCLUSIVE:\n{}",
-        ran.both()
-    );
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn b_one_wrong_byte_in_a_whole_get_is_integrity_and_stops_the_run() {
@@ -3304,87 +3144,6 @@ async fn d_a_malformed_404_after_a_faked_delete_proves_nothing_and_leaves_the_ke
     );
     assert_last(&record, delete + 1, case);
     assert_still_there_and_listed(&ran, &record, &gateway, &put_keys(&record, run_id), case).await;
-}
-
-/// One run in which the relay answers the `HEAD` of the key the refused `CopyObject` probe
-/// named with `reply`, and forwards everything else: the run FAILs with `class` on
-/// `CopyObject`, the outcome naming the key and `says`; that `HEAD` is the last request; the key
-/// is listed as left in place; and the sweep's objects, never deleted, are still on the gateway
-/// as the run PUT them.
-async fn probe_key_head_answered(reply: Vec<u8>, class: &str, says: &str, run_id: &str) {
-    let gateway = start_gateway(BUILD, run_id).await;
-    let probed = format!("{run_id}/s1/probe-CopyObject");
-    let target = probed.clone();
-    // Only the HEAD after the probe: the one before it, which claims the key, finds nothing.
-    let probed_yet = Arc::new(AtomicBool::new(false));
-    let policy: Policy = Arc::new(move |request: &Request| {
-        if request.operation() == Operation::CopyObject && request.key() == Some(target.as_str()) {
-            probed_yet.store(true, Ordering::SeqCst);
-        }
-        if request.operation() == Operation::HeadObject
-            && request.key() == Some(target.as_str())
-            && probed_yet.load(Ordering::SeqCst)
-        {
-            Act::Answer(reply.clone())
-        } else {
-            Act::Forward(Edit::None)
-        }
-    });
-    let relay = Relay::start(gateway.addr, policy).await;
-    let ran = smoke(&relay, run_id, &[], &[]).await;
-    let case = format!("(D) probe key's HEAD answered {says:?}");
-    ran.expect_code(EXIT_FAIL, &case);
-    ran.expect_in_output(&format!("fatal: {class} on CopyObject: "), &case);
-    assert!(
-        ran.stderr
-            .contains(&format!("smoke FAIL — {class} on CopyObject: "))
-            && ran.stderr.contains(&format!("{probed:?}"))
-            && ran.stderr.contains(says),
-        "{case}: the outcome does not say why:\n{}",
-        ran.stderr
-    );
-    let record = relay.exchanges();
-    let head = position(&record, "HEAD of the probe key", |e| {
-        e.request.operation() == Operation::HeadObject
-            && e.request.key() == Some(probed.as_str())
-            && e.by == By::Relay
-    });
-    assert_last(&record, head, &case);
-    assert_left_in_place(&ran, &probed);
-    // The sweep's objects were never deleted: the run stopped before its deletes.
-    assert_still_there_and_listed(&ran, &record, &gateway, &put_keys(&record, run_id), &case).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d_a_probe_key_found_after_its_refused_probe_is_oracle() {
-    // The gateway refused the copy, and a HEAD of the key it named answers 200: something wrote
-    // a key the run was told was not written.
-    let found = answer(
-        "200 OK",
-        &[("ETag", "\"d41d8cd98f00b204e9800998ecf8427e\"")],
-        b"",
-    );
-    probe_key_head_answered(found, "oracle", "answered 200", "smoke-d-probe-200").await;
-}
-
-// What a delete's follow-up HEAD is held to, a probe key's HEAD is held to: a status other than
-// 404 or a 2xx, or a 404 with bytes after its head, is `protocol`.
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d_a_probe_key_head_answered_500_is_protocol() {
-    let internal = answer("500 Internal Server Error", &[], b"");
-    probe_key_head_answered(internal, "protocol", "answered 500", "smoke-d-probe-500").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d_a_probe_key_head_answered_a_malformed_404_is_protocol() {
-    probe_key_head_answered(
-        malformed_404(),
-        "protocol",
-        "answered 404 with a body that is not empty and whole",
-        "smoke-d-probe-404",
-    )
-    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
