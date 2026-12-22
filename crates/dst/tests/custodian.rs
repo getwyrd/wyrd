@@ -53,8 +53,8 @@
 #![cfg(madsim)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -80,8 +80,9 @@ use wyrd_core::write;
 use wyrd_core::write::write_new_object_placed;
 use wyrd_custodian::orphan_identity::{Marker, MARKER_KEY};
 use wyrd_custodian::{
-    mark_orphaned, reconcile_after_restore, reconcile_step, Custodian, ExpiredPendingPolicy,
-    FencedZone, GcContext, Reconciled, ReconstructionContext, ScrubContext,
+    mark_orphaned, reconcile_after_restore, reconcile_step, Custodian, DurabilityTelemetry,
+    ExpiredPendingPolicy, ExporterConfig, FencedZone, GcContext, Reconciled, ReconstructionContext,
+    ScrubContext,
 };
 // The DST determinism barrier preamble (ADR-0035): declaring every campaign property
 // through this macro installs the permissive global `tracing` default unbypassably.
@@ -1266,6 +1267,205 @@ async fn prop_durability_emission_rises_then_returns_to_zero(rng: &mut ChaCha8Rn
             .is_empty(),
         "no repair is dispatched once the chunk is at full redundancy"
     );
+}
+
+// ---- property 6b: the telemetry seam's own provider is released by its last owner (#1264) ----
+//
+// Property 6, like every property here, reads metrics through `MetricCapture`, which builds no
+// OpenTelemetry provider. This one builds the real provider, through the `wyrd-telemetry` seam a
+// custodian role owns (`DurabilityTelemetry`), and pins who releases it.
+//
+// Only `DurabilityTelemetry` handles own the provider. The `metrics_layer()` bridge, and every
+// `tracing` dispatch built over it, hold a weak reference. That is the #1264 fix: `tracing-core`
+// 0.1.36 drops dispatch handles while it holds its dispatcher-registry lock, and a release logs
+// through `tracing`, so a release run by a dispatch's drop could wait on that lock forever. The
+// forced race is `crates/telemetry/tests/meter_drop_under_dispatch_rebuild.rs`. Here, per seed,
+// simulated writers record through both dispatch shapes the roles use, `metrics_dispatch()` and
+// a subscriber composed from `metrics_layer()`. Then every handle goes, the two dispatches and a
+// seed-drawn number of `DurabilityTelemetry` clones, each in its own task after a seed-drawn
+// delay, so some seeds drop a dispatch last and some a handle. The property:
+//
+// 1. every count recorded reached the provider, read back from its Prometheus surface;
+// 2. the release ran exactly once, in the drop of the last `DurabilityTelemetry`, whichever
+//    handle went last. A dispatch's drop never runs it. Before #1264, a dispatch that went last
+//    did;
+// 3. the release ran inside the simulator, without a panic, and completely: the SDK's
+//    `MeterProvider.Drop` through `MeterProvider.Drop.ShutdownCompleted`. madsim refuses OS
+//    threads (std panics on its failed `pthread_attr_init`), so a release moved onto a thread of
+//    its own fails here.
+//
+// Prometheus only: the OTLP reader runs a thread of its own, so a simulation cannot build one.
+
+/// The window, in simulated milliseconds, that property 6b's seed-drawn delays fall in.
+const RELEASE_SPAN: u32 = 50;
+
+/// The SDK's first and last line when it releases a provider (`opentelemetry_sdk` 0.33.1,
+/// `SdkMeterProviderInner::drop`).
+const PROVIDER_DROP_STARTED: &str = "MeterProvider.Drop";
+const PROVIDER_DROP_COMPLETED: &str = "MeterProvider.Drop.ShutdownCompleted";
+
+/// One handle on the provider that property 6b drops.
+enum TelemetryHandle {
+    Owner(DurabilityTelemetry),
+    Dispatch(tracing::Dispatch),
+}
+
+/// What one of property 6b's drops ran.
+struct HandleDrop {
+    /// The handle was a `DurabilityTelemetry` clone, not a dispatch.
+    owner: bool,
+    /// It was the last `DurabilityTelemetry` clone alive.
+    last_owner: bool,
+    /// The OpenTelemetry log events the drop emitted.
+    events: Vec<&'static str>,
+}
+
+/// Passes on the names of the OpenTelemetry SDK's own log events.
+struct SdkEvents(mpsc::Sender<&'static str>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SdkEvents {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if event.metadata().target().starts_with("opentelemetry") {
+            let _ = self.0.send(event.metadata().name());
+        }
+    }
+}
+
+/// The OpenTelemetry log events `run` emitted, through a dispatch scoped around it. A Prometheus
+/// provider's release logs all of its lines on the thread, here the task, that drops its last
+/// owner.
+fn sdk_events_during(run: impl FnOnce()) -> Vec<&'static str> {
+    let (tx, rx) = mpsc::channel();
+    let recorder = tracing::Dispatch::new(tracing_subscriber::registry().with(SdkEvents(tx)));
+    tracing::dispatcher::with_default(&recorder, run);
+    rx.try_iter().collect()
+}
+
+/// The probe counter's total on the provider's Prometheus surface.
+fn release_probe_total(telemetry: &DurabilityTelemetry) -> u64 {
+    let exposition = telemetry.gather_prometheus().expect("a Prometheus surface");
+    exposition
+        .lines()
+        .filter(|line| line.starts_with("dst_release_probe_total"))
+        .filter_map(|line| line.rsplit_once(char::is_whitespace))
+        .filter_map(|(_, value)| value.trim().parse::<f64>().ok())
+        .map(|value| value as u64)
+        .sum()
+}
+
+async fn prop_telemetry_provider_released_by_its_last_owner(rng: &mut ChaCha8Rng) {
+    let telemetry = DurabilityTelemetry::new(ExporterConfig::Prometheus)
+        .expect("a Prometheus provider builds inside the simulator");
+    let dispatches = [
+        telemetry.metrics_dispatch(),
+        tracing::Dispatch::new(tracing_subscriber::registry().with(telemetry.metrics_layer())),
+    ];
+
+    // 1. Simulated writers, each through one of the two dispatch shapes.
+    let mut expected = 0_u64;
+    let mut writers = Vec::new();
+    for _ in 0..2 + rng.next_u32() % 5 {
+        let dispatch = dispatches[rng.next_u32() as usize % dispatches.len()].clone();
+        let amount = 1 + u64::from(rng.next_u32() % 9);
+        let delays: Vec<u64> = (0..1 + rng.next_u32() % 4)
+            .map(|_| u64::from(rng.next_u32() % RELEASE_SPAN))
+            .collect();
+        expected += amount * delays.len() as u64;
+        writers.push(madsim::task::spawn(async move {
+            for delay in delays {
+                madsim::time::sleep(Duration::from_millis(delay)).await;
+                tracing::dispatcher::with_default(&dispatch, || {
+                    tracing::info!(monotonic_counter.dst_release_probe = amount);
+                });
+            }
+        }));
+    }
+    for writer in writers {
+        writer.await.unwrap();
+    }
+    assert_eq!(
+        release_probe_total(&telemetry),
+        expected,
+        "the counts recorded through the dispatches did not all reach the provider"
+    );
+
+    // 2. Every handle goes, each in its own task after a seed-drawn delay. The handles are in a
+    //    seed-drawn order too (Fisher-Yates), so equal delays break differently per seed.
+    let spares = (rng.next_u32() % 4) as usize;
+    let mut handles: Vec<TelemetryHandle> = dispatches
+        .into_iter()
+        .map(TelemetryHandle::Dispatch)
+        .collect();
+    handles.extend((0..spares).map(|_| TelemetryHandle::Owner(telemetry.clone())));
+    handles.push(TelemetryHandle::Owner(telemetry));
+    for i in (1..handles.len()).rev() {
+        handles.swap(i, rng.next_u32() as usize % (i + 1));
+    }
+    let owners = Arc::new(AtomicUsize::new(spares + 1));
+    let drops = Arc::new(Mutex::new(Vec::new()));
+    let mut droppers = Vec::new();
+    for handle in handles {
+        let delay = u64::from(rng.next_u32() % RELEASE_SPAN);
+        let owners = Arc::clone(&owners);
+        let drops = Arc::clone(&drops);
+        droppers.push(madsim::task::spawn(async move {
+            madsim::time::sleep(Duration::from_millis(delay)).await;
+            // No await from the count to the drop, and the simulator runs one task at a time,
+            // so `last_owner` is exact.
+            let (owner, last_owner) = match &handle {
+                TelemetryHandle::Owner(_) => (true, owners.fetch_sub(1, Ordering::SeqCst) == 1),
+                TelemetryHandle::Dispatch(_) => (false, false),
+            };
+            let events = sdk_events_during(|| match handle {
+                TelemetryHandle::Owner(telemetry) => drop(telemetry),
+                TelemetryHandle::Dispatch(dispatch) => drop(dispatch),
+            });
+            drops.lock().unwrap().push(HandleDrop {
+                owner,
+                last_owner,
+                events,
+            });
+        }));
+    }
+    for dropper in droppers {
+        dropper.await.unwrap();
+    }
+
+    // 3. Between them the drops ran the release exactly once, in the last owner's drop, and
+    //    completely.
+    let drops = drops.lock().unwrap();
+    let releases: Vec<&HandleDrop> = drops.iter().filter(|d| !d.events.is_empty()).collect();
+    assert_eq!(
+        releases.len(),
+        1,
+        "the provider's release ran in {} drops, not exactly one",
+        releases.len()
+    );
+    let release = releases[0];
+    assert!(
+        release.owner && release.last_owner,
+        "the provider was released by the drop of {}, not of its last DurabilityTelemetry: a \
+         `tracing` dispatch still owned it, so `tracing-core` could release it under its \
+         registry lock (#1264); SDK events: {:?}",
+        if release.owner {
+            "a DurabilityTelemetry that was not the last"
+        } else {
+            "a `tracing` dispatch"
+        },
+        release.events
+    );
+    for line in [PROVIDER_DROP_STARTED, PROVIDER_DROP_COMPLETED] {
+        assert_eq!(
+            release.events.iter().filter(|name| **name == line).count(),
+            1,
+            "the last owner's release did not log `{line}` exactly once: {:?}",
+            release.events
+        );
+    }
 }
 
 // ---- property 7: a crash DURING the fragment write commits nothing (the window's near edge) --
@@ -12322,6 +12522,12 @@ dst_campaign_test! {
 }
 
 dst_campaign_test! {
+    async fn telemetry_provider_released_by_its_last_owner() {
+        prop_telemetry_provider_released_by_its_last_owner(&mut rand_seed()).await;
+    }
+}
+
+dst_campaign_test! {
     async fn restore_two_readings_never_license_a_mark() {
         prop_restore_two_readings_never_license_a_mark(&mut rand_seed()).await;
     }
@@ -12720,6 +12926,7 @@ dst_replay_test! {
             operator_abort_rows::prop_operator_abort_every_door(&mut rng).await;
             operator_abort_rows::prop_operator_expire_cut_never_strands(&mut rng).await;
             completing_reaper_rows::prop_every_completing_exit_cut_never_strands(&mut rng).await;
+            prop_telemetry_provider_released_by_its_last_owner(&mut rng).await;
         }
     }
 }

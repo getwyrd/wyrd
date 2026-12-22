@@ -52,6 +52,12 @@ ADR-0011. Instrument with OpenTelemetry (ADR-0012); the planes are *what* to ins
 
 Plus an append-only **audit/event log** of significant state transitions (placement, repairs, admissions, policy changes, deletions) — operational debugging *and* the provider's compliance story (GDPR deletion proof).
 
+**Who owns the metrics provider.** Every role emits metrics through one seam, `wyrd-telemetry`'s `DurabilityTelemetry`: an OpenTelemetry meter provider wired to the configured export surfaces (Prometheus, OTLP, or both; ADR-0012), plus a `tracing` bridge (`metrics_layer()`, or the metrics-only `metrics_dispatch()`) that turns `tracing` metric events into OTel instruments. The `DurabilityTelemetry` handles are the provider's **only owners**. The bridge, and every `tracing` dispatch built over it, holds a weak reference (#1264). Three rules follow:
+
+- **Hold a handle for as long as the metrics must export.** A role keeps one beside its dispatch for its whole life: `CustodianService` owns both, and the `s3` and `d-server` roles drop theirs only after serving returns. A bridge or dispatch that outlives every handle records into a released provider. That provider exports nothing and reports no error.
+- **The last handle's drop shuts the provider down.** The dropping thread logs the release and shuts every reader down. The Prometheus reader shuts down inline. The OTLP reader hands its final export to its own reader thread, and the dropping thread waits at most 5 s for it. If that wait times out, the drop logs a shutdown failure and returns while the export may still be in flight.
+- **Never put a handle inside a `tracing` layer or subscriber.** `tracing-core` 0.1.x drops dispatches while it holds its dispatcher-registry lock (tokio-rs/tracing#3269), and a provider release logs through `tracing`. A release that runs there can deadlock the process. Keeping every owner out of every dispatch keeps the release out of that lock.
+
 ## 8.4 Manageability — declarative reconciliation
 
 ADR-0011, ADR-0013. The management model is declarative, not imperative: operators change desired state (zone draining, tenant replication factor, server decommissioned) and the custodians continuously reconcile reality toward it — the same control-loop pattern as Kubernetes, on the substrate already present (L2 holds desired state, L3/L4 custodians reconcile). The management API is therefore mostly "read/write desired state + observe reconciliation progress": a small, safe, auditable surface.

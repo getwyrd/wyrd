@@ -24,7 +24,11 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::{Arc, Weak};
+
+use opentelemetry::metrics::noop::NoopMeterProvider;
 use opentelemetry::metrics::{Meter, MeterProvider};
+use opentelemetry::InstrumentationScope;
 use opentelemetry_otlp::{MetricExporter, WithExportConfig};
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 use prometheus::Encoder;
@@ -75,9 +79,39 @@ impl ExporterConfig {
 /// export surface(s), plus the Prometheus registry (when a Prometheus surface is
 /// configured) for in-process read-back. Named `DurabilityTelemetry` for the M3
 /// consumer it was extracted from; the request/capacity planes share the same handle.
+///
+/// **These handles are the provider's only owners (#1264).** Every clone shares one provider,
+/// and the last clone to drop releases it. A [`metrics_layer`](Self::metrics_layer) bridge
+/// holds a [`WeakMeterProvider`] instead, so neither the layer nor any `tracing` dispatch built
+/// over it keeps the provider alive or releases it.
+///
+/// The release runs on two threads (`opentelemetry_sdk` 0.33.1). The thread that drops the last
+/// handle logs `MeterProvider.Drop`, shuts every reader down, then logs
+/// `MeterProvider.Drop.ShutdownCompleted` or `.ShutdownFailed`, all through its own current
+/// subscriber (`SdkMeterProviderInner::drop`). The Prometheus reader shuts down inline. The OTLP
+/// reader does not. It hands the final export and the exporter's shutdown to its own
+/// `OpenTelemetry.Metrics.PeriodicReader` thread, which logs them, an export failure included,
+/// through the process-global subscriber. The dropping thread waits at most 5 s for that thread's
+/// answer (`PeriodicReader::shutdown`). After that it logs `ShutdownFailed` and the drop returns,
+/// while the final export may still be in flight.
+///
+/// That split keeps the release out of `tracing`'s dispatcher registry. `tracing-core` 0.1.36
+/// drops dispatch handles while it holds the registry lock. To rebuild callsite interest it
+/// upgrades every registered dispatch to a temporary handle, and if another thread drops its own
+/// handle meanwhile, the temporary is the last one (tokio-rs/tracing#3269, #3644). Releasing a
+/// provider logs through `tracing`, and the first event from a callsite registers it under that
+/// same lock. So a release that ran in that drop waited forever on a lock its own thread held. A
+/// dispatch can still be dropped there, but dropping one no longer releases anything. Neither
+/// releasing thread holds the lock. One is the caller's, and `tracing` never holds or drops a
+/// `DurabilityTelemetry`, because it is not a subscriber. The other is the SDK's reader thread.
+/// So a callsite that fires for the first time on either thread registers without waiting on
+/// itself. That covers an OTLP export failure no earlier release fired. Keep the handle out of
+/// any layer, and hold it beside the dispatch.
 #[derive(Clone)]
 pub struct DurabilityTelemetry {
-    provider: SdkMeterProvider,
+    /// The provider's only owning references. The `SdkMeterProvider` is never cloned out of the
+    /// `Arc`, because a clone would be a second owner, and its drop could release the provider.
+    provider: Arc<SdkMeterProvider>,
     registry: Option<prometheus::Registry>,
 }
 
@@ -110,7 +144,7 @@ impl DurabilityTelemetry {
         }
 
         Ok(Self {
-            provider: builder.build(),
+            provider: Arc::new(builder.build()),
             registry,
         })
     }
@@ -124,11 +158,16 @@ impl DurabilityTelemetry {
     /// `tracing` subscriber so a `tracing` metric event (e.g.
     /// `monotonic_counter.custodian_active = 1`) becomes an OTel counter, dual-
     /// exported through this provider's readers.
-    pub fn metrics_layer<S>(&self) -> MetricsLayer<S, SdkMeterProvider>
+    ///
+    /// The layer records into this handle's provider but does not keep it alive (#1264). It
+    /// exports while any clone of this handle lives. After the last clone is dropped, it records
+    /// into a released provider, which exports nothing. So hold a handle for as long as the
+    /// layer's metrics must reach an export surface, as every role does for its whole life.
+    pub fn metrics_layer<S>(&self) -> MetricsLayer<S, WeakMeterProvider>
     where
         S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
     {
-        MetricsLayer::new(self.provider.clone())
+        MetricsLayer::new(WeakMeterProvider(Arc::downgrade(&self.provider)))
     }
 
     /// A **metrics-only** `tracing` [`Dispatch`](tracing::Dispatch) over this handle's
@@ -155,6 +194,9 @@ impl DurabilityTelemetry {
     /// `fmt` layer in would only echo every metric onto stderr as a second log row — one
     /// extra line per request on a hot path. Everything else a role logs keeps going to the
     /// process-global subscriber (#527), untouched.
+    ///
+    /// Like the [`metrics_layer`](Self::metrics_layer) it carries, the dispatch does not keep
+    /// the provider alive. Hold this handle for as long as the dispatch must export.
     pub fn metrics_dispatch(&self) -> tracing::Dispatch {
         tracing::Dispatch::new(tracing_subscriber::registry().with(self.metrics_layer()))
     }
@@ -181,6 +223,26 @@ impl DurabilityTelemetry {
     }
 }
 
+/// The provider handle a [`metrics_layer`](DurabilityTelemetry::metrics_layer) carries. It
+/// makes meters from the provider while a [`DurabilityTelemetry`] handle keeps it alive. It owns
+/// nothing, so dropping the layer, or a dispatch the layer is composed into, never releases the
+/// provider (#1264).
+#[derive(Clone, Debug)]
+pub struct WeakMeterProvider(Weak<SdkMeterProvider>);
+
+impl MeterProvider for WeakMeterProvider {
+    /// A meter from the live provider. `tracing-opentelemetry` calls this once, from
+    /// `MetricsLayer::new`, while [`metrics_layer`](DurabilityTelemetry::metrics_layer) holds a
+    /// handle. So the owner it upgrades to here is never the last one. Once the provider is
+    /// released, the answer is a no-op meter, as the SDK gives for a provider it has shut down.
+    fn meter_with_scope(&self, scope: InstrumentationScope) -> Meter {
+        match self.0.upgrade() {
+            Some(provider) => provider.meter_with_scope(scope),
+            None => NoopMeterProvider::new().meter_with_scope(scope),
+        }
+    }
+}
+
 /// Errors raised while wiring or flushing the telemetry seam.
 #[derive(Debug, Clone)]
 pub enum TelemetryError {
@@ -203,3 +265,99 @@ impl std::fmt::Display for TelemetryError {
 }
 
 impl std::error::Error for TelemetryError {}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use tracing_subscriber::layer::{Context, Layer};
+
+    use super::*;
+
+    /// Passes on the names of the OpenTelemetry crates' own log events.
+    struct SdkEvents(mpsc::Sender<&'static str>);
+
+    impl<S: tracing::Subscriber> Layer<S> for SdkEvents {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            if event.metadata().target().starts_with("opentelemetry") {
+                let _ = self.0.send(event.metadata().name());
+            }
+        }
+    }
+
+    /// The OpenTelemetry log events `run` emitted on this thread. A Prometheus provider's
+    /// release logs all of its lines here, on the thread that drops its last handle. An OTLP
+    /// reader logs its final export on a thread of its own, which this does not see.
+    fn sdk_events_during(run: impl FnOnce()) -> Vec<&'static str> {
+        let (tx, rx) = mpsc::channel();
+        let recorder = tracing::Dispatch::new(tracing_subscriber::registry().with(SdkEvents(tx)));
+        tracing::dispatcher::with_default(&recorder, run);
+        rx.try_iter().collect()
+    }
+
+    /// The forced race under the dispatcher lock is in `tests/meter_drop_under_dispatch_rebuild.rs`.
+    /// This pins the ownership that makes it safe. A dispatch never releases the provider, even
+    /// when it outlives every handle. The last handle does, and for this Prometheus provider the
+    /// release completes before its drop returns.
+    #[test]
+    fn only_the_last_telemetry_handle_releases_the_provider() {
+        let telemetry = DurabilityTelemetry::new(ExporterConfig::Prometheus).expect("telemetry");
+        let spare = telemetry.clone();
+        let dispatch = telemetry.metrics_dispatch();
+        let composed =
+            tracing::Dispatch::new(tracing_subscriber::registry().with(telemetry.metrics_layer()));
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::info!(monotonic_counter.weak_layer_probe = 2_u64);
+        });
+        let exposition = telemetry.gather_prometheus().expect("prometheus surface");
+        assert!(
+            exposition.contains("weak_layer_probe"),
+            "the bridge did not record into the handle's provider:\n{exposition}"
+        );
+
+        let seen = sdk_events_during(|| drop(spare));
+        assert!(
+            seen.is_empty(),
+            "a handle that was not the last released the provider: {seen:?}"
+        );
+
+        let seen = sdk_events_during(|| drop(telemetry));
+        assert!(
+            seen.contains(&"MeterProvider.Drop")
+                && seen.contains(&"MeterProvider.Drop.ShutdownCompleted"),
+            "the last handle's drop did not release the provider before returning, with two \
+             dispatches still alive; SDK events seen: {seen:?}"
+        );
+
+        let seen = sdk_events_during(|| {
+            drop(dispatch);
+            drop(composed);
+        });
+        assert!(
+            seen.is_empty(),
+            "dropping a dispatch ran the SDK's release: {seen:?}"
+        );
+    }
+
+    /// Asked for a meter after the release, the layer's handle does not revive the provider:
+    /// it answers with a no-op meter, and nothing of the SDK's runs.
+    #[test]
+    fn a_released_provider_answers_with_a_no_op_meter() {
+        let telemetry = DurabilityTelemetry::new(ExporterConfig::Prometheus).expect("telemetry");
+        let handle = WeakMeterProvider(Arc::downgrade(&telemetry.provider));
+        drop(telemetry);
+
+        let seen = sdk_events_during(|| {
+            let counter = handle.meter(SCOPE).u64_counter("after_release").build();
+            counter.add(1, &[]);
+        });
+        assert!(
+            seen.contains(&"NoopMeterProvider.MeterCreation"),
+            "the released provider's handle did not answer with a no-op meter: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|name| name.starts_with("MeterProvider.")),
+            "the released provider's handle ran the SDK's provider code: {seen:?}"
+        );
+    }
+}
