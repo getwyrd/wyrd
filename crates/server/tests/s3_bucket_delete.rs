@@ -58,7 +58,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use wyrd_chunkstore_fs::FsChunkStore;
 use wyrd_coordination_mem::MemCoordination;
@@ -209,11 +209,17 @@ struct Armed {
 /// The gateway's metadata store: the redb store in memory, which this wrapper forwards every call
 /// to and which the test reads and plants records in directly. Each armed hold stops the first
 /// commit its pick chooses; each armed fault fails the first call it names. Every other call is
-/// forwarded unchanged.
+/// forwarded unchanged. It counts the reads of `photos`' fence that have finished, so a test can
+/// wait for them.
 #[derive(Clone)]
 struct Gated {
     inner: Arc<RedbMetadataStore>,
     armed: Arc<Mutex<Armed>>,
+    /// How many reads of [`FENCE`] through this wrapper have finished. A gateway pinning `photos`
+    /// reads its record, its per-creation key and its fence, in that order
+    /// (`BucketPin::read_name`, `crates/core/src/metadata.rs`), so each one counted is a whole
+    /// read of the bucket.
+    fence_reads: Arc<watch::Sender<usize>>,
 }
 
 /// The test's side of a hold: told once the commit is held, and the commit's release.
@@ -256,7 +262,36 @@ impl Gated {
         Self {
             inner: Arc::new(RedbMetadataStore::in_memory().expect("redb")),
             armed: Arc::default(),
+            fence_reads: Arc::new(watch::Sender::new(0)),
         }
+    }
+
+    /// How many reads of `photos`' fence have finished.
+    fn fence_reads(&self) -> usize {
+        *self.fence_reads.borrow()
+    }
+
+    /// Wait until `count` reads of `photos`' fence have finished since [`fence_reads`] answered
+    /// `since`, failing if `task` ends first or the wait outlasts [`DEADLINE`].
+    ///
+    /// [`fence_reads`]: Self::fence_reads
+    async fn until_fence_reads<T: fmt::Debug>(
+        &self,
+        since: usize,
+        count: usize,
+        task: &mut JoinHandle<T>,
+        what: &str,
+    ) {
+        let mut reads = self.fence_reads.subscribe();
+        let ended = tokio::select! {
+            _ = reads.wait_for(|reads| *reads >= since + count) => return,
+            done = &mut *task => format!("it ended first: {done:?}"),
+            () = tokio::time::sleep(DEADLINE) => format!("no more within {DEADLINE:?}"),
+        };
+        panic!(
+            "{what}: {} of {count} reads of {FENCE} finished, and {ended}",
+            self.fence_reads() - since
+        );
     }
 
     /// Hold the next commit `pick` chooses, `when` says where.
@@ -375,7 +410,11 @@ impl Gated {
 #[async_trait]
 impl MetadataStore for Gated {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
-        self.inner.get(key).await
+        let value = self.inner.get(key).await;
+        if key == FENCE.as_bytes() {
+            self.fence_reads.send_modify(|reads| *reads += 1);
+        }
+        value
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -2076,9 +2115,13 @@ async fn d2_a_write_to_a_name_with_no_bucket_never_lands_in_a_bucket_created_and
 /// that creation of it (Codex review of PR #1236): with its first removal held after it landed,
 /// `photos` emptied, deleted and created again, and a key the request names still to go written
 /// into the new `photos`, the request, resumed, answers that key `NoSuchContainer` and leaves it
-/// in the new bucket. The keys between are absent, so the fan-out reaches the last key only once
-/// the held removal has answered. A key absent from both answers `NoSuchContainer` too: absent
-/// from a bucket that is gone is not deleted.
+/// in the new bucket. The keys between are absent and fill the fan-out's window with the held
+/// removal, so it reaches the last key only once that removal has answered. An absent key's answer
+/// rests on `photos` read again after the key was found absent: still the creation the request
+/// read is `Ok(false)`, anything else is `NoSuchContainer`. So the test deletes `photos` only once
+/// the store has finished that second read for every key between, and each answers `Ok(false)`. A
+/// key absent from both, read only after `photos` was created again, answers `NoSuchContainer`:
+/// absent from a bucket that is gone is not deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn d2_a_bulk_delete_never_removes_from_a_bucket_created_again_while_it_runs() {
     use wyrd_gateway_core::{GatewayError, ObjectGateway};
@@ -2098,6 +2141,7 @@ async fn d2_a_bulk_delete_never_removes_from_a_bucket_created_again_while_it_run
         .hold(When::After, deletes(dirent_key(ROOT, "photos/first")));
     let gateway = Arc::clone(&served.gateway);
     let request = keys.clone();
+    let reads = served.store.fence_reads();
     let mut bulk = tokio::spawn(async move {
         gateway
             .delete_objects(&request, FANOUT)
@@ -2116,6 +2160,17 @@ async fn d2_a_bulk_delete_never_removes_from_a_bucket_created_again_while_it_run
             .map_err(|err| err.to_string())
     });
     held.reached(&mut bulk, "the bulk delete").await;
+    // One read of `photos` up front, and one more for each absent key. The held removal makes no
+    // other before its commit, and the last two keys have not started.
+    served
+        .store
+        .until_fence_reads(
+            reads,
+            1 + (FANOUT - 1),
+            &mut bulk,
+            "the bulk delete's read up front and each absent key's second read",
+        )
+        .await;
 
     served.delete_bucket(BUCKET).await.expect(
         204,
