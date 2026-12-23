@@ -42,7 +42,8 @@ use super::*;
 #[serde(try_from = "PendingEntryWire")]
 pub struct PendingEntry {
     /// When the lease expires (logical milliseconds); a custodian sweep may
-    /// reclaim the chunk after this.
+    /// reclaim the chunk after this. Zero is live on no clock: the custodian GC writes it to
+    /// revoke an expired lease before it reclaims the chunk's bytes.
     pub lease_expiry_millis: u64,
     /// The owning upload session — `Some(..)` only on an owned `sidx:` entry (`0016:442-457`).
     /// A validated token, so a malformed owner is a decode error rather than an id no
@@ -257,10 +258,11 @@ pub async fn renew_pending(
 /// Returns `Ok(None)` — the commit must **refuse, fail-closed** — as soon as any chunk's entry
 /// is either **absent** (already reaped by [`sweep_expired_leases`]) or present but **lapsed**
 /// (`lease_expiry_millis <= now_millis`, the sweep's own reap boundary, `write.rs:572`): a
-/// lapsed lease is dead authority and GC reclaims its bytes keyed on expiry even while the
-/// entry is still present (`crates/custodian/src/gc.rs:142-144`). An empty slice yields
-/// `Ok(Some(vec![]))` — no leases to guard, so [`create`] / [`commit_chunk_map_superseding`]
-/// (their unconditional counterparts) delegate through here unchanged.
+/// lapsed lease is dead authority, which GC may revoke at any instant and then reclaim the bytes
+/// of, the revoked entry still present (`custodian::gc`, `revoke_expired_leases`). An empty
+/// slice yields `Ok(Some(vec![]))` — no leases to guard, so [`create`] /
+/// [`commit_chunk_map_superseding`] (their unconditional counterparts) delegate through here
+/// unchanged.
 pub(super) async fn live_lease_guards(
     store: &impl MetadataStore,
     chunks: &[ChunkId],

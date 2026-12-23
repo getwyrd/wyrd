@@ -1377,6 +1377,9 @@ struct Ledger {
     renewal_lag: u64,
     applied: Mutex<Vec<Applied>>,
     renewed_while_writing: AtomicU64,
+    /// Renewals the store refused: the writer had judged every lease live, and GC changed an entry
+    /// before the batch landed.
+    renewals_refused: AtomicU64,
     expiries: Mutex<HashMap<Vec<u8>, u64>>,
 }
 
@@ -1424,6 +1427,9 @@ impl Ledger {
         let outcome = self.inner.commit(batch).await?;
         let at = self.clock.now();
         if outcome == CommitOutcome::Conflict {
+            if renewal {
+                self.renewals_refused.fetch_add(1, Ordering::SeqCst);
+            }
             return Ok(outcome);
         }
         let mut expiries = self.expiries.lock().unwrap();
@@ -1660,10 +1666,10 @@ struct PacedRun {
     late: usize,
     /// Renewals that applied while D servers held unpublished writes of the object.
     renewed_while_writing: u64,
+    /// Renewals the store refused because GC had revoked a lease before they landed.
+    renewals_refused: u64,
     /// The first renewal that applied at or past its deadline: `(at, deadline)`.
     late_renewal: Option<(u64, u64)>,
-    /// Whether GC deleted a fragment of the object before that renewal applied.
-    reclaimed_before_late_renewal: bool,
 }
 
 /// Start a cluster of [`PacedDServer`]s sharing one [`Pacer`]. Returns the cluster, the pacer and
@@ -1692,8 +1698,9 @@ async fn start_paced() -> (Cluster, Arc<Pacer>, [Arc<DStore>; N]) {
 /// Asserted at every seed, whichever way the race went, from the order the commits applied in:
 ///  * **no lease is revived** — no `pending:` key GC retired is ever leased or renewed again;
 ///  * **no publication over a lease GC retired**, nor **after a renewal that landed at or past
-///    its deadline** — by then GC may have read the lease as expired and deleted its fragments,
-///    the entry going last, so the renewal's preconditions still held;
+///    its deadline** — the lease it extended was already dead;
+///  * **no renewal lands once GC has deleted a fragment** of the object — GC revokes the lease
+///    first (#557), so the batch that pins it is refused from then on;
 ///  * **a published object is whole** — GC deleted none of its fragments, every one is on its D
 ///    server, it reads back byte-identical, and its pending entries are released;
 ///  * **a refused PUT publishes nothing**.
@@ -1764,6 +1771,7 @@ async fn paced_put(
             renewal_lag,
             applied: Mutex::new(Vec::new()),
             renewed_while_writing: AtomicU64::new(0),
+            renewals_refused: AtomicU64::new(0),
             expiries: Mutex::new(HashMap::new()),
         });
         let done = Arc::new(AtomicBool::new(false));
@@ -1854,6 +1862,10 @@ async fn paced_put(
         let reclaimed_before_late_renewal = matches!(
             (first_reclaim, late_renewal),
             (Some(reclaim), Some((at, _))) if reclaim < at
+        );
+        assert!(
+            !reclaimed_before_late_renewal,
+            "a renewal landed after GC had deleted a fragment of the object: {late_renewal:?}"
         );
 
         match outcome {
@@ -1987,8 +1999,8 @@ async fn paced_put(
             outstanding,
             late: late.len(),
             renewed_while_writing: meta.renewed_while_writing.load(Ordering::SeqCst),
+            renewals_refused: meta.renewals_refused.load(Ordering::SeqCst),
             late_renewal,
-            reclaimed_before_late_renewal,
         }
     })
     .await
@@ -2094,11 +2106,10 @@ async fn a_renewal_racing_gc_at_the_deadline_never_publishes_over_a_lapsed_lease
 /// The brink leg over [`PACED_SEEDS`] fixed seeds reaches every way the race can go, so the
 /// invariants [`paced_put`] asserts are tested against each: a renewal that landed in time and a
 /// PUT that committed; a renewal that landed at or past its deadline and a PUT that failed closed;
-/// and, among those, one where GC had already deleted some of the object's fragments when the late
-/// renewal landed, which a PUT relying on that renewal would have published over.
+/// and a renewal refused because GC had revoked a lease before it landed.
 #[test]
 fn the_brink_leg_reaches_every_outcome_of_the_race() {
-    let (mut committed, mut late_refused, mut reclaimed_first) = (0, 0, 0);
+    let (mut committed, mut late_refused, mut revoked_first) = (0, 0, 0);
     for seed in 0..PACED_SEEDS {
         let rt = madsim::runtime::Runtime::with_seed_and_config(seed, madsim::Config::default());
         let run = rt.block_on(async {
@@ -2110,8 +2121,8 @@ fn the_brink_leg_reaches_every_outcome_of_the_race() {
             CommitOutcome::Conflict if run.late_renewal.is_some() => late_refused += 1,
             CommitOutcome::Conflict => {}
         }
-        if run.reclaimed_before_late_renewal {
-            reclaimed_first += 1;
+        if run.renewals_refused > 0 {
+            revoked_first += 1;
         }
     }
     assert!(committed >= 1, "no seed's renewal landed in time");
@@ -2120,8 +2131,8 @@ fn the_brink_leg_reaches_every_outcome_of_the_race() {
         "no seed's renewal landed past its deadline"
     );
     assert!(
-        reclaimed_first >= 1,
-        "no seed's GC deleted a fragment before a late renewal landed"
+        revoked_first >= 1,
+        "no seed's GC revoked a lease before the renewal landed"
     );
 }
 
