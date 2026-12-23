@@ -558,7 +558,8 @@ pub(super) fn restore_verdict(report: &RestoreReport) -> RestoreVerdict {
          restored map looks — unreadable until the placement is fixed), {} under-replicated (the \
          repair loop rebuilds these); {} record(s) UNREADABLE (committed objects' chunk maps or \
          staged multipart records the pass could not read — so every count here is drawn over \
-         the rest of the store); {} pending-ledger entr(y/ies) UNREADABLE (held unmarked, see \
+         the rest of the store); {} committed placement(s) MALFORMED (those references not \
+         judged, see below); {} pending-ledger entr(y/ies) UNREADABLE (held unmarked, see \
          below); {} staged multipart record(s) untrusted (their chunks held unmarked, see \
          below); {} upload session(s) fenced (Open or Completing in the restored image, now \
          aborted — none of them can be completed), {} upload session(s) NOT fenced (see below), \
@@ -580,6 +581,7 @@ pub(super) fn restore_verdict(report: &RestoreReport) -> RestoreVerdict {
         report.misplaced.len(),
         report.under_replicated.len(),
         report.unresolvable.len(),
+        report.malformed_placements.len(),
         report.pending_unreadable.len(),
         report.staged_untrusted.len(),
         report.sessions_fenced,
@@ -668,6 +670,30 @@ pub(super) fn restore_verdict(report: &RestoreReport) -> RestoreVerdict {
             report.unresolvable.len(),
             named_records(&report.unresolvable),
             report.stranded_marked,
+        ));
+    }
+    if !report.malformed_placements.is_empty() {
+        let references: Vec<String> = report
+            .malformed_placements
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        lines.push(format!(
+            // About the REFERENCE, never the chunk as a whole: a valid reference to the same chunk
+            // is judged on its own, so this paragraph may stand beside a DANGLING or MISPLACED one
+            // for it and must contradict neither. So it neither calls the data lost nor safe.
+            "wyrd custodian: NEEDS-HUMAN — {} committed reference(s) have a MALFORMED placement \
+             (not one D server per fragment: truncation or corruption): {}. A malformed reference \
+             gives no verdict on the chunk's bytes, and this pass marked none of that chunk's \
+             fragments; any verdict on the same chunk elsewhere in this output comes from another \
+             reference to it, and stands. No loop repairs such a record. Repair the placement of \
+             the named chunk in the named object's chunk map, then re-run this pass. An entry \
+             that says \"object not established\" was found by only the first of the pass's two \
+             reads of the committed objects, so its record changed in between: the re-run names \
+             its object if the damage is still there. The audit log carries each one too \
+             (`action=malformed-placement`).",
+            report.malformed_placements.len(),
+            named_records(&references),
         ));
     }
     if !report.sessions_unsettled.is_empty() {
@@ -764,7 +790,8 @@ fn fence_generation_line(generation: FenceGeneration) -> String {
 /// store whose whole `inode:` namespace is damaged would otherwise print its every key into it.
 /// Every name is still carried in full by [`RestoreReport::unresolvable`] and by the audit trail
 /// (`action=unresolvable-chunk-map`, and `action=unresolvable-staged-record` for a staged
-/// multipart record; `RestoreReport::sessions_unsettled` and `action=session-unsettled` for an
+/// multipart record; `RestoreReport::malformed_placements` and `action=malformed-placement` for a
+/// malformed committed placement; `RestoreReport::sessions_unsettled` and `action=session-unsettled` for an
 /// unfenced session), and the remainder is stated as a count rather than dropped — so the line is
 /// never a silent truncation, and repairing the ones it names and re-running is the operator's
 /// loop out of the tail.

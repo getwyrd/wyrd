@@ -622,8 +622,8 @@ wyrd custodian --reconcile-after-restore --metadata-backend fdb \
 #    partial fleet rather than guess.
 #
 #    It exits NON-ZERO if the restore cost you anything — or if it could not read all of the
-#    metadata, or could not fence every upload cleanly — and distinguishes five bills; read
-#    which one before you act:
+#    metadata, could not trust a committed placement, or could not fence every upload cleanly —
+#    and distinguishes six bills; read which one before you act:
 #      DANGLING  — fewer than k fragments exist ANYWHERE: the file is LOST. You restored past
 #                  a delete, and GC had already taken the bytes. Nothing can rebuild it.
 #      MISPLACED — the bytes EXIST, but not where the restored map points: a repair moved
@@ -649,6 +649,21 @@ wyrd custodian --reconcile-after-restore --metadata-backend fdb \
 #                  marked, which is 0 while any record is unreadable: such a record hides
 #                  which chunks it owns, so no fragment can be shown to be a stray. Repair or
 #                  remove those records, then re-run.
+#      MALFORMED  — a committed object names a chunk with a placement of the wrong length: not
+#                  one D server per fragment (truncation or corruption). The pass could read the
+#                  record, so the summary still says "complete", but that reference gives no
+#                  verdict on the chunk's bytes: the pass neither calls them lost nor says they
+#                  are safe, and it marked none of the chunk's fragments. If the same chunk is
+#                  also under another bill, that verdict comes from another reference to it and
+#                  stands. No loop repairs such a record. The pass NAMES each object and chunk
+#                  (the first 20, the rest counted; every one in the audit log,
+#                  action=malformed-placement). Repair that chunk's placement in the object's
+#                  chunk map, then re-run. An entry that says "object not established" was
+#                  found by only the first of the pass's two reads of the committed objects, so
+#                  its record changed in between; the re-run names its object if the damage is
+#                  still there.
+#                  If the pass ended with an error between those reads, the audit log has the
+#                  chunk id alone (action=malformed-placement-seen).
 #      NOT FENCED — an upload session the pass could not fence (below): its record will not
 #                  decode, it is at its last epoch, it changed while the pass ran, its
 #                  retirement key was taken, or its commit lost an unexplained conflict. Each is

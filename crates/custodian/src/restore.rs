@@ -103,8 +103,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use wyrd_core::metadata::{
-    self, parse_seg_key, seg_range_prefix, ChunkMapError, InodeRecord, InodeState, SegmentGroup,
-    SegmentRecord,
+    self, parse_seg_key, seg_range_prefix, ChunkMapError, InodeRecord, InodeState,
+    MalformedPlacement, SegmentGroup, SegmentRecord,
 };
 use wyrd_core::multipart::abort::fence_batch;
 use wyrd_core::multipart::{
@@ -222,6 +222,21 @@ pub struct RestoreReport {
     /// non-empty list here is a clean report about **part** of the store, and an operator
     /// reading it as a clean bill would decommission on it.
     pub unresolvable: Vec<String>,
+    /// Committed chunk references whose `placement` is **malformed** — non-empty and the wrong
+    /// length (ADR-0040 decision 4) — each with the object that holds it: one entry per (object,
+    /// chunk), however many references repeat it, in key order.
+    ///
+    /// Drawn over BOTH readings this pass makes of the committed namespace. Only the second knows
+    /// the object, so a chunk the first alone found malformed follows, by chunk id, with no object
+    /// ([`MalformedReference::object`]).
+    ///
+    /// The pass drew no verdict from such a reference and marked no fragment of its chunk. That is
+    /// a statement about the reference, not the chunk: a VALID reference to the same chunk is
+    /// still judged, so the chunk may be in [`RestoreReport::dangling`],
+    /// [`RestoreReport::misplaced`] or [`RestoreReport::under_replicated`] as well. Not in
+    /// `unresolvable`: the record was read, so the reading is not partial and no other mark is
+    /// withheld.
+    pub malformed_placements: Vec<MalformedReference>,
     /// `Open` and `Completing` sessions **fenced** to `Aborting`, each counted once its commit
     /// landed (`0016:823`).
     pub sessions_fenced: usize,
@@ -240,6 +255,40 @@ pub struct RestoreReport {
     /// brings back whatever generation record its image held, `complete` included (see
     /// [`FenceGeneration`]).
     pub fence_generation: Option<FenceGeneration>,
+}
+
+/// One committed reference whose placement is malformed ([`RestoreReport::malformed_placements`]).
+#[derive(Clone, PartialEq, Eq)]
+pub struct MalformedReference {
+    /// The `inode:` key of the object that holds it, escaped as every name in the report is
+    /// ([`crate::gc::object_name`]). `None` when only the pass's first reading, which keeps chunk
+    /// ids alone, found the chunk malformed: the record was repaired, replaced, removed or damaged
+    /// further before the second.
+    pub object: Option<String>,
+    /// The chunk it names.
+    pub chunk: ChunkId,
+}
+
+impl MalformedReference {
+    /// The object as every rendering names it: its key, or that it was not established.
+    fn object_text(&self) -> &str {
+        self.object.as_deref().unwrap_or("object not established")
+    }
+}
+
+impl std::fmt::Display for MalformedReference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let chunk = wyrd_traits::chunk_hex(self.chunk);
+        write!(f, "{} (chunk {chunk})", self.object_text())
+    }
+}
+
+/// By hand, so a logged report carries the names an operator searches for: the chunk in its one
+/// canonical spelling ([`wyrd_traits::chunk_hex`]) and the key without a second escaping.
+impl std::fmt::Debug for MalformedReference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MalformedReference({self})")
+    }
 }
 
 /// A fenced `Completing` session whose attempt's `seg:` range holds a record nothing accounts for
@@ -352,7 +401,9 @@ impl RestoreReport {
     /// An [unresolvable object](RestoreReport::unresolvable) counts: "clean" is a claim about a
     /// reading that FINISHED, and this one did not — so a store the pass could only partly read
     /// is never certified clean (`docs/principles.md` §5 C-1). An untrusted staged record counts
-    /// on the same ground: the pass could not tell where that chunk's fragments are.
+    /// on the same ground: the pass could not tell where that chunk's fragments are. So does a
+    /// [malformed committed placement](RestoreReport::malformed_placements), through
+    /// [`Self::needs_human`]: the pass certifies only what it judged.
     pub fn is_clean(&self) -> bool {
         self.stranded_marked == 0
             && self.sessions_fenced == 0
@@ -366,8 +417,9 @@ impl RestoreReport {
     ///
     /// The findings no loop resolves on its own: chunks that can no longer be read at all, chunks
     /// whose bytes are somewhere the restored map does not look, records — committed objects or
-    /// staged multipart records — this pass could not read, and pending-ledger entries it could
-    /// not read as a lease. Marks and under-replication are deliberately **not** here — the
+    /// staged multipart records — this pass could not read, committed references whose placement
+    /// is malformed (GC keeps such a chunk, and reconstruction, rebalance and backfill skip it, so
+    /// nothing repairs the record), and pending-ledger entries it could not read as a lease. Marks and under-replication are deliberately **not** here — the
     /// first is this pass doing its job and the second is the reconstruction loop's, so failing
     /// a restore script on either would train an operator to ignore the status. It lives on the
     /// report rather than in the command because a caller that never prints the summary still
@@ -393,6 +445,7 @@ impl RestoreReport {
         !self.dangling.is_empty()
             || !self.misplaced.is_empty()
             || !self.unresolvable.is_empty()
+            || !self.malformed_placements.is_empty()
             || !self.pending_unreadable.is_empty()
             || !self.sessions_unsettled.is_empty()
             || !self.segments_unaccounted.is_empty()
@@ -406,7 +459,7 @@ impl RestoreReport {
     /// decode, a commit it could not land), and a fenced one that still needs a human
     /// ([`RestoreReport::segments_unaccounted`]), whether this pass fenced it or an earlier one
     /// did: both are judged afresh from the store on every run. Findings about committed objects
-    /// (dangling, misplaced, an unreadable `inode:` record), the pending ledger, and staged
+    /// (dangling, misplaced, a malformed placement, an unreadable `inode:` record), the pending ledger, and staged
     /// `part:` / `sidx:` records (an untrusted one included) are [`Self::needs_human`]'s and do not
     /// withhold it: none of them lets a session publish. So a generation left not complete on a
     /// returned report always comes with a NEEDS-HUMAN finding, and the reverse does not hold.
@@ -550,6 +603,16 @@ impl std::error::Error for FenceGenerationFault {}
 /// object, failed), but a record it had already identified as unreadable stays attributed, so
 /// the operator has something to repair rather than an error naming nothing.
 ///
+/// # A malformed placement is not judged, and is named
+///
+/// A committed reference whose placement is non-empty and the wrong length cannot be trusted
+/// (ADR-0040 decision 4): no verdict is drawn from it and no fragment of its chunk is marked. It
+/// is named with its object in [`RestoreReport::malformed_placements`] and needs a human, since no
+/// loop repairs it. On the audit seam it is named twice, each time before the next store read:
+/// `malformed-placement-seen`, by chunk alone, when the first reading (which does not keep the
+/// object) returns, and `malformed-placement`, once per finding, when the second does. So a store
+/// fault between the two still leaves the chunk id, and one after both leaves the object too.
+///
 /// # The marks and the report rest on ONE reading
 ///
 /// This pass reads the committed namespace twice: once to build the reference set the mark half
@@ -640,6 +703,7 @@ pub async fn reconcile_after_restore(
     let staged_untrusted = attribute_staged(&staged, &mut unreadable);
     let referenced = referenced_fragments(ctx.meta).await?;
     attribute_unresolvable(&referenced.unresolvable, &mut unreadable);
+    notice_malformed(&referenced);
     let PendingLedger {
         held: pending,
         unreadable: pending_unreadable,
@@ -650,6 +714,7 @@ pub async fn reconcile_after_restore(
     // the walk below — and what it could not read is attributed on the same terms, at once.
     let committed = committed_chunks(ctx.meta).await?;
     attribute_unresolvable(&committed.unresolvable, &mut unreadable);
+    let malformed_placements = attribute_malformed(&referenced, &committed);
     // ...and what THAT read protects which the reference build did not — normally nothing at all
     // (see [`AppearedSince`] and the one-reading rule in this function's docs). The mark gate
     // below consults both, so an object that committed between the two reads cannot have its live
@@ -666,6 +731,7 @@ pub async fn reconcile_after_restore(
         unresolvable: unreadable.iter().map(|key| object_name(key)).collect(),
         pending_unreadable,
         staged_untrusted,
+        malformed_placements,
         fence_generation: Some(generation),
         ..Default::default()
     };
@@ -1291,12 +1357,13 @@ struct CommittedChunks {
     /// strictly by ITS placement) while the merged verdict reads "under-replicated, the repair
     /// loop will handle it", and the command exits 0 over a down object.
     chunks: Vec<(ChunkId, Expected)>,
-    /// Chunk ids whose committed placement is **malformed** (ADR-0040 decision 4). Not judged —
-    /// a placement that cannot be trusted is not one to declare dangling, the same fail-safe skip
-    /// this pass has always made — but recorded, because a chunk *this* read found and the
-    /// reference build did not still protects every fragment bearing its id from the mark half
-    /// ([`AppearedSince`]).
-    malformed: HashSet<ChunkId>,
+    /// The references whose committed placement is **malformed** (ADR-0040 decision 4), by
+    /// `inode:` key as the store spells it and chunk id, each with the first such reference's
+    /// classification. Not judged — a placement that cannot be trusted is not one to declare
+    /// dangling — but recorded, for two reasons: the report names each one
+    /// ([`attribute_malformed`]), and a chunk *this* read found and the reference build did not
+    /// still protects every fragment bearing its id from the mark half ([`AppearedSince`]).
+    malformed: BTreeMap<(Vec<u8>, ChunkId), MalformedPlacement>,
     /// The committed objects whose chunk map could not be read at all, keyed by `inode:` key
     /// exactly as the store spells it and valued by the fault — the shape
     /// [`crate::gc::ReferenceSet::unresolvable`] uses, for the same reason (a rendered name is
@@ -1350,7 +1417,7 @@ fn appeared_since(referenced: &ReferenceSet, committed: &CommittedChunks) -> App
             }
         }
     }
-    for chunk in &committed.malformed {
+    for (_object, chunk) in committed.malformed.keys() {
         if !referenced.malformed.contains_key(chunk) {
             appeared.malformed.insert(*chunk);
         }
@@ -1370,10 +1437,10 @@ fn appeared_since(referenced: &ReferenceSet, committed: &CommittedChunks) -> App
 /// rule [`referenced_fragments`] uses: a walk that cannot reach the metadata store has no answer
 /// for any object, not one unreadable object.
 ///
-/// Malformed placements are skipped, which is the same fail-safe skip this pass always applied:
-/// GC treats such a chunk as fully referenced rather than trusting a placement vector it cannot
-/// (ADR-0040 decision 4), and a chunk whose placement cannot be trusted is not one to declare
-/// dangling.
+/// A malformed placement is not expanded into an expectation: GC treats such a chunk as fully
+/// referenced rather than trusting a placement vector it cannot (ADR-0040 decision 4), and a
+/// reference whose placement cannot be trusted is not one to declare dangling. It is recorded with
+/// its object instead ([`CommittedChunks::malformed`]), so the skip is reported.
 ///
 /// The network bound on the resolve await is the `MetadataStore` IMPLEMENTATION's, not this
 /// caller's (#508/#636) — the same rule [`referenced_fragments`] follows for the same call, and
@@ -1394,7 +1461,7 @@ fn appeared_since(referenced: &ReferenceSet, committed: &CommittedChunks) -> App
 /// first record I cannot read" to "contain it and keep reporting".
 async fn committed_chunks(meta: &dyn MetadataStore) -> Result<CommittedChunks> {
     let mut chunks = Vec::new();
-    let mut malformed = HashSet::new();
+    let mut malformed = BTreeMap::new();
     let mut unresolvable = BTreeMap::new();
     for (key, value) in meta.scan(b"inode:").await? {
         // The record's own bytes are in hand, so a decode failure is THIS object's fault and no
@@ -1431,12 +1498,15 @@ async fn committed_chunks(meta: &dyn MetadataStore) -> Result<CommittedChunks> {
             },
         };
         for chunk in resolved.chunks.iter() {
-            let Ok(frags) = chunk.checked_fragments() else {
-                // Skipped as a verdict (above), KEPT as a protection: this read found the chunk,
-                // and if the reference build did not, its fragments have nothing else standing
-                // between them and a mark.
-                malformed.insert(chunk.id);
-                continue;
+            let frags = match chunk.checked_fragments() {
+                Ok(frags) => frags,
+                Err(fault) => {
+                    // Skipped as a verdict (above), KEPT as a finding and as a protection: this
+                    // read found the chunk, and if the reference build did not, its fragments
+                    // have nothing else standing between them and a mark.
+                    malformed.entry((key.clone(), chunk.id)).or_insert(fault);
+                    continue;
+                }
             };
             let frags: Vec<(DServerId, FragmentId)> = frags
                 .map(|(index, dserver)| {
@@ -1488,6 +1558,52 @@ fn attribute_unresolvable(faults: &BTreeMap<Vec<u8>, String>, named: &mut BTreeS
             emit_unresolvable(&object_name(key), fault);
         }
     }
+}
+
+/// Note on the durability seam every chunk the reference build found malformed, in chunk order, the
+/// moment that read returns — [`attribute_unresolvable`]'s placement and reason. That read keeps no
+/// object ([`ReferenceSet::malformed`]), so this is a notice, not a finding: if a later read ends
+/// the pass, the chunk id is what the operator is left with; otherwise [`attribute_malformed`]
+/// names the finding.
+fn notice_malformed(referenced: &ReferenceSet) {
+    let seen: BTreeMap<_, _> = referenced.malformed.iter().collect();
+    for (&chunk, fault) in seen {
+        emit_malformed_seen(chunk, fault);
+    }
+}
+
+/// Name every malformed committed reference EITHER reading found on the durability seam, the moment
+/// the second returns, and return them for [`RestoreReport::malformed_placements`] — one event per
+/// finding.
+///
+/// The second reading's come first, each with its object. A chunk only the first found malformed
+/// (its record changed in between, or can no longer be read) follows without one, never dropped;
+/// one both found is reported by its attributed entries alone.
+fn attribute_malformed(
+    referenced: &ReferenceSet,
+    committed: &CommittedChunks,
+) -> Vec<MalformedReference> {
+    let attributed: HashSet<ChunkId> = committed.malformed.keys().map(|&(_, id)| id).collect();
+    let unattributed: BTreeMap<_, _> = referenced
+        .malformed
+        .iter()
+        .filter(|(chunk, _)| !attributed.contains(chunk))
+        .collect();
+    let named = committed
+        .malformed
+        .iter()
+        .map(|((key, chunk), fault)| (Some(object_name(key)), *chunk, fault));
+    let unnamed = unattributed
+        .into_iter()
+        .map(|(&chunk, fault)| (None, chunk, fault));
+    named
+        .chain(unnamed)
+        .map(|(object, chunk, fault)| {
+            let found = MalformedReference { object, chunk };
+            emit_malformed(&found, fault);
+            found
+        })
+        .collect()
 }
 
 /// Name what the staged read could not read or could not trust on the durability seam, the moment
@@ -1667,6 +1783,37 @@ fn emit_unresolvable(object: &str, fault: &str) {
         inode = %object,
         fault = %fault,
         "post-restore: a committed object's chunk map could not be read; nothing was marked on its account and every count in this report is drawn over the objects that COULD be read — this run is NOT a clean bill for the store until this record is repaired",
+    );
+}
+
+/// A chunk this pass's FIRST reading of the committed namespace found with a malformed placement.
+/// That reading does not keep the object, so this is a notice ahead of the finding
+/// ([`emit_malformed`]) and ticks no counter: it is what survives when a store fault ends the pass
+/// before the second reading returns.
+fn emit_malformed_seen(chunk: ChunkId, fault: &MalformedPlacement) {
+    tracing::warn!(
+        target: "wyrd.custodian.restore.audit",
+        action = "malformed-placement-seen",
+        chunk = %wyrd_traits::chunk_hex(chunk),
+        expected = fault.expected,
+        actual = fault.actual,
+        "post-restore: a committed placement of the wrong length was read (truncation/corruption); its object is not established yet — a malformed-placement event names it once the pass has read the committed objects again",
+    );
+}
+
+/// A committed reference whose placement is malformed (ADR-0040 decision 4), one event per entry
+/// of [`RestoreReport::malformed_placements`] — the action GC and scrub name the same damage by.
+/// Emitted before the next store read, so it survives a later fault that ends the pass.
+fn emit_malformed(found: &MalformedReference, fault: &MalformedPlacement) {
+    tracing::warn!(monotonic_counter.restore_malformed_placements = 1_u64);
+    tracing::warn!(
+        target: "wyrd.custodian.restore.audit",
+        action = "malformed-placement",
+        inode = %found.object_text(),
+        chunk = %wyrd_traits::chunk_hex(found.chunk),
+        expected = fault.expected,
+        actual = fault.actual,
+        "post-restore: a committed placement of the wrong length (truncation/corruption); no verdict was drawn from this reference and no fragment of its chunk was marked — NEEDS-HUMAN",
     );
 }
 
@@ -1852,6 +1999,7 @@ fn emit_summary(report: &RestoreReport, cut: Option<Cut>) {
         displaced_kept = report.displaced_kept,
         dangling = report.dangling.len(),
         misplaced = report.misplaced.len(),
+        malformed_placements = report.malformed_placements.len(),
         under_replicated = report.under_replicated.len(),
         sessions_fenced = report.sessions_fenced,
         sessions_unsettled = report.sessions_unsettled.len(),
