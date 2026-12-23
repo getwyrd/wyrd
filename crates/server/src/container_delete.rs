@@ -85,7 +85,7 @@ use wyrd_core::multipart::{decode_session_record, parse_mpu_key, SessionState, M
 use wyrd_gateway_core::ContainerDeleteAnswer;
 use wyrd_traits::{BoxError, CommitOutcome, MetadataStore, Result};
 
-use crate::{now_millis, random_token, ROOT};
+use crate::{now_millis, random_token, row_exists, ROOT};
 
 /// The **take-over window** of a bucket's deletion fence: a fence older than this, on the clock
 /// that stamped it, is expired, and a later delete takes it over. Five minutes.
@@ -155,9 +155,11 @@ async fn delete_held(meta: &impl MetadataStore, name: &str) -> Result<ContainerD
         Ok(CommitOutcome::Committed) => {}
         // Another delete took the fence first, or finished: the record says which.
         Ok(CommitOutcome::Conflict) => {
-            return Ok(match meta.get(&metadata::bucket_key(name)).await? {
-                Some(_) => ContainerDeleteAnswer::Busy,
-                None => ContainerDeleteAnswer::NotFound,
+            let recorded = row_exists(meta, &metadata::bucket_key(name)).await?;
+            return Ok(if recorded {
+                ContainerDeleteAnswer::Busy
+            } else {
+                ContainerDeleteAnswer::NotFound
             });
         }
         // The fence may have landed, or may land later (an unknown outcome): void the take so it
@@ -202,11 +204,21 @@ fn expired(taken_millis: u64, now: u64) -> bool {
 /// read.
 async fn is_empty(meta: &impl MetadataStore, name: &str) -> Result<bool> {
     let in_bucket = format!("{name}/");
-    // One bounded page: a dirent is enough to keep the bucket, however many there are.
-    let (dirents, _) = meta
-        .scan_page(&metadata::dirent_key(ROOT, &in_bucket), None, 1)
-        .await?;
-    if !dirents.is_empty() {
+    // One bounded page: a dirent is enough to keep the bucket, however many there are, and
+    // whatever its value: one the store refuses to return is there too.
+    let dirents = metadata::dirent_key(ROOT, &in_bucket);
+    let occupied = match meta.scan_page(&dirents, None, 1).await {
+        Ok((page, _)) => !page.is_empty(),
+        Err(fault)
+            if metadata::refused_rows(&fault)
+                .iter()
+                .any(|row| row.key.starts_with(&dirents)) =>
+        {
+            true
+        }
+        Err(fault) => return Err(fault),
+    };
+    if occupied {
         return Ok(false);
     }
     for (key, value) in meta.scan(MPU_PREFIX).await? {
@@ -292,11 +304,15 @@ async fn release_then(
             // a release that lands late removes only these bytes, which no fence holds again.
             Err(release) => {
                 let fence_key = metadata::bucket_fence_key(name);
-                if meta
-                    .get(&fence_key)
-                    .await
-                    .is_ok_and(|found| found.as_ref() != Some(fence))
-                {
+                let stands = match meta.get(&fence_key).await {
+                    Ok(found) => found.as_ref() == Some(fence),
+                    // A fence the store refuses to return is not this delete's, whose bytes it
+                    // would have returned. Any other error does not say whose it is.
+                    Err(fault) => !metadata::refused_rows(&fault)
+                        .iter()
+                        .any(|row| row.key == fence_key),
+                };
+                if !stands {
                     return failure;
                 }
                 last = Some(release);
@@ -317,6 +333,8 @@ async fn release_then(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{oversized, refusal, Failing, Refusing};
+    use wyrd_traits::WriteBatch;
 
     #[test]
     fn a_fence_expires_at_the_window_and_never_ahead_of_the_clock() {
@@ -326,5 +344,88 @@ mod tests {
         assert!(expired(now - FENCE_TAKEOVER_MILLIS, now));
         assert!(expired(0, now));
         assert!(!expired(now + 1, now), "a stamp ahead of the clock is live");
+    }
+
+    const NAME: &str = "photos";
+
+    /// `photos`, with a record any delete can pin, and `rows` beside it.
+    fn bucket_and(rows: impl IntoIterator<Item = (Vec<u8>, Bytes)>) -> Refusing {
+        let record = Bytes::from_static(br#"{"name":"photos","created_at_millis":1}"#);
+        Refusing::holding(
+            [(metadata::bucket_key(NAME), record)]
+                .into_iter()
+                .chain(rows),
+        )
+    }
+
+    /// A `get`'s refusal of the value under `key`.
+    fn refused(key: Vec<u8>) -> BoxError {
+        refusal([key], (Vec::new(), None))
+    }
+
+    /// #1280: an object whose entry the store refuses to return keeps its bucket, and the delete
+    /// leaves no fence. A neighbour's entry does not.
+    #[test]
+    fn an_entry_the_store_refuses_keeps_the_bucket() {
+        for (name, answer) in [
+            ("photos/cat", ContainerDeleteAnswer::NotEmpty),
+            ("photos-archive/cat", ContainerDeleteAnswer::Deleted),
+        ] {
+            let store = bucket_and([(metadata::dirent_key(ROOT, name), oversized())]);
+            let answered = pollster::block_on(delete_held(&store, NAME)).unwrap();
+            assert_eq!(answered, answer, "{name}");
+            let fence = pollster::block_on(store.get(&metadata::bucket_fence_key(NAME)));
+            assert_eq!(fence.unwrap(), None, "{name}");
+        }
+    }
+
+    /// The emptiness check answers only for a row of the bucket. Any other failed read, the refusal
+    /// of a row outside it included, is an error, never an empty bucket nor a full one.
+    #[test]
+    fn a_failed_read_of_the_entries_is_an_error_unless_it_refuses_one_of_them() {
+        let reads: [fn() -> BoxError; 2] = [
+            || refused(metadata::dirent_key(ROOT, "photos-archive/cat")),
+            || "the store is down".into(),
+        ];
+        for read in reads {
+            let fault = pollster::block_on(is_empty(&Failing::with(read), NAME)).unwrap_err();
+            assert_eq!(fault.to_string(), read().to_string());
+        }
+    }
+
+    /// A take that loses because the bucket's record changed finds a record there, though the
+    /// store refuses to return it: the bucket is busy, not gone.
+    #[test]
+    fn a_take_that_loses_to_a_record_the_store_refuses_finds_the_bucket_busy() {
+        let store = bucket_and([]);
+        let changed = WriteBatch::new().put(metadata::bucket_key(NAME), oversized());
+        *store.rival.lock().unwrap() = Some(changed);
+        let answered = pollster::block_on(delete_held(&store, NAME)).unwrap();
+        assert_eq!(answered, ContainerDeleteAnswer::Busy);
+        assert!(store.rival.lock().unwrap().is_none());
+    }
+
+    /// A release that failed is sent again while the fence may still be this delete's. One the
+    /// store refuses to return is not: this delete's own bytes would have come back. A read that
+    /// failed otherwise does not say.
+    #[test]
+    fn a_failed_release_is_not_sent_again_over_a_fence_the_store_refuses() {
+        let fence = Bytes::from_static(b"this delete's fence");
+        let reads: [(fn() -> BoxError, usize); 3] = [
+            (|| refused(metadata::bucket_fence_key(NAME)), 1),
+            (
+                || refused(metadata::bucket_fence_key("photos-archive")),
+                CLEANUP_ROUNDS,
+            ),
+            (|| "the store is down".into(), CLEANUP_ROUNDS),
+        ];
+        for (read, rounds) in reads {
+            let store = Failing::with(read);
+            let failure = BoxError::from("what the delete failed with");
+            let answered = pollster::block_on(release_then(&store, NAME, &fence, failure));
+            assert_eq!(answered.to_string(), "what the delete failed with");
+            let sent = store.commits.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(sent, rounds as u64, "{}", read());
+        }
     }
 }

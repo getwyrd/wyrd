@@ -85,7 +85,7 @@ use super::{
     decode_session_record, mpu_key, RecordError, SessionRecord, SessionState, UploadId,
     WALL_CLOCK_SOURCE,
 };
-use crate::metadata;
+use crate::metadata::{self, StoredValue};
 
 /// How many commits one [`operator_expire`] makes at most: [`ABORT_ROUNDS`], the operator abort's
 /// budget.
@@ -281,13 +281,15 @@ pub async fn operator_expire(
     let key = mpu_key(upload_id);
     let mut doubt = Doubt::default();
     let mut rounds = 0u32;
+    // Nothing is in doubt yet, so this read has nothing to settle, and any error of it ends the
+    // expiry.
     let mut found = match store.get(&key).await {
-        Ok(found) => found,
+        Ok(found) => found.map(StoredValue::Read),
         Err(fault) => return Err(doubt.end(upload_id, ExpireStop::Store(fault))),
     };
     loop {
-        // `found` is always the result of a read that succeeded. Both questions are asked of the
-        // doubt before this read settles it.
+        // `found` is always the result of a read that succeeded, or that the store refused over
+        // the value itself. Both questions are asked of the doubt before this read settles it.
         let landed = doubt.landed(found.as_ref());
         let in_doubt = doubt.may_have_landed();
         doubt.settle(found.as_ref());
@@ -298,8 +300,11 @@ pub async fn operator_expire(
                 OperatorExpireOutcome::NoSuchUpload
             });
         };
-        let record = match decode_session_record(&read) {
-            Ok(record) => record,
+        let decoded = read
+            .into_bytes("mpu:")
+            .and_then(|read| Ok((decode_session_record(&read)?, read)));
+        let (record, read) = match decoded {
+            Ok(decoded) => decoded,
             Err(torn) => return Err(doubt.end(upload_id, ExpireStop::Record(torn))),
         };
         let authorized = match plan(&record) {
@@ -341,7 +346,9 @@ pub async fn operator_expire(
                 doubt.observe(unknown, &read, put);
             }
         }
-        found = match store.get(&key).await {
+        // A value the store refuses as too large to read settles the doubt as any damaged record
+        // does: it is neither what a commit of this expiry put nor what it required.
+        found = match metadata::value_at(store, &key).await {
             Ok(found) => found,
             Err(fault) => return Err(doubt.end(upload_id, ExpireStop::Store(fault))),
         };
@@ -433,8 +440,8 @@ impl Doubt {
     }
 
     /// Whether a read that found `found` found a commit of this expiry landed.
-    fn landed(&self, found: Option<&Bytes>) -> bool {
-        found.is_some_and(|found| self.puts.iter().any(|attempt| attempt.put == *found))
+    fn landed(&self, found: Option<&StoredValue>) -> bool {
+        found.is_some_and(|found| self.puts.iter().any(|attempt| found.is(&attempt.put)))
     }
 
     /// Whether a commit of this expiry may have landed unseen: one may still land (`held`), or
@@ -453,22 +460,19 @@ impl Doubt {
     /// written back, only deleted) and cannot land after it; and one still in flight on
     /// bytes the session no longer is. A commit still in flight on the bytes found stays: it may
     /// yet land, and a later read that finds its put cannot tell it from a rival's.
-    fn settle(&mut self, found: Option<&Bytes>) {
+    fn settle(&mut self, found: Option<&StoredValue>) {
+        let is = |bytes: &Bytes| found.is_some_and(|found| found.is(bytes));
         self.unsettled = None;
         if self
             .held
             .as_ref()
-            .is_some_and(|(_, required)| found != Some(required))
+            .is_some_and(|(_, required)| !is(required))
         {
             self.held = None;
         }
         if !self.landed(found) {
-            self.puts.retain(|attempt| {
-                attempt
-                    .in_flight_on
-                    .as_ref()
-                    .is_some_and(|required| found == Some(required))
-            });
+            self.puts
+                .retain(|attempt| attempt.in_flight_on.as_ref().is_some_and(is));
         }
     }
 

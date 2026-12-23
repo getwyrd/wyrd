@@ -52,7 +52,7 @@ use super::{
     abort_answer, decode_session_record, mpu_key, AbortAnswer, AbortOutcome, RecordError, Refusal,
     RetireObligation, SessionRecord, SessionState, UploadId, MAX_COMPLETE_ATTEMPTS,
 };
-use crate::metadata;
+use crate::metadata::{self, StoredValue};
 
 /// How many fence commits one [`abort_session`] makes at most: [`MAX_COMPLETE_ATTEMPTS`] `+ 1`.
 ///
@@ -493,12 +493,15 @@ async fn fence_rounds<A>(
     let session_key = mpu_key(upload_id);
     let mut doubt = Doubt::default();
     let mut rounds = 0u32;
+    // Nothing is in doubt yet, so this read has nothing to settle, and any error of it ends the
+    // Abort.
     let mut found = match store.get(&session_key).await {
-        Ok(found) => found,
+        Ok(found) => found.map(StoredValue::Read),
         Err(fault) => return Err(doubt.end(upload_id, Stop::Store(fault))),
     };
     loop {
-        // `found` is always the result of a read that succeeded.
+        // `found` is always the result of a read that succeeded, or that the store refused over
+        // the value itself.
         if let Some(session) = doubt.landed(found.as_ref()) {
             return Ok(fenced(session, false));
         }
@@ -507,8 +510,11 @@ async fn fence_rounds<A>(
         let Some(read) = found else {
             return Ok(absent(in_doubt));
         };
-        let record = match decode_session_record(&read) {
-            Ok(record) => record,
+        let decoded = read
+            .into_bytes("mpu:")
+            .and_then(|read| Ok((decode_session_record(&read)?, read)));
+        let (record, read) = match decoded {
+            Ok(decoded) => decoded,
             Err(torn) => return Err(doubt.end(upload_id, Stop::Record(torn))),
         };
         let (session, obligations) = match plan(&record) {
@@ -528,14 +534,20 @@ async fn fence_rounds<A>(
             Ok(CommitOutcome::Committed) => return Ok(fenced(&session, true)),
             Ok(CommitOutcome::Conflict) => {
                 match lost_any(store, &session_key, &read, &obligations).await {
-                    Ok((Lost::Moved(now), _)) => now,
+                    Ok((Lost::Moved(now), _)) => now.map(StoredValue::Read),
                     // Spend the round; the session is still `read`.
-                    Ok((Lost::Unexplained, _)) => Some(read),
+                    Ok((Lost::Unexplained, _)) => Some(StoredValue::Read(read)),
                     Ok((Lost::Taken, obligation_key)) => {
                         let key = String::from_utf8_lossy(&obligation_key).into_owned();
                         return Err(doubt.end(upload_id, Stop::ObligationKeyTaken { key }));
                     }
-                    Err(fault) => return Err(doubt.end(upload_id, Stop::Store(fault))),
+                    Err(fault) => match metadata::refusal_of(&fault, &session_key) {
+                        // The session is there but too large for the store to return, so it is
+                        // no longer `read`: it settles an earlier round's doubt as any damaged
+                        // record does.
+                        Some(refused) => Some(StoredValue::Refused(refused)),
+                        None => return Err(doubt.end(upload_id, Stop::Store(fault))),
+                    },
                 }
             }
             Err(fault) => {
@@ -544,7 +556,9 @@ async fn fence_rounds<A>(
                     return Err(doubt.end(upload_id, Stop::Store(fault)));
                 };
                 doubt.observe(unknown, &read, session);
-                match store.get(&session_key).await {
+                // A value the store refuses as too large to read settles the doubt as any damaged
+                // record does: it is neither what the fence put nor what it required.
+                match metadata::value_at(store, &session_key).await {
                     Ok(found) => found,
                     Err(fault) => return Err(doubt.end(upload_id, Stop::Store(fault))),
                 }
@@ -593,6 +607,10 @@ pub enum Lost {
 /// The one classifier for the one fence: the client Abort spends a round on what it finds, and
 /// the custodian's reaper (#625) holds a session whose obligation key is [`Lost::Taken`] rather
 /// than counting it as contention.
+///
+/// A session the store refuses as too large to read is the store's own error, naming the session
+/// key: [`Lost::Moved`] carries bytes, and there are none. The two Aborts take that error for a
+/// damaged session.
 pub async fn lost(
     store: &(impl MetadataStore + ?Sized),
     session_key: &[u8],
@@ -603,7 +621,8 @@ pub async fn lost(
     if now.as_deref() != Some(read) {
         return Ok(Lost::Moved(now));
     }
-    if store.get(obligation_key).await?.is_none() {
+    // Presence alone, so a record the store refuses as too large to read holds the key too.
+    if metadata::value_at(store, obligation_key).await?.is_none() {
         return Ok(Lost::Unexplained);
     }
     let now = store.get(session_key).await?;
@@ -640,11 +659,11 @@ impl Doubt {
 
     /// The session a fence of this Abort put, when a read that found `found` found that fence
     /// landed.
-    fn landed(&self, found: Option<&Bytes>) -> Option<&SessionRecord> {
+    fn landed(&self, found: Option<&StoredValue>) -> Option<&SessionRecord> {
         let found = found?;
         self.puts
             .iter()
-            .find(|(put, _)| put == found)
+            .find(|(put, _)| found.is(put))
             .map(|(_, session)| session)
     }
 
@@ -659,12 +678,12 @@ impl Doubt {
     /// A successful read of `mpu:<id>` that found `found`, and not a fence of this Abort: no
     /// out-of-flight fence of it landed, and a held fence whose required bytes are gone can never
     /// land.
-    fn settle(&mut self, found: Option<&Bytes>) {
+    fn settle(&mut self, found: Option<&StoredValue>) {
         self.unsettled = None;
         if self
             .held
             .as_ref()
-            .is_some_and(|(_, required)| found != Some(required))
+            .is_some_and(|(_, required)| !found.is_some_and(|found| found.is(required)))
         {
             self.held = None;
         }

@@ -83,11 +83,16 @@ pub async fn alloc_inode<M: MetadataStore>(meta: &M) -> Result<u64, BoxError> {
 
 /// Raise the persisted `meta:next_inode` counter so the next [`alloc_inode`] starts at or
 /// above `floor`: the startup seed [`crate::Gateway::recover`] runs, delegated to core
-/// ([`wyrd_core::inode_alloc::seed_floor`], #1247). Total over the counter's bytes (#652): an
-/// unreadable counter is replaced under a compare-and-set on the exact bytes read and
-/// attributed on `wyrd.metadata.recovery.audit` with what happened to it. Bounded: a counter it
-/// keeps losing the compare-and-set on is left in place for the allocator, which does not
-/// trust it.
+/// ([`wyrd_core::inode_alloc::seed_floor`], #1247). Total over the counter's value (#652): a
+/// counter whose bytes are not a number is replaced under a compare-and-set on the exact bytes
+/// read and attributed on `wyrd.metadata.recovery.audit` with what happened to it. Bounded: a
+/// counter it keeps losing the compare-and-set on is left in place for the allocator, which does
+/// not trust it.
+///
+/// A counter the store refuses to return as too large
+/// ([`ValueCeilingExceeded`](wyrd_traits::ValueCeilingExceeded)) is attributed there too and left
+/// in place, since there are no bytes to compare. This still answers `Ok(())`, and every
+/// [`alloc_inode`] fails with the store's error until an operator repairs the counter (#1280).
 pub async fn seed_next_inode_floor<M: MetadataStore>(meta: &M, floor: u64) -> Result<(), BoxError> {
     wyrd_core::inode_alloc::seed_floor(meta, floor).await
 }

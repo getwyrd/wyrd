@@ -323,6 +323,95 @@ impl fmt::Display for ScanCapExceeded {
 
 impl std::error::Error for ScanCapExceeded {}
 
+/// The largest value a [`MetadataStore`] read answers whole: 100 000 bytes, FoundationDB's hard
+/// limit on a value and the tightest of the backends in play. **Decimal**, not `100 * 1024`. A
+/// value of exactly this length is admissible; one byte more is not ([`ValueCeilingExceeded`]).
+///
+/// It lives here for the reason [`SCAN_CAP`] does: a store that refuses a value and a reader or
+/// writer that weighs one must not disagree about the length.
+pub const MAX_VALUE_BYTES: usize = 100_000;
+
+/// One stored value a read refused as past the ceiling: its key and its length, never the value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OversizedValue {
+    /// The full key the value is stored under.
+    pub key: Vec<u8>,
+    /// The value's length in bytes.
+    pub bytes: usize,
+}
+
+/// A [`MetadataStore`] read met values longer than [`MAX_VALUE_BYTES`] and refused to return
+/// them: a fault of those **rows**, never of the store.
+///
+/// Like [`ScanCapExceeded`] it lives in the seam crate so every store raises the *same* type:
+/// `err.downcast_ref::<ValueCeilingExceeded>()` tells "these rows are too large to read" from
+/// "the store is failing" whichever store the caller holds. It carries what the read learned
+/// about every row it met, so a caller can attribute each oversized one and handle the others as
+/// if it had not been there. No store raises it yet; the contract clause that makes each of them
+/// do so is getwyrd/wyrd#674.
+///
+/// Neither `Display` nor `Debug` prints a stored value: the admissible rows can be a whole page,
+/// and an error ends up in logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ValueCeilingExceeded {
+    /// The ceiling the values passed.
+    pub ceiling: usize,
+    /// Every oversized value the read met, in key order. For a `get`, the one asked for.
+    pub oversized: Vec<OversizedValue>,
+    /// For a `scan` or a `scan_page`, every admissible row of the same read, in key order: the
+    /// rows it would have returned had the oversized keys been absent. Empty for a `get`.
+    pub admissible: Vec<(Vec<u8>, Bytes)>,
+    /// For a `scan_page`, the page's cursor. An oversized row counts as a row of the page: it
+    /// uses a slot of `limit`, and this is the cursor the page would have carried had the value
+    /// been small, so it may name an oversized key. `None` for a `get` or a `scan`.
+    pub next: Option<Vec<u8>>,
+}
+
+/// A summary: how many oversized values and the first of them, how many admissible rows, and the
+/// cursor. Keys are escaped, as `Display` escapes them.
+impl fmt::Debug for ValueCeilingExceeded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            ceiling,
+            oversized,
+            admissible,
+            next,
+        } = self;
+        let escaped = |key: &Vec<u8>| key.escape_ascii().to_string();
+        let first = oversized
+            .first()
+            .map(|value| (escaped(&value.key), value.bytes));
+        f.debug_struct("ValueCeilingExceeded")
+            .field("ceiling", ceiling)
+            .field("oversized", &oversized.len())
+            .field("first", &first)
+            .field("admissible", &admissible.len())
+            .field("next", &next.as_ref().map(escaped))
+            .finish()
+    }
+}
+
+impl fmt::Display for ValueCeilingExceeded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            ceiling, oversized, ..
+        } = self;
+        write!(
+            f,
+            "metadata read met {} value(s) over the {ceiling}-byte value ceiling and returned \
+             none of them",
+            oversized.len(),
+        )?;
+        // Escaped, never lossy: two damaged keys must not print the same.
+        if let Some(OversizedValue { key, bytes }) = oversized.first() {
+            write!(f, " (first: {}, {bytes} bytes)", key.escape_ascii())?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ValueCeilingExceeded {}
+
 /// One page of a [`MetadataStore::scan_page`] walk: the page's `(key, value)`
 /// pairs in raw byte-lexicographic order, plus the cursor to resume from —
 /// `Some(last key returned)` while more may remain, `None` only when the prefix
@@ -2190,5 +2279,80 @@ mod page_bound_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod value_ceiling_tests {
+    use super::*;
+
+    fn refusal(keys: &[&[u8]]) -> ValueCeilingExceeded {
+        ValueCeilingExceeded {
+            ceiling: MAX_VALUE_BYTES,
+            oversized: keys
+                .iter()
+                .map(|key| OversizedValue {
+                    key: key.to_vec(),
+                    bytes: MAX_VALUE_BYTES + 1,
+                })
+                .collect(),
+            admissible: vec![(b"inode:1".to_vec(), Bytes::from_static(b"healthy"))],
+            next: None,
+        }
+    }
+
+    /// The message names the first oversized key and how many there were, and says nothing of
+    /// the rows beside them.
+    #[test]
+    fn the_message_names_the_first_key_and_the_count() {
+        assert_eq!(
+            refusal(&[b"inode:3", b"inode:9"]).to_string(),
+            "metadata read met 2 value(s) over the 100000-byte value ceiling and returned none \
+             of them (first: inode:3, 100001 bytes)"
+        );
+    }
+
+    /// `Debug`, which `unwrap` and `{:?}` logging reach through the boxed trait error, counts the
+    /// admissible rows and prints none of their values.
+    #[test]
+    fn debug_summarises_the_rows_and_prints_no_value() {
+        const SENTINEL: &str = "do-not-log-this-value";
+        let raised = ValueCeilingExceeded {
+            admissible: vec![
+                (b"inode:1".to_vec(), Bytes::from_static(SENTINEL.as_bytes())),
+                (b"inode:2".to_vec(), Bytes::from_static(SENTINEL.as_bytes())),
+            ],
+            next: Some(b"inode:9".to_vec()),
+            ..refusal(&[b"inode:3", b"inode:9"])
+        };
+        let boxed = BoxError::from(raised);
+        let printed = format!("{boxed:?} {boxed:#?} {boxed}");
+        assert!(!printed.contains(SENTINEL), "{printed}");
+        // Nor as the list of byte numbers a `Vec<u8>` prints as.
+        let numbers = format!("{:?}", SENTINEL.as_bytes());
+        assert!(
+            !printed.contains(numbers.trim_matches(['[', ']'])),
+            "{printed}"
+        );
+        assert_eq!(
+            format!("{boxed:?}"),
+            r#"ValueCeilingExceeded { ceiling: 100000, oversized: 2, first: Some(("inode:3", 100001)), admissible: 2, next: Some("inode:9") }"#
+        );
+    }
+
+    /// Two keys that differ only in bytes that are not UTF-8 are told apart.
+    #[test]
+    fn the_key_is_rendered_injectively() {
+        let (one, other) = (refusal(&[b"inode:\xfe"]), refusal(&[b"inode:\xff"]));
+        assert!(one.to_string().contains(r"inode:\xfe"), "{one}");
+        assert_ne!(one.to_string(), other.to_string());
+    }
+
+    /// Raised through the boxed trait error, it is told from a store failure by one downcast.
+    #[test]
+    fn it_downcasts_from_the_boxed_trait_error() {
+        let raised = refusal(&[b"inode:9"]);
+        let boxed = BoxError::from(raised.clone());
+        assert_eq!(boxed.downcast_ref::<ValueCeilingExceeded>(), Some(&raised));
     }
 }

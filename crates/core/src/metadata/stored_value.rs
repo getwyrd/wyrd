@@ -1,0 +1,340 @@
+//! A stored value as a read met it: its bytes, or the length of one the store refused to return.
+//!
+//! A store may refuse a value past [`MAX_VALUE_BYTES`] with [`ValueCeilingExceeded`]. That is a
+//! fault of the row, not of the store, so a reader gives it the branch an undecodable value under
+//! the same key takes and handles the other rows of the read as before. The reads here put each
+//! refused key back in its place among the rows, so a reader decides that once per row and never
+//! handles the error itself. Any other error, and a refusal that does not name what was read, is
+//! the store's own and passes through unchanged.
+
+use wyrd_traits::{BoxError, OversizedValue, ValueCeilingExceeded};
+
+use super::*;
+use crate::multipart::RecordError;
+
+/// One stored value, as a read of its key answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StoredValue {
+    /// The store returned its bytes.
+    Read(Bytes),
+    /// The store refused it as past its ceiling.
+    Refused(RefusedValue),
+}
+
+/// What is known of a value the store refused: how long it is, and the ceiling it passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RefusedValue {
+    pub(crate) bytes: usize,
+    pub(crate) ceiling: usize,
+}
+
+impl fmt::Display for RefusedValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { bytes, ceiling } = self;
+        write!(
+            f,
+            "the store refused the value: {bytes} bytes, over the {ceiling}-byte value ceiling"
+        )
+    }
+}
+
+impl RefusedValue {
+    /// The value as a record of `namespace`: a malformed one, as bytes that do not decode are.
+    fn malformed(&self, namespace: &'static str) -> RecordError {
+        RecordError::MalformedRecordValue {
+            namespace,
+            detail: self.to_string(),
+        }
+    }
+}
+
+impl StoredValue {
+    /// Whether the value is exactly `bytes`. A refused value never is: `bytes` came from a read
+    /// or an encoder, and this value is one no read returns.
+    pub(crate) fn is(&self, bytes: &Bytes) -> bool {
+        matches!(self, Self::Read(found) if found == bytes)
+    }
+
+    /// The value as `decoder` reads a record of `namespace`. A refused value is a malformed
+    /// record of that namespace, as bytes that do not decode are.
+    pub(crate) fn record<T>(
+        &self,
+        namespace: &'static str,
+        decoder: impl FnOnce(&[u8]) -> std::result::Result<T, RecordError>,
+    ) -> std::result::Result<T, RecordError> {
+        match self {
+            Self::Read(value) => decoder(value),
+            Self::Refused(refused) => Err(refused.malformed(namespace)),
+        }
+    }
+
+    /// The value's bytes, for a reader that also requires them in a commit. A refused value has
+    /// none to give, and is a malformed record of `namespace`.
+    pub(crate) fn into_bytes(
+        self,
+        namespace: &'static str,
+    ) -> std::result::Result<Bytes, RecordError> {
+        match self {
+            Self::Read(value) => Ok(value),
+            Self::Refused(refused) => Err(refused.malformed(namespace)),
+        }
+    }
+}
+
+/// Rows of one read, each key with its value or its refusal.
+pub(crate) type StoredRows = Vec<(Vec<u8>, StoredValue)>;
+
+/// The value under `key` ([`MetadataStore::get`]).
+pub(crate) async fn value_at(
+    store: &(impl MetadataStore + ?Sized),
+    key: &[u8],
+) -> Result<Option<StoredValue>> {
+    match store.get(key).await {
+        Ok(found) => Ok(found.map(StoredValue::Read)),
+        Err(fault) => match refusal_of(&fault, key) {
+            Some(refused) => Ok(Some(StoredValue::Refused(refused))),
+            None => Err(fault),
+        },
+    }
+}
+
+/// What `fault`, raised by a `get` of `key`, says of the value there, if it is that value's
+/// refusal.
+pub(crate) fn refusal_of(fault: &BoxError, key: &[u8]) -> Option<RefusedValue> {
+    let refusal = fault.downcast_ref::<ValueCeilingExceeded>()?;
+    let oversized = refusal.oversized.iter().find(|value| value.key == key)?;
+    Some(RefusedValue {
+        bytes: oversized.bytes,
+        ceiling: refusal.ceiling,
+    })
+}
+
+/// The rows whose values a store refused to return, in key order, when that is why a read failed
+/// with `fault`; none for any other error.
+///
+/// Each of them **exists**. So a caller outside this crate that asks only whether a row is there,
+/// or whether it still holds bytes the caller knows, has its answer in a failed read too, once it
+/// finds the key it asked for among them.
+pub fn refused_rows(fault: &BoxError) -> &[OversizedValue] {
+    fault
+        .downcast_ref::<ValueCeilingExceeded>()
+        .map_or(&[], |refusal| &refusal.oversized)
+}
+
+/// Every row under `prefix` ([`MetadataStore::scan`]).
+pub(crate) async fn rows_under(
+    store: &(impl MetadataStore + ?Sized),
+    prefix: &[u8],
+) -> Result<StoredRows> {
+    match store.scan(prefix).await {
+        Ok(rows) => Ok(all_read(rows)),
+        Err(fault) => with_refused(fault).map(|(rows, _)| rows),
+    }
+}
+
+/// One page of `prefix` after `after` ([`MetadataStore::scan_page`]), with its cursor. A refused
+/// row is a row of the page.
+pub(crate) async fn page_under(
+    store: &(impl MetadataStore + ?Sized),
+    prefix: &[u8],
+    after: Option<&[u8]>,
+    limit: usize,
+) -> Result<(StoredRows, Option<Vec<u8>>)> {
+    match store.scan_page(prefix, after, limit).await {
+        Ok((rows, next)) => Ok((all_read(rows), next)),
+        Err(fault) => with_refused(fault),
+    }
+}
+
+fn all_read(rows: Vec<(Vec<u8>, Bytes)>) -> StoredRows {
+    rows.into_iter()
+        .map(|(key, value)| (key, StoredValue::Read(value)))
+        .collect()
+}
+
+/// The rows a refused `scan` or `scan_page` met, admissible and oversized merged by key, and its
+/// cursor. The merge keeps each list's own order, so a list that is out of order or repeats a key
+/// still is after it, where [`super::paging::checked_page`] refuses it.
+fn with_refused(fault: BoxError) -> Result<(StoredRows, Option<Vec<u8>>)> {
+    let refusal = fault.downcast::<ValueCeilingExceeded>()?;
+    if refusal.oversized.is_empty() {
+        return Err(refusal);
+    }
+    let ValueCeilingExceeded {
+        ceiling,
+        oversized,
+        admissible,
+        next,
+    } = *refusal;
+    let mut rows = Vec::with_capacity(admissible.len() + oversized.len());
+    let mut refused = oversized
+        .into_iter()
+        .map(|OversizedValue { key, bytes }| {
+            let refused = RefusedValue { bytes, ceiling };
+            (key, StoredValue::Refused(refused))
+        })
+        .peekable();
+    for (key, value) in admissible {
+        while let Some(row) = refused.next_if(|(oversized, _)| *oversized <= key) {
+            rows.push(row);
+        }
+        rows.push((key, StoredValue::Read(value)));
+    }
+    rows.extend(refused);
+    Ok((rows, next))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::paging::checked_page;
+    use super::*;
+
+    /// A store every read of which fails with the refusal it holds.
+    struct Raising(ValueCeilingExceeded);
+
+    #[async_trait::async_trait]
+    impl MetadataStore for Raising {
+        async fn get(&self, _: &[u8]) -> Result<Option<Bytes>> {
+            Err(Box::new(self.0.clone()))
+        }
+
+        async fn scan(&self, _: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+            Err(Box::new(self.0.clone()))
+        }
+
+        async fn scan_page(
+            &self,
+            _: &[u8],
+            _: Option<&[u8]>,
+            _: usize,
+        ) -> Result<wyrd_traits::ScanPage> {
+            Err(Box::new(self.0.clone()))
+        }
+
+        async fn commit(&self, _: WriteBatch) -> Result<CommitOutcome> {
+            unreachable!("a read commits nothing")
+        }
+    }
+
+    fn raising(oversized: &[&str], admissible: &[&str], next: Option<&str>) -> Raising {
+        let key = |key: &&str| key.as_bytes().to_vec();
+        Raising(ValueCeilingExceeded {
+            ceiling: 10,
+            oversized: oversized
+                .iter()
+                .map(|name| OversizedValue {
+                    key: key(name),
+                    bytes: 11,
+                })
+                .collect(),
+            admissible: admissible
+                .iter()
+                .map(|name| (key(name), Bytes::from_static(b"small")))
+                .collect(),
+            next: next.as_ref().map(key),
+        })
+    }
+
+    /// The keys of `rows` in order, a refused one marked.
+    fn names(rows: &StoredRows) -> Vec<String> {
+        rows.iter()
+            .map(|(key, value)| {
+                let mark = match value {
+                    StoredValue::Read(_) => "",
+                    StoredValue::Refused(refused) => {
+                        assert_eq!((refused.bytes, refused.ceiling), (11, 10));
+                        "!"
+                    }
+                };
+                format!("{}{mark}", key.escape_ascii())
+            })
+            .collect()
+    }
+
+    /// A refusal of `asked` says so and nothing else; one that names no such value is the store's
+    /// own error, whatever its type.
+    #[test]
+    fn only_a_refusal_that_names_what_was_read_is_a_value() {
+        let refused = pollster::block_on(value_at(&raising(&["p:1"], &[], None), b"p:1"));
+        assert_eq!(
+            refused.unwrap(),
+            Some(StoredValue::Refused(RefusedValue {
+                bytes: 11,
+                ceiling: 10
+            }))
+        );
+        for store in [raising(&["p:2"], &[], None), raising(&[], &[], None)] {
+            let fault = pollster::block_on(value_at(&store, b"p:1")).unwrap_err();
+            assert_eq!(
+                fault.downcast_ref::<ValueCeilingExceeded>(),
+                Some(&store.0),
+                "unchanged"
+            );
+        }
+        let store = raising(&[], &["p:1"], None);
+        let fault = pollster::block_on(rows_under(&store, b"p:")).unwrap_err();
+        assert_eq!(
+            fault.downcast_ref::<ValueCeilingExceeded>(),
+            Some(&store.0),
+            "unchanged"
+        );
+    }
+
+    /// The oversized rows go back among the admissible ones where their keys put them: first,
+    /// between, last, and alone.
+    #[test]
+    fn refused_rows_come_back_in_key_order() {
+        for (oversized, admissible, rows) in [
+            (
+                &["p:1", "p:3", "p:4", "p:6"][..],
+                &["p:2", "p:5"][..],
+                &["p:1!", "p:2", "p:3!", "p:4!", "p:5", "p:6!"][..],
+            ),
+            (&["p:1", "p:2"], &[], &["p:1!", "p:2!"]),
+        ] {
+            let found =
+                pollster::block_on(rows_under(&raising(oversized, admissible, None), b"p:"));
+            assert_eq!(names(&found.unwrap()), rows);
+        }
+    }
+
+    /// The page contract holds over the two lists as one page: a refused row may be the cursor,
+    /// uses a slot of the limit, and breaks a clause as any row does.
+    #[test]
+    fn a_page_is_held_to_its_contract_over_refused_rows_too() {
+        let page = |oversized: &[&str], admissible: &[&str], next: Option<&str>| {
+            let store = raising(oversized, admissible, next);
+            pollster::block_on(checked_page(&store, b"p:", "a walk", Some(b"p:2"), 3))
+        };
+        let (rows, next) = page(&["p:4", "p:5"], &["p:3"], Some("p:5")).unwrap();
+        assert_eq!(names(&rows), ["p:3", "p:4!", "p:5!"]);
+        assert_eq!(next.as_deref(), Some(&b"p:5"[..]));
+
+        for (oversized, admissible, next, refusal) in [
+            (
+                &["p:4", "p:6"][..],
+                &["p:3", "p:5"][..],
+                Some("p:6"),
+                "4 rows for a limit of 3",
+            ),
+            (&["p:2"], &["p:3"], Some("p:3"), "p:2 at or behind p:2"),
+            (&["p:3"], &["p:3"], Some("p:3"), "p:3 at or behind p:3"),
+            (
+                &["p:5", "p:4"],
+                &["p:3"],
+                Some("p:4"),
+                "p:4 at or behind p:5",
+            ),
+            (&["zz"], &["p:3"], Some("zz"), "zz, outside the prefix"),
+            (
+                &["p:4"],
+                &["p:3"],
+                Some("p:3"),
+                "ending at p:4 with the cursor p:3",
+            ),
+        ] {
+            let breach = page(oversized, admissible, next).unwrap_err().to_string();
+            assert!(breach.contains(refusal), "{oversized:?}: {breach}");
+        }
+    }
+}

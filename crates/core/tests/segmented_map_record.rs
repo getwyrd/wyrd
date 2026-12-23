@@ -16,11 +16,12 @@
 //! the falsifiability this test binds — never a compile error.
 //!
 //! The one place a number from the patched module is needed — criterion 3's
-//! `MAX_ROOT_SEGMENTS`, `MAX_VALUE_BYTES` and the `MAX_ROOT_VALUE_BYTES` budget the
-//! table is sized against (`0016:1467`) — reads it out of the module's **source text**
-//! ([`production_constant`]) instead of copying it, so the ceiling this test measures is
-//! the ceiling that ships, and a later slice moving any of those constants is judged
-//! here rather than in production.
+//! `MAX_ROOT_SEGMENTS` and the `MAX_ROOT_VALUE_BYTES` budget the table is sized against
+//! (`0016:1467`) — reads it out of the module's **source text** ([`production_constant`])
+//! instead of copying it, so the ceiling this test measures is the ceiling that ships, and
+//! a later slice moving either constant is judged here rather than in production. The value
+//! ceiling itself, `MAX_VALUE_BYTES`, is the metadata store seam's (`wyrd-traits`) and is
+//! read as the symbol this crate re-exports.
 //!
 //! Criterion 3 is then asserted against an upper bound over **every** root at that
 //! segment count ([`encoded_upper_bound`]) rather than against one hand-built table:
@@ -357,13 +358,14 @@ fn a_segment_table_whose_tiling_leaves_u64_is_err() {
 
 /// The module whose constants are under judgment, read as **text** at compile time.
 ///
-/// The two numbers criterion 3 weighs — how many segments a root may name, and the value
-/// ceiling it must fit — live in `crates/core/src/metadata.rs`, and they are symbols this
+/// The two numbers criterion 3 weighs — how many segments a root may name, and the size
+/// its value must fit — live in `crates/core/src/metadata.rs`, and they are symbols this
 /// patch ADDS, so this file cannot `use` them without becoming a compile red on
 /// `origin/main` (see the file doc comment). Reading the source text keeps the test
-/// **patch-aware anyway**: it measures whatever `MAX_ROOT_SEGMENTS` and `MAX_VALUE_BYTES`
-/// actually say today, so raising the ceiling past what fits fails HERE rather than in
-/// production, and a hard-coded 512 can never drift away from the constant it stands for.
+/// **patch-aware anyway**: it measures whatever `MAX_ROOT_SEGMENTS` and
+/// `MAX_ROOT_VALUE_BYTES` actually say today, so raising either past what fits fails HERE
+/// rather than in production, and a hard-coded 512 can never drift away from the constant it
+/// stands for.
 /// On `origin/main` the constants are absent and [`production_constant`] fails as an
 /// assertion — the same red as the rest of this file.
 const METADATA_SOURCE: &str = include_str!("../src/metadata.rs");
@@ -548,7 +550,7 @@ fn segmented_root_at_max_root_segments_stays_inside_the_value_ceiling() {
     // Every bound comes from the production module itself, so this test judges the shape
     // that actually ships rather than a copy of its numbers.
     let max_root_segments = production_constant("MAX_ROOT_SEGMENTS");
-    let max_value_bytes = production_constant("MAX_VALUE_BYTES");
+    let max_value_bytes = wyrd_core::metadata::MAX_VALUE_BYTES as u64;
     // The budget `MAX_ROOT_SEGMENTS` is actually sized against: HALF the value ceiling
     // (`0016:1467`, `max_segref_bytes × MAX_ROOT_SEGMENTS ≤ V / 2`). Asserting only the
     // full ceiling would pass a table at 50–100 KB — legal today, and unwritable after any

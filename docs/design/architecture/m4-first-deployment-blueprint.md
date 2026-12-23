@@ -257,6 +257,12 @@ Helsinki — pick one for M4; multi-location is M9). Within it:
   earlier can create and delete it between the allocator's obligation read and its commit; the
   reused object's own retirement then answers `Conflict` until the custodian drains the old
   obligation, and nothing is lost (#1249).
+  **A counter the store refuses to return is the one that is not repaired (#1280).** A store may
+  refuse a value past its value ceiling (100,000 bytes), and then there are no bytes for the
+  compare-and-set to require. The gateway still starts and serves what is stored: startup names
+  the counter on the recovery audit log (`outcome` `left-in-place-refused-by-the-store`) and
+  leaves it as it is. But every operation that needs a new inode id then fails with the store's
+  error, on every gateway, until an operator repairs that key.
 - **Custodian — co-locate with a gateway or a small dedicated server**; stateless. Run
   **one** against a distributed metadata store — cross-host single-active fencing is not
   enforced yet (#365; see B.5).

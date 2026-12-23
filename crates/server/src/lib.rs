@@ -221,10 +221,16 @@ where
     /// nothing but manual repair leaves that state (`docs/principles.md` §5 C-1). Neither a
     /// record [`metadata::high_water_marks`] cannot read nor a `meta:next_inode` counter
     /// [`seed_floor`](wyrd_core::inode_alloc::seed_floor) cannot read ends it — each is
-    /// attributed on the `wyrd.metadata.recovery.audit` seam and recovery continues, still
-    /// seeding the allocator above every inode id whose bytes are on disk. The seed is
-    /// **bounded** too: a counter it keeps losing the compare-and-set on is left to the
-    /// allocator, which does not trust it (#1247).
+    /// attributed on the `wyrd.metadata.recovery.audit` seam and recovery continues. Every
+    /// `inode:` key on disk still raises the mark, and a counter whose bytes are not a number is
+    /// replaced with it. The seed is **bounded** too: a counter it keeps losing the
+    /// compare-and-set on is left to the allocator, which does not trust it (#1247).
+    ///
+    /// One counter is **not** repaired: a value the store refuses to return as too large
+    /// ([`ValueCeilingExceeded`](wyrd_traits::ValueCeilingExceeded)) leaves no bytes to require in
+    /// a compare-and-set. The seed leaves it in place and this gateway starts: what is stored is
+    /// served, and everything that needs a new inode id fails with the store's error until an
+    /// operator repairs the counter (#1280).
     pub async fn recover(&self) -> Result<()> {
         let max_inode = metadata::high_water_marks(&*self.meta).await?;
         // A mark of `u64::MAX - 1` (the last id handed out) or `u64::MAX` (a stray record;
@@ -524,9 +530,10 @@ where
         let Some((container, _)) = key.split_once('/') else {
             return Err(GatewayError::NoSuchContainer.into());
         };
-        match self.meta.get(&metadata::bucket_key(container)).await? {
-            Some(_) => Ok(()),
-            None => Err(GatewayError::NoSuchContainer.into()),
+        if row_exists(&*self.meta, &metadata::bucket_key(container)).await? {
+            Ok(())
+        } else {
+            Err(GatewayError::NoSuchContainer.into())
         }
     }
 
@@ -1196,7 +1203,7 @@ where
     /// The record keeps its shape: name and creation time, nothing else (ADR-0046 decision 2).
     async fn create_container(&self, container: &str) -> Result<ContainerCreateAnswer> {
         let key = metadata::bucket_key(container);
-        if self.meta.get(&key).await?.is_some() {
+        if row_exists(&*self.meta, &key).await? {
             return Ok(ContainerCreateAnswer::AlreadyExists);
         }
         // The creation time is display data (ListBuckets' `CreationDate`), not a lifecycle
@@ -1229,11 +1236,7 @@ where
     /// HEAD a container (#1221, ADR-0046 decision 4): `true` exactly when its record exists —
     /// the same plain read [`list_container`](Self::list_container) makes first.
     async fn head_container(&self, container: &str) -> Result<bool> {
-        Ok(self
-            .meta
-            .get(&metadata::bucket_key(container))
-            .await?
-            .is_some())
+        row_exists(&*self.meta, &metadata::bucket_key(container)).await
     }
 
     /// LIST the containers (#1222, ADR-0046 decision 4): one scan of the `bucket:` prefix — the
@@ -1280,12 +1283,7 @@ where
         // absent bucket answers `NoSuchBucket` rather than an empty listing. CreateBucket
         // writes the marker (`create_container`, #1221). A present-but-empty bucket falls
         // through to an empty `Vec` (a `200` empty listing, not a `404`).
-        if self
-            .meta
-            .get(&metadata::bucket_key(container))
-            .await?
-            .is_none()
-        {
+        if !row_exists(&*self.meta, &metadata::bucket_key(container)).await? {
             return Ok(None);
         }
         // The per-bucket dirent prefix of the flat `{bucket}/{key}` encoding: an object PUT
@@ -1570,6 +1568,24 @@ impl wyrd_core::inode_alloc::AllocRuntime for AllocClock {
 
     fn wait(&mut self, millis: u64) -> impl std::future::Future<Output = ()> + Send {
         tokio::time::sleep(Duration::from_millis(millis))
+    }
+}
+
+/// Whether a row is stored under `key`, whatever its value: the read of a caller that asks only
+/// that. A value the store refuses to return as too large
+/// ([`ValueCeilingExceeded`](wyrd_traits::ValueCeilingExceeded)) is there, as one that does not
+/// decode is.
+async fn row_exists(meta: &impl MetadataStore, key: &[u8]) -> Result<bool> {
+    match meta.get(key).await {
+        Ok(found) => Ok(found.is_some()),
+        Err(fault)
+            if metadata::refused_rows(&fault)
+                .iter()
+                .any(|row| row.key == key) =>
+        {
+            Ok(true)
+        }
+        Err(fault) => Err(fault),
     }
 }
 
@@ -2053,5 +2069,202 @@ mod tests {
                 "its leases are left for the sweep"
             );
         });
+    }
+
+    /// One byte past the value ceiling, and no record of any namespace.
+    pub(crate) fn oversized() -> Bytes {
+        Bytes::from(vec![b'x'; wyrd_traits::MAX_VALUE_BYTES + 1])
+    }
+
+    /// The refusal of the value under each of `keys`, beside the rows the read would have returned
+    /// and its cursor.
+    pub(crate) fn refusal(
+        keys: impl IntoIterator<Item = Vec<u8>>,
+        (admissible, next): wyrd_traits::ScanPage,
+    ) -> wyrd_traits::BoxError {
+        let oversized = keys.into_iter().map(|key| wyrd_traits::OversizedValue {
+            key,
+            bytes: wyrd_traits::MAX_VALUE_BYTES + 1,
+        });
+        Box::new(wyrd_traits::ValueCeilingExceeded {
+            ceiling: wyrd_traits::MAX_VALUE_BYTES,
+            oversized: oversized.collect(),
+            admissible,
+            next,
+        })
+    }
+
+    /// redb, returning no value past the ceiling: a read that meets one is refused, as by a store
+    /// that holds the ceiling. A rival's batch, if there is one, lands just before the next commit.
+    pub(crate) struct Refusing {
+        pub(crate) redb: wyrd_metadata_redb::RedbMetadataStore,
+        pub(crate) rival: std::sync::Mutex<Option<WriteBatch>>,
+    }
+
+    impl Refusing {
+        /// A store holding exactly `rows`.
+        pub(crate) fn holding(rows: impl IntoIterator<Item = (Vec<u8>, Bytes)>) -> Self {
+            let store = Self {
+                redb: wyrd_metadata_redb::RedbMetadataStore::in_memory().unwrap(),
+                rival: Default::default(),
+            };
+            store.plant(rows);
+            store
+        }
+
+        pub(crate) fn plant(&self, rows: impl IntoIterator<Item = (Vec<u8>, Bytes)>) {
+            let batch = rows
+                .into_iter()
+                .fold(WriteBatch::new(), |batch, (key, value)| {
+                    batch.put(key, value)
+                });
+            let outcome = pollster::block_on(self.redb.commit(batch)).unwrap();
+            assert_eq!(outcome, CommitOutcome::Committed);
+        }
+
+        fn judge(page: wyrd_traits::ScanPage) -> Result<wyrd_traits::ScanPage> {
+            let (rows, next) = page;
+            let (large, small): (Vec<_>, Vec<_>) = rows
+                .into_iter()
+                .partition(|(_, value)| value.len() > wyrd_traits::MAX_VALUE_BYTES);
+            if large.is_empty() {
+                return Ok((small, next));
+            }
+            let keys = large.into_iter().map(|(key, _)| key);
+            Err(refusal(keys, (small, next)))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MetadataStore for Refusing {
+        async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+            let Some(value) = self.redb.get(key).await? else {
+                return Ok(None);
+            };
+            let (mut row, _) = Self::judge((vec![(key.to_vec(), value)], None))?;
+            Ok(row.pop().map(|(_, value)| value))
+        }
+
+        async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+            Self::judge((self.redb.scan(prefix).await?, None)).map(|(rows, _)| rows)
+        }
+
+        async fn scan_page(
+            &self,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: usize,
+        ) -> Result<wyrd_traits::ScanPage> {
+            Self::judge(self.redb.scan_page(prefix, after, limit).await?)
+        }
+
+        async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+            let rival = self.rival.lock().unwrap().take();
+            if let Some(rival) = rival {
+                assert_eq!(self.redb.commit(rival).await?, CommitOutcome::Committed);
+            }
+            self.redb.commit(batch).await
+        }
+    }
+
+    /// A store that fails every call: a read with the error it holds, and a commit, which it
+    /// counts, with an error of its own.
+    pub(crate) struct Failing {
+        pub(crate) read: fn() -> wyrd_traits::BoxError,
+        pub(crate) commits: AtomicU64,
+    }
+
+    impl Failing {
+        pub(crate) fn with(read: fn() -> wyrd_traits::BoxError) -> Self {
+            Self {
+                read,
+                commits: AtomicU64::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MetadataStore for Failing {
+        async fn get(&self, _: &[u8]) -> Result<Option<Bytes>> {
+            Err((self.read)())
+        }
+
+        async fn scan(&self, _: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+            Err((self.read)())
+        }
+
+        async fn scan_page(
+            &self,
+            _: &[u8],
+            _: Option<&[u8]>,
+            _: usize,
+        ) -> Result<wyrd_traits::ScanPage> {
+            Err((self.read)())
+        }
+
+        async fn commit(&self, _: WriteBatch) -> Result<CommitOutcome> {
+            self.commits.fetch_add(1, Ordering::SeqCst);
+            Err("the commit failed".into())
+        }
+    }
+
+    /// #1280: a bucket whose record the store refuses to return is there, as one whose record does
+    /// not decode is. Every operation that only asks whether it exists goes on: its objects are
+    /// read and listed, its uploads are looked for, and a create finds the name taken and writes
+    /// nothing.
+    #[test]
+    fn a_bucket_whose_record_the_store_refuses_still_exists() {
+        pollster::block_on(async {
+            let gateway = slow_gateway_over(
+                Refusing::holding([]),
+                Duration::ZERO,
+                Duration::ZERO,
+                30_000,
+            );
+            gateway.create_container("b").await.unwrap();
+            gateway.put_object("b/k", b"stored").await.unwrap();
+            let record = metadata::bucket_key("b");
+            gateway.meta.plant([(record.clone(), oversized())]);
+            let creation = metadata::bucket_creation_key("b");
+            let created = gateway.meta.get(&creation).await.unwrap();
+
+            assert!(gateway.head_container("b").await.unwrap());
+            let listed = gateway.list_container("b").await.unwrap();
+            let listed = listed.expect("the bucket exists");
+            let names: Vec<_> = listed.iter().map(|object| object.key.as_str()).collect();
+            assert_eq!(names, ["k"]);
+            let object = gateway.head_object("b/k").await.unwrap();
+            assert_eq!(object.expect("the object is served").size, 6);
+            assert_eq!(
+                gateway.create_container("b").await.unwrap(),
+                ContainerCreateAnswer::AlreadyExists
+            );
+            assert_eq!(gateway.meta.get(&creation).await.unwrap(), created);
+            let uploads = gateway.list_multipart_uploads("b").await.unwrap();
+            assert!(
+                matches!(&uploads, MultipartListUploadsAnswer::Listed(none) if none.is_empty()),
+                "{uploads:?}"
+            );
+
+            // The record was refused through all of that, and is still there.
+            assert!(gateway.meta.get(&record).await.is_err());
+            assert!(!gateway.head_container("absent").await.unwrap());
+        });
+    }
+
+    /// Only the refusal of the row asked for says that it is there. Any other error of the read,
+    /// the refusal of another row included, comes back.
+    #[test]
+    fn a_failed_read_is_a_row_only_when_the_store_refuses_that_row() {
+        let exists = |read| pollster::block_on(row_exists(&Failing::with(read), b"bucket:photos"));
+        assert!(exists(|| refusal([b"bucket:photos".to_vec()], (Vec::new(), None))).unwrap());
+        for read in [
+            (|| refusal([b"bucket:photos-archive".to_vec()], (Vec::new(), None)))
+                as fn() -> wyrd_traits::BoxError,
+            || "the store is down".into(),
+        ] {
+            let fault = exists(read).expect_err("not that row's refusal");
+            assert_eq!(fault.to_string(), read().to_string());
+        }
     }
 }

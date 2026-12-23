@@ -377,7 +377,7 @@ use super::{
     Refusal, RetireObligation, UploadId, UploadPartAnswer, UploadPartOutcome, E_TX_MILLIS,
     MAX_COMPLETE_ATTEMPTS, MAX_PART_CHUNKS, MAX_STAGED_CHUNKS,
 };
-use crate::metadata;
+use crate::metadata::{self, StoredValue};
 
 /// The lease a part commit must have left at the moment it is sent, and so the cover the quiesce
 /// renewal asks for: `E_tx`'s five seconds, the number 0016 chose for how much lease a commit should
@@ -788,21 +788,23 @@ enum SlotSeen {
 }
 
 /// Judge a read of the attempt's slot. A stored slot that does not decode is an error (ADR-0045),
-/// never "another attempt's".
-fn judge_slot(found: Option<&Bytes>, attempt: &StagedAttempt) -> Result<SlotSeen, RecordError> {
-    let Some(bytes) = found else {
+/// never "another attempt's", and so is one the store refuses as too large to read.
+fn judge_slot(
+    found: Option<&StoredValue>,
+    attempt: &StagedAttempt,
+) -> Result<SlotSeen, RecordError> {
+    let Some(found) = found else {
         return Ok(SlotSeen::Gone);
     };
-    if bytes == attempt.slot_bytes() {
+    if found.is(attempt.slot_bytes()) {
         return Ok(SlotSeen::Held);
     }
-    Ok(
-        if decode_slot_record(bytes)?.attempt_id() == attempt.attempt_id() {
-            SlotSeen::Rewritten
-        } else {
-            SlotSeen::Gone
-        },
-    )
+    let record = found.record("slot:", decode_slot_record)?;
+    Ok(if record.attempt_id() == attempt.attempt_id() {
+        SlotSeen::Rewritten
+    } else {
+        SlotSeen::Gone
+    })
 }
 
 fn lossy(key: &[u8]) -> String {
@@ -823,7 +825,8 @@ fn slot_lost(attempt: &StagedAttempt) -> CommitError {
 
 /// Read `obligation`'s key, which a batch of this attempt requires absent: any record there is
 /// [`Stop::ObligationKeyTaken`]. The key names this attempt (`0016:364`), and with nothing in doubt
-/// none of its batches landed, so none of them put that record. The record is kept.
+/// none of its batches landed, so none of them put that record. The record is kept. Its value is
+/// not read, so one the store refuses as too large to read takes the key too.
 async fn obligation_key_free(
     store: &impl MetadataStore,
     attempt: &StagedAttempt,
@@ -831,7 +834,7 @@ async fn obligation_key_free(
 ) -> Result<(), CommitError> {
     let upload_id = attempt.upload_id();
     let key = obligation.key();
-    match store.get(&key).await {
+    match metadata::value_at(store, &key).await {
         Ok(None) => Ok(()),
         Ok(Some(_)) => Err(stopped(
             upload_id,
@@ -844,7 +847,7 @@ async fn obligation_key_free(
 /// The last session read found no record (the module doc's *A commit that lost*): read the slot key
 /// once more, now, since a slot read made before that session read proves nothing. Absent, a
 /// terminal delete took the session and the slot together (`0016:674`): [`Refusal::NoSuchUpload`].
-/// Any record there, this attempt's or another's, is damage
+/// Any record there, this attempt's or another's, readable or not, is damage
 /// ([`RecordError::SessionRecordMissing`]).
 async fn session_gone(
     store: &impl MetadataStore,
@@ -852,7 +855,7 @@ async fn session_gone(
     required: &Session,
 ) -> Result<Refusal, CommitError> {
     let upload_id = attempt.upload_id();
-    match store.get(attempt.slot_key()).await {
+    match metadata::value_at(store, attempt.slot_key()).await {
         Ok(None) => Ok(Refusal::NoSuchUpload),
         Ok(Some(_)) => Err(stopped(
             upload_id,
@@ -937,6 +940,21 @@ impl Doubt {
             .map_err(|fault| self.end(upload_id, Stop::Store(fault)))
     }
 
+    /// [`Self::read`] of a key whose damage does not end the lap at once: the attempt's `part:` and
+    /// `slot:` keys, and the session at a lap's first read of it. A value the store refuses as too
+    /// large to read is no fault of the store but a record that is there and damaged, so the lap
+    /// goes on to the reads that follow it.
+    async fn read_value(
+        &self,
+        store: &impl MetadataStore,
+        upload_id: &UploadId,
+        key: &[u8],
+    ) -> Result<Option<StoredValue>, CommitError> {
+        metadata::value_at(store, key)
+            .await
+            .map_err(|fault| self.end(upload_id, Stop::Store(fault)))
+    }
+
     /// With a compensation in doubt, read `obligation`'s key, which the round put under
     /// `require_absent`: whether it holds the exact bytes the round put. The key names this
     /// attempt and the epoch the round required (`0016:358-366`), and of this attempt's batches
@@ -963,8 +981,8 @@ impl Doubt {
 /// now, since a slot read made before that session read proves nothing. Absent, a terminal delete
 /// took the session and the slot together (`0016:674`), perhaps after the batch landed, and the
 /// batch cannot land after it: [`Stop::SessionMoved`]. Any record there, this attempt's or
-/// another's, is damage ([`RecordError::SessionRecordMissing`]), and the flag is kept. Returns the
-/// cause the doubt is kept with; a fault ends the reads at once.
+/// another's, readable or not, is damage ([`RecordError::SessionRecordMissing`]), and the flag is
+/// kept. Returns the cause the doubt is kept with; a fault ends the reads at once.
 async fn gone_in_doubt(
     store: &impl MetadataStore,
     attempt: &StagedAttempt,
@@ -972,7 +990,7 @@ async fn gone_in_doubt(
     doubt: &mut Doubt,
 ) -> Result<Stop, CommitError> {
     let found = doubt
-        .read(store, attempt.upload_id(), attempt.slot_key())
+        .read_value(store, attempt.upload_id(), attempt.slot_key())
         .await?;
     Ok(match found {
         None => {
@@ -983,6 +1001,12 @@ async fn gone_in_doubt(
             required: required.epoch,
         }),
     })
+}
+
+/// What a settle lap reads a `part:` value as: one that does not decode, or that the store refuses,
+/// is damage (ADR-0045).
+fn as_part_record(found: &StoredValue) -> Result<PartRecord, RecordError> {
+    found.record("part:", decode_part_record)
 }
 
 /// **Settle a part commit answered `CommitUnknownResult`** (the module doc's *A commit in doubt*):
@@ -1006,12 +1030,17 @@ async fn settle(
         laps += 1;
         // The lap's four reads, in order. Each is folded into the doubt before the next is made,
         // so a read that fails later in the lap keeps what the earlier ones showed.
-        let part = doubt.read(store, upload_id, &part_at).await?;
+        let part = doubt.read_value(store, upload_id, &part_at).await?;
         // A changed part key is another writer's record only if it decodes (ADR-0045). Damage
         // there is answered below, once the own-commit proof has been tried.
         let mut torn = None;
-        if part.as_ref() != required {
-            match part.as_deref().map(decode_part_record).transpose() {
+        let unchanged = match (&part, required) {
+            (Some(found), Some(prior)) => found.is(prior),
+            (None, None) => true,
+            _ => false,
+        };
+        if !unchanged {
+            match part.as_ref().map(as_part_record).transpose() {
                 // A record where the commit required none: it cannot land from now on, since a
                 // `part:` record goes only after the session leaves `Open` (`0016:351`).
                 Ok(Some(_)) if required.is_none() => doubt.cannot_land(),
@@ -1021,9 +1050,17 @@ async fn settle(
                 Err(err) => torn = Some(err),
             }
         }
-        let first = doubt.read(store, upload_id, &session_key).await?;
-        doubt.seen_session(&judge_session(first.as_ref(), session));
-        let slot = doubt.read(store, upload_id, attempt.slot_key()).await?;
+        let first = doubt.read_value(store, upload_id, &session_key).await?;
+        // Damage here, a value the store refuses included, settles nothing and ends nothing: the
+        // reads that follow may still settle the doubt.
+        let first = first
+            .map(|found| found.into_bytes("mpu:"))
+            .transpose()
+            .and_then(|first| judge_session(first.as_ref(), session));
+        doubt.seen_session(&first);
+        let slot = doubt
+            .read_value(store, upload_id, attempt.slot_key())
+            .await?;
         let slot = judge_slot(slot.as_ref(), attempt);
         // The own-commit proof's part read, for a commit that required the part key absent and a
         // slot found gone: after that slot read and before the last session read, so with
@@ -1033,8 +1070,8 @@ async fn settle(
         // What it found that keeps the proof from answering, if anything, is the doubt's cause.
         let mut disproof = None;
         if required.is_none() && matches!(slot, Ok(SlotSeen::Gone)) {
-            let found = doubt.read(store, upload_id, &part_at).await?;
-            match found.as_deref().map(decode_part_record).transpose() {
+            let found = doubt.read_value(store, upload_id, &part_at).await?;
+            match found.as_ref().map(as_part_record).transpose() {
                 // No record: with `Open@E` read next, no commit of this attempt landed, and
                 // damage took the slot.
                 Ok(None) => disproof = Some(slot_lost_at(attempt)),
@@ -1151,8 +1188,7 @@ async fn staged_elsewhere(
     attempt: &StagedAttempt,
 ) -> Result<u64, Stop> {
     let mut total = 0u64;
-    for (key, value) in store
-        .scan(&psum_range(attempt.upload_id()))
+    for (key, value) in metadata::rows_under(store, &psum_range(attempt.upload_id()))
         .await
         .map_err(Stop::Store)?
     {
@@ -1160,7 +1196,9 @@ async fn staged_elsewhere(
         if part_number == attempt.part_number() {
             continue;
         }
-        let summary = decode_part_summary(&value).map_err(Stop::Record)?;
+        let summary = value
+            .record("psum:", decode_part_summary)
+            .map_err(Stop::Record)?;
         total = total.saturating_add(u64::from(summary.chunks));
     }
     Ok(total)
@@ -1284,7 +1322,9 @@ async fn settle_compensation(
                 return Ok(Compensated::Released);
             }
         }
-        let slot = doubt.read(store, upload_id, attempt.slot_key()).await?;
+        let slot = doubt
+            .read_value(store, upload_id, attempt.slot_key())
+            .await?;
         let slot = judge_slot(slot.as_ref(), attempt)
             .map_err(|err| doubt.end(upload_id, Stop::Record(err)))?;
         let now = doubt.read(store, upload_id, &session_key).await?;
@@ -1364,6 +1404,7 @@ async fn compensate(
         }
         let slot = store.get(attempt.slot_key()).await.map_err(fault)?;
         let now = store.get(&session_key).await.map_err(fault)?;
+        let slot = slot.map(StoredValue::Read);
         let slot = judge_slot(slot.as_ref(), attempt).map_err(damage)?;
         match (judge_session(now.as_ref(), &session).map_err(damage)?, slot) {
             (SessionSeen::Gone, _) => {
@@ -1480,6 +1521,7 @@ async fn lost_commit(
             decode_part_record(bytes).map_err(damage)?;
         }
     }
+    let slot = slot.map(StoredValue::Read);
     let slot = judge_slot(slot.as_ref(), attempt).map_err(damage)?;
     match (judge_session(last.as_ref(), session).map_err(damage)?, slot) {
         (SessionSeen::Gone, _) => session_gone(store, attempt, session)

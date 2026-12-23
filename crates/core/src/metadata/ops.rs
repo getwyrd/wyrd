@@ -678,7 +678,7 @@ fn parse_inode_key(key: &[u8]) -> Option<InodeId> {
 }
 
 /// The `action` of an [`attribute_unaccounted_inode_row`] event for a row whose **value**
-/// does not decode into an [`InodeRecord`] at all.
+/// does not decode into an [`InodeRecord`] at all, or is too large for the store to return.
 const UNDECODABLE_INODE_RECORD: &str = "undecodable-inode-record";
 /// The `action` for a row whose value decodes into a **segmented** root — a shape this walk
 /// has no resolver for, so it can account for the record's id but for nothing inside it
@@ -768,7 +768,8 @@ fn attribute_unaccounted_inode_row(action: &str, key: &[u8], detail: impl std::f
 ///   act on.
 /// * A value this walk cannot account for is **attributed**
 ///   ([`attribute_unaccounted_inode_row`], above) and the walk **continues**, instead of
-///   `?`-propagating: bytes that do not decode at all, and a structurally valid **segmented**
+///   `?`-propagating: bytes that do not decode at all, a value the store refuses as too large
+///   to read ([`wyrd_traits::ValueCeilingExceeded`]), and a structurally valid **segmented**
 ///   root, which this walk has no resolver for. #648 enforces the segmented root's structural
 ///   invariants at decode (ADR-0045), which widens the set of values that can fail the
 ///   decode, so the hazard is live rather than latent. This is the containment this same
@@ -850,6 +851,14 @@ pub async fn high_water_marks(store: &impl MetadataStore) -> Result<InodeId> {
         // reader can decode, and one whose chunk map this build has no resolver for, are
         // both named here instead of surfacing later as one object's unexplained failure.
         // Failing on either, as this walk used to, is what let one record stop the gateway.
+        let value = match value {
+            StoredValue::Read(value) => value,
+            // Too large for the store to return: no reader can decode it either.
+            StoredValue::Refused(refused) => {
+                attribute_unaccounted_inode_row(UNDECODABLE_INODE_RECORD, &key, refused);
+                continue;
+            }
+        };
         match decode::<InodeRecord>(&value) {
             Ok(record) if record.chunk_map.as_flat().is_none() => attribute_unaccounted_inode_row(
                 UNRESOLVED_SEGMENTED_ROOT,

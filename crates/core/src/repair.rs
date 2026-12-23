@@ -19,7 +19,7 @@
 use wyrd_chunk_format::{EcSchemeType, FragmentHeader};
 use wyrd_traits::{ChunkId, FragmentId, MetadataStore, Result, WriteBatch};
 
-use crate::metadata::EcScheme;
+use crate::metadata::{self, EcScheme};
 
 /// Key prefix for the **repair queue** ledger — the chunks a corruption finding has
 /// flagged for reconstruction. Mirrors the `pending:` / `orphan:` ledger pattern
@@ -150,7 +150,9 @@ pub async fn enqueue_repair(
 /// producers feed the **same** queue.
 pub async fn queued_repairs(meta: &dyn MetadataStore) -> Result<Vec<ChunkId>> {
     let mut chunks = Vec::new();
-    for (key, _value) in meta.scan(REPAIR_PREFIX).await? {
+    // The key is the whole obligation, so one whose value the store refuses as too large to read
+    // is queued like any other.
+    for (key, _value) in metadata::rows_under(meta, REPAIR_PREFIX).await? {
         if let Some(chunk) = parse_repair_key(&key) {
             chunks.push(chunk);
         }

@@ -115,7 +115,7 @@
 //! | lands | [`FenceState::Released`]: the session is `Open@E+2` with `attempts` as read before the fence, unless a segment batch of the attempt landed (*The release once a segment landed*) |
 //! | fails for good, or answers `Conflict` with the session still the bytes it required | [`FenceState::Stands`] |
 //! | comes back with an unknown outcome | [`CompleteError::InDoubt`], about the release |
-//! | answers `Conflict` and the session moved | the answer for its new state, as a rejection's release gets; an `Open` session has no rejection to answer, and a torn record no answer at all, so those are [`FenceState::Gone`] |
+//! | answers `Conflict` and the session moved | the answer for its new state, as a rejection's release gets; an `Open` session has no rejection to answer, and a torn record (one the store refuses as too large to read included) no answer at all, so those are [`FenceState::Gone`] |
 //! | answers `Conflict` and the session cannot be read | [`FenceState::Unknown`] |
 //!
 //! Every error in that table keeps the fault that stopped validation: a stopped error as its cause,
@@ -1417,13 +1417,19 @@ async fn release(
         match store.commit(own.release_batch()).await {
             Ok(CommitOutcome::Committed) => return why.end(own, FenceState::Released { epoch }),
             Ok(CommitOutcome::Conflict) => {
-                let now = match store.get(own.session_key).await {
+                let now = match metadata::value_at(store, own.session_key).await {
                     Ok(now) => now,
                     // The conflict may mean another writer moved the session; no read says so.
                     Err(fault) => {
                         let cause = why.cause(Stop::Store(fault));
                         return Err(stopped(own.upload_id, FenceState::Unknown { epoch }, cause));
                     }
+                };
+                // A value the store refuses as too large to read is not this fence's bytes, which
+                // it would have returned: another writer moved the session to a torn record.
+                let now = match now.map(|now| now.into_bytes("mpu:")).transpose() {
+                    Ok(now) => now,
+                    Err(torn) => return Err(moved_to_torn(own, torn, why)),
                 };
                 if !own.follow(now.as_ref()) {
                     return moved(own, now, why, fingerprint);
@@ -1472,10 +1478,7 @@ fn moved(
     };
     let session = match decode_session_record(&bytes) {
         Ok(session) => session,
-        Err(torn) => {
-            let cause = why.cause(Stop::Record(torn));
-            return Err(stopped(own.upload_id, FenceState::Gone { epoch }, cause));
-        }
+        Err(torn) => return Err(moved_to_torn(own, torn, why)),
     };
     match complete_answer(Some(session.state()), fingerprint) {
         CompleteAnswer::Fences => why.end(own, FenceState::Gone { epoch }),
@@ -1484,6 +1487,13 @@ fn moved(
         }
         CompleteAnswer::Refused(refusal) => Ok(CompleteOutcome::Refused(refusal)),
     }
+}
+
+/// [`moved`] to a session record nothing can read: no state to answer from, and the fence is gone.
+fn moved_to_torn(own: &OwnFence<'_>, torn: RecordError, why: ReleaseFor) -> CompleteError {
+    let epoch = own.epoch();
+    let cause = why.cause(Stop::Record(torn));
+    stopped(own.upload_id, FenceState::Gone { epoch }, cause)
 }
 
 /// What publication needs beyond the fence's [`CompleteRequest`] and the session's clock. Every
