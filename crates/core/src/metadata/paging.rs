@@ -1,7 +1,8 @@
 //! The check a paged walk of the metadata store makes of each page before it reads a row.
 
+use super::stored_value::StoredRows;
 use super::*;
-use wyrd_traits::{BoxError, ScanPage};
+use wyrd_traits::BoxError;
 
 /// One page of `prefix` after `after` from [`MetadataStore::scan_page`], refused unless it keeps
 /// that method's contract (the page bound and clauses 1 to 3, `crates/traits/src/lib.rs`). A
@@ -15,22 +16,27 @@ use wyrd_traits::{BoxError, ScanPage};
 ///   Rows that move forward are not enough: a `next` behind the last row sends the walk back
 ///   over it forever, and one past it skips the keys between.
 ///
+/// A row whose value the store refused as too large is a row of the page like any other: it comes
+/// back in its place in key order, as [`StoredValue::Refused`], and the clauses hold over all the
+/// page's keys together.
+///
 /// A walk that resumes only from a `next` this returned moves strictly forward, so it ends on
 /// a finite store. The shape follows the custodian's `checked_page`
 /// (`crates/custodian/src/gc.rs`), which checks only the bound and the last row.
 ///
 /// # Errors
 ///
-/// The store's own error, unchanged; or an error naming the walk (`walk`), the page (`prefix`
-/// and `after`, rendered with the injective [`slice::escape_ascii`]) and the clause it breaks.
+/// The store's own error, unchanged, unless it is the refusal above; or an error naming the
+/// walk (`walk`), the page (`prefix` and `after`, rendered with the injective
+/// [`slice::escape_ascii`]) and the clause it breaks.
 pub(crate) async fn checked_page(
     store: &(impl MetadataStore + ?Sized),
     prefix: &[u8],
     walk: &str,
     after: Option<&[u8]>,
     limit: usize,
-) -> Result<ScanPage> {
-    let (page, next) = store.scan_page(prefix, after, limit).await?;
+) -> Result<(StoredRows, Option<Vec<u8>>)> {
+    let (page, next) = page_under(store, prefix, after, limit).await?;
     match contract_breach(&page, next.as_deref(), prefix, after, limit) {
         None => Ok((page, next)),
         Some(breach) => Err(BoxError::from(format!(
@@ -45,8 +51,8 @@ pub(crate) async fn checked_page(
 }
 
 /// How one page breaks the contract [`checked_page`] holds it to, or `None` if it does not.
-fn contract_breach(
-    page: &[(Vec<u8>, Bytes)],
+fn contract_breach<V>(
+    page: &[(Vec<u8>, V)],
     next: Option<&[u8]>,
     prefix: &[u8],
     after: Option<&[u8]>,

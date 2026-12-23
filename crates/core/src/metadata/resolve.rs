@@ -1,5 +1,6 @@
 use std::future::Future;
 
+use super::stored_value::{refusal_of, RefusedValue};
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -28,7 +29,9 @@ use super::*;
 //   inherited and surface as `Err` (`crates/traits/src/lib.rs:995-999`) — and it is
 //   tracked as getwyrd/wyrd#674. `SegmentValueOverCeiling` below is therefore exactly
 //   what its doc says: this resolver will not decode or retain an over-ceiling row. It
-//   is NOT a claim that no memory was spent on one.
+//   is NOT a claim that no memory was spent on one. A store that refuses such a value
+//   itself (`ValueCeilingExceeded`) hands back its key and length instead, and every read
+//   here gives that row the answer it gives an over-ceiling or undecodable one.
 // * The TIME an await may take is the BACKEND's: "a backend must bound its own waiting
 //   rather than block a caller forever on an unreachable cluster"
 //   (`crates/traits/src/lib.rs:1000-1012`), which is why each networked driver imposes
@@ -126,8 +129,9 @@ impl<T> Resolution<T> {
 ///
 /// A root whose own bytes will not **decode** is neither answer: nothing can be said about
 /// which generation it names. That is the object's own fault and no store's, so it fails
-/// closed as [`ChunkMapError::RootRecordUndecodable`] ([`decode_root_record`]) — typed, so
+/// closed as [`ChunkMapError::RootRecordUndecodable`] ([`read_root_record`]) — typed, so
 /// a maintenance pass contains it to this object instead of reading it as a store outage.
+/// One the store refuses as too large to read is the same.
 ///
 /// Generic in the answer type it never produces: with no `T` in scope this cannot build a
 /// [`Resolution::Answer`], so "the root re-read decided the map" is unrepresentable, and
@@ -137,13 +141,12 @@ async fn root_dropped<T>(
     root_key: &[u8],
     group: &SegmentGroup,
 ) -> Result<Option<Resolution<T>>> {
-    let Some(bytes) = store.get(root_key).await? else {
+    let Some(current) = read_root_record(store, root_key).await? else {
         // Deleted, not overwritten. A restart would re-read the same absent root, so
         // spending one buys nothing — and on the last allowed attempt it would report an
         // ordinary delete as a map that will not settle.
         return Ok(Some(Resolution::Gone));
     };
-    let current = decode_root_record(&bytes)?;
     if current.chunk_map.segmented().map(SegmentedMap::group) == Some(group) {
         return Ok(None);
     }
@@ -240,9 +243,9 @@ async fn read_group_range(
     let mut rows: BTreeMap<u32, Bytes> = BTreeMap::new();
     let mut after: Option<Vec<u8>> = None;
     loop {
-        let (page, next) = store
-            .scan_page(&prefix, after.as_deref(), SEGMENT_PAGE_LIMIT)
-            .await?;
+        // A row the store refused as too large is walked in its place, by its key, so the
+        // checks below meet it in the order they meet every other row.
+        let (page, next) = page_under(store, &prefix, after.as_deref(), SEGMENT_PAGE_LIMIT).await?;
         for (key, value) in page {
             // A key under the range this module's own grammar cannot parse is an anomaly
             // of the range, NOT a verdict: `Ok(Anomaly)`, so the retired-versus-corrupt
@@ -274,16 +277,10 @@ async fn read_group_range(
             // (`crates/traits/src/lib.rs:995-999`): this resolver neither decodes nor
             // retains it. Described, not raised — an oversized row is one more shape a
             // retired generation can show a reader.
-            if value.len() > MAX_VALUE_BYTES {
-                return Ok(GroupRange::Anomaly(
-                    ChunkMapError::SegmentValueOverCeiling {
-                        index,
-                        bytes: value.len(),
-                        ceiling: MAX_VALUE_BYTES,
-                    },
-                ));
-            }
-            rows.insert(index, value);
+            match segment_value(index, value) {
+                Ok(value) => rows.insert(index, value),
+                Err(over_ceiling) => return Ok(GroupRange::Anomaly(over_ceiling)),
+            };
         }
         // Clause 3 of the paging contract: `next` is `None` only when the prefix is
         // exhausted, and the cursor is exclusive, so the walk strictly advances.
@@ -291,6 +288,38 @@ async fn read_group_range(
             Some(cursor) => after = Some(cursor),
             None => return Ok(GroupRange::Rows(rows)),
         }
+    }
+}
+
+/// The bytes stored as segment `index`, or [`ChunkMapError::SegmentValueOverCeiling`] when they
+/// are past the value ceiling, whether the store returned them or refused to.
+fn segment_value(index: u32, value: StoredValue) -> std::result::Result<Bytes, ChunkMapError> {
+    let (bytes, ceiling) = match value {
+        StoredValue::Read(value) if value.len() <= MAX_VALUE_BYTES => return Ok(value),
+        StoredValue::Read(value) => (value.len(), MAX_VALUE_BYTES),
+        StoredValue::Refused(RefusedValue { bytes, ceiling }) => (bytes, ceiling),
+    };
+    Err(ChunkMapError::SegmentValueOverCeiling {
+        index,
+        bytes,
+        ceiling,
+    })
+}
+
+/// Re-read the root at `root_key` for a resolve: its record, or `None` when it is absent. A root
+/// that will not decode ([`decode_root_record`]) and one the store refused as too large to read
+/// are the same fault of that object, [`ChunkMapError::RootRecordUndecodable`].
+async fn read_root_record(
+    store: &dyn MetadataStore,
+    root_key: &[u8],
+) -> Result<Option<InodeRecord>> {
+    match value_at(store, root_key).await? {
+        None => Ok(None),
+        Some(StoredValue::Read(bytes)) => Ok(Some(decode_root_record(&bytes)?)),
+        Some(StoredValue::Refused(refused)) => Err(ChunkMapError::RootRecordUndecodable {
+            detail: refused.to_string(),
+        }
+        .into()),
     }
 }
 
@@ -613,20 +642,20 @@ async fn resolve_snapshot_owned(
 /// first.
 ///
 /// A root the restart lands on whose bytes will not **decode** — the object was replaced
-/// under the read by a record this build cannot parse — is likewise typed
-/// ([`ChunkMapError::RootRecordUndecodable`]), so it stays this object's fault at every
-/// consumer rather than arriving as an unattributable error.
+/// under the read by a record this build cannot parse, or one the store refuses as too large
+/// to read — is likewise typed ([`ChunkMapError::RootRecordUndecodable`]), so it stays this
+/// object's fault at every consumer rather than arriving as an unattributable error.
 pub async fn resolve_current_chunk_map(
     store: &dyn MetadataStore,
     root_key: &[u8],
 ) -> Result<Option<ResolvedChunkMap<'static>>> {
     for _ in 0..MAX_RESOLVE_RESTARTS {
-        let Some(bytes) = store.get(root_key).await? else {
+        // Typed, not raw: the root this restart landed on is one object's record, so bytes
+        // that will not parse, or that the store will not return, are that object's fault —
+        // see [`read_root_record`].
+        let Some(record) = read_root_record(store, root_key).await? else {
             return Ok(None);
         };
-        // Typed, not raw: the root this restart landed on is one object's record, so bytes
-        // that will not parse are that object's fault — see [`decode_root_record`].
-        let record = decode_root_record(&bytes)?;
         if record.state != InodeState::Committed {
             return Ok(None);
         }
@@ -710,7 +739,7 @@ impl NamePin {
     /// Whether the name's dirent holds the bytes this pin read, now. One read: it says nothing
     /// about any other key at the same instant ([`Self::binds`] does).
     pub async fn holds(&self, store: &dyn MetadataStore) -> Result<bool> {
-        Ok(store.get(&self.key).await?.as_ref() == Some(&self.bytes))
+        holds_bytes(store, &self.key, &self.bytes).await
     }
 
     /// Whether, at **one instant**, the name's dirent holds the bytes this pin read and the id
@@ -746,8 +775,22 @@ impl NamePin {
     /// [`NamedPrior::Dangling`], and bytes that will not decode are their decode error. If the
     /// name has moved, the answer is [`NamedPrior::Moved`]. If the check fails, its own error is
     /// returned, never the finding it could not confirm.
+    ///
+    /// A record the store refuses as too large to read has no bytes to put to that check, so it
+    /// is never reported as this name's record: the answer is [`NamedPrior::Moved`] if the
+    /// name's dirent has changed, and the store's own error unchanged if it has not.
     pub async fn prior(&self, store: &dyn MetadataStore) -> Result<NamedPrior> {
-        let root = store.get(&inode_key(self.inode)).await?;
+        let root_key = inode_key(self.inode);
+        let root = match store.get(&root_key).await {
+            Err(refused) if refusal_of(&refused, &root_key).is_some() => {
+                return if self.holds(store).await? {
+                    Err(refused)
+                } else {
+                    Ok(NamedPrior::Moved)
+                };
+            }
+            read => read?,
+        };
         let decoded = root
             .as_ref()
             .map(|bytes| decode::<InodeRecord>(bytes))
@@ -763,6 +806,14 @@ impl NamePin {
             Err(err) => Err(err),
         }
     }
+}
+
+/// Whether `key` holds exactly `bytes`, now. A value the store refuses is not `bytes`, which some
+/// read returned.
+async fn holds_bytes(store: &dyn MetadataStore, key: &[u8], bytes: &Bytes) -> Result<bool> {
+    Ok(value_at(store, key)
+        .await?
+        .is_some_and(|found| found.is(bytes)))
 }
 
 /// What a pinned name's id holds, for a commit by the name ([`NamePin::prior`]).
@@ -857,7 +908,9 @@ pub async fn resolve_named_record(
 /// still binds the record. If the name has moved, the error was about an object the name no
 /// longer binds, and the read starts again from the name. If the check itself fails, the
 /// check's own error is reported, never the one it was asked about: that error is not known to
-/// be about the name's object.
+/// be about the name's object. A root the store refuses as too large to read leaves no bytes to
+/// check: the read starts again if the name's dirent has changed, and otherwise the store's own
+/// error is reported unchanged, never as the record's fault.
 ///
 /// **The restart.** A segmented generation found retired mid-resolve (decision 7(h)) restarts
 /// from the **name**, never from the root's key: an overwrite of the name is served from its
@@ -911,7 +964,18 @@ where
             return Ok(None);
         };
         let root_key = inode_key(pin.inode());
-        let Some(root) = store.get(&root_key).await? else {
+        let root = match store.get(&root_key).await {
+            // No bytes, so nothing `binds` could confirm: the store's own error while the
+            // dirent still reads as it did, and a restart from the name once it does not.
+            Err(refused) if refusal_of(&refused, &root_key).is_some() => {
+                if pin.holds(store).await? {
+                    return Err(refused);
+                }
+                continue;
+            }
+            read => read?,
+        };
+        let Some(root) = root else {
             return Ok(None);
         };
         // Typed, not raw, as on the by-id restart: the root is one object's record, so bytes
@@ -932,7 +996,7 @@ where
                 let confirmed = if repeatable {
                     pin.binds(store, Some(&root)).await?
                 } else {
-                    pin.holds(store).await? && store.get(&root_key).await?.as_ref() == Some(&root)
+                    pin.holds(store).await? && holds_bytes(store, &root_key, &root).await?
                 };
                 if confirmed {
                     return Ok(Some(answer));
@@ -1152,21 +1216,18 @@ pub async fn repoint_chunk(
         // Infallible for a table that decoded: `SegmentedMap::new` refused every index
         // this could reject.
         let key = seg_key(group, segment.index)?;
-        let fault = match store.get(&key).await? {
+        let stored = value_at(store, &key)
+            .await?
+            .map(|value| segment_value(segment.index, value));
+        let fault = match stored {
             None => ChunkMapError::SegmentAbsent {
                 nonce: group.nonce().to_string(),
                 epoch: group.epoch(),
                 index: segment.index,
             },
             // `read_group_range`'s own refusal: never decoded, so never rewritten either.
-            Some(bytes) if bytes.len() > MAX_VALUE_BYTES => {
-                ChunkMapError::SegmentValueOverCeiling {
-                    index: segment.index,
-                    bytes: bytes.len(),
-                    ceiling: MAX_VALUE_BYTES,
-                }
-            }
-            Some(bytes) => match decode_segment_record(segment.index, &bytes) {
+            Some(Err(over_ceiling)) => over_ceiling,
+            Some(Ok(bytes)) => match decode_segment_record(segment.index, &bytes) {
                 Err(undecodable) => undecodable,
                 Ok(record)
                     if record.byte_offset() != segment.byte_offset

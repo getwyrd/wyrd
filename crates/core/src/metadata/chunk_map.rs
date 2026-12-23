@@ -329,6 +329,8 @@ pub enum ChunkMapError {
     /// the seam's, not this function's (the trait inherits each backend's native value
     /// limit and surfaces it as `Err`, `crates/traits/src/lib.rs:995-999`); it is
     /// tracked as getwyrd/wyrd#674 and is deliberately not chased with a mechanism here.
+    /// A store that refuses the value itself ([`wyrd_traits::ValueCeilingExceeded`]) is
+    /// answered with this same variant, carrying the length and ceiling the store named.
     ///
     /// The ceiling is the **value** ceiling `V`, twice the `V / 2` a publishable segment
     /// value is bounded by (`0016:1467`, the `MAX_SEG_CHUNKS` row), so no record a
@@ -366,11 +368,16 @@ pub enum ChunkMapError {
     /// which stops every *healthy* object's protection over one damaged record
     /// (`crates/custodian/src/gc.rs`'s reference build).
     ///
+    /// A root the store itself refuses as past the value ceiling
+    /// ([`wyrd_traits::ValueCeilingExceeded`]) is the same fault on the re-reads by **id**. A
+    /// lookup by name reports the store's own error for it instead, since its caller acts on
+    /// the bytes and none were returned.
+    ///
     /// Fail closed, never "this object owns no bytes": a by-id caller's own first decode of a
     /// root is its own to classify, and this covers only the reads the resolver makes for
     /// itself.
     RootRecordUndecodable {
-        /// What the decode could not do with the bytes.
+        /// What the decode could not do with the bytes, or how the store refused them.
         detail: String,
     },
     /// A resolve that kept meeting a **superseded** generation: each restart re-read the

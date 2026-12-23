@@ -906,25 +906,25 @@ where
 /// chunk-store delete (a later milestone).
 ///
 /// A value it cannot read as an **ordinary** pending lease — an owned multipart staging entry
-/// filed under `pending:`, a torn or malformed value — is **skipped**: neither reclaimed nor
-/// deleted, while the sweep goes on for every other entry and still commits their reclaim. The
-/// skip is then reported, never passed off as success: the call returns
-/// [`WriteError::UnreadablePendingEntries`], naming each skipped key and carrying the chunk ids
-/// the sweep did reclaim. That is ADR-0045 decision 3 for a maintenance sweep — classify, skip
-/// and surface the record, never act on it — through the one channel this module has, its
-/// result (it has no `tracing` seam), so what reaches a human is whatever the caller does with
-/// that error. Aborting on the first such value instead would leave one misfiled record stalling
-/// the reclaim of every expired lease beside it, in any scan order.
+/// filed under `pending:`, a torn or malformed value, one the store refuses as too large to read
+/// — is **skipped**: neither reclaimed nor deleted, while the sweep goes on for every other entry
+/// and still commits their reclaim. The skip is then reported, never passed off as success: the
+/// call returns [`WriteError::UnreadablePendingEntries`], naming each skipped key and carrying the
+/// chunk ids the sweep did reclaim. That is ADR-0045 decision 3 for a maintenance sweep —
+/// classify, skip and surface the record, never act on it — through the one channel this module
+/// has, its result (it has no `tracing` seam), so what reaches a human is whatever the caller does
+/// with that error. Aborting on the first such value instead would leave one misfiled record
+/// stalling the reclaim of every expired lease beside it, in any scan order.
 pub async fn sweep_expired_leases(
     meta: &impl MetadataStore,
     now_millis: u64,
 ) -> Result<Vec<ChunkId>> {
-    let pending = meta.scan(b"pending:").await?;
+    let pending = metadata::rows_under(meta, b"pending:").await?;
     let mut batch = WriteBatch::new();
     let mut reclaimed = Vec::new();
     let mut skipped = Vec::new();
     for (key, value) in pending {
-        let entry = match metadata::decode_pending_entry(&value) {
+        let entry = match value.record("pending:", metadata::decode_pending_entry) {
             Ok(entry) => entry,
             Err(fault) => {
                 skipped.push((key, fault));
