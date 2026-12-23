@@ -1,4 +1,5 @@
 use super::*;
+use wyrd_custodian::restore::MalformedReference;
 use wyrd_traits::WriteBatch;
 
 /// The probe's default bind follows `--bind`'s interface at the stable probe port:
@@ -619,6 +620,21 @@ fn restore_needs_human_agrees_with_every_paragraph_it_prints() {
         pending_unreadable: vec!["pending:11".to_owned()],
         ..Default::default()
     };
+    // A committed reference whose placement cannot be trusted (#690): read, so the reading is
+    // still "complete", but not judged, and nothing repairs it.
+    let malformed = RestoreReport {
+        malformed_placements: vec![
+            MalformedReference {
+                object: Some("inode:9".to_owned()),
+                chunk: 0xC0FFEE,
+            },
+            MalformedReference {
+                object: None,
+                chunk: 0xDECAF,
+            },
+        ],
+        ..Default::default()
+    };
     let routine = RestoreReport {
         stranded_marked: 4,
         under_replicated: vec![3],
@@ -658,6 +674,7 @@ fn restore_needs_human_agrees_with_every_paragraph_it_prints() {
         (&misplaced, true),
         (&unreadable, true),
         (&pending, true),
+        (&malformed, true),
         (&unsettled, true),
         (&segments, true),
         (&routine, false),
@@ -728,6 +745,17 @@ fn restore_needs_human_agrees_with_every_paragraph_it_prints() {
                 "the record {object} is not named in what the operator reads: {printed}"
             );
         }
+        // ...and a malformed placement by object AND chunk, in a paragraph of its own.
+        for found in &report.malformed_placements {
+            let object = found.object.as_deref().unwrap_or("object not established");
+            let named = format!("{object} (chunk {})", wyrd_traits::chunk_hex(found.chunk));
+            assert!(printed.contains(&named), "{named:?}: {printed}");
+        }
+        assert_eq!(
+            printed.contains("action=malformed-placement"),
+            !report.malformed_placements.is_empty(),
+            "{printed}"
+        );
         // ...and the NOT-fenced paragraph appears exactly when a session was left unfenced.
         assert_eq!(
             printed.contains("could NOT be fenced"),
@@ -739,6 +767,57 @@ fn restore_needs_human_agrees_with_every_paragraph_it_prints() {
             printed.contains("action=session-segments-unaccounted"),
             !report.segments_unaccounted.is_empty(),
             "{printed}"
+        );
+    }
+}
+
+/// Issue #690: a malformed committed placement is counted on the summary line and named, object and
+/// chunk, in a paragraph that speaks of the REFERENCE. The chunk here is also dangling through a
+/// valid reference, so a paragraph that called its bytes safe, or lost, would contradict the
+/// output or claim what the pass did not judge. Past the cap the rest are counted.
+#[test]
+fn restore_verdict_names_malformed_placements_without_judging_the_bytes() {
+    let reference = |n: usize| MalformedReference {
+        object: Some(format!("inode:{n}")),
+        chunk: 0xC0FFEE,
+    };
+    let report = RestoreReport {
+        dangling: vec![0xC0FFEE],
+        malformed_placements: (0..=NAMED_UNREADABLE_RECORDS).map(reference).collect(),
+        ..Default::default()
+    };
+    let verdict = restore_verdict(&report);
+    let printed = verdict.lines.join("\n");
+    assert!(verdict.needs_human, "{printed}");
+    for needle in [
+        "post-restore reconciliation complete",
+        "21 committed placement(s) MALFORMED",
+    ] {
+        assert!(verdict.lines[0].contains(needle), "{needle:?}: {printed}");
+    }
+    assert!(printed.contains("1 chunk(s) are LOST"), "{printed}");
+    let paragraph = verdict
+        .lines
+        .iter()
+        .find(|line| line.contains("have a MALFORMED placement"))
+        .unwrap_or_else(|| panic!("no malformed paragraph: {printed}"));
+    for needle in [
+        "NEEDS-HUMAN — 21 committed reference(s)",
+        "inode:0 (chunk 00000000000000000000000000c0ffee)",
+        "inode:19 (chunk",
+        "and 1 more (the audit log names every one)",
+        "gives no verdict on the chunk's bytes",
+        "marked none of that chunk's fragments",
+        "comes from another reference to it, and stands",
+        "re-run this pass",
+    ] {
+        assert!(paragraph.contains(needle), "{needle:?}: {paragraph}");
+    }
+    assert!(!paragraph.contains("inode:20"), "{paragraph}");
+    for never in ["lost", "safe", "intact"] {
+        assert!(
+            !paragraph.to_lowercase().contains(never),
+            "{never:?}: {paragraph}"
         );
     }
 }
