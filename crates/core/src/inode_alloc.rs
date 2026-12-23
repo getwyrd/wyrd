@@ -11,8 +11,8 @@
 //!
 //! The counter says where the next free id probably is, and nothing here trusts it. It can be
 //! absent (a store an older gateway wrote, a lost key), lower than ids in use (a restore, an
-//! operator's edit), at the end of the id space, or bytes that are not a number. Whatever it
-//! holds, [`allocate`]:
+//! operator's edit), at the end of the id space, or bytes that are not a number. Whatever bytes
+//! a read of it returns, [`allocate`]:
 //!
 //! 1. **hands out only a free id**: one with no `inode:` record and no outstanding
 //!    `retire:bytes:g:<id>:` obligation. A store precondition constrains one key, never a range
@@ -40,7 +40,7 @@
 //!
 //! # Resets
 //!
-//! An absent, lowered or unreadable counter, and a counter at [`NO_SUCCESSOR`], start the walk
+//! An absent, lowered or unparsable counter, and a counter at [`NO_SUCCESSOR`], start the walk
 //! again from the reset point, so ids below the old counter are examined again. That is
 //! intended: an id freed by `unlink` since then is free again and may be handed out. So is an
 //! id handed out before the reset and not yet created: nothing durable is keyed by it, so it
@@ -54,6 +54,16 @@
 //! allocation that walks it fails with [`AllocBudgetSpent`], and writes fail until those
 //! allocations' progress writes have carried the counter past it.
 //!
+//! # A counter the store refuses
+//!
+//! A value past the store's ceiling ([`wyrd_traits::ValueCeilingExceeded`]) comes back as no
+//! bytes at all, so nothing here replaces it: a replacement's compare-and-set requires the exact
+//! bytes it replaces, and one made without it could overwrite a peer's counter and hand one id to
+//! two writers. The counter stays as it is until an operator repairs it, and until then
+//! [`allocate`] fails closed: it returns the store's own error and writes nothing over the
+//! counter. [`seed_floor`] names it on the audit seam and lets the gateway start, so what is
+//! already stored is served.
+//!
 //! # What is left open
 //!
 //! After the counter is damaged, a writer that was handed id `n` **earlier** can create `n` and
@@ -66,9 +76,9 @@
 use std::future::Future;
 
 use bytes::Bytes;
-use wyrd_traits::{CommitOutcome, MetadataStore, Result, WriteBatch};
+use wyrd_traits::{BoxError, CommitOutcome, MetadataStore, Result, WriteBatch};
 
-use crate::metadata::{inode_key, InodeId};
+use crate::metadata::{inode_key, page_under, refusal_of, value_at, InodeId, RefusedValue};
 use crate::multipart::{retire_generation_range, RetireMode};
 
 /// The persisted counter: where the next allocation starts its walk.
@@ -190,7 +200,11 @@ fn after(id: InodeId) -> InodeId {
 ///
 /// # Errors
 ///
-/// [`AllocBudgetSpent`] when the budget ran out, and any store error as the store raised it.
+/// [`AllocBudgetSpent`] when the budget ran out, and any store error as the store raised it. One
+/// of those is about the counter itself: a value the store refuses to return
+/// ([`wyrd_traits::ValueCeilingExceeded`]) fails every allocation until it is repaired (the
+/// module docs, *A counter the store refuses*). Bytes that are not a number fail none.
+///
 /// A commit whose result is unknown is returned as it is, never retried: if it landed, the id
 /// it would have handed out is not used, which costs nothing.
 pub async fn allocate(
@@ -207,8 +221,7 @@ pub async fn allocate(
         if spent(runtime, deadline) {
             break;
         }
-        let current = meta.get(NEXT_INODE_KEY).await?;
-        witness.observe(current.as_ref());
+        let current = witness.read(meta).await?;
         let start = start_of(current.as_deref()).unwrap_or(FIRST_ID);
         let now = runtime.now_millis();
         let walk_until = now.saturating_add(deadline.saturating_sub(now) / 2);
@@ -311,7 +324,9 @@ async fn is_free(
     if spent(runtime, deadline) {
         return Ok(None);
     }
-    if meta.get(&inode_key(id)).await?.is_some() {
+    // Presence is all either read asks for, so a value the store refuses as too large to read
+    // occupies its id as any other does.
+    if value_at(meta, &inode_key(id)).await?.is_some() {
         return Ok(Some(false));
     }
     if spent(runtime, deadline) {
@@ -320,9 +335,13 @@ async fn is_free(
     // One key is enough to know the range is not empty. A precondition cannot pin a range, so
     // an obligation installed after this read and before the claim commit is not seen (the
     // module docs, "What is left open") — deferred: #1249
-    let (obligations, _) = meta
-        .scan_page(&retire_generation_range(RetireMode::Bytes, id), None, 1)
-        .await?;
+    let (obligations, _) = page_under(
+        meta,
+        &retire_generation_range(RetireMode::Bytes, id),
+        None,
+        1,
+    )
+    .await?;
     Ok(Some(obligations.is_empty()))
 }
 
@@ -340,20 +359,25 @@ fn guarded(current: &Option<Bytes>) -> WriteBatch {
 ///
 /// It only moves the counter to a later start, under a compare-and-set on the bytes it read, so
 /// a concurrent allocator already past `floor` wins and is left alone. An absent counter is set
-/// to `floor`. An unreadable one is replaced with `floor` and attributed on the audit seam
+/// to `floor`. One that does not parse is replaced with `floor` and attributed on the audit seam
 /// (`wyrd.metadata.recovery.audit`) with what happened to it. A `floor` of [`NO_SUCCESSOR`]
 /// names no id to resume from (a stray `inode:<u64::MAX>`), so it is read as [`FIRST_ID`]: a
 /// readable counter stays as it is rather than being sent back to the start on every restart.
 ///
 /// **Total and bounded** (#652, #1247). It runs before the gateway serves anything, so it never
-/// fails over the counter's bytes. It makes at most [`SEED_ATTEMPTS`] compare-and-sets with no
+/// fails over the counter's value. It makes at most [`SEED_ATTEMPTS`] compare-and-sets with no
 /// wait between them, then returns `Ok(())` with the counter as its last read saw it. Giving
 /// up costs nothing an allocation relies on: [`allocate`] neither trusts the counter nor fails
-/// on bytes it cannot read, so the seed only saves the first allocation a walk.
+/// on bytes that do not parse, so the seed only saves the first allocation a walk.
+///
+/// A counter the store refuses to return ([`wyrd_traits::ValueCeilingExceeded`]) ends the seed
+/// the same way: it is attributed on the audit seam, left as it is, and answered `Ok(())`. Here
+/// the allocator does not make up for it: every allocation fails until the counter is repaired
+/// (the module docs, *A counter the store refuses*).
 ///
 /// # Errors
 ///
-/// Only a store error, as the store raised it.
+/// Only an error of the store itself, as the store raised it.
 pub async fn seed_floor(meta: &impl MetadataStore, floor: InodeId) -> Result<()> {
     let floor = if floor == NO_SUCCESSOR {
         FIRST_ID
@@ -364,8 +388,10 @@ pub async fn seed_floor(meta: &impl MetadataStore, floor: InodeId) -> Result<()>
     // witness's drop reports a replacement whose fate it never learnt.
     let mut witness = DamageWitness::new(CounterWriter::Recovery);
     for _ in 0..SEED_ATTEMPTS {
-        let current = meta.get(NEXT_INODE_KEY).await?;
-        witness.observe(current.as_ref());
+        let current = match witness.read(meta).await {
+            Ok(current) => current,
+            Err(fault) => return leave_refused(fault, floor),
+        };
         // Bytes that do not parse state no start, so they never satisfy the floor.
         if start_of(current.as_deref()).is_some_and(|start| start >= floor) {
             return Ok(());
@@ -379,7 +405,9 @@ pub async fn seed_floor(meta: &impl MetadataStore, floor: InodeId) -> Result<()>
         }
         // Lost to a concurrent writer of the counter: re-read and re-check the floor.
     }
-    witness.settle(meta).await?;
+    if let Err(fault) = witness.settle(meta).await {
+        return leave_refused(fault, floor);
+    }
     tracing::warn!(
         target: "wyrd.metadata.recovery",
         action = "next-inode-seed-gave-up",
@@ -390,6 +418,44 @@ pub async fn seed_floor(meta: &impl MetadataStore, floor: InodeId) -> Result<()>
          counter and repairs it on first use",
     );
     Ok(())
+}
+
+/// How the seed ends on a counter read that failed with `fault`. The store's refusal of the
+/// counter's value is that value's fault, so it is attributed, warned of and left in place, and
+/// the gateway starts. Any other error is the store's, and is returned unchanged.
+fn leave_refused(fault: BoxError, floor: InodeId) -> Result<()> {
+    let Some(refused) = refusal_of(&fault, NEXT_INODE_KEY) else {
+        return Err(fault);
+    };
+    attribute_refused(refused);
+    tracing::warn!(
+        target: "wyrd.metadata.recovery",
+        action = "next-inode-seed-gave-up",
+        floor,
+        "startup recovery could not raise the inode counter to its floor: the store refuses to \
+         return the counter's value. The gateway starts anyway and serves what is stored; every \
+         inode allocation fails until the counter is repaired",
+    );
+    Ok(())
+}
+
+/// Attribute a counter the store refuses to return, on the seam and under the action
+/// [`DamageWitness::attribute`] uses. There are no bytes to quote and none that will replace them,
+/// so the event carries the value's length and why it was refused instead.
+fn attribute_refused(refused: RefusedValue) {
+    tracing::warn!(monotonic_counter.recovery_unreadable_inode_counter = 1_u64);
+    tracing::warn!(
+        target: "wyrd.metadata.recovery.audit",
+        action = "unreadable-next-inode-counter",
+        key = %NEXT_INODE_KEY.escape_ascii(),
+        detail = %refused,
+        unreadable_len = refused.bytes,
+        writer = CounterWriter::Recovery.name(),
+        outcome = COUNTER_REFUSED,
+        "the store refuses to return the persisted inode counter, so nothing can replace it under \
+         a compare-and-set: it is attributed here and left in place. The gateway starts, and \
+         every inode allocation fails until the counter is repaired",
+    );
 }
 
 /// How many bytes of an unreadable counter the audit event quotes: enough to recognise a torn
@@ -412,6 +478,9 @@ const COUNTER_LEFT_IN_PLACE: &str = "left-in-place";
 /// `CommitUnknownResult` may have landed), the writer gave up with no budget left to re-read or
 /// stopped on a store error, or it was dropped mid-call (a client hung up on the PUT).
 const COUNTER_OUTCOME_UNKNOWN: &str = "outcome-unknown";
+/// The `outcome` for a counter the store refuses to return. Unlike [`COUNTER_LEFT_IN_PLACE`], no
+/// later allocation repairs it: an operator has to.
+const COUNTER_REFUSED: &str = "left-in-place-refused-by-the-store";
 
 /// Which of the two counter writers met an unreadable value.
 #[derive(Debug, Clone, Copy)]
@@ -461,8 +530,21 @@ impl DamageWitness {
         }
     }
 
-    /// A fresh read of the counter: an unresolved value that is no longer there was replaced
-    /// by someone else.
+    /// Read the counter for the writer's next attempt. Any answer about the value under the key
+    /// settles the fate of a value held from the attempt before, a refusal to return it too: the
+    /// held bytes were returned once, so a refused value is not them.
+    async fn read(&mut self, meta: &impl MetadataStore) -> Result<Option<Bytes>> {
+        let read = meta.get(NEXT_INODE_KEY).await;
+        match &read {
+            Ok(current) => self.observe(current.as_ref()),
+            Err(fault) if refusal_of(fault, NEXT_INODE_KEY).is_some() => self.observe(None),
+            Err(_) => {}
+        }
+        read
+    }
+
+    /// What a fresh read of the counter found: an unresolved value that is no longer there was
+    /// replaced by someone else.
     fn observe(&mut self, current: Option<&Bytes>) {
         if let Some((bytes, wrote)) = self.unresolved.take() {
             if current == Some(&bytes) {
@@ -499,7 +581,7 @@ impl DamageWitness {
 
     /// The writer gives up: re-read the counter and report a held value as left in place only
     /// if the read still finds it. The value stays held across the read, so a writer dropped
-    /// mid-read still reports it.
+    /// mid-read still reports it. An error is the re-read's own, for the writer to answer.
     async fn settle(&mut self, meta: &impl MetadataStore) -> Result<()> {
         let Some(held) = self.unresolved.as_ref().map(|(bytes, _)| bytes.clone()) else {
             return Ok(());
@@ -508,6 +590,8 @@ impl DamageWitness {
         let outcome = match &now {
             Ok(now) if now.as_ref() == Some(&held) => COUNTER_LEFT_IN_PLACE,
             Ok(_) => COUNTER_SUPERSEDED,
+            // Not the held bytes: those were returned once.
+            Err(fault) if refusal_of(fault, NEXT_INODE_KEY).is_some() => COUNTER_SUPERSEDED,
             Err(_) => COUNTER_OUTCOME_UNKNOWN,
         };
         if let Some((bytes, wrote)) = self.unresolved.take() {
@@ -589,5 +673,28 @@ mod tests {
         assert_eq!(start_of(Some(b"not-a-number")), None);
         assert_eq!(start_of(Some(b"18446744073709551616")), None);
         assert_eq!(after(0), FIRST_ID);
+    }
+
+    /// Only the refusal of the counter's own value lets the seed end `Ok`. Any other error, a
+    /// refusal that names another key included, is the store's and comes back.
+    #[test]
+    fn the_seed_answers_ok_only_to_a_refusal_of_the_counter() {
+        let refusal = |key: &[u8]| {
+            BoxError::from(wyrd_traits::ValueCeilingExceeded {
+                ceiling: 10,
+                oversized: vec![wyrd_traits::OversizedValue {
+                    key: key.to_vec(),
+                    bytes: 11,
+                }],
+                admissible: Vec::new(),
+                next: None,
+            })
+        };
+        assert!(leave_refused(refusal(NEXT_INODE_KEY), 5).is_ok());
+        for fault in [refusal(b"inode:1"), "the store is down".into()] {
+            let raised = fault.to_string();
+            let returned = leave_refused(fault, 5).expect_err("not the counter's fault");
+            assert_eq!(returned.to_string(), raised);
+        }
     }
 }

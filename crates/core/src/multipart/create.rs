@@ -41,7 +41,9 @@ use super::{
     AdmissionRecord, Backpressure, Budget, CreateOutcome, RecordError, Refusal, SessionRecord,
     UploadId, MAX_UPLOAD_ID_ATTEMPTS, MPUCTL_KEY,
 };
-use crate::metadata::{self, InodeId, SegmentNonce, MAX_VALUE_BYTES, SEGGRP_MARKER};
+use crate::metadata::{
+    self, value_at, InodeId, SegmentNonce, StoredValue, MAX_VALUE_BYTES, SEGGRP_MARKER,
+};
 
 /// What one `CreateMultipartUpload` asks for. Every field is the caller's: core composes no
 /// name and reads no clock.
@@ -508,14 +510,14 @@ impl Identity {
     }
 
     /// What a read of this identity's `mpu:<id>` found.
-    fn judge(&self, found: Option<&Bytes>) -> Found {
+    fn judge(&self, found: Option<&StoredValue>) -> Found {
         match found {
-            Some(bytes) if *bytes == self.session => Found::Exact,
-            Some(bytes) => match decode_session_record(bytes) {
+            Some(StoredValue::Read(bytes)) if *bytes == self.session => Found::Exact,
+            Some(StoredValue::Read(bytes)) => match decode_session_record(bytes) {
                 Ok(record) if self.record.same_session(&record) => Found::Moved,
                 _ => Found::Other,
             },
-            None => Found::Other,
+            Some(StoredValue::Refused(_)) | None => Found::Other,
         }
     }
 
@@ -604,14 +606,14 @@ enum Found {
     /// Not R, but this identity's own session moved on (`SessionRecord::same_session`): the
     /// same nonce and request, at a later epoch or state.
     Moved,
-    /// Nothing, or a record that is not this identity's session: another nonce or request, or
-    /// bytes that do not decode as a session.
+    /// Nothing, or a record that is not this identity's session: another nonce or request, bytes
+    /// that do not decode as a session, or a value the store refuses as too large to read.
     Other,
 }
 
 /// The settling read: one read of this identity's `mpu:<id>`.
 async fn read_own(store: &impl MetadataStore, identity: &Identity) -> Result<Found, BoxError> {
-    Ok(identity.judge(store.get(&identity.session_key).await?.as_ref()))
+    Ok(identity.judge(value_at(store, &identity.session_key).await?.as_ref()))
 }
 
 /// End a create that did not admit, by the settling rule. While held or unsettled it first
@@ -648,8 +650,8 @@ async fn finish(
 
 /// The four records one attempt decides on, each read fresh.
 struct View {
-    session: Option<Bytes>,
-    group: Option<Bytes>,
+    session: Option<StoredValue>,
+    group: Option<StoredValue>,
     ledger: Option<Bytes>,
     /// The bucket as a write pins it: `None` when it has no record or a delete holds it.
     bucket: Option<metadata::BucketPin>,
@@ -665,8 +667,8 @@ impl View {
         bucket: &str,
     ) -> Result<Self, BoxError> {
         Ok(Self {
-            session: store.get(&identity.session_key).await?,
-            group: store.get(&identity.group_key).await?,
+            session: value_at(store, &identity.session_key).await?,
+            group: value_at(store, &identity.group_key).await?,
             ledger: store.get(MPUCTL_KEY).await?,
             bucket: metadata::BucketPin::read(store, bucket).await?,
         })

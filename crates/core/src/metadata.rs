@@ -33,6 +33,7 @@ mod pending;
 mod resolve;
 mod retirement;
 mod segmented;
+mod stored_value;
 
 pub use chunk_map::*;
 pub use identity_marker::{Marker, MARKER_KEY};
@@ -43,8 +44,12 @@ pub use pending::*;
 pub use resolve::*;
 pub use retirement::{Unretirable, UnretirableGeneration};
 pub use segmented::*;
+pub use stored_value::refused_rows;
 
 pub(crate) use retirement::prove_retirable;
+pub(crate) use stored_value::{
+    page_under, refusal_of, rows_under, value_at, RefusedValue, StoredValue,
+};
 
 /// An inode identifier.
 pub type InodeId = u64;
@@ -243,7 +248,7 @@ impl BucketPin {
     pub async fn read_name(store: &impl MetadataStore, name: &str) -> Result<Option<Self>> {
         let marker = store.get(&bucket_key(name)).await?;
         let creation = store.get(&bucket_creation_key(name)).await?;
-        if store.get(&bucket_fence_key(name)).await?.is_some() {
+        if value_at(store, &bucket_fence_key(name)).await?.is_some() {
             return Ok(None);
         }
         Ok(Some(Self {
@@ -504,10 +509,9 @@ pub fn parse_desired_dserver_key(key: &[u8]) -> Option<DServerId> {
 /// format itself.
 pub const MAX_ROOT_SEGMENTS: usize = 512;
 
-/// The value ceiling every backend inherits — FoundationDB's, the tightest in play
-/// (`crates/traits/src/lib.rs:746-752`). **Decimal**, not the binary rounding of "100
-/// KB": FoundationDB's hard limit is 100 000 bytes, not `100 * 1024`.
-pub const MAX_VALUE_BYTES: usize = 100_000;
+/// The value ceiling every backend inherits: the seam's own constant, so the length this model
+/// weighs a record against and the length a store refuses a value past cannot drift apart.
+pub use wyrd_traits::MAX_VALUE_BYTES;
 
 /// The byte budget the **segment table and the root's own fields** must fit: half
 /// [`MAX_VALUE_BYTES`], the 2× headroom `0016:1467` requires of [`MAX_ROOT_SEGMENTS`]

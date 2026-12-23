@@ -1116,14 +1116,16 @@ async fn read_session(store: &impl MetadataStore, upload_id: &UploadId) -> Resul
     judge_session(found).map_err(Stop::Record)
 }
 
-/// Every D server with a drain record, whatever its value: `require_absent` tests presence.
+/// Every D server with a drain record, whatever its value, one the store refuses as too large to
+/// read included: `require_absent` tests presence.
 async fn draining(store: &impl MetadataStore) -> Result<BTreeSet<DServerId>, BoxError> {
-    Ok(store
-        .scan(metadata::DESIRED_DSERVER_PREFIX)
-        .await?
-        .into_iter()
-        .filter_map(|(key, _)| metadata::parse_desired_dserver_key(&key))
-        .collect())
+    Ok(
+        metadata::rows_under(store, metadata::DESIRED_DSERVER_PREFIX)
+            .await?
+            .into_iter()
+            .filter_map(|(key, _)| metadata::parse_desired_dserver_key(&key))
+            .collect(),
+    )
 }
 
 /// A chunk's placement: `fragments` servers on distinct failure domains, none draining — the
@@ -1311,7 +1313,9 @@ async fn reserve(
                 if probes == request.max_inflight_parts {
                     return full();
                 }
-                let taken: BTreeSet<Vec<u8>> = match store.scan(&slot_range(upload_id)).await {
+                // By key alone: a slot whose value the store refuses is taken too.
+                let slots = metadata::rows_under(store, &slot_range(upload_id)).await;
+                let taken: BTreeSet<Vec<u8>> = match slots {
                     Ok(found) => found.into_iter().map(|(key, _)| key).collect(),
                     Err(fault) => return Err(doubt.end(upload_id, Stop::Store(fault))),
                 };

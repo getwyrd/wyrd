@@ -199,15 +199,20 @@ pub(super) struct RoutingGate {
 
 impl RoutingGate {
     /// Two keyed reads, the marker's first: with no marker the fence record is not read. A fence
-    /// record that does not decode names no generation, so no marker is valid under it.
+    /// record that does not decode names no generation, so no marker is valid under it. A record
+    /// the store refuses as too large to read is one that does not decode, for both.
     async fn read(store: &impl MetadataStore) -> Result<Option<Self>> {
-        let Some(marker) = store.get(MARKER_KEY).await? else {
+        let Some(StoredValue::Read(marker)) = value_at(store, MARKER_KEY).await? else {
             return Ok(None);
         };
         let Some(decoded) = Marker::decode(&marker) else {
             return Ok(None);
         };
-        let fence = store.get(MPUFENCE_KEY).await?;
+        let fence = match value_at(store, MPUFENCE_KEY).await? {
+            None => None,
+            Some(StoredValue::Read(value)) => Some(value),
+            Some(StoredValue::Refused(_)) => return Ok(None),
+        };
         let current = match fence.as_deref() {
             None => None,
             Some(value) => match decode_fence_generation(value) {

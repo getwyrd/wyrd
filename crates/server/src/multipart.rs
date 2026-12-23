@@ -818,7 +818,7 @@ async fn bucket_exists<M>(meta: &M, container: &str) -> Result<bool>
 where
     M: MetadataStore,
 {
-    Ok(meta.get(&metadata::bucket_key(container)).await?.is_some())
+    crate::row_exists(meta, &metadata::bucket_key(container)).await
 }
 
 /// The target check (module doc): the session `upload_id` names, if it is on `target`. `None`
