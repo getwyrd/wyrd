@@ -117,6 +117,20 @@ jobs:
             return 1
           }
 
+          # The `type:` frontmatter value of a path in the base, lower-cased, without
+          # quotes or spaces; empty if the path or its frontmatter is absent there.
+          type_from_base() {
+            local content
+            content=$(git show "$BASE_SHA:$1" 2>/dev/null) || return 0
+            [ "$(printf '%s\n' "$content" | head -n1)" = "---" ] || return 0
+            printf '%s\n' "$content" | awk '
+              NR==1 && $0=="---" { infm=1; next }
+              infm && /^---[[:space:]]*$/ { exit }
+              infm && tolower($0) ~ /^type:/ {
+                sub(/^[^:]*:[[:space:]]*/, ""); gsub(/[" \t\r]/, ""); print tolower($0); exit
+              }'
+          }
+
           document_status() {
             local path="$1"
             local governing_spec
@@ -126,6 +140,14 @@ jobs:
                 status_from_base "$path"
                 ;;
               docs/design/specs/*)
+                # An index page under specs/ (`type: index` in its frontmatter, such as
+                # the spec index) is not a spec and carries no status: ADR-0004 keeps
+                # index edits allowed. The type is read from the base, so a pull request
+                # cannot exempt a spec by relabelling it, and a path rule is avoided,
+                # because in a case pattern `*` also matches `/`.
+                if [[ "$path" == *.md ]] && [ "$(type_from_base "$path")" = "index" ]; then
+                  return 1
+                fi
                 governing_spec=$(governing_spec_for "$path") || return 1
                 status_from_base "$governing_spec"
                 ;;
