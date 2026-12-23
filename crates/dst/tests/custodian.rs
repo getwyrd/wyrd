@@ -8462,6 +8462,309 @@ async fn prop_retirement_restamp_reaches_both_winners() {
     assert!(swap, "no lag in ±{RACE_LAG_SPAN} ms let GC's swap win");
 }
 
+// ---- property 22: GC's reclaim on an expired lease races a batch that pins the lease (#557) ----
+//
+// A write publishes its object, and extends its leases, only in a batch that requires each
+// `pending:` entry to hold the bytes it read. GC reclaims a chunk on the same entry's expiry, by
+// its own clock. At the expiry boundary the two clocks can disagree — here the pass's reads the
+// expiry itself, and the writer's less (`LEASE_WRITER_CLOCKS`) — so both sides act on one lease, and
+// at most one may have its way: GC revokes the entry before it reads what it judges the chunk by and
+// before it deletes a byte, so a batch that lands first keeps its bytes and one that comes later is
+// refused.
+//
+// The per-pass legs in `crates/custodian/tests/gc_expired_lease_race.rs` land the writer at
+// scripted points. Here it is a concurrent task over the simulated-TiKV model — a read and a
+// two-hop commit, whose locks GC's own commit can meet — against passes whose every store and
+// D-server call spans a hop, landing where the seed puts it.
+
+/// The contested chunk: RS(2,1), fragment `i` on server `i`.
+const LEASE_CHUNK: ChunkId = 0x5570;
+/// A crashed write's fragment on server 3, its lease expired too: every run reclaims it, so no run
+/// passes on a GC that reclaims nothing.
+const LEASE_STRAY: ChunkId = 0x5571;
+const LEASE_INODE: InodeId = 9;
+const LEASE_OBJECT: &str = "leased";
+/// Both leases' expiry, and the instant every pass runs at.
+const LEASE_EXPIRY: u64 = 1_000;
+/// What the writer's clock reads: one millisecond less, or zero, where the CLI's is fixed
+/// (`crates/server/src/cli.rs:109`) and to which an entry holding any expiry but zero is live.
+const LEASE_WRITER_CLOCKS: [u64; 2] = [LEASE_EXPIRY - 1, 0];
+/// How far into the run the writer is drawn, in simulated milliseconds. A pass here takes about 24:
+/// a hop for each of its reads (the orphan-identity marker, the leases, the sessions, the inodes,
+/// the obligations, the cursor, the ledger), two for each of its two commits, a hop for each of
+/// four listings and two for each of four deletes. The writer itself takes three. So this spans
+/// "before the pass reads the lease" through "after the whole pass", and the coverage leg proves
+/// the landings between are reached.
+const LEASE_SPAN: u32 = 30;
+/// The most GC passes one run makes before it gives up on the writer finishing.
+const LEASE_MAX_PASSES: usize = 16;
+
+/// The batch that pins the contested lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeasePin {
+    /// The lease-conditional commit that publishes the chunk (`metadata::create_leased`).
+    Commit,
+    /// The renewal that extends the lease (`metadata::renew_pending`).
+    Renewal,
+}
+
+/// The passes' handle on the store: every call forwarded, noting when a read of the leases was
+/// answered. Instance state only (ADR-0035).
+struct LeaseTap {
+    inner: Arc<SimTikvMetadataStore>,
+    leases_read: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl MetadataStore for LeaseTap {
+    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        self.inner.get(key).await
+    }
+
+    async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+        let items = self.inner.scan(prefix).await?;
+        if prefix == b"pending:" {
+            self.leases_read.store(true, Ordering::Relaxed);
+        }
+        Ok(items)
+    }
+
+    async fn scan_page(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<wyrd_traits::ScanPage> {
+        self.inner.scan_page(prefix, after, limit).await
+    }
+
+    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+        self.inner.commit(batch).await
+    }
+}
+
+/// How one run's race went, as the writer met it the instant it was answered.
+#[derive(Clone, Copy, Debug)]
+struct LeaseRace {
+    outcome: CommitOutcome,
+    /// A pass had already read the lease as expired.
+    lease_read: bool,
+    /// How many of the contested chunk's fragments were on disk.
+    on_disk: usize,
+}
+
+fn leased_fragments_on_disk(d: &[MemDServer; 4]) -> usize {
+    let holds = |server: &&MemDServer| {
+        let frags = server.frags.lock().unwrap();
+        frags.keys().any(|frag| frag.chunk == LEASE_CHUNK)
+    };
+    d.iter().filter(holds).count()
+}
+
+/// One run: GC passes back to back at the expiry while the writer, whose clock reads `now`, acts
+/// `delay_millis` into it. Asserts that the writer is answered `Committed` only over a whole chunk,
+/// and `Conflict` only over one GC goes on to reclaim, and returns how the race went.
+async fn lease_reclaim_races_a_writer(pin: LeasePin, now: u64, delay_millis: u64) -> LeaseRace {
+    let run = format!("{pin:?} by a clock at {now}, {delay_millis} ms in");
+    let d = Arc::new(servers());
+    let store = Arc::new(SimTikvMetadataStore::new());
+    let expired = PendingEntry {
+        lease_expiry_millis: LEASE_EXPIRY,
+        owner: None,
+        staged: None,
+    };
+    let written = (0..N as u16).map(|index| (LEASE_CHUNK, index, usize::from(index)));
+    for (chunk, index, dserver) in written.chain([(LEASE_STRAY, 0, 3)]) {
+        let frag = FragmentId { chunk, index };
+        d[dserver]
+            .put_fragment(frag, Bytes::from_static(b"leased"), None)
+            .await
+            .unwrap();
+        metadata::put_pending(&*store, chunk, &expired)
+            .await
+            .unwrap();
+    }
+
+    let leases_read = Arc::new(AtomicBool::new(false));
+    let answer: Arc<Mutex<Option<LeaseRace>>> = Arc::default();
+    let writer = madsim::task::spawn({
+        let (store, d) = (Arc::clone(&store), Arc::clone(&d));
+        let (leases_read, answer) = (Arc::clone(&leases_read), Arc::clone(&answer));
+        async move {
+            // Zero means now: see `RESTORE_NEMESIS_SPAN`.
+            if delay_millis > 0 {
+                madsim::time::sleep(Duration::from_millis(delay_millis)).await;
+            }
+            let leased = [LEASE_CHUNK];
+            let outcome = match pin {
+                LeasePin::Commit => {
+                    let record = InodeRecord {
+                        size: 10,
+                        chunk_map: vec![ChunkRef {
+                            id: LEASE_CHUNK,
+                            scheme: EcScheme::ReedSolomon {
+                                k: K as u8,
+                                m: M as u8,
+                            },
+                            len: 10,
+                            placement: vec![0, 1, 2],
+                        }]
+                        .into(),
+                        state: InodeState::Committed,
+                        version: 1,
+                        ..Default::default()
+                    };
+                    metadata::create_leased(
+                        &*store,
+                        None,
+                        ROOT,
+                        LEASE_OBJECT,
+                        LEASE_INODE,
+                        &record,
+                        &leased,
+                        now,
+                    )
+                    .await
+                }
+                LeasePin::Renewal => {
+                    let renewed = PendingEntry {
+                        lease_expiry_millis: 2 * LEASE_EXPIRY,
+                        owner: None,
+                        staged: None,
+                    };
+                    metadata::renew_pending(&*store, &leased, now, &renewed).await
+                }
+            }
+            .unwrap();
+            *answer.lock().unwrap() = Some(LeaseRace {
+                outcome,
+                lease_read: leases_read.load(Ordering::Relaxed),
+                on_disk: leased_fragments_on_disk(&d),
+            });
+        }
+    });
+
+    let coord = MemCoordination::new();
+    let (zone, custodian) = elect(&coord, "zone-gc-expired-lease").await;
+    let slow: Vec<SlowDServer<'_>> = d.iter().map(SlowDServer).collect();
+    let fleet: Vec<(DServerId, &dyn ChunkStore)> = (0..)
+        .zip(&slow)
+        .map(|(id, server)| (id, server as &dyn ChunkStore))
+        .collect();
+    let tap = LeaseTap {
+        inner: Arc::clone(&store),
+        leases_read,
+    };
+    let mut passes = 0;
+    loop {
+        // One more pass once the writer has been answered, so a pass reads what it left.
+        let answered = answer.lock().unwrap().is_some();
+        let ctx = GcContext {
+            meta: &tap,
+            fleet: &fleet,
+            grace_window_millis: 50,
+            expired_pending: ExpiredPendingPolicy::Reclaim,
+        };
+        let outcome = reconcile_step(
+            &zone,
+            &custodian,
+            Some(&ctx),
+            None,
+            None,
+            None,
+            None,
+            LEASE_EXPIRY,
+        )
+        .await;
+        passes += 1;
+        assert!(
+            outcome.is_ok(),
+            "GC pass {passes} failed ({run}): {:?}",
+            outcome.err()
+        );
+        if answered {
+            break;
+        }
+        assert!(
+            passes < LEASE_MAX_PASSES,
+            "the writer was never answered ({run})"
+        );
+    }
+    writer.await.expect("the writer ran to completion");
+    let race = answer.lock().unwrap().expect("the writer was answered");
+
+    let left = leased_fragments_on_disk(&d);
+    let entry = metadata::pending_key(LEASE_CHUNK);
+    let entry = store.get(&entry).await.unwrap();
+    let object = store.get(&metadata::inode_key(LEASE_INODE)).await.unwrap();
+    match race.outcome {
+        CommitOutcome::Committed => assert_eq!(
+            left, N,
+            "the {run}, was answered `Committed`, and GC deleted bytes of its chunk: {race:?}"
+        ),
+        CommitOutcome::Conflict => {
+            assert_eq!(object, None, "a refused writer published an object");
+            assert_eq!(
+                (left, entry),
+                (0, None),
+                "nobody holds the chunk after the refused {run}, and GC left some of it: {race:?}"
+            );
+        }
+    }
+    let stray = FragmentId {
+        chunk: LEASE_STRAY,
+        index: 0,
+    };
+    assert_eq!(
+        d[3].get_fragment(stray).await.unwrap(),
+        None,
+        "GC reclaimed nothing on an expired lease in this run, so it proves nothing"
+    );
+    race
+}
+
+/// The campaign leg: the seed picks which batch pins the lease, what the writer's clock reads and
+/// where the batch lands, so 50 seeds sweep the schedule space around the pass's reads, its
+/// revocation and its deletes.
+async fn prop_gc_expired_lease_reclaim_never_outruns_a_pinned_batch(rng: &mut ChaCha8Rng) {
+    let pin = if rng.next_u32().is_multiple_of(2) {
+        LeasePin::Commit
+    } else {
+        LeasePin::Renewal
+    };
+    let now = LEASE_WRITER_CLOCKS[(rng.next_u32() % 2) as usize];
+    let delay = u64::from(rng.next_u32() % (LEASE_SPAN + 1));
+    lease_reclaim_races_a_writer(pin, now, delay).await;
+}
+
+/// **Both outcomes, and the windows between them, are genuinely REACHED**, for the commit and for
+/// the renewal, by each writer's clock. Walks the writer's landing across the whole span, asserting
+/// the property at every point, then asserts that the writer won in some run and GC in another; that
+/// in some run the writer won after a pass had read its lease as expired; and that in some run it was
+/// answered with part of the chunk already deleted.
+async fn prop_gc_expired_lease_reclaim_reaches_both_outcomes() {
+    for pin in [LeasePin::Commit, LeasePin::Renewal] {
+        for now in LEASE_WRITER_CLOCKS {
+            let mut races = Vec::new();
+            for delay in 0..=u64::from(LEASE_SPAN) {
+                races.push(lease_reclaim_races_a_writer(pin, now, delay).await);
+            }
+            let by = format!("{pin:?} by a clock at {now}");
+            let won = |race: &LeaseRace| race.outcome == CommitOutcome::Committed;
+            assert!(races.iter().any(won), "{by}: the writer never won");
+            assert!(!races.iter().all(won), "{by}: GC never won");
+            assert!(
+                races.iter().any(|race| won(race) && race.lease_read),
+                "{by}: the writer never won over a pass that had read its lease as expired"
+            );
+            assert!(
+                races.iter().any(|race| (1..N).contains(&race.on_disk)),
+                "{by}: the writer was never answered between two deletes of its chunk"
+            );
+        }
+    }
+}
+
 // ---- #625: the multipart reaper's seeded Tier-0 rows (proposal 0016 decision 6) ----
 
 /// The reaper's interleavings (`0016:2254-2278`), each forced at the exact reaper step it names
@@ -12678,6 +12981,18 @@ dst_campaign_test! {
 }
 
 dst_campaign_test! {
+    async fn gc_expired_lease_reclaim_never_outruns_a_pinned_batch() {
+        prop_gc_expired_lease_reclaim_never_outruns_a_pinned_batch(&mut rand_seed()).await;
+    }
+}
+
+dst_campaign_test! {
+    async fn gc_expired_lease_reclaim_reaches_both_outcomes() {
+        prop_gc_expired_lease_reclaim_reaches_both_outcomes().await;
+    }
+}
+
+dst_campaign_test! {
     async fn reaper_x60_progress_reads_source_first() {
         reaper_rows::prop_x60_progress_reads_source_first(&mut rand_seed()).await;
     }
@@ -12927,6 +13242,7 @@ dst_replay_test! {
             operator_abort_rows::prop_operator_expire_cut_never_strands(&mut rng).await;
             completing_reaper_rows::prop_every_completing_exit_cut_never_strands(&mut rng).await;
             prop_telemetry_provider_released_by_its_last_owner(&mut rng).await;
+            prop_gc_expired_lease_reclaim_never_outruns_a_pinned_batch(&mut rng).await;
         }
     }
 }

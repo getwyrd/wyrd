@@ -665,9 +665,10 @@ pub async fn write_new_object_placed(
 ///
 /// A renewal counts only if it **landed while every lease was still live**. The renewal judges
 /// the leases at the progress point's instant, but its reads and its batch take time, and the
-/// batch may land after the earliest lease lapsed: by then the custodian GC may have read that
-/// lease as expired and begun deleting the chunk's fragments, and because GC deletes a chunk's
-/// pending entry only after its fragments, the batch's preconditions still hold and it lands.
+/// batch may land after the earliest lease lapsed. A custodian GC that has read that lease as
+/// expired revokes it before it deletes any of the chunk's fragments, so the batch is refused
+/// from then on (issue #557); but one that lands before GC has looked still extends a lease that
+/// was already dead, and a lapsed lease is never revived (issue #490).
 /// So once a renewal has applied, the write's clock is read again: a reading still short of the
 /// earliest deadline proves every lease was live when the batch landed, and any later reading
 /// fails the write closed, exactly as a refused renewal does. The entries the late batch extended

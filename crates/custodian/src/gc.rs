@@ -40,8 +40,21 @@
 //! fragment; a mark already `reclaiming` — a pass that died between its swap and its deletes —
 //! is finished with no second grace test; and a mark whose event names a retirement still
 //! draining (`retire:bytes:<event>`, one keyed read) is not reclaimed until that drain is done
-//! (`0016:1226-1247`). The bytes behind an expired `pending:` lease carry no mark, and are
-//! reclaimed as before — except while a `retire:bytes:` obligation is present (below).
+//! (`0016:1226-1247`). The bytes behind an expired `pending:` lease carry no mark: what is
+//! recorded before they go is the end of the lease itself (next).
+//!
+//! **An expired lease is revoked before its chunk is judged** (#557). A write publishes its object
+//! and extends its leases only in a batch that requires each `pending:` entry to hold the exact
+//! bytes it read, and the write's clock may still read a lease as live that this pass's reads as
+//! expired. So before a pass reads any class it judges a chunk by, it moves the entry of every
+//! lease it read as expired to its terminal, revoked shape ([`REVOKED_EXPIRY_MILLIS`]), by an
+//! exact-value compare-and-swap ([`revoke_expired_leases`]), and only a chunk whose swap committed
+//! is reclaimed. From then on no batch pinning the lease can commit; one that committed earlier is
+//! in the reference set, which is read after. An entry that changed after the pass read it — a
+//! renewal, a release — loses its swap and keeps its chunk, at no cost to any other. The revoked
+//! entry stays until the chunk's last fragment is gone ([`reconcile`]), so a pass that dies
+//! part-way, or a chunk whose fragments take several passes, always leaves a record naming what is
+//! left as garbage; every reader of the namespace reads it as a lease long expired.
 //!
 //! **No expired-lease reclaim while a retirement is owed** (proposal 0016 decision 4 rule 1,
 //! #1085). A delete or overwrite whose removed map is retired through one obligation, and a
@@ -108,6 +121,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use bytes::Bytes;
 // The orphan-ledger key protocol lives in `core::metadata` (beside `pending_key`) so the
 // delete path that WRITES a grace record and this GC loop that READS it share one
 // definition and can never key-format-drift (issue #364). Re-exported `pub(crate)` here so
@@ -116,7 +130,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub(crate) use wyrd_core::metadata::orphan_key;
 use wyrd_core::metadata::{
     self, decode_orphan_mark, encode_orphan_mark, parse_orphan_key, ChunkMapError, ChunkRef,
-    EcScheme, InodeRecord, InodeState, MalformedPlacement, OrphanMark, ORPHAN_PREFIX,
+    EcScheme, InodeRecord, InodeState, MalformedPlacement, OrphanMark, PendingEntry, ORPHAN_PREFIX,
 };
 use wyrd_core::multipart::{
     decode_owned_entry, decode_part_record, parse_mpu_key, parse_part_key, parse_sidx_key,
@@ -180,9 +194,10 @@ pub(crate) const ORPHAN_WINDOW: usize = SCAN_CAP / 16;
 /// mark, under 480 KB for `W` of them.
 pub(crate) const CLEANUP_BATCH: usize = 1_000;
 
-/// The most marks one **conditional** commit of a pass carries — a reclaim intent's swap
-/// ([`Intent::record`]) or a fragment-less sweep's delete ([`Sweepable::delete`]), each a
-/// precondition plus a mutation, two sequential operations on the networked backends.
+/// The most records one **conditional** commit of a pass carries — a reclaim intent's swap
+/// ([`Intent::record`]), a fragment-less sweep's delete ([`Sweepable::delete`]) or an expired
+/// lease's revocation ([`ExpiredLease::revoke`]), each a precondition plus a mutation, two
+/// sequential operations on the networked backends.
 ///
 /// [`CLEANUP_BATCH`] bounds bytes; it does not bound the transaction's **time**. Both networked
 /// backends run a batch's preconditions and mutations one after another inside the transaction,
@@ -190,8 +205,8 @@ pub(crate) const CLEANUP_BATCH: usize = 1_000;
 /// envelope at the latency proposal 0016 assumes, and a batch that always times out is not slow,
 /// it is stuck: every later pass would retry the same leading batch and the ledger would never
 /// shrink (PR #821 review). So a conditional commit carries at most half of
-/// [`MAX_BATCH_OPS`] marks — `B_ops`, the operation budget 0016 derives for the slowest
-/// supported backend (`0016:640-648`), spent two operations a mark. The blind cleanup batch and
+/// [`MAX_BATCH_OPS`] records — `B_ops`, the operation budget 0016 derives for the slowest
+/// supported backend (`0016:640-648`), spent two operations a record. The blind cleanup batch and
 /// the restore pass's `MARK_BATCH` are one operation a key and keep the byte bound until
 /// `B_ops` is calibrated against a measured backend (the obligation on `MAX_BATCH_OPS`).
 pub(crate) const CONDITIONAL_BATCH: usize = (MAX_BATCH_OPS / 2) as usize;
@@ -375,6 +390,17 @@ const STAGED_PAGE: usize = 512;
 // build here.
 const _: () = assert!(STAGED_PAGE as u64 * MAX_PART_CHUNKS as u64 <= U_REF);
 
+/// The expiry of a **revoked** lease: the terminal shape GC moves a `pending:` entry to before it
+/// may delete any of its chunk's bytes ([`revoke_expired_leases`]).
+///
+/// Zero, because a lease is live only while its expiry is past the reader's clock
+/// (`metadata::renew_pending` and the leased commits refuse at `expiry <= now`), and no clock reads
+/// less than zero — not even the CLI's fixed one, which reads zero. So no writer, however far its
+/// clock is behind this pass's, reads a revoked entry as a lease it may pin or renew. The entry
+/// stays an ordinary lease to every reader of the namespace, so a custodian of an earlier build
+/// reclaims under it as under any expired one.
+const REVOKED_EXPIRY_MILLIS: u64 = 0;
+
 pub(crate) fn parse_pending_chunk(key: &[u8]) -> Option<ChunkId> {
     std::str::from_utf8(key)
         .ok()?
@@ -415,9 +441,9 @@ pub struct GcContext<'a> {
 /// not: it stamps leases from a fixed logical clock (`cli.rs` `NOW_MILLIS = 0`, so
 /// `lease_expiry = 60_000` — one minute past the Unix epoch), which a wall-clocked
 /// deployed pass reads as expired **while the write is still in flight**. Sweeping it
-/// deletes the mid-flight fan-out and lets the writer commit a chunk map over missing
-/// bytes — silent data loss on a shared write-taking backend (#557). Until every
-/// producer stamps live leases (the #490 lease-liveness work), a deployed pass must
+/// revokes the lease and deletes the mid-flight fan-out. The writer's commit is then refused,
+/// never published over the missing bytes (#557), but a healthy write is lost all the same. Until
+/// every producer stamps live leases (the #490 lease-liveness work), a deployed pass must
 /// [`Self::Defer`]; [`Self::Reclaim`] is for callers that control every lease stamp
 /// (the in-process test/DST wiring) or a backend attested to be taking no writes.
 ///
@@ -483,10 +509,11 @@ pub async fn mark_orphaned(
 /// satisfaction would stop on it with eligible marks still unvisited in the windows ahead (PR
 /// #802 review). A pass that lost a reclaim intent — a mark it judged changed before its
 /// `reclaiming` swap committed — and reclaimed nothing answers `Partial` for the same reason:
-/// the mark's new value is one this pass never read. So does a pass whose sweep of a
-/// fragment-less mark lost its precondition to a mark a fresh read then found still present.
-/// `Satisfied` is therefore "this pass read the ledger to its end, lost no intent and no sweep
-/// to a mark still there, and reclaimed and swept nothing".
+/// the mark's new value is one this pass never read. So does a pass that lost a lease's
+/// revocation ([`revoke_expired_leases`]), and one whose sweep of a fragment-less mark lost its
+/// precondition to a mark a fresh read then found still present. `Satisfied` is therefore "this
+/// pass read the ledger to its end, lost no intent, no revocation and no sweep to a mark still
+/// there, and reclaimed and swept nothing".
 ///
 /// A store fault ends the pass with its error, after the key deletes it had queued for
 /// fragments already deleted are committed, best effort ([`Cleanup::finish_after_fault`]).
@@ -501,8 +528,23 @@ pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Re
     // `reclaiming` mark ([`Sweep::judge`]).
     let gate_open =
         crate::orphan_identity::gate_open(ctx.meta, now_millis, ctx.grace_window_millis).await?;
-    // The staged protection class, read FIRST: every fragment a multipart upload's committed
-    // parts and in-flight owned staging entries name. Never reclaimed either — and read before the
+    // Input (1): chunks whose pending lease has expired — their fan-out garbage is collectable
+    // (the lease TTL already encodes the crashed-write grace). GATED on the caller's policy: a
+    // deployed pass cannot trust "expired" while any producer stamps logical-clock leases (#557 /
+    // #490 — see [`ExpiredPendingPolicy`]), so under `Defer` this input is empty and every
+    // `pending:` entry and its fragments survive untouched.
+    //
+    // Read, and each expired lease REVOKED, before either class a chunk is judged by is read
+    // below (module doc). A commit that pins a lease does not change its entry, so one landing
+    // between an earlier reading of the class and the revocation would go unseen by both. In this
+    // order it either landed before the revocation, and the reference set names the object, or it
+    // never lands.
+    let expired_leases = match ctx.expired_pending {
+        ExpiredPendingPolicy::Reclaim => revoke_expired_leases(ctx.meta, now_millis).await?,
+        ExpiredPendingPolicy::Defer => ExpiredLeases::default(),
+    };
+    // The staged protection class: every fragment a multipart upload's committed parts and
+    // in-flight owned staging entries name. Never reclaimed either — and read before the
     // committed reference set below because a publication moves a chunk's protection from its
     // `part:` record to a committed inode, so reading the inodes first could miss a flip and then
     // miss the part record its drain deleted, seeing the chunk in neither (`0016:793-800`, X67).
@@ -545,15 +587,6 @@ pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Re
     for (object, fault) in &referenced.unresolvable {
         emit_unresolvable(&object_name(object), fault);
     }
-    // Input (1): chunks whose pending lease has expired — their fan-out garbage is
-    // collectable (the lease TTL already encodes the crashed-write grace). GATED on the
-    // caller's policy: a deployed pass cannot trust "expired" while any producer stamps
-    // logical-clock leases (#557 / #490 — see [`ExpiredPendingPolicy`]), so under `Defer`
-    // this input is empty and every `pending:` entry and its fragments survive untouched.
-    let expired_pending = match ctx.expired_pending {
-        ExpiredPendingPolicy::Reclaim => expired_pending_chunks(ctx.meta, now_millis).await?,
-        ExpiredPendingPolicy::Defer => HashSet::new(),
-    };
     // Input (1) waits while a retirement is owed (module doc). Read after the reference set, so a
     // removal that commits after this read left its map in that set; and before the window, so an
     // obligation found absent here drained before the window was read, which then holds every mark
@@ -564,7 +597,7 @@ pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Re
     // `crates/custodian/tests/retirement_routing.rs`, which parks a pass between two of its reads:
     // a routed delete landing straight after this read, and a drain finishing straight after the
     // window's.
-    let retirement_owed = !expired_pending.is_empty() && retirement_owed(ctx.meta).await?;
+    let retirement_owed = !expired_leases.revoked.is_empty() && retirement_owed(ctx.meta).await?;
     // Input (2): ONE WINDOW of the orphan ledger — at most `ORPHAN_WINDOW` entries, paged from
     // where the previous pass stopped. Never the whole prefix in one `scan`: past `SCAN_CAP`
     // that read fails whole on every pass, and the pass that should shrink the ledger would be
@@ -582,7 +615,7 @@ pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Re
         referenced: &referenced,
         staged: &staged,
         window: &window,
-        expired_pending: &expired_pending,
+        expired_leases: &expired_leases,
         retirement_owed,
         retirement_held: false,
         intents: Vec::new(),
@@ -633,11 +666,12 @@ pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Re
         } else if window.is_partial()
             || sweep.lost_intent
             || sweep.lost_sweep
+            || !expired_leases.lost.is_empty()
             || sweep.gate_held
             || sweep.retirement_held
         {
             // Nothing reclaimed or swept, and something this pass did not read: more of the ledger
-            // beyond its window, or a mark that changed after its window read it. Not a
+            // beyond its window, or a mark or a lease that changed after the pass read it. Not a
             // certification; the next pass reads both. So is a mark held only by the closed
             // orphan-identity gate: its reclamation is due, and waits on the cleanup, not on time.
             // And so is expired-lease garbage held while a retirement is owed: it waits on the
@@ -658,7 +692,8 @@ struct Sweep<'p, 'a> {
     referenced: &'p ReferenceSet,
     staged: &'p StagedSet,
     window: &'p OrphanWindow,
-    expired_pending: &'p HashSet<ChunkId>,
+    /// The expired leases this pass revoked — the chunks input (1) may reclaim — and lost.
+    expired_leases: &'p ExpiredLeases,
     /// Whether a `retire:bytes:` obligation was present when this pass read for one
     /// ([`retirement_owed`]): input (1) then reclaims nothing.
     retirement_owed: bool,
@@ -837,14 +872,14 @@ impl<'p, 'a> Sweep<'p, 'a> {
             // and unmarked until the drain reaches it — so the lease is no evidence its grace has
             // run (module doc). Held, named, and counted so the pass answers `Partial`.
             None if self.retirement_owed
-                && self.expired_pending.contains(&frag.chunk)
+                && self.expired_leases.revoked.contains(&frag.chunk)
                 && window.covers_mark_of(dserver, frag) =>
             {
                 emit_skip(dserver, frag, "retirement-owed");
                 self.retirement_held = true;
                 self.held(frag.chunk);
             }
-            None if self.expired_pending.contains(&frag.chunk)
+            None if self.expired_leases.revoked.contains(&frag.chunk)
                 && window.covers_mark_of(dserver, frag) =>
             {
                 // Expired pending-lease input: the lease TTL is its grace — for a fragment this
@@ -871,9 +906,12 @@ impl<'p, 'a> Sweep<'p, 'a> {
                 // writer that marks without dereferencing, the post-restore pass, never marks a
                 // fragment whose chunk holds a `pending:` entry.
                 //
-                // No mark, so nothing to record first: the bytes go as they always have (#557,
-                // #490 own this arm's order), and no ledger key is deleted — the window found none
-                // at this position, and a key it did not read is not one to destroy.
+                // No mark, and nothing left to record: this pass revoked the chunk's lease before
+                // it read the classes the gate above judged the fragment by (module doc), so no
+                // batch pinning that lease can commit any more, and the revoked entry names the
+                // chunk until its last fragment is gone. No ledger key is deleted here — the
+                // window found none at this position, and a key it did not read is not one to
+                // destroy.
                 //
                 // This arm is not behind the orphan-identity gate, and needs not be: the fragments
                 // a retirement leaves unmarked until its drain reaches them — a routed removal's, a
@@ -883,6 +921,12 @@ impl<'p, 'a> Sweep<'p, 'a> {
                 store.delete_fragment(frag).await?;
                 emit_reclaim(dserver, frag, "expired-lease");
                 self.reclaimed(frag.chunk);
+            }
+            // Its lease had expired when this pass read it, and a writer had changed the entry, or
+            // was changing it, when the pass came to revoke it: a renewal, or a release. Kept, and
+            // judged afresh by the next pass.
+            None if self.expired_leases.lost.contains(&frag.chunk) => {
+                emit_skip(dserver, frag, "lease-changed");
             }
             // No evidence the grace window elapsed — conservatively keep it (reader-safe: a
             // fragment is never reclaimed without a deadline).
@@ -1254,7 +1298,7 @@ impl<'p, 'a> Sweep<'p, 'a> {
 
     fn reclaimed(&mut self, chunk: ChunkId) {
         self.changed = true;
-        if self.expired_pending.contains(&chunk) {
+        if self.expired_leases.revoked.contains(&chunk) {
             self.reclaimed_expired.insert(chunk);
         }
     }
@@ -1263,7 +1307,7 @@ impl<'p, 'a> Sweep<'p, 'a> {
     /// outside this window or not readable, a draining retirement, a lost intent, or no evidence
     /// that can be seen yet.
     fn held(&mut self, chunk: ChunkId) {
-        if self.expired_pending.contains(&chunk) {
+        if self.expired_leases.revoked.contains(&chunk) {
             self.still_held.insert(chunk);
         }
     }
@@ -1982,42 +2026,110 @@ pub(crate) fn object_name(key: &[u8]) -> String {
     name
 }
 
-/// The chunk ids whose pending-ledger lease has expired as of `now_millis`.
+/// What became of the leases one pass read as expired ([`revoke_expired_leases`]).
+#[derive(Default)]
+struct ExpiredLeases {
+    /// Chunks whose entry holds a revoked lease: no batch pinning it can commit any more, so
+    /// input (1) may reclaim them.
+    revoked: HashSet<ChunkId>,
+    /// Chunks whose entry changed between the pass's read and its swap. Nothing of theirs is
+    /// reclaimed on the lease this pass.
+    lost: HashSet<ChunkId>,
+}
+
+/// A lease a pass read as expired and has not revoked yet: its chunk, its key, and its entry
+/// exactly as read.
+struct ExpiredLease {
+    chunk: ChunkId,
+    key: Vec<u8>,
+    read: Bytes,
+}
+
+impl ExpiredLease {
+    /// Add this lease's revocation to `batch`: the entry must still hold the raw bytes the pass
+    /// read — the bytes a writer pins, never a re-encoding of them — and becomes the terminal
+    /// shape ([`REVOKED_EXPIRY_MILLIS`]).
+    fn revoke(&self, batch: WriteBatch) -> WriteBatch {
+        let revoked = PendingEntry {
+            lease_expiry_millis: REVOKED_EXPIRY_MILLIS,
+            owner: None,
+            staged: None,
+        };
+        batch
+            .require(self.key.clone(), self.read.clone())
+            .put(self.key.clone(), metadata::encode(&revoked))
+    }
+}
+
+/// Read the leases that have expired as of `now_millis`, and **revoke** each: move its `pending:`
+/// entry to [`REVOKED_EXPIRY_MILLIS`] by a compare-and-swap from the exact bytes read. Whatever a
+/// writer read of an entry before its swap, a batch pinning those bytes conflicts after it, and a
+/// writer that reads the entry after it reads a lapsed lease.
+///
+/// The swaps go in commits of at most [`CONDITIONAL_BATCH`] leases. A `Conflict` says at least one
+/// entry changed after it was read, so each of that batch is then swapped alone, and one that loses
+/// again costs only its own chunk ([`ExpiredLeases::lost`]). An `Err` is propagated before anything
+/// is reclaimed: whether that commit landed is unknown, and the next pass reads each entry either
+/// as it was or revoked. An entry already revoked — an earlier pass's, whose chunk still has
+/// fragments — is written no second time: no writer can have pinned it. Each await is bounded as
+/// every other custodian one is, by the `MetadataStore` implementation's own network bound
+/// (#508/#636).
 ///
 /// A `pending:` value that does not read as an **ordinary** lease — an owned multipart staging
 /// entry filed under the wrong key, a torn or malformed value — is **classified and skipped**:
-/// its chunk never enters the expired set, so none of its fragments is reclaimed as expired-lease
-/// garbage and its entry is never deleted, and the scan goes on for every other entry. That is
-/// ADR-0045 decision 3 for a GC sweep — classify, skip and emit NEEDS-HUMAN, and fail safe rather
-/// than reclaim on doubt — with the containment the `malformed-placement` skip gives a corrupt
-/// committed placement: each skipped entry is named to an operator on the durability seam
+/// its chunk never enters either set, so none of its fragments is reclaimed as expired-lease
+/// garbage and its entry is never written or deleted, and the scan goes on for every other entry.
+/// That is ADR-0045 decision 3 for a GC sweep — classify, skip and emit NEEDS-HUMAN, and fail safe
+/// rather than reclaim on doubt — with the containment the `malformed-placement` skip gives a
+/// corrupt committed placement: each skipped entry is named to an operator on the durability seam
 /// ([`emit_unreadable_pending`], as [`emit_malformed`] names that chunk), so the skip is never
 /// silent. It is not an error: a `?` here would fail the whole pass, and every other reclaim in
 /// it, over one record — the stall decision 3 rules out. Nor is a repair record written for it:
 /// the unreadable entry stays where it is, and every pass that reads this input names it again
-/// until a human repairs or refiles it. Only a pass under [`ExpiredPendingPolicy::Reclaim`]
-/// reads it: under `Defer`, a deployment's default, nothing here runs and the entry is simply
-/// left in place, unnamed.
-async fn expired_pending_chunks(
-    meta: &dyn MetadataStore,
-    now_millis: u64,
-) -> Result<HashSet<ChunkId>> {
-    let mut set = HashSet::new();
-    for (key, value) in meta.scan(b"pending:").await? {
-        let entry = match metadata::decode_pending_entry(&value) {
+/// until a human repairs or refiles it. So is an entry under a key no writer spells
+/// (`pending:07`, which parses to the chunk `pending:7` names): writers pin
+/// [`metadata::pending_key`]'s key, and revoking another ends no lease of theirs. Only a pass
+/// under [`ExpiredPendingPolicy::Reclaim`] reads this input: under `Defer`, a deployment's
+/// default, nothing here runs and every entry is simply left in place, unnamed.
+async fn revoke_expired_leases(meta: &dyn MetadataStore, now_millis: u64) -> Result<ExpiredLeases> {
+    let mut leases = ExpiredLeases::default();
+    let mut expired = Vec::new();
+    for (key, read) in meta.scan(b"pending:").await? {
+        let entry = match metadata::decode_pending_entry(&read) {
             Ok(entry) => entry,
             Err(fault) => {
                 emit_unreadable_pending(&object_name(&key), &fault.to_string());
                 continue;
             }
         };
-        if entry.lease_expiry_millis <= now_millis {
-            if let Some(chunk) = parse_pending_chunk(&key) {
-                set.insert(chunk);
-            }
+        let Some(chunk) =
+            parse_pending_chunk(&key).filter(|&chunk| metadata::pending_key(chunk) == key)
+        else {
+            emit_unreadable_pending(&object_name(&key), "no writer spells its key");
+            continue;
+        };
+        if entry.lease_expiry_millis == REVOKED_EXPIRY_MILLIS {
+            leases.revoked.insert(chunk);
+        } else if entry.lease_expiry_millis <= now_millis {
+            expired.push(ExpiredLease { chunk, key, read });
         }
     }
-    Ok(set)
+    for batch in expired.chunks(CONDITIONAL_BATCH) {
+        let whole = batch
+            .iter()
+            .fold(WriteBatch::new(), |batch, lease| lease.revoke(batch));
+        if meta.commit(whole).await? == CommitOutcome::Committed {
+            leases.revoked.extend(batch.iter().map(|lease| lease.chunk));
+            continue;
+        }
+        for lease in batch {
+            match meta.commit(lease.revoke(WriteBatch::new())).await? {
+                CommitOutcome::Committed => leases.revoked.insert(lease.chunk),
+                CommitOutcome::Conflict => leases.lost.insert(lease.chunk),
+            };
+        }
+    }
+    Ok(leases)
 }
 
 /// Whether any `retire:bytes:` obligation is present: one page of at most one row, so a pass's
@@ -2524,10 +2636,10 @@ fn emit_untrusted_staged(record: &str, chunk: ChunkId, fault: &str) {
 }
 
 /// Emit a `pending:` entry GC could **not read as an ordinary lease** on the durability-plane
-/// seam (ADR-0011 / ADR-0012): the expired-lease input skipped it, so no fragment is reclaimed on
-/// its lease and its entry is left in place until a human repairs or refiles it. Named by key —
-/// escaped as [`object_name`] escapes an `inode:` key — for the reason [`emit_unresolvable`]
-/// names its record.
+/// seam (ADR-0011 / ADR-0012), for its value or for its key: the expired-lease input skipped it, so
+/// no fragment is reclaimed on its lease and its entry is left in place until a human repairs or
+/// refiles it. Named by key — escaped as [`object_name`] escapes an `inode:` key — for the reason
+/// [`emit_unresolvable`] names its record.
 fn emit_unreadable_pending(entry: &str, fault: &str) {
     tracing::warn!(monotonic_counter.gc_unreadable_pending_entries = 1_u64);
     tracing::warn!(
@@ -2604,7 +2716,8 @@ fn emit_malformed_orphan_key(key: &str) {
 
 /// Emit a skip on the same seam — the observable record that GC *considered* and *declined* a
 /// fragment: still protected, within its grace window, named by a retirement still draining, or
-/// its mark changed before the pass could record its reclaim (`mark-changed`).
+/// its mark or its lease changed before the pass could record its reclaim (`mark-changed`,
+/// `lease-changed`).
 fn emit_skip(dserver: DServerId, frag: FragmentId, reason: &str) {
     tracing::info!(monotonic_counter.gc_fragments_skipped = 1_u64, reason);
     tracing::info!(
@@ -2614,7 +2727,7 @@ fn emit_skip(dserver: DServerId, frag: FragmentId, reason: &str) {
         dserver,
         chunk = %wyrd_traits::chunk_hex(frag.chunk),
         index = frag.index,
-        "gc declined a fragment (still protected, within its grace window, under a draining retirement, or its mark changed)",
+        "gc declined a fragment (still protected, within its grace window, under a draining retirement, or its mark or lease changed)",
     );
 }
 
