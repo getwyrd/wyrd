@@ -66,10 +66,18 @@ gives a tested pattern to start from.
 2. **Test.** The release's long-running evidence is gathered on the candidate's tag. For 0.1 Alpha
    that is the 24-hour and the 7-day endurance run
    ([#1305](https://github.com/getwyrd/wyrd/issues/1305)).
-3. **Fix.** What the candidate turns up is fixed as section 3 describes and tagged as the next
-   candidate.
+3. **Fix.** A finding that breaks a core promise is fixed as section 3 describes and tagged as the
+   next candidate. Any other finding waits for a later release.
 4. **Release.** `vX.Y.0` is tagged on the last candidate's commit once the evidence for that commit
    is complete and nothing in the milestone is open.
+
+**A new candidate is needed when a core promise is broken**: data loss, wrong data, a broken
+consistency guarantee, a security defect, or a failed gating run. Performance and other attributes
+do not force one, whatever the numbers. This matches proposal 0017, whose verdict covers
+correctness only.
+
+**Data written by a candidate is test data.** Nothing promises that a later candidate or the final
+release can read it, and a candidate's release notes say so.
 
 **The final tag goes on the commit that was tested, with no exception.** A new commit, however
 small, is a new candidate and needs the evidence again. This answers, for a gating run, the
@@ -175,12 +183,8 @@ minor version interoperate freely, because they change neither the format nor a 
 
 ## Open questions
 
-1. **Does data written by a candidate have to survive the upgrade to the final?** The chunk format
-   is still marked unstable. Proposed: no promise for 0.1 candidates, stated in their release notes.
-2. **What should `main` report after a release?** Its builds take their version from the nearest
+1. **What should `main` report after a release?** Its builds take their version from the nearest
    tag they can reach. After the cut that is `0.1.0-rc.1`, and it stays so if the final tag sits on
    a cherry-pick that is not in `main`'s history. New work on `main` would then still select the
    `pre-0.1` profile, which proposal 0017 wants to stop changing at `0.1.0`.
-3. **Which findings force a new candidate?** Proposed: data loss, wrong data, a security defect, or
-   a failed gating run. Everything else goes to a patch release.
-4. **Which version is M8**, the arc's Step-2 release point? This does not need an answer for 0.1.
+2. **Which version is M8**, the arc's Step-2 release point? This does not need an answer for 0.1.
