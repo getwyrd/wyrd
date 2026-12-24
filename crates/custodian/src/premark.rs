@@ -120,6 +120,7 @@
 //! that reads the placement and then that older mark between them can reclaim the fragment inside its
 //! grace. Both need the mark to be refused, then replaced or cleared while one move is in flight. No
 //! precondition closes this: none can name a value no read returns.
+//! deferred: #1311 — closing it needs a durable record of the mark still to be settled.
 //!
 //! **No fragment is written after its evidence may have been reclaimed** (`0016:1341-1360`). The
 //! writes are authorized together, once, and only while the pre-mark is younger than
@@ -602,6 +603,7 @@ impl PreMarked {
                     .require(key.clone(), current)
                     .put(key, vacated_mark.clone()),
                 Vacated::Kept(current) => adopt.require(key, current),
+                // deferred: #1311 — until `settle` runs, nothing holds this position's grace.
                 Vacated::Refused(_) => {
                     unpinned.push((dest.vacated, dest.frag));
                     adopt
