@@ -78,6 +78,7 @@ mod multipart_complete;
 mod multipart_listing;
 mod object;
 mod routing;
+mod write_condition;
 
 use std::sync::Arc;
 use std::time::SystemTime;
