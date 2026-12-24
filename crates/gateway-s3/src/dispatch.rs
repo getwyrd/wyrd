@@ -27,6 +27,7 @@ use crate::routing::{
 };
 use crate::sigv4;
 use crate::streaming;
+use crate::write_condition::{condition_not_served, delete_condition, write_condition};
 use crate::AppState;
 
 /// The longest object key S3 allows, in bytes of the key's UTF-8 encoding (AWS S3 User Guide,
@@ -324,6 +325,12 @@ where
                 )
                 .await;
             }
+            // A condition on the write is not served yet, and stored without it the object could
+            // replace one the client asked to spare (`write_condition`). Refused from the head,
+            // before the body is taken. A copy's conditions are answered in `copy_object`.
+            if let Some(name) = write_condition(&parts.headers) {
+                return condition_not_served(request_id, name, "PutObject");
+            }
             // Read from the request head BEFORE the body stream is consumed.
             let content_type = declared_content_type(&parts.headers);
             // The object length the PUT declares, read from the head before any body byte
@@ -437,11 +444,18 @@ where
         // `finish_response` classifies every HEAD response as body-less, so hyper suppresses
         // whatever body a builder sets and no access-log change is needed here.
         Method::HEAD => serve_head(&state, &parts.headers, &object_key, request_id).await,
-        Method::DELETE => match state.gateway.delete_object(&object_key).await {
-            // DELETE is idempotent: removing a present or an absent key both succeed.
-            Ok(_) => empty_response(StatusCode::NO_CONTENT),
-            Err(err) => gateway_error_response(request_id, &err),
-        },
+        Method::DELETE => {
+            // A condition is not served yet either: without it, a delete meant for one version of
+            // the object would remove whatever is there (`write_condition`).
+            if let Some(name) = delete_condition(&parts.headers) {
+                return condition_not_served(request_id, name, "DeleteObject");
+            }
+            match state.gateway.delete_object(&object_key).await {
+                // DELETE is idempotent: removing a present or an absent key both succeed.
+                Ok(_) => empty_response(StatusCode::NO_CONTENT),
+                Err(err) => gateway_error_response(request_id, &err),
+            }
+        }
         _ => error_response(
             request_id,
             StatusCode::METHOD_NOT_ALLOWED,

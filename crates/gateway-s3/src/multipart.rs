@@ -21,6 +21,7 @@ use crate::multipart_listing::{
 use crate::object::{empty_response, put_object_response};
 use crate::request_id::RequestId;
 use crate::routing::DecodedQuery;
+use crate::write_condition::{condition_not_served, write_condition};
 use crate::{crypto, sigv4, streaming};
 use crate::{AppState, MULTIPART_REAPER_ENV};
 
@@ -242,17 +243,17 @@ fn served<'a>(
 /// Answer a well-formed multipart request: the one point every multipart verb passes after
 /// classification. Each is checked for what its request may not be (Create's key length, the
 /// listing parameters of ListMultipartUploads and ListParts, an UploadPart that is an
-/// UploadPartCopy), then passes two gates, here, before its body is read and before any seam
-/// call: **the reaper gate** (#668), which refuses it `503 ServiceUnavailable` unless the
-/// deployment declared the multipart reaper
+/// UploadPartCopy, a Complete that carries a write condition), then passes two gates, here, before
+/// its body is read and before any seam call: **the reaper gate** (#668), which refuses it `503
+/// ServiceUnavailable` unless the deployment declared the multipart reaper
 /// ([`S3Config::multipart_reaper_deployed`](crate::S3Config::multipart_reaper_deployed)), and
 /// **the restore gate** (#670), which refuses it `503 ServiceUnavailable` while the store records
 /// a post-restore pass that has not completed
-/// ([`MultipartRestoreGate`](crate::MultipartRestoreGate)). UploadPart then streams
-/// its body to the seam in its payload mode ([`upload_part_response`]), and Complete reads, holds
-/// to its signature and parses the part list its body is ([`complete_response`]). Every other
-/// verb's body is read and checked first ([`intact_body`]), and only a request that arrived whole
-/// and as signed reaches the seam.
+/// ([`MultipartRestoreGate`](crate::MultipartRestoreGate)). UploadPart then streams its body to
+/// the seam in its payload mode ([`upload_part_response`]), and Complete reads, holds to its
+/// signature and parses the part list its body is ([`complete_response`]). Every other verb's body
+/// is read and checked first ([`intact_body`]), and only a request that arrived whole and as
+/// signed reaches the seam.
 pub(crate) async fn multipart_response<G>(
     state: &AppState<G>,
     request_id: RequestId,
@@ -297,6 +298,14 @@ where
                 "NotImplemented",
                 "UploadPartCopy (UploadPart with x-amz-copy-source) is not implemented",
             );
+        }
+        // Complete publishes the object, and a condition on that write is not served yet
+        // (`write_condition`). Refused here, before the body is read and before any seam call,
+        // so the upload is not fenced and the client can still complete it.
+        Served::Complete(_) => {
+            if let Some(name) = write_condition(headers) {
+                return condition_not_served(request_id, name, verb.name());
+            }
         }
         _ => {}
     }
