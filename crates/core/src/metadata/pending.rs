@@ -1,5 +1,23 @@
 use super::*;
 
+/// The expiry of a **revoked** lease: the terminal value the custodian GC gives a `pending:` entry
+/// before it may delete any of its chunk's bytes (`custodian::gc`, `revoke_expired_leases`). This is
+/// the one definition of "revoked", for the GC that writes it and for the sweep that must leave it
+/// alone (`write::sweep_expired_leases`).
+///
+/// Zero, because a lease is live only while its expiry is past the reader's clock
+/// ([`renew_pending`] and the leased commits refuse at `expiry <= now`), and no clock reads less
+/// than zero — not even the CLI's fixed one, which reads zero. So no writer, however far its clock
+/// is behind the GC pass's, reads a revoked entry as a lease it may pin or renew.
+///
+/// Until the chunk's last fragment is gone, a revoked entry may be the only record naming what is
+/// left of it. So nothing that sweeps the `pending:` namespace may take one for an ordinary lease
+/// that expired long ago: GC, which can see the fragments, removes it. (A writer's release of its
+/// own leases, [`sweep_pending`], is no such sweep: it follows a commit that published the chunk, so
+/// the object names the fragments.) The entry keeps an ordinary lease's shape, so a custodian of an
+/// earlier build reclaims under it as under any expired one.
+pub const REVOKED_EXPIRY_MILLIS: u64 = 0;
+
 /// A pending-chunk ledger entry: a lease on a provisionally-written chunk id.
 ///
 /// The same value shape serves two key spaces (proposal 0016, `:442-457`): an **ordinary**
@@ -41,9 +59,10 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "PendingEntryWire")]
 pub struct PendingEntry {
-    /// When the lease expires (logical milliseconds); a custodian sweep may
-    /// reclaim the chunk after this. Zero is live on no clock: the custodian GC writes it to
-    /// revoke an expired lease before it reclaims the chunk's bytes.
+    /// When the lease expires (logical milliseconds): from then on the custodian GC may revoke it
+    /// and reclaim the chunk, and an expiry sweep may delete the entry. One value is not an expiry
+    /// a sweep may act on: [`REVOKED_EXPIRY_MILLIS`] says GC has revoked the lease, and a sweep
+    /// then leaves the entry to GC.
     pub lease_expiry_millis: u64,
     /// The owning upload session — `Some(..)` only on an owned `sidx:` entry (`0016:442-457`).
     /// A validated token, so a malformed owner is a decode error rather than an id no

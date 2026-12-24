@@ -20,9 +20,11 @@
 //! expiry.
 //!
 //! A crash before step 3 leaves leased garbage; a crash between 3 and 4 leaves
-//! ledger entries. Both are reclaimed by [`sweep_expired_leases`], the
-//! test-invoked stand-in for the custodian GC. The steps are exposed
-//! individually so a test can stop after any phase to model a crash.
+//! ledger entries. [`sweep_expired_leases`], the test-invoked stand-in for the
+//! custodian GC, deletes the ledger entries of both once their leases expire,
+//! except an entry GC has revoked, which it leaves to GC; it deletes no
+//! fragment. The steps are exposed individually so a test can stop after any
+//! phase to model a crash.
 //!
 //! Time enters as `now_millis` and chunk ids via a caller-supplied generator, so
 //! this module is backend- and runtime-agnostic and a run is reproducible from a
@@ -37,8 +39,10 @@ use wyrd_traits::{
 
 use crate::erasure;
 use crate::metadata::{
-    self, BucketPin, ChunkRef, EcScheme, InodeId, InodeRecord, InodeState, ObjectMeta, PendingEntry,
+    self, BucketPin, ChunkRef, EcScheme, InodeId, InodeRecord, InodeState, ObjectMeta,
+    PendingEntry, StoredValue, REVOKED_EXPIRY_MILLIS,
 };
+use crate::multipart::{RecordError, MAX_BATCH_OPS};
 use crate::placement::{select_distinct_domains, SelectorError, Topology};
 
 /// One planned chunk: its id, durability scheme, logical length, the encoded
@@ -899,52 +903,124 @@ where
     })
 }
 
-/// Reclaim expired pending-ledger entries — the custodian sweep stand-in
-/// (architecture §6.2). Deletes every `pending:` entry whose lease has expired
-/// as of `now_millis` in one atomic commit, and returns the reclaimed chunk ids.
-/// Orphaned *fragments* are collectable garbage; reclaiming them needs a
-/// chunk-store delete (a later milestone).
+/// The most leases one commit of [`sweep_expired_leases`] deletes: half of [`MAX_BATCH_OPS`], since
+/// each lease is a precondition and a delete, two of the operations that bound counts.
+const SWEEP_BATCH: usize = (MAX_BATCH_OPS / 2) as usize;
+const _: () = assert!(SWEEP_BATCH >= 1);
+
+/// Reclaim expired pending-ledger entries — the custodian sweep stand-in (architecture §6.2).
+/// Deletes the `pending:` entries whose leases have expired as of `now_millis`, and returns the
+/// chunk ids of those it deleted, in no particular order. It deletes ledger entries only: the
+/// fragments of a chunk no object names stay on disk, and with its entry gone no record names them
+/// (deferred: #1302).
 ///
-/// A value it cannot read as an **ordinary** pending lease — an owned multipart staging entry
-/// filed under `pending:`, a torn or malformed value, one the store refuses as too large to read
-/// — is **skipped**: neither reclaimed nor deleted, while the sweep goes on for every other entry
-/// and still commits their reclaim. The skip is then reported, never passed off as success: the
-/// call returns [`WriteError::UnreadablePendingEntries`], naming each skipped key and carrying the
-/// chunk ids the sweep did reclaim. That is ADR-0045 decision 3 for a maintenance sweep —
-/// classify, skip and surface the record, never act on it — through the one channel this module
-/// has, its result (it has no `tracing` seam), so what reaches a human is whatever the caller does
-/// with that error. Aborting on the first such value instead would leave one misfiled record
-/// stalling the reclaim of every expired lease beside it, in any scan order.
+/// **A revoked entry is left to GC.** An entry whose expiry is [`REVOKED_EXPIRY_MILLIS`] is one the
+/// custodian GC has revoked, and until the chunk's last fragment is gone it may be the only record
+/// naming what is left. This sweep has no chunk store, so it cannot tell whether any fragment
+/// remains, and it leaves every revoked entry in place, however old. GC deletes the entry in the
+/// pass that reclaims the last of the chunk's fragments; one whose chunk has no fragment GC would
+/// reclaim stays, for GC as for this sweep (#1301). Leaving one is not a fault, and the result does
+/// not mention it.
+///
+/// **An entry that changed after the sweep read it is not the sweep's to delete**, whoever changed
+/// it: GC revoked it, or its writer renewed or released it. Each delete therefore requires the
+/// entry to hold the exact bytes the sweep read, never a re-encoding of them. A changed entry costs
+/// only itself: every other expired lease of the call is still deleted and reported. It is not a
+/// fault either: it is in neither the returned ids nor
+/// [`WriteError::UnreadablePendingEntries`], and a later sweep or GC pass judges it afresh.
+///
+/// The deletes go in commits of at most [`MAX_BATCH_OPS`] operations, not in one. A commit that
+/// answers `Conflict` is sent again one lease at a time, so that only the leases that changed are
+/// left out. A store error ends the call and is its answer. What earlier commits deleted stays
+/// deleted, although the error names neither those leases nor any row the sweep skipped, and
+/// whether the failed commit landed is the error's to say.
+///
+/// A row it cannot read as an **ordinary** pending lease — an owned multipart staging entry
+/// filed under `pending:`, a torn or malformed value, one the store refuses as too large to read,
+/// or any value under a key no writer spells (`pending:07`, which parses to the chunk `pending:7`
+/// names) — is **skipped**: neither reclaimed nor deleted, while the sweep goes on for every other
+/// entry and still commits their reclaim. The skip is then reported, never passed off as success:
+/// a call that no store error ended returns [`WriteError::UnreadablePendingEntries`], naming each
+/// skipped key and carrying the chunk ids the sweep did reclaim. That is ADR-0045 decision 3 for a
+/// maintenance sweep — classify, skip and surface the record, never act on it — through the one
+/// channel this module has, its result (it has no `tracing` seam), so what reaches a human is
+/// whatever the caller does with that error. Aborting on the first such row instead would leave one
+/// misfiled record stalling the reclaim of every expired lease beside it, in any scan order.
 pub async fn sweep_expired_leases(
     meta: &impl MetadataStore,
     now_millis: u64,
 ) -> Result<Vec<ChunkId>> {
-    let pending = metadata::rows_under(meta, b"pending:").await?;
-    let mut batch = WriteBatch::new();
-    let mut reclaimed = Vec::new();
+    let mut expired = Vec::new();
     let mut skipped = Vec::new();
-    for (key, value) in pending {
-        let entry = match value.record("pending:", metadata::decode_pending_entry) {
-            Ok(entry) => entry,
-            Err(fault) => {
-                skipped.push((key, fault));
-                continue;
-            }
-        };
-        if entry.lease_expiry_millis <= now_millis {
-            if let Some(id) = parse_pending_key(&key) {
-                reclaimed.push(id);
-            }
-            batch = batch.delete(key);
+    for (key, value) in metadata::rows_under(meta, b"pending:").await? {
+        match ReadLease::of(&key, value) {
+            Ok(lease) if lease.is_expired(now_millis) => expired.push(lease),
+            Ok(_) => {}
+            Err(fault) => skipped.push((key, fault)),
         }
     }
-    if !reclaimed.is_empty() {
-        meta.commit(batch).await?;
+    let mut reclaimed = Vec::with_capacity(expired.len());
+    for leases in expired.chunks(SWEEP_BATCH) {
+        let whole = leases
+            .iter()
+            .fold(WriteBatch::new(), |batch, lease| lease.delete(batch));
+        if meta.commit(whole).await? == CommitOutcome::Committed {
+            reclaimed.extend(leases.iter().map(|lease| lease.chunk));
+            continue;
+        }
+        for lease in leases {
+            let alone = lease.delete(WriteBatch::new());
+            if meta.commit(alone).await? == CommitOutcome::Committed {
+                reclaimed.push(lease.chunk);
+            }
+        }
     }
     if !skipped.is_empty() {
         return Err(WriteError::UnreadablePendingEntries { reclaimed, skipped }.into());
     }
     Ok(reclaimed)
+}
+
+/// An ordinary pending lease as the sweep read it.
+struct ReadLease {
+    chunk: ChunkId,
+    expiry_millis: u64,
+    /// The entry's bytes, exactly as the store returned them.
+    read: Bytes,
+}
+
+impl ReadLease {
+    /// The row `key` → `value` as an ordinary lease, or why it is not one: its value does not read
+    /// as one, or its key is not the key [`metadata::pending_key`] spells for the chunk it names.
+    fn of(key: &[u8], value: StoredValue) -> std::result::Result<Self, RecordError> {
+        let read = value.into_bytes("pending:")?;
+        let entry = metadata::decode_pending_entry(&read)?;
+        let chunk = parse_pending_key(key)
+            .filter(|&chunk| metadata::pending_key(chunk) == key)
+            .ok_or_else(|| RecordError::MalformedKey {
+                namespace: "pending:",
+                key: String::from_utf8_lossy(key).into_owned(),
+            })?;
+        Ok(Self {
+            chunk,
+            expiry_millis: entry.lease_expiry_millis,
+            read,
+        })
+    }
+
+    /// Whether the sweep may delete this lease: expired as of `now_millis`, and not revoked.
+    fn is_expired(&self, now_millis: u64) -> bool {
+        self.expiry_millis != REVOKED_EXPIRY_MILLIS && self.expiry_millis <= now_millis
+    }
+
+    /// Add this lease's deletion to `batch`, on the condition that its entry still holds the bytes
+    /// the sweep read.
+    fn delete(&self, batch: WriteBatch) -> WriteBatch {
+        let key = metadata::pending_key(self.chunk);
+        // deferred: #1302 — if no object names the chunk, this deletes the last record naming its
+        // fragments, which stay on disk.
+        batch.require(key.clone(), self.read.clone()).delete(key)
+    }
 }
 
 /// Parse the chunk id out of a `pending:<id>` key.
@@ -969,16 +1045,17 @@ pub enum WriteError {
         /// The in-flight chunk ids whose leases the renewal could not extend.
         chunks: Vec<ChunkId>,
     },
-    /// The lease sweep ([`sweep_expired_leases`]) met `pending:` values it could not read as an
-    /// ordinary lease and **skipped** each one: nothing was reclaimed on it and it was left in
-    /// place for a human to repair or refile. Every readable expired lease was still reclaimed
-    /// and committed — this reports what the sweep could not act on; it undoes nothing it did.
+    /// The lease sweep ([`sweep_expired_leases`]) met `pending:` entries it could not read as an
+    /// ordinary lease, by value or by key, and **skipped** each one: nothing was reclaimed on it
+    /// and it was left in place for a human to repair or refile. The rest of the sweep ran as
+    /// usual, and `reclaimed` is what it deleted. An entry that GC has revoked, or that changed
+    /// after the sweep read it, is left as it now is and is in neither list: that is no fault.
     UnreadablePendingEntries {
         /// The chunk ids whose expired leases the sweep reclaimed and committed.
         reclaimed: Vec<ChunkId>,
-        /// Each skipped entry's key, as the store spells it, with the reason its value was
+        /// Each skipped entry's key, as the store spells it, with the reason the entry was
         /// refused.
-        skipped: Vec<(Vec<u8>, crate::multipart::RecordError)>,
+        skipped: Vec<(Vec<u8>, RecordError)>,
     },
 }
 
@@ -997,7 +1074,7 @@ impl std::fmt::Display for WriteError {
             WriteError::UnreadablePendingEntries { reclaimed, skipped } => {
                 write!(
                     f,
-                    "lease sweep skipped {} pending-ledger value(s) it could not read as an \
+                    "lease sweep skipped {} pending-ledger row(s) it could not read as an \
                      ordinary lease, leaving each in place",
                     skipped.len()
                 )?;
