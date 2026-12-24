@@ -541,8 +541,26 @@ use std::sync::{Arc as StdArc, Mutex};
 
 /// A `MakeWriter` that appends every line into a shared buffer, so a test can read back
 /// exactly what the subscriber emitted — the only way to prove a log row EXISTS.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Capture(StdArc<Mutex<Vec<u8>>>);
+
+impl Default for Capture {
+    /// Also installs a process-wide subscriber that records nothing (#988).
+    ///
+    /// `tracing` caches per callsite, for the whole process, whether anyone is interested.
+    /// A test here runs beside tests with no subscriber; if one of those reaches a callsite
+    /// first, the callsite can be cached as disabled and this test captures an empty log.
+    /// With an interested global default, a thread without its own subscriber can no longer
+    /// cache that answer. Each test's thread-scoped subscriber still takes precedence.
+    fn default() -> Self {
+        static GLOBAL: std::sync::Once = std::sync::Once::new();
+        GLOBAL.call_once(|| {
+            tracing::subscriber::set_global_default(tracing_subscriber::registry())
+                .expect("no other global subscriber in this test binary");
+        });
+        Self(StdArc::default())
+    }
+}
 
 impl Capture {
     fn contents(&self) -> String {
