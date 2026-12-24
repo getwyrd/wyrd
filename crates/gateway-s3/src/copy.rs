@@ -40,6 +40,7 @@ use crate::object::{
 use crate::request_id::RequestId;
 use crate::routing::{percent_decode_strict, DecodedQuery};
 use crate::sigv4;
+use crate::write_condition::write_condition;
 use crate::AppState;
 
 /// The header that makes an object PUT a copy, naming the object to copy.
@@ -61,8 +62,6 @@ const DATE_CONDITIONS: [(&str, &str); 2] = [
     (IF_MODIFIED_SINCE, IF_NONE_MATCH),
     (IF_UNMODIFIED_SINCE, IF_MATCH),
 ];
-/// The preconditions on the destination, none of which this gateway serves.
-const DESTINATION_CONDITIONS: [&str; 3] = ["if-match", "if-none-match", "if-unmodified-since"];
 /// Whether the destination takes the source's metadata (`COPY`) or the request's (`REPLACE`).
 const METADATA_DIRECTIVE: &str = "x-amz-metadata-directive";
 
@@ -102,12 +101,10 @@ pub(crate) async fn copy_object<G>(
 where
     G: ObjectGateway,
 {
-    // Conditions on the destination would have to hold at the commit, which takes none. Served
-    // without them, a copy asked to spare an existing object would overwrite it.
-    if let Some(name) = DESTINATION_CONDITIONS
-        .into_iter()
-        .find(|name| headers.contains_key(*name))
-    {
+    // Conditions on the destination would have to hold at the commit, which takes none yet
+    // (`write_condition`). Served without them, a copy asked to spare an existing object would
+    // overwrite it.
+    if let Some(name) = write_condition(headers) {
         return error_response(
             request_id,
             StatusCode::NOT_IMPLEMENTED,
