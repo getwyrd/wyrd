@@ -71,7 +71,7 @@
 
 mod staged;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use wyrd_core::metadata::{
     self, rows_under, value_at, ChunkMapError, ChunkRef, EcScheme, InodeId, InodeRecord, InodeState,
@@ -599,9 +599,52 @@ struct Reading {
     /// named and counted exactly ONCE PER OBJECT: two obligations inside one damaged object are
     /// one name, not two.
     contained: BTreeSet<Vec<u8>>,
+    /// Every queued chunk more than one committed reference names, with all of them, the acting
+    /// one first (#700). Reported, never acted on: [`Self::sites`] alone decides the repair.
+    /// Ordered, so a pass reports them in one stable order.
+    duplicates: BTreeMap<ChunkId, Claims>,
+}
+
+/// The committed references to one chunk that more than one names.
+struct Claims {
+    /// How many references were met, the ones not named below included.
+    references: usize,
+    /// The first [`MAX_NAMED_CLAIMS`] of them, as [`claim_name`] spells each.
+    named: Vec<String>,
+}
+
+/// How many references one duplicate report names. A bound on the line and on what a pass holds,
+/// not on the detection: [`Claims::references`] counts them all.
+const MAX_NAMED_CLAIMS: usize = 8;
+
+/// One committed reference to a chunk, for the operator: the object's key, then the first object
+/// byte the chunk covers there, so an object naming one chunk twice reads as two references.
+/// `None` is a reference past the point where the object's chunk lengths leave `u64`.
+fn claim_name(key: &[u8], byte_offset: Option<u64>) -> String {
+    let object = object_name(key);
+    match byte_offset {
+        Some(at) => format!("{object}@{at}"),
+        None => format!("{object}@overflow"),
+    }
 }
 
 impl Reading {
+    /// Record a further committed reference to a chunk this reading already has a site for.
+    fn duplicate(&mut self, chunk: ChunkId, key: &[u8], byte_offset: Option<u64>) {
+        let Some(site) = self.sites.get(&chunk) else {
+            return;
+        };
+        let first = &self.objects[site.object].key;
+        let claims = self.duplicates.entry(chunk).or_insert_with(|| Claims {
+            references: 1,
+            named: vec![claim_name(first, Some(site.byte_offset))],
+        });
+        claims.references += 1;
+        if claims.named.len() < MAX_NAMED_CLAIMS {
+            claims.named.push(claim_name(key, byte_offset));
+        }
+    }
+
     /// Contain one committed object this reading could not read: name it for the operator
     /// where it was first met, and record that the reading now has a hole in it.
     fn contain(&mut self, key: &[u8], fault: &str) {
@@ -616,6 +659,8 @@ impl Reading {
 /// built from and conditioned on, held ONCE for the whole pass. Flat or segmented alike: the
 /// placement move ([`metadata::repoint_chunk`]) addresses either.
 struct Object {
+    /// The row's own key, as scanned: what a duplicate report names the object by.
+    key: Vec<u8>,
     /// Parsed from the scanned key, exactly as the per-obligation scan this walk replaces
     /// parsed it; the repair CASes under a key re-derived from it. A FLAT row under a
     /// non-canonical spelling would then be read at one key and written at another — real,
@@ -635,8 +680,8 @@ struct Object {
 /// own committed reference. The only per-obligation material, and O(1) in the object's size.
 ///
 /// This is the **first** committed reference in key order — the same one reference the base's
-/// own scan chose (a duplicate committed id is #700's), so a queued chunk gets ONE plan however
-/// many committed maps name it.
+/// own scan chose, so a queued chunk gets ONE plan however many committed maps name it. Any
+/// further reference is reported ([`emit_duplicate_references`]), not repaired (#700).
 #[derive(Clone)]
 struct Site {
     /// Index into [`Reading::objects`] — the ONE snapshot of that object.
@@ -680,9 +725,29 @@ struct Site {
 /// `meta.scan(b"inode:")` has always followed. It is fail-closed either way: an error there
 /// either propagates or contains the object — it is never read as "this object owns no
 /// chunks".
+///
+/// **A chunk more than one committed reference names is reported, and the first is still the one
+/// repaired** (#700). Chunk ids are minted, never shared, so a second reference is damage for a
+/// human. It changes nothing else: withholding the repair or the certification would need a way
+/// out once the duplicate is found, and no operator tooling can give one yet (#694). Reported
+/// once per chunk when the walk ends, however it ends, so one line holds every reference met.
+/// An object the walk could not read may name the chunk too; that object is named as unreadable.
 async fn read_committed(meta: &dyn MetadataStore, queue: &[ChunkId]) -> Result<Reading> {
-    let owed: HashSet<ChunkId> = queue.iter().copied().collect();
     let mut reading = Reading::default();
+    let walked = walk_committed(meta, queue, &mut reading).await;
+    for (&chunk, claims) in &reading.duplicates {
+        emit_duplicate_references(chunk, claims);
+    }
+    walked.map(|()| reading)
+}
+
+/// The walk [`read_committed`] makes, into `reading`.
+async fn walk_committed(
+    meta: &dyn MetadataStore,
+    queue: &[ChunkId],
+    reading: &mut Reading,
+) -> Result<()> {
+    let owed: HashSet<ChunkId> = queue.iter().copied().collect();
     for (key, value) in rows_under(meta, b"inode:").await? {
         // The record's own bytes are already in hand, so a decode failure is THIS object's
         // fault and no store's, and so is a value the store refuses to return — contained, and
@@ -747,10 +812,15 @@ async fn read_committed(meta: &dyn MetadataStore, queue: &[ChunkId]) -> Result<R
         for chunk in resolved.chunks.iter() {
             let at = byte_offset;
             byte_offset = at.and_then(|at| at.checked_add(chunk.len));
-            // Nothing is owed on this chunk, or an earlier object in key order already claimed
-            // it: the FIRST committed reference wins, exactly the one the base's own scan
-            // chose.
-            if !owed.contains(&chunk.id) || reading.sites.contains_key(&chunk.id) {
+            // Nothing is owed on this chunk.
+            if !owed.contains(&chunk.id) {
+                continue;
+            }
+            // An earlier reference in key order already claimed it: the FIRST committed
+            // reference wins, exactly the one the base's own scan chose, and this one is
+            // reported (#700).
+            if reading.sites.contains_key(&chunk.id) {
+                reading.duplicate(chunk.id, &key, at);
                 continue;
             }
             let Some(inode_id) = inode_id else {
@@ -767,6 +837,7 @@ async fn read_committed(meta: &dyn MetadataStore, queue: &[ChunkId]) -> Result<R
             };
             let object = *object.get_or_insert_with(|| {
                 reading.objects.push(Object {
+                    key: key.clone(),
                     inode_id,
                     prior: resolved.record.as_ref().clone(),
                 });
@@ -780,7 +851,7 @@ async fn read_committed(meta: &dyn MetadataStore, queue: &[ChunkId]) -> Result<R
             reading.sites.insert(chunk.id, site);
         }
     }
-    Ok(reading)
+    Ok(())
 }
 
 /// The outcome of assessing one queued obligation.
@@ -1554,6 +1625,24 @@ fn emit_unresolvable(object: &str, fault: &str) {
         inode = %object,
         fault = %fault,
         "reconstruction could not read a committed object's chunk map; this pass drains NOTHING and certifies NOTHING until that record is repaired — operator signal",
+    );
+}
+
+/// Emit a queued chunk that **more than one committed reference** names (#700), one line per
+/// chunk with every reference in it ([`claim_name`]), the first being the one this pass acts on.
+/// NEEDS-HUMAN: a repair moves the first reference's placement and drains the obligation, while
+/// the others still name the lost fragment. Queued again, the chunk is judged by the first
+/// reference again, now whole, and drained: the others are never repaired. The line comes back
+/// on every pass the chunk is queued for.
+fn emit_duplicate_references(chunk: ChunkId, claims: &Claims) {
+    tracing::warn!(monotonic_counter.reconstruction_duplicate_chunk_references = 1_u64);
+    tracing::warn!(
+        target: "wyrd.custodian.reconstruction.audit",
+        action = "duplicate-chunk-reference",
+        chunk = %wyrd_traits::chunk_hex(chunk),
+        references = claims.references,
+        named = %claims.named.join(", "),
+        "more than one committed reference names a chunk owed a repair; only the first is acted on; NEEDS-HUMAN",
     );
 }
 

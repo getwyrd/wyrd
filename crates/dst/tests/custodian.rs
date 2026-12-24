@@ -8765,7 +8765,269 @@ async fn prop_gc_expired_lease_reclaim_reaches_both_outcomes() {
     }
 }
 
-// ---- property 23: two orphan-identity laps race over a lap record the store refuses to return,
+// ---- property 23: core's expiry sweep races a GC pass that revokes the same leases (#1298) ----
+//
+// GC revokes an expired lease before it deletes any of the chunk's bytes, and keeps the revoked
+// entry until the last of them is gone: until then the entry may be the only record naming what is
+// left. `write::sweep_expired_leases` deletes expired entries too, so the two race for one entry,
+// each from the bytes it read. Whichever commits first has it: a lease the sweep deleted is one GC
+// loses, and a lease GC revoked keeps its entry, whether the sweep read it before or after.
+//
+// The per-pass legs in `crates/custodian/tests/gc_revoked_lease_sweep.rs` land the revocation at a
+// scripted point. Here the sweep is a concurrent task over the simulated-TiKV model, whose locks
+// GC's commit can meet too. A planted `retire:bytes:` row holds the pass, so it revokes and
+// reclaims nothing; once the hold is gone, the next pass must still find what it revoked.
+
+/// Three crashed writes, one fragment each, chunk `i` on server `i`.
+const SWEPT_CHUNKS: [ChunkId; 3] = [0x12980, 0x12981, 0x12982];
+/// Every lease's expiry, and the instant the sweep and every pass run at.
+const SWEPT_EXPIRY: u64 = 1_000;
+const SWEPT_HOLD: &[u8] = b"retire:bytes:held";
+/// How far into the run the sweep starts, and how long its read takes to be carried back to it, in
+/// simulated milliseconds. A pass revokes about 4 in: a hop for its first read, one for the
+/// leases, two for its commit. So these span a sweep that has the leases before the pass, one that
+/// reads them before the revocation and commits after it, and one that reads them revoked; the
+/// coverage leg proves all three are reached.
+const SWEPT_DELAY_SPAN: u32 = 6;
+const SWEPT_REPLY_SPAN: u32 = 6;
+
+/// One observation at the store seam, in the order the simulation produced them. Keys are kept as
+/// text: every key in this run is ASCII, and a failure message stays readable.
+#[derive(Clone, Debug)]
+enum SweptEvent {
+    /// The pass's read of the leases was answered.
+    PassRead,
+    /// The sweep's read of the leases was answered.
+    SweepRead,
+    /// A commit of the pass landed, writing these `pending:` entries: their revocation.
+    Revoked(Vec<(String, Bytes)>),
+    /// A commit of the sweep was answered.
+    SweepCommit(CommitOutcome),
+}
+
+/// One side's handle on the store: every call forwarded, what it did to the leases logged.
+/// Instance state only (ADR-0035).
+struct SweptTap {
+    inner: Arc<SimTikvMetadataStore>,
+    log: Arc<Mutex<Vec<SweptEvent>>>,
+    /// How long the sweep's read takes to be carried back; `None` on the pass's handle.
+    sweep_reply: Option<u64>,
+}
+
+#[async_trait]
+impl MetadataStore for SweptTap {
+    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        self.inner.get(key).await
+    }
+
+    async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+        let items = self.inner.scan(prefix).await?;
+        if prefix == b"pending:" {
+            self.log.lock().unwrap().push(match self.sweep_reply {
+                Some(_) => SweptEvent::SweepRead,
+                None => SweptEvent::PassRead,
+            });
+            // Zero means now: see `RESTORE_NEMESIS_SPAN`.
+            if let Some(reply) = self.sweep_reply.filter(|&reply| reply > 0) {
+                madsim::time::sleep(Duration::from_millis(reply)).await;
+            }
+        }
+        Ok(items)
+    }
+
+    async fn scan_page(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<wyrd_traits::ScanPage> {
+        self.inner.scan_page(prefix, after, limit).await
+    }
+
+    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+        let leases = batch
+            .puts
+            .iter()
+            .filter(|(key, _)| key.starts_with(b"pending:"));
+        let revoked: Vec<_> = leases
+            .map(|(key, value)| (String::from_utf8_lossy(key).into_owned(), value.clone()))
+            .collect();
+        let outcome = self.inner.commit(batch).await?;
+        let mut log = self.log.lock().unwrap();
+        if self.sweep_reply.is_some() {
+            log.push(SweptEvent::SweepCommit(outcome));
+        } else if outcome == CommitOutcome::Committed && !revoked.is_empty() {
+            log.push(SweptEvent::Revoked(revoked));
+        }
+        Ok(outcome)
+    }
+}
+
+/// One run: a held GC pass at the leases' expiry while the sweep starts `delay_millis` in, its read
+/// carried back over `reply_millis`. Asserts that every lease went to exactly one side, that each
+/// one the pass revoked keeps its entry as GC wrote it, and that the next pass, no longer held,
+/// deletes its fragment and then the entry. Returns what each side did.
+async fn sweep_races_a_revocation(delay_millis: u64, reply_millis: u64) -> Vec<SweptEvent> {
+    let d = servers();
+    let store = Arc::new(SimTikvMetadataStore::new());
+    let expired = PendingEntry {
+        lease_expiry_millis: SWEPT_EXPIRY,
+        owner: None,
+        staged: None,
+    };
+    for (server, chunk) in d.iter().zip(SWEPT_CHUNKS) {
+        let bytes = Bytes::from_static(b"leased");
+        server
+            .put_fragment(frag_of(chunk), bytes, None)
+            .await
+            .unwrap();
+        metadata::put_pending(&*store, chunk, &expired)
+            .await
+            .unwrap();
+    }
+    let hold = WriteBatch::new().put(SWEPT_HOLD, Bytes::from_static(b"owed"));
+    assert_eq!(store.commit(hold).await.unwrap(), CommitOutcome::Committed);
+
+    let log: Arc<Mutex<Vec<SweptEvent>>> = Arc::default();
+    let sweep = madsim::task::spawn({
+        let tap = SweptTap {
+            inner: Arc::clone(&store),
+            log: Arc::clone(&log),
+            sweep_reply: Some(reply_millis),
+        };
+        async move {
+            if delay_millis > 0 {
+                madsim::time::sleep(Duration::from_millis(delay_millis)).await;
+            }
+            write::sweep_expired_leases(&tap, SWEPT_EXPIRY).await
+        }
+    });
+
+    let coord = MemCoordination::new();
+    let (zone, custodian) = elect(&coord, "zone-gc-swept-lease").await;
+    let slow: Vec<SlowDServer<'_>> = d.iter().map(SlowDServer).collect();
+    let fleet: Vec<(DServerId, &dyn ChunkStore)> = (0..)
+        .zip(&slow)
+        .map(|(id, server)| (id, server as &dyn ChunkStore))
+        .collect();
+    let tap = SweptTap {
+        inner: Arc::clone(&store),
+        log: Arc::clone(&log),
+        sweep_reply: None,
+    };
+    let ctx = GcContext {
+        meta: &tap,
+        fleet: &fleet,
+        grace_window_millis: 50,
+        expired_pending: ExpiredPendingPolicy::Reclaim,
+    };
+    let pass = || {
+        reconcile_step(
+            &zone,
+            &custodian,
+            Some(&ctx),
+            None,
+            None,
+            None,
+            None,
+            SWEPT_EXPIRY,
+        )
+    };
+    pass().await.expect("nothing faults the held pass");
+    let swept = sweep
+        .await
+        .expect("the sweep ran to completion")
+        .expect("a lease the sweep lost to GC is no fault");
+    let events = log.lock().unwrap().clone();
+    let run = format!("sweep {delay_millis} ms in, its read {reply_millis} ms back: {events:?}");
+
+    let mut revoked = BTreeMap::new();
+    for event in &events {
+        if let SweptEvent::Revoked(entries) = event {
+            revoked.extend(entries.iter().cloned());
+        }
+    }
+    for (server, chunk) in d.iter().zip(SWEPT_CHUNKS) {
+        let entry = format!("pending:{chunk}");
+        assert!(
+            server.get_fragment(frag_of(chunk)).await.unwrap().is_some(),
+            "the held pass reclaimed a fragment of chunk {chunk} ({run})"
+        );
+        assert_eq!(
+            store.get(entry.as_bytes()).await.unwrap().as_ref(),
+            revoked.get(&entry),
+            "the entry of chunk {chunk} is not as GC left it: a revoked one stays exactly as \
+             written, and one GC never revoked is the sweep's ({run})"
+        );
+        assert_eq!(
+            swept.contains(&chunk),
+            !revoked.contains_key(&entry),
+            "the sweep reports the leases it deleted, and no revoked one: {swept:?} ({run})"
+        );
+    }
+
+    // The hold is gone: the next pass finds every chunk GC revoked, by its entry alone.
+    let end_hold = WriteBatch::new().delete(SWEPT_HOLD);
+    let ended = store.commit(end_hold).await.unwrap();
+    assert_eq!(ended, CommitOutcome::Committed);
+    pass().await.expect("nothing faults the next pass");
+    for (server, chunk) in d.iter().zip(SWEPT_CHUNKS) {
+        let entry = format!("pending:{chunk}");
+        if revoked.contains_key(&entry) {
+            let left = server.get_fragment(frag_of(chunk)).await.unwrap();
+            let named = store.get(entry.as_bytes()).await.unwrap();
+            assert_eq!(
+                (left, named),
+                (None, None),
+                "GC did not finish the revoked chunk {chunk} ({run})"
+            );
+        }
+    }
+    events
+}
+
+/// The campaign leg: the seed picks when the sweep starts and how long its read is in flight, so 50
+/// seeds sweep the schedule space around the pass's read of the leases and its revocation.
+async fn prop_expiry_sweep_never_deletes_a_revoked_lease(rng: &mut ChaCha8Rng) {
+    let delay = u64::from(rng.next_u32() % (SWEPT_DELAY_SPAN + 1));
+    let reply = u64::from(rng.next_u32() % (SWEPT_REPLY_SPAN + 1));
+    sweep_races_a_revocation(delay, reply).await;
+}
+
+/// **Each order of the two commits is genuinely REACHED.** Walks both spans whole, asserting the
+/// property at every point, then asserts that in some run the revocation landed between the sweep's
+/// read and its commit, in some run before that read, and in some run the sweep's commit won over a
+/// pass that had read the leases as expired.
+async fn prop_expiry_sweep_reaches_every_order_with_a_revocation() {
+    let (mut between, mut before_the_read, mut sweep_first) = (0, 0, 0);
+    for delay in 0..=u64::from(SWEPT_DELAY_SPAN) {
+        for reply in 0..=u64::from(SWEPT_REPLY_SPAN) {
+            let events = sweep_races_a_revocation(delay, reply).await;
+            let at = |wanted: fn(&SweptEvent) -> bool| events.iter().position(wanted);
+            let read = at(|event| matches!(event, SweptEvent::SweepRead));
+            let pass_read = at(|event| matches!(event, SweptEvent::PassRead));
+            let revoked = at(|event| matches!(event, SweptEvent::Revoked(_)));
+            let answered = at(|event| matches!(event, SweptEvent::SweepCommit(_)));
+            let won =
+                at(|event| matches!(event, SweptEvent::SweepCommit(CommitOutcome::Committed)));
+            let in_order = |a: Option<usize>, b: Option<usize>| a.is_some() && b.is_some() && a < b;
+            between += usize::from(in_order(read, revoked) && in_order(revoked, answered));
+            before_the_read += usize::from(in_order(revoked, read));
+            sweep_first += usize::from(revoked.is_none() && in_order(pass_read, won));
+        }
+    }
+    assert!(
+        between > 0,
+        "no revocation landed between the sweep's read and its commit"
+    );
+    assert!(before_the_read > 0, "no sweep read a revoked lease");
+    assert!(
+        sweep_first > 0,
+        "the sweep never won over a pass that had read the leases"
+    );
+}
+
+// ---- property 24: two orphan-identity laps race over a lap record the store refuses to return,
 //      with a restore landing among them (#1281) ----
 //
 // A cleanup pass begins a lap by replacing the lap record it read, under a precondition on those
@@ -9128,7 +9390,7 @@ mod lap_rows {
     }
 }
 
-// ---- property 24: a committed move races the writer that replaces or clears the mark it vacates,
+// ---- property 25: a committed move races the writer that replaces or clears the mark it vacates,
 //      which the store refused to return to it (#1281) ----
 //
 // A move marks the position it vacates under a precondition on the mark it read there. A mark the
@@ -13770,6 +14032,18 @@ dst_campaign_test! {
 }
 
 dst_campaign_test! {
+    async fn expiry_sweep_never_deletes_a_revoked_lease() {
+        prop_expiry_sweep_never_deletes_a_revoked_lease(&mut rand_seed()).await;
+    }
+}
+
+dst_campaign_test! {
+    async fn expiry_sweep_reaches_every_order_with_a_revocation() {
+        prop_expiry_sweep_reaches_every_order_with_a_revocation().await;
+    }
+}
+
+dst_campaign_test! {
     async fn reaper_x60_progress_reads_source_first() {
         reaper_rows::prop_x60_progress_reads_source_first(&mut rand_seed()).await;
     }
@@ -14020,6 +14294,7 @@ dst_replay_test! {
             completing_reaper_rows::prop_every_completing_exit_cut_never_strands(&mut rng).await;
             prop_telemetry_provider_released_by_its_last_owner(&mut rng).await;
             prop_gc_expired_lease_reclaim_never_outruns_a_pinned_batch(&mut rng).await;
+            prop_expiry_sweep_never_deletes_a_revoked_lease(&mut rng).await;
             lap_rows::prop_two_laps_race_over_a_refused_record(&mut rng).await;
             vacated_rows::prop_a_refused_vacated_mark_never_costs_the_grace(&mut rng).await;
         }
