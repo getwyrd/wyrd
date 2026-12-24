@@ -74,7 +74,7 @@ mod staged;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use wyrd_core::metadata::{
-    self, ChunkMapError, ChunkRef, EcScheme, InodeId, InodeRecord, InodeState,
+    self, rows_under, value_at, ChunkMapError, ChunkRef, EcScheme, InodeId, InodeRecord, InodeState,
 };
 use wyrd_core::placement::{FailureDomain, Topology};
 use wyrd_core::write::encode_ec_fragment;
@@ -683,16 +683,16 @@ struct Site {
 async fn read_committed(meta: &dyn MetadataStore, queue: &[ChunkId]) -> Result<Reading> {
     let owed: HashSet<ChunkId> = queue.iter().copied().collect();
     let mut reading = Reading::default();
-    for (key, value) in meta.scan(b"inode:").await? {
+    for (key, value) in rows_under(meta, b"inode:").await? {
         // The record's own bytes are already in hand, so a decode failure is THIS object's
-        // fault and no store's — contained, and conservatively WITHOUT first asking whether
-        // the record was committed: reading `state` out of bytes that will not decode needs a
-        // lenient peek, and this loop holds the ADR-0010 boundary of `traits` / `core` /
-        // `tracing` and owns no decoder of its own to do it with.
-        let record: InodeRecord = match metadata::decode(&value) {
+        // fault and no store's, and so is a value the store refuses to return — contained, and
+        // conservatively WITHOUT first asking whether the record was committed: reading `state` out
+        // of bytes that will not decode needs a lenient peek, and this loop holds the ADR-0010
+        // boundary of `traits` / `core` / `tracing` and owns no decoder of its own to do it with.
+        let record: InodeRecord = match value.decoded(metadata::decode) {
             Ok(record) => record,
             Err(fault) => {
-                reading.contain(&key, &fault.to_string());
+                reading.contain(&key, &fault);
                 continue;
             }
         };
@@ -1328,7 +1328,8 @@ async fn repair_chunk(
     // adopt in the commit that repoints the placement and drains the obligation. A crash at any
     // point leaves only collectable garbage — each written fragment under its pre-mark, or on a
     // position the placement still names — never a torn chunk (`0005:277`), and no mark on a
-    // named position.
+    // named position. A vacated mark the store refuses to return is settled after that commit, and
+    // a crash before then is the one exception ([`premark`]'s module doc).
     let repoint = batch.delete(repair::repair_key(chunk_id));
     // PRE-MARK every destination before anything is written — a fragment rebuilt in place gets
     // none, and its position's stale mark, if any, is deleted instead. A lost precondition is a
@@ -1361,7 +1362,13 @@ async fn repair_chunk(
     // stays under its pre-mark, or on a position the placement still names; the obligation stays
     // queued for the next pass, and the pass does not certify over it ([`lost`]).
     if premarked
-        .adopt(ctx.meta, ctx.clock, repoint, &destinations)
+        .adopt(
+            ctx.meta,
+            ctx.clock,
+            repoint,
+            &destinations,
+            emit_vacated_mark_left,
+        )
         .await?
     {
         return Ok(RepairOutcome::Committed);
@@ -1401,10 +1408,11 @@ async fn lost(
 /// Whether the object's root still holds exactly the generation the move was planned from —
 /// the same bytes [`metadata::repoint_chunk`]'s root pin would require, read fresh. A store
 /// fault is the pass's, not the object's, and ends it. The read is bounded as every other
-/// metadata read in the pass is: by the `MetadataStore` implementation (#508/#636).
+/// metadata read in the pass is: by the `MetadataStore` implementation (#508/#636). A root the
+/// store refuses to return holds other bytes than those.
 async fn still_current(meta: &dyn MetadataStore, object: &Object) -> Result<bool> {
-    let current = meta.get(&metadata::inode_key(object.inode_id)).await?;
-    Ok(current.as_deref() == Some(&metadata::encode(&object.prior)[..]))
+    let current = value_at(meta, &metadata::inode_key(object.inode_id)).await?;
+    Ok(current.is_some_and(|current| current.is(&metadata::encode(&object.prior))))
 }
 
 fn parse_inode_key(key: &[u8]) -> Option<InodeId> {
@@ -1661,6 +1669,34 @@ fn emit_destination_passed_over(
                 "a committed repair passed over a destination whose orphan mark it cannot read; the mark is left in place and another position is chosen, or the repair waits — NEEDS-HUMAN",
             );
         }
+    }
+}
+
+/// Emit the `orphan:` mark at a position a committed repair has just vacated that the store refused
+/// to return and the repair left ([`premark::MarkLeft`]) on the same seam: the chunk is repaired,
+/// and the mark is left as it is — NEEDS-HUMAN. The same action strings rebalance publishes.
+fn emit_vacated_mark_left(dserver: DServerId, frag: FragmentId, left: &premark::MarkLeft) {
+    let chunk = wyrd_traits::chunk_hex(frag.chunk);
+    let mark = object_name(&metadata::orphan_key(dserver, frag));
+    match left {
+        premark::MarkLeft::Unreadable(fault) => tracing::warn!(
+            target: "wyrd.custodian.reconstruction.audit",
+            action = "unreadable-vacated-mark",
+            chunk = %chunk,
+            mark = %mark,
+            fault = %fault,
+            "a committed repair vacated a position whose orphan mark it cannot read; the mark is \
+             left in place, and any bytes there are kept until it is repaired — NEEDS-HUMAN",
+        ),
+        premark::MarkLeft::Unsettled(fault) => tracing::warn!(
+            target: "wyrd.custodian.reconstruction.audit",
+            action = "unsettled-vacated-mark",
+            chunk = %chunk,
+            mark = %mark,
+            fault = %fault,
+            "a committed repair vacated a position and could not mark it afresh; GC may reclaim any \
+             bytes there inside their grace, or keep them for ever — NEEDS-HUMAN",
+        ),
     }
 }
 

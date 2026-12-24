@@ -103,8 +103,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use wyrd_core::metadata::{
-    self, parse_seg_key, seg_range_prefix, ChunkMapError, InodeRecord, InodeState,
-    MalformedPlacement, SegmentGroup, SegmentRecord,
+    self, parse_seg_key, rows_under, seg_range_prefix, value_at, ChunkMapError, InodeRecord,
+    InodeState, MalformedPlacement, SegmentGroup, SegmentRecord, StoredValue,
 };
 use wyrd_core::multipart::abort::fence_batch;
 use wyrd_core::multipart::{
@@ -975,14 +975,22 @@ pub async fn reconcile_after_restore(
 /// only once that commit is **acknowledged** — the pass's first write, ahead of every mark and
 /// fence.
 ///
-/// Anything else ends the pass here, having written nothing else: a record that will not decode
-/// or has no next generation ([`FenceGenerationFault`]), a `Conflict` (it changed under the
-/// pass), and an `Err`. An unknown outcome is that `Err` whether or not it applied
-/// (`crates/traits/src/lib.rs:204-247`): until the pass knows its not-complete record landed, a
-/// fence it ran could run under the `complete` a restored image carried. Its read's and commit's
-/// awaits are bounded by the `MetadataStore` implementation (#508/#636), as the fence's are.
+/// Anything else ends the pass here, having written nothing else: a record that will not decode,
+/// that the store refuses to return, or that has no next generation ([`FenceGenerationFault`]), a
+/// `Conflict` (it changed under the pass), and an `Err`. An unknown outcome is that `Err` whether
+/// or not it applied (`crates/traits/src/lib.rs:204-247`): until the pass knows its not-complete
+/// record landed, a fence it ran could run under the `complete` a restored image carried. Its
+/// read's and commit's awaits are bounded by the `MetadataStore` implementation (#508/#636), as the
+/// fence's are.
 async fn open_generation(meta: &dyn MetadataStore) -> Result<FenceGeneration> {
-    let read = meta.get(MPUFENCE_KEY).await?;
+    let read = match value_at(meta, MPUFENCE_KEY).await? {
+        None => None,
+        Some(StoredValue::Read(bytes)) => Some(bytes),
+        Some(StoredValue::Refused(refused)) => {
+            let fault = refused.to_string();
+            return Err(generation_fault(FenceGenerationFault::Unreadable { fault }));
+        }
+    };
     let prior = match read.as_deref().map(decode_fence_generation).transpose() {
         Ok(prior) => prior,
         Err(fault) => {
@@ -1098,11 +1106,11 @@ async fn fence_open_sessions(meta: &dyn MetadataStore, report: &mut RestoreRepor
 async fn fence_session(
     meta: &dyn MetadataStore,
     key: &[u8],
-    read: &[u8],
+    value: &StoredValue,
     report: &mut RestoreReport,
 ) -> Result<()> {
     let session = object_name(key);
-    let fence = match plan_fence(key, read) {
+    let fence = match plan_fence(key, value) {
         Ok(Plan::Fence(fence)) => *fence,
         Ok(Plan::Fenced(upload, group)) => {
             return recheck_fenced(meta, &session, &upload, &group, report).await;
@@ -1119,7 +1127,7 @@ async fn fence_session(
         .map(RetireObligation::key)
         .collect();
     // The one teardown fence batch builder, shared with the client Abort (#895).
-    let batch = fence_batch(key, read, &fence.session, &fence.obligations);
+    let batch = fence_batch(key, fence.read, &fence.session, &fence.obligations);
     match meta.commit(batch).await {
         Ok(CommitOutcome::Committed) => {
             let named: Vec<String> = keys.iter().map(|at| object_name(at)).collect();
@@ -1132,12 +1140,13 @@ async fn fence_session(
         Ok(CommitOutcome::Conflict) => {
             // Which precondition lost is read afresh, once: a token is minted once
             // (`0016:358-373`), so a taken key is damage a retry cannot settle.
-            let cause = if meta.get(key).await?.as_deref() != Some(read) {
+            let now = value_at(meta, key).await?;
+            let cause = if !now.is_some_and(|now| now.is(fence.read)) {
                 SessionUnsettled::ChangedUnderPass
             } else {
                 let mut cause = SessionUnsettled::LostConflict;
                 for taken in &keys {
-                    if meta.get(taken).await?.is_some() {
+                    if value_at(meta, taken).await?.is_some() {
                         let key = object_name(taken);
                         cause = SessionUnsettled::ObligationKeyTaken { key };
                         break;
@@ -1157,9 +1166,9 @@ async fn fence_session(
 }
 
 /// What the fence does with one listed session ([`plan_fence`]).
-enum Plan {
+enum Plan<'v> {
     /// Commit this fence.
-    Fence(Box<Fence>),
+    Fence(Box<Fence<'v>>),
     /// `Aborting@E'`: nothing to write, but see [`recheck_fenced`] for its own group at `E'-1`.
     Fenced(UploadId, SegmentGroup),
     /// `Completed`, or `Aborting@0`: it can no longer publish, and no attempt is owed.
@@ -1167,21 +1176,27 @@ enum Plan {
 }
 
 /// One session's teardown, and for a `Completing` one the attempt to check once it lands.
-struct Fence {
+struct Fence<'v> {
+    /// The session's record as listed: what the fence's commit requires.
+    read: &'v [u8],
     session: SessionRecord,
     obligations: Vec<RetireObligation>,
     attempt: Option<(UploadId, SegmentGroup)>,
 }
 
-/// What to do with the session read as (`key`, `read`), or why it cannot be fenced.
-fn plan_fence(key: &[u8], read: &[u8]) -> std::result::Result<Plan, SessionUnsettled> {
+/// What to do with the session read as (`key`, `value`), or why it cannot be fenced: a value the
+/// store refused to return is one that does not decode.
+fn plan_fence<'v>(
+    key: &[u8],
+    value: &'v StoredValue,
+) -> std::result::Result<Plan<'v>, SessionUnsettled> {
     let upload = parse_mpu_key(key).map_err(|_| SessionUnsettled::KeyNamesNoUpload)?;
-    let record = decode_session_record(read).map_err(|fault| {
-        let fault = fault.to_string();
-        SessionUnsettled::ValueUndecodable { fault }
-    })?;
+    let (read, record) = value
+        .decoded_with_bytes(decode_session_record)
+        .map_err(|fault| SessionUnsettled::ValueUndecodable { fault })?;
     let fence = match record.state() {
         SessionState::Open {} => record.open_teardown(&upload).map(|teardown| Fence {
+            read,
             session: teardown.session().clone(),
             obligations: vec![teardown.obligation().clone()],
             attempt: None,
@@ -1190,6 +1205,7 @@ fn plan_fence(key: &[u8], read: &[u8]) -> std::result::Result<Plan, SessionUnset
             let group = record.attempt_segment_group();
             let teardown = record.completing_teardown(&upload);
             teardown.zip(group).map(|(teardown, group)| Fence {
+                read,
                 session: teardown.session().clone(),
                 obligations: vec![teardown.bytes().clone(), teardown.records().clone()],
                 attempt: Some((upload, group)),
@@ -1242,21 +1258,19 @@ async fn recheck_fenced(
         part,
     };
     let key = retire_key(RetireMode::Records, &token);
-    let Some(value) = meta.get(&key).await? else {
+    let Some(value) = value_at(meta, &key).await? else {
         let (left, _) = staged_page(meta, &seg_range_prefix(group), None).await?;
         if let Some((first, _)) = left.first() {
             unaccounted(report, session, object_name(first), SegmentFault::NoDeleter);
         }
         return Ok(());
     };
-    let fault = match decode_retire_obligation(&key, &value) {
+    let fault = match value.decoded(|value| decode_retire_obligation(&key, value)) {
         Ok((_, _, owed)) if owed.segments() == Some(group) && owed.parts().is_none() => {
             return check_attempt(meta, session, upload, group, report).await;
         }
         Ok(_) => SegmentFault::NotOfAttempt,
-        Err(fault) => SegmentFault::Undecodable {
-            fault: fault.to_string(),
-        },
+        Err(fault) => SegmentFault::Undecodable { fault },
     };
     unaccounted(report, session, object_name(&key), fault);
     Ok(())
@@ -1294,31 +1308,33 @@ async fn check_attempt(
 
 /// What is wrong with one record under the attempt's range, if anything. The range is the group's
 /// own `seg:<nonce>:<E>:`, so a key there that parses is one of the group's.
-fn segment_fault(key: &[u8], value: &[u8], held: &HashSet<ChunkId>) -> Option<SegmentFault> {
+fn segment_fault(key: &[u8], value: &StoredValue, held: &HashSet<ChunkId>) -> Option<SegmentFault> {
     if parse_seg_key(key).is_err() {
         return Some(SegmentFault::KeyNotOfGroup);
     }
-    match metadata::decode::<SegmentRecord>(value) {
+    match value.decoded(metadata::decode::<SegmentRecord>) {
         Ok(segment) => segment
             .chunks()
             .iter()
             .find(|chunk| !held.contains(&chunk.id))
             .map(|chunk| SegmentFault::ChunkInNoPart { chunk: chunk.id }),
-        Err(fault) => Some(SegmentFault::Undecodable {
-            fault: fault.to_string(),
-        }),
+        Err(fault) => Some(SegmentFault::Undecodable { fault }),
     }
 }
 
-/// Every chunk a `part:` record of `upload` holds. One that will not decode is skipped (the staged
-/// read names it): it can only make a chunk look held by no part, naming the session.
+/// Every chunk a `part:` record of `upload` holds. One that will not decode, or that the store
+/// refuses to return, is skipped (the staged read names it): it can only make a chunk look held by
+/// no part, naming the session.
 async fn part_chunks(meta: &dyn MetadataStore, upload: &UploadId) -> Result<HashSet<ChunkId>> {
     let (range, mut held) = (part_range(upload), HashSet::new());
     let mut after: Option<Vec<u8>> = None;
     loop {
         let (page, next) = staged_page(meta, &range, after.as_deref()).await?;
         for (key, value) in &page {
-            if let Ok(part) = parse_part_key(key).and_then(|_| decode_part_record(value)) {
+            if parse_part_key(key).is_err() {
+                continue;
+            }
+            if let Ok(part) = value.decoded(decode_part_record) {
                 held.extend(part.chunks().iter().map(|chunk| chunk.id));
             }
         }
@@ -1463,16 +1479,16 @@ async fn committed_chunks(meta: &dyn MetadataStore) -> Result<CommittedChunks> {
     let mut chunks = Vec::new();
     let mut malformed = BTreeMap::new();
     let mut unresolvable = BTreeMap::new();
-    for (key, value) in meta.scan(b"inode:").await? {
+    for (key, value) in rows_under(meta, b"inode:").await? {
         // The record's own bytes are in hand, so a decode failure is THIS object's fault and no
-        // store's — contained, and conservatively without first asking whether the record was
-        // committed (reading `state` out of bytes that will not decode needs a lenient peek
-        // this crate owns no decoder for; blocking until the record is repaired is the
-        // fail-closed direction).
-        let record: InodeRecord = match metadata::decode(&value) {
+        // store's, and so is a value the store refuses to return — contained, and conservatively
+        // without first asking whether the record was committed (reading `state` out of bytes that
+        // will not decode needs a lenient peek this crate owns no decoder for; blocking until the
+        // record is repaired is the fail-closed direction).
+        let record: InodeRecord = match value.decoded(metadata::decode) {
             Ok(record) => record,
             Err(fault) => {
-                unresolvable.insert(key.clone(), fault.to_string());
+                unresolvable.insert(key.clone(), fault);
                 continue;
             }
         };
@@ -1646,28 +1662,28 @@ struct PendingLedger {
     /// Chunk ids under a `pending:` key — a live lease's, **and** an unreadable entry's (held on
     /// the same terms; see [`RestoreReport::pending_unreadable`]).
     held: HashSet<ChunkId>,
-    /// The entries [`wyrd_core::metadata::decode_pending_entry`] refused, by escaped key, in
-    /// the store's own key order.
+    /// The entries [`wyrd_core::metadata::decode_pending_entry`] refused, or whose value the store
+    /// refused to return, by escaped key, in the store's own key order.
     unreadable: Vec<String>,
 }
 
 /// Chunk ids that still hold a `pending:` lease — an in-flight write, GC's business — read
 /// through the namespace's one decode entry point, as every other `pending:` reader is.
 ///
-/// A value that entry point refuses is not a lease this pass may reason from, and it is not
-/// nothing either: the key still names a chunk, and the entry may be a misfiled owned staging
-/// record protecting a write in flight. So its chunk is held as a live lease's would be, and the
-/// entry is named on the audit seam and in the report — never read as a valid lease on the
+/// A value that entry point refuses, or the store does, is not a lease this pass may reason from,
+/// and it is not nothing either: the key still names a chunk, and the entry may be a misfiled owned
+/// staging record protecting a write in flight. So its chunk is held as a live lease's would be,
+/// and the entry is named on the audit seam and in the report — never read as a valid lease on the
 /// strength of its key alone.
 async fn pending_chunks(meta: &dyn MetadataStore) -> Result<PendingLedger> {
     let mut ledger = PendingLedger {
         held: HashSet::new(),
         unreadable: Vec::new(),
     };
-    for (key, value) in meta.scan(b"pending:").await? {
-        if let Err(fault) = wyrd_core::metadata::decode_pending_entry(&value) {
+    for (key, value) in rows_under(meta, b"pending:").await? {
+        if let Err(fault) = value.decoded(metadata::decode_pending_entry) {
             let entry = object_name(&key);
-            emit_unreadable_pending(&entry, &fault.to_string());
+            emit_unreadable_pending(&entry, &fault);
             ledger.unreadable.push(entry);
         }
         if let Some(chunk) = parse_pending_chunk(&key) {

@@ -44,12 +44,12 @@ pub use pending::*;
 pub use resolve::*;
 pub use retirement::{Unretirable, UnretirableGeneration};
 pub use segmented::*;
-pub use stored_value::refused_rows;
+pub use stored_value::{
+    page_under, refused_rows, rows_under, value_at, RefusedValue, StoredRows, StoredValue,
+};
 
 pub(crate) use retirement::prove_retirable;
-pub(crate) use stored_value::{
-    page_under, refusal_of, rows_under, value_at, RefusedValue, StoredValue,
-};
+pub(crate) use stored_value::refusal_of;
 
 /// An inode identifier.
 pub type InodeId = u64;

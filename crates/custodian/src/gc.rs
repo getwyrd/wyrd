@@ -129,8 +129,9 @@ use bytes::Bytes;
 // `crate::gc::orphan_key` unchanged.
 pub(crate) use wyrd_core::metadata::orphan_key;
 use wyrd_core::metadata::{
-    self, decode_orphan_mark, encode_orphan_mark, parse_orphan_key, ChunkMapError, ChunkRef,
-    EcScheme, InodeRecord, InodeState, MalformedPlacement, OrphanMark, PendingEntry, ORPHAN_PREFIX,
+    self, decode_orphan_mark, encode_orphan_mark, page_under, parse_orphan_key, rows_under,
+    value_at, ChunkMapError, ChunkRef, EcScheme, InodeRecord, InodeState, MalformedPlacement,
+    OrphanMark, PendingEntry, StoredRows, StoredValue, ORPHAN_PREFIX,
 };
 use wyrd_core::multipart::{
     decode_owned_entry, decode_part_record, parse_mpu_key, parse_part_key, parse_sidx_key,
@@ -139,7 +140,7 @@ use wyrd_core::multipart::{
 };
 use wyrd_traits::{
     BoxError, ChunkId, ChunkStore, CommitOutcome, CommitUnknownResult, DServerId, FragmentId,
-    MetadataStore, Result, ScanPage, WriteBatch, SCAN_CAP,
+    MetadataStore, Result, WriteBatch, SCAN_CAP,
 };
 
 use crate::reconciliation::Reconciled;
@@ -955,13 +956,14 @@ impl<'p, 'a> Sweep<'p, 'a> {
     /// read's await is bounded as every other custodian read is, by the `MetadataStore`
     /// implementation's own network bound (#508/#636), and a fault fails the pass before it
     /// records anything for this mark. The obligation's value is not decoded: its presence is the
-    /// whole answer, so one that will not decode protects all the same.
+    /// whole answer, so one that will not decode, or that the store refuses to return, protects all
+    /// the same.
     async fn retirement_draining(&self, mark: &OrphanMark) -> Result<bool> {
         let Some(token) = mark.retire_token() else {
             return Ok(false);
         };
         let obligation = retire_key(RetireMode::Bytes, &token);
-        Ok(self.ctx.meta.get(&obligation).await?.is_some())
+        Ok(value_at(self.ctx.meta, &obligation).await?.is_some())
     }
 
     /// Record the pending intents — each mark's exact-value swap to `reclaiming`, all of them in
@@ -1202,14 +1204,14 @@ impl<'p, 'a> Sweep<'p, 'a> {
             match alone {
                 CommitOutcome::Committed => self.claim_sweep(mark),
                 CommitOutcome::Conflict => {
-                    let reason = match self.ctx.meta.get(&mark.key).await? {
+                    let reason = match value_at(self.ctx.meta, &mark.key).await? {
                         // Deleted by another writer: nothing about it for this pass to claim.
                         None => "mark-gone",
                         // A mark is at the key and this pass did not delete it: the next pass
                         // reads it, so this one certifies nothing.
                         Some(now) => {
                             self.lost_sweep = true;
-                            if now == encode_orphan_mark(mark.mark) {
+                            if now.is(&encode_orphan_mark(mark.mark)) {
                                 "mark-unchanged"
                             } else {
                                 "mark-changed"
@@ -1261,11 +1263,11 @@ impl<'p, 'a> Sweep<'p, 'a> {
         // survivor anywhere in it speaks for every key of it.
         let mut reads = Vec::with_capacity(marks.len());
         for mark in marks {
-            reads.push(self.ctx.meta.get(&mark.key).await?);
+            reads.push(value_at(self.ctx.meta, &mark.key).await?);
         }
         let landing_disproved = marks.iter().zip(&reads).any(|(mark, now)| {
             now.as_ref()
-                .is_some_and(|now| *now == encode_orphan_mark(mark.mark))
+                .is_some_and(|now| now.is(&encode_orphan_mark(mark.mark)))
         });
         for (mark, now) in marks.iter().zip(&reads) {
             match now {
@@ -1278,7 +1280,7 @@ impl<'p, 'a> Sweep<'p, 'a> {
                 }
                 Some(now) => {
                     self.lost_sweep = true;
-                    let reason = if *now == encode_orphan_mark(mark.mark) {
+                    let reason = if now.is(&encode_orphan_mark(mark.mark)) {
                         "mark-unchanged"
                     } else {
                         "mark-changed"
@@ -1408,13 +1410,13 @@ impl ReferenceSet {
 /// object's chunks in this set at all, instead of leaving every fragment it owns looking
 /// unreferenced to the pass that deletes.
 ///
-/// **One damaged object does not end the walk.** A record that will not decode, or a
-/// generation the resolver cannot read on a root that still names it
-/// ([`wyrd_core::metadata::ChunkMapError`]), is recorded in [`ReferenceSet::unresolvable`]
-/// and the walk goes on: the set is then *incomplete*, which [`ReferenceSet::protects`]
-/// turns into "reclaim nothing" and each reading loop turns into "certify nothing". That is
-/// the containment shape this repo already uses for a record it cannot trust
-/// (`ReconciliationStatus::PendingMalformed`, `crates/custodian/src/desired_state.rs`:
+/// **One damaged object does not end the walk.** A record that will not decode, one whose value
+/// the store refuses to return ([`StoredValue::Refused`]), or a generation the resolver cannot read
+/// on a root that still names it ([`wyrd_core::metadata::ChunkMapError`]), is recorded in
+/// [`ReferenceSet::unresolvable`] and the walk goes on: the set is then *incomplete*, which
+/// [`ReferenceSet::protects`] turns into "reclaim nothing" and each reading loop turns into
+/// "certify nothing". That is the containment shape this repo already uses for a record it cannot
+/// trust (`ReconciliationStatus::PendingMalformed`, `crates/custodian/src/desired_state.rs`:
 /// attribute the blocker, name it, keep answering). Ending the walk instead would cost
 /// every *healthy* object in the store its protection and its verification, and would blank
 /// the drain-status surface fleet-wide, over one damaged record.
@@ -1429,12 +1431,13 @@ pub(crate) async fn referenced_fragments(meta: &dyn MetadataStore) -> Result<Ref
     let mut malformed = HashMap::new();
     let mut schemes = HashMap::new();
     let mut unresolvable = BTreeMap::new();
-    for (key, value) in meta.scan(b"inode:").await? {
+    for (key, value) in rows_under(meta, b"inode:").await? {
         // The record's own bytes are already in hand, so a decode failure is THIS object's
         // fault and no store's: a structurally invalid map (a `segment_count` disagreeing
         // with its table, say) is rejected at decode — structural invariants surface as
         // errors, never as values (ADR-0045) — and never reaches the resolver below. It is
-        // contained exactly as an unreadable generation is, for the same reason.
+        // contained exactly as an unreadable generation is, for the same reason — and so is a
+        // value the store refuses to return, which carried every other row of the scan with it.
         //
         // Conservatively, WITHOUT first asking whether the record was committed: reading
         // `state` out of bytes that will not decode needs a lenient peek, and this loop
@@ -1442,10 +1445,10 @@ pub(crate) async fn referenced_fragments(meta: &dyn MetadataStore) -> Result<Ref
         // — it owns no decoder of its own to do it with. So an unreadable record blocks
         // until it is repaired, which is fail-closed; the alternative direction (assume it
         // was uncommitted, and reclaim on) is the silent-corruption one.
-        let record: InodeRecord = match metadata::decode(&value) {
+        let record: InodeRecord = match value.decoded(metadata::decode) {
             Ok(record) => record,
             Err(fault) => {
-                unresolvable.insert(key.clone(), fault.to_string());
+                unresolvable.insert(key.clone(), fault);
                 continue;
             }
         };
@@ -1600,8 +1603,8 @@ impl StagedSet {
 
     /// Classify one `sidx:` entry through the namespace's one decode entry point
     /// ([`decode_owned_entry`]), which checks key and value together.
-    fn read_owned_entry(&mut self, key: &[u8], value: &[u8]) {
-        match decode_owned_entry(key, value) {
+    fn read_owned_entry(&mut self, key: &[u8], value: &StoredValue) {
+        match value.decoded(|value| decode_owned_entry(key, value)) {
             Ok((_part, chunk, entry)) => {
                 let staged = entry.staged();
                 // The planned placement in the shape both placement rules are stated over. An
@@ -1614,11 +1617,12 @@ impl StagedSet {
                 };
                 self.place(key, &planned);
             }
-            // The decode failed; whether the damage is confined to one chunk is the key's to say.
+            // The decode failed, or the store refused the value; whether the damage is confined to
+            // one chunk is the key's to say.
             Err(fault) => match parse_sidx_key(key) {
-                Ok((_upload, _part, chunk)) => self.hold(chunk, key, fault.to_string()),
+                Ok((_upload, _part, chunk)) => self.hold(chunk, key, fault),
                 Err(_) => {
-                    self.unresolvable.insert(key.to_vec(), fault.to_string());
+                    self.unresolvable.insert(key.to_vec(), fault);
                 }
             },
         }
@@ -1629,8 +1633,8 @@ impl StagedSet {
     /// cannot read: a value naming chunks under a key no writer spells is not a part anyone can
     /// publish or retire. The record is handed back when it decoded, so a reader that needs more
     /// than the protection class ([`staged_fragments_observing`]) decodes it only once.
-    fn read_part(&mut self, key: &[u8], value: &[u8]) -> Option<PartRecord> {
-        match parse_part_key(key).and_then(|_| decode_part_record(value)) {
+    fn read_part(&mut self, key: &[u8], value: &StoredValue) -> Option<PartRecord> {
+        match part_record(key, value) {
             Ok(part) => {
                 for chunk in part.chunks() {
                     self.place(key, chunk);
@@ -1638,7 +1642,7 @@ impl StagedSet {
                 Some(part)
             }
             Err(fault) => {
-                self.unresolvable.insert(key.to_vec(), fault.to_string());
+                self.unresolvable.insert(key.to_vec(), fault);
                 None
             }
         }
@@ -1677,6 +1681,13 @@ impl StagedSet {
             .or_default()
             .push((key.to_vec(), fault));
     }
+}
+
+/// The `part:` record at `key`, or why it cannot be read: a key no writer spells, a value that will
+/// not decode, or one the store refused to return.
+fn part_record(key: &[u8], value: &StoredValue) -> std::result::Result<PartRecord, String> {
+    parse_part_key(key).map_err(|fault| fault.to_string())?;
+    value.decoded(decode_part_record)
 }
 
 /// Resolve the placement a **staged** record (`sidx:` or `part:`) gives a chunk — the one rule
@@ -1732,24 +1743,25 @@ pub(crate) fn staged_placement(
 ///
 /// **What it cannot read or trust, it contains** (ADR-0045 decision 3): see [`StagedSet`]. A
 /// session record's **value** is never decoded: protection does not depend on the state, and a
-/// damaged value still names its ranges through its key. A **store fault** is not contained: the
-/// reading is then missing an unknown part of some session's records, so it propagates as a
-/// [`StagedReadFault`] naming the range that failed, and the pass fails before it deletes or marks
-/// anything.
+/// damaged value, or one the store refuses to return, still names its ranges through its key. A
+/// refused `sidx:` or `part:` value is contained as one that will not decode is. A **store fault**
+/// is not contained: the reading is then missing an unknown part of some session's records, so it
+/// propagates as a [`StagedReadFault`] naming the range that failed, and the pass fails before it
+/// deletes or marks anything.
 pub(crate) async fn staged_fragments(meta: &dyn MetadataStore) -> Result<StagedSet> {
     staged_fragments_observing(meta, |_| {}).await
 }
 
 /// One committed part record exactly as [`staged_fragments_observing`] read it, beside the
-/// session record it was listed under — both the raw bytes the store returned and the part
-/// decoded. What a writer that repoints a part record needs from this reading and the protection
-/// class does not keep: the exact bytes to pin its compare-and-swap to (reconstruction's staged
-/// re-place, `crate::reconstruction`).
+/// session record it was listed under — the raw bytes the store returned and the part decoded. What
+/// a writer that repoints a part record needs from this reading and the protection class does not
+/// keep: the exact bytes to pin its compare-and-swap to (reconstruction's staged re-place,
+/// `crate::reconstruction`).
 pub(crate) struct StagedPartRead<'r> {
-    /// The session's `mpu:` key, and its value as the session listing returned it — never decoded
-    /// here ([`staged_fragments`]).
+    /// The session's `mpu:` key, and its value as the session listing returned it, or its refusal —
+    /// never decoded here ([`staged_fragments`]).
     pub session_key: &'r [u8],
-    pub session: &'r [u8],
+    pub session: &'r StoredValue,
     /// The part record's key and value as its range returned them.
     pub key: &'r [u8],
     pub value: &'r [u8],
@@ -1790,7 +1802,8 @@ pub(crate) async fn staged_fragments_observing(
             })
             .await?;
             walk_staged_range(meta, &part_range(&upload), |key, value| {
-                if let Some(record) = set.read_part(key, value) {
+                // A record that decoded is one the store returned.
+                if let (Some(record), Some(value)) = (set.read_part(key, value), value.read()) {
                     observe(StagedPartRead {
                         session_key,
                         session,
@@ -1898,8 +1911,8 @@ pub(crate) async fn staged_committed_parts(meta: &dyn MetadataStore) -> Result<S
 /// Classify one `part:` record for [`staged_committed_parts`] — [`StagedSet::read_part`]'s
 /// twin, scheme-tagged for scrub's verify against the chunk's committed EC tuple instead of
 /// expanded into a reclaim-protection set.
-fn read_staged_part(set: &mut StagedPartSet, key: &[u8], value: &[u8]) {
-    match parse_part_key(key).and_then(|_| decode_part_record(value)) {
+fn read_staged_part(set: &mut StagedPartSet, key: &[u8], value: &StoredValue) {
+    match part_record(key, value) {
         Ok(part) => {
             for chunk in part.chunks() {
                 // Classify the committed placement BEFORE expanding it (ADR-0040 decision 4),
@@ -1933,16 +1946,17 @@ fn read_staged_part(set: &mut StagedPartSet, key: &[u8], value: &[u8]) {
             }
         }
         Err(fault) => {
-            set.unresolvable.insert(key.to_vec(), fault.to_string());
+            set.unresolvable.insert(key.to_vec(), fault);
         }
     }
 }
 
-/// Walk every record under `range`, page by page, handing each to `read`.
+/// Walk every record under `range`, page by page, handing each to `read` — one the store refused to
+/// return in its place among the others.
 async fn walk_staged_range(
     meta: &dyn MetadataStore,
     range: &[u8],
-    mut read: impl FnMut(&[u8], &[u8]),
+    mut read: impl FnMut(&[u8], &StoredValue),
 ) -> Result<()> {
     let mut after: Option<Vec<u8>> = None;
     loop {
@@ -1963,7 +1977,7 @@ pub(crate) async fn staged_page(
     meta: &dyn MetadataStore,
     range: &[u8],
     after: Option<&[u8]>,
-) -> Result<ScanPage> {
+) -> Result<StoredPage> {
     checked_page(meta, range, "staged-record", after, STAGED_PAGE)
         .await
         .map_err(|source| {
@@ -2076,7 +2090,7 @@ impl ExpiredLease {
 /// (#508/#636).
 ///
 /// A `pending:` value that does not read as an **ordinary** lease — an owned multipart staging
-/// entry filed under the wrong key, a torn or malformed value — is **classified and skipped**:
+/// entry under the wrong key, a torn, malformed or refused value — is **classified and skipped**:
 /// its chunk never enters either set, so none of its fragments is reclaimed as expired-lease
 /// garbage and its entry is never written or deleted, and the scan goes on for every other entry.
 /// That is ADR-0045 decision 3 for a GC sweep — classify, skip and emit NEEDS-HUMAN, and fail safe
@@ -2094,11 +2108,11 @@ impl ExpiredLease {
 async fn revoke_expired_leases(meta: &dyn MetadataStore, now_millis: u64) -> Result<ExpiredLeases> {
     let mut leases = ExpiredLeases::default();
     let mut expired = Vec::new();
-    for (key, read) in meta.scan(b"pending:").await? {
-        let entry = match metadata::decode_pending_entry(&read) {
-            Ok(entry) => entry,
+    for (key, value) in rows_under(meta, b"pending:").await? {
+        let (read, entry) = match value.decoded_with_bytes(metadata::decode_pending_entry) {
+            Ok((read, entry)) => (read.clone(), entry),
             Err(fault) => {
-                emit_unreadable_pending(&object_name(&key), &fault.to_string());
+                emit_unreadable_pending(&object_name(&key), &fault);
                 continue;
             }
         };
@@ -2134,11 +2148,12 @@ async fn revoke_expired_leases(meta: &dyn MetadataStore, now_millis: u64) -> Res
 
 /// Whether any `retire:bytes:` obligation is present: one page of at most one row, so a pass's
 /// memory never grows with the retirement ledger (`0016:1236-1242`). Its value is not decoded —
-/// presence is the whole answer, so a record that will not decode holds input (1) all the same.
-/// The read's await is bounded as every other custodian read is, by the `MetadataStore`
-/// implementation's own network bound, and a fault fails the pass before it reclaims anything.
+/// presence is the whole answer, so a record that will not decode, or that the store refuses to
+/// return, holds input (1) all the same. The read's await is bounded as every other custodian read
+/// is, by the `MetadataStore` implementation's own network bound, and a fault fails the pass before
+/// it reclaims anything.
 async fn retirement_owed(meta: &dyn MetadataStore) -> Result<bool> {
-    let (page, _) = meta.scan_page(RETIRE_BYTES_PREFIX, None, 1).await?;
+    let (page, _) = page_under(meta, RETIRE_BYTES_PREFIX, None, 1).await?;
     Ok(!page.is_empty())
 }
 
@@ -2153,10 +2168,11 @@ enum ReadMark {
     /// is to finish it. Its stamp and bytes are kept for the fragment-less sweep, which ages it
     /// and deletes it on the exact value read once its fragment is gone.
     Reclaiming(OrphanMark),
-    /// The mark, holding a value that is none of the three shapes. Still a mark: it is evidence
-    /// that something stranded this fragment, and the instant it would have given is unknown,
-    /// so it can neither start nor end a grace window — its fragment is kept, on no other
-    /// evidence, until a human repairs the value ([`emit_unreadable_mark`]).
+    /// The mark, holding a value that is none of the three shapes, or one the store refuses to
+    /// return. Still a mark: it is evidence that something stranded this fragment, and the instant
+    /// it would have given is unknown, so it can neither start nor end a grace window — its
+    /// fragment is kept, on no other evidence, until a human repairs the value
+    /// ([`emit_unreadable_mark`]).
     Unreadable,
 }
 
@@ -2185,18 +2201,16 @@ pub(crate) struct OrphanWindow {
     through: Option<Vec<u8>>,
     /// The marks read, keyed by the fragment each is its own key for.
     marks: HashMap<(DServerId, FragmentId), ReadMark>,
-    /// The cursor record's value as this pass found it, so it is rewritten only when it moves.
-    stored: Option<Vec<u8>>,
+    /// The cursor record's value as this pass found it, so it is rewritten only when it moves. One
+    /// the store refused is no position, so it always is.
+    stored: Option<StoredValue>,
 }
 
 impl OrphanWindow {
     /// Read this pass's window: resume from the persisted cursor and page until [`ORPHAN_WINDOW`]
     /// entries are in hand or the ledger ends, whichever comes first.
     async fn read(meta: &dyn MetadataStore) -> Result<Self> {
-        let stored = meta
-            .get(ORPHAN_CURSOR_KEY)
-            .await?
-            .map(|value| value.to_vec());
+        let stored = value_at(meta, ORPHAN_CURSOR_KEY).await?;
         // Only a key the ledger could hold is a place to resume: under the prefix AND no longer
         // than the longest key a writer can spell. The empty value is the head, as
         // `record_resume_point` writes it. Anything else — a torn, damaged or oversized value a
@@ -2205,13 +2219,15 @@ impl OrphanWindow {
         // too large BEFORE `record_resume_point` could move it, and every later pass would
         // reread the same value and fail the same way — reclamation stopped for good on one
         // record (PR #802 review). `record_resume_point` rewrites it below, since the head this
-        // pass resumes from differs from what is stored.
-        let after = match stored.as_deref() {
+        // pass resumes from differs from what is stored. A cursor so long that the store refuses
+        // to return it is the same damage, and is answered the same way.
+        let after = match &stored {
             None => None,
-            Some([]) => None,
-            Some(cursor) if is_resumable_cursor(cursor) => Some(cursor.to_vec()),
-            Some(cursor) => {
-                emit_unusable_cursor(&object_name(cursor), cursor.len());
+            Some(StoredValue::Read(cursor)) if cursor.is_empty() => None,
+            Some(StoredValue::Read(cursor)) if is_resumable_cursor(cursor) => Some(cursor.to_vec()),
+            Some(unusable) => {
+                let (cursor, len) = position_name(unusable);
+                emit_unusable_cursor(&cursor, len);
                 None
             }
         };
@@ -2256,7 +2272,7 @@ impl OrphanWindow {
         let resume: &[u8] = self.through.as_deref().unwrap_or_default();
         let unchanged = match &self.stored {
             None => resume.is_empty(),
-            Some(stored) => stored.as_slice() == resume,
+            Some(stored) => stored.is(resume),
         };
         if !unchanged {
             meta.commit(WriteBatch::new().put(ORPHAN_CURSOR_KEY, resume.to_vec()))
@@ -2322,13 +2338,13 @@ fn is_resumable_cursor(cursor: &[u8]) -> bool {
 ///
 /// The value is decoded through the one codec every mark writer and reader shares
 /// ([`decode_orphan_mark`]): legacy and structured marks carry their stamp, a `reclaiming` mark
-/// its recorded decision. A value that is none of the three shapes still counts as its
-/// fragment's mark ([`ReadMark::Unreadable`]) and is named on the audit seam, and nothing this
-/// pass writes touches it.
+/// its recorded decision. A value that is none of the three shapes, or that the store refuses to
+/// return, still counts as its fragment's mark ([`ReadMark::Unreadable`]) and is named on the audit
+/// seam, and nothing this pass writes touches it.
 fn classify_ledger_entry(
     marks: &mut HashMap<(DServerId, FragmentId), ReadMark>,
     key: &[u8],
-    value: &[u8],
+    value: &StoredValue,
 ) {
     let Some(slot) =
         parse_orphan_key(key).filter(|&(dserver, frag)| orphan_key(dserver, frag) == key)
@@ -2336,15 +2352,24 @@ fn classify_ledger_entry(
         emit_malformed_orphan_key(&object_name(key));
         return;
     };
-    let mark = match decode_orphan_mark(value) {
+    let mark = match value.decoded(decode_orphan_mark) {
         Ok(mark) if mark.is_reclaiming() => ReadMark::Reclaiming(mark),
         Ok(mark) => ReadMark::Stamped(mark),
         Err(fault) => {
-            emit_unreadable_mark(&object_name(key), &fault.to_string());
+            emit_unreadable_mark(&object_name(key), &fault);
             ReadMark::Unreadable
         }
     };
     marks.insert(slot, mark);
+}
+
+/// How a stored position the pass cannot resume from is named, and its length: its own bytes
+/// ([`object_name`]), or the store's refusal of one it will not return.
+pub(crate) fn position_name(stored: &StoredValue) -> (String, usize) {
+    match stored {
+        StoredValue::Read(bytes) => (object_name(bytes), bytes.len()),
+        StoredValue::Refused(refused) => (refused.to_string(), refused.bytes),
+    }
 }
 
 /// One page of the `orphan:` ledger strictly after `after`, at most `limit` entries — refused
@@ -2353,9 +2378,13 @@ async fn ledger_page(
     meta: &dyn MetadataStore,
     after: Option<&[u8]>,
     limit: usize,
-) -> Result<ScanPage> {
+) -> Result<StoredPage> {
     checked_page(meta, ORPHAN_PREFIX, "orphan-ledger", after, limit).await
 }
+
+/// One page of a walk: its rows in key order, each with its value or the store's refusal of it, and
+/// where the next page starts, if there is one.
+pub(crate) type StoredPage = (StoredRows, Option<Vec<u8>>);
 
 /// One page of the keys under `prefix` strictly after `after`, at most `limit` entries — refused
 /// if it is longer than that, or does not move the walk forward. `walk` names the walk in the
@@ -2367,7 +2396,14 @@ async fn ledger_page(
 /// bounded — and loop forever on one that broke the cursor. So a walker checks the two things its
 /// bound and its termination rest on: the page is no longer than it asked for, and it either
 /// ends the walk or carries it past `after`. Anything else is an error, never a page accepted
-/// silently. Shared by every paged walk in this module — the `orphan:` ledger's and the staged
+/// silently.
+///
+/// A row whose value the store refused to return is a row of the page: it comes back in its place
+/// in key order ([`StoredValue::Refused`]), it is counted and advanced past like any other, and the
+/// caller decides what it means, as it does for a value that will not decode. Skipping it here
+/// would hide a mark, a staged record or an obligation from the pass that must not act without it.
+///
+/// Shared by every paged walk in this module — the `orphan:` ledger's and the staged
 /// protection class's — and by the retirement drain's walks of the `retire:` ledger and of a
 /// segment group (`crate::retirement`), so they cannot disagree about what a usable page is.
 pub(crate) async fn checked_page(
@@ -2376,8 +2412,8 @@ pub(crate) async fn checked_page(
     walk: &str,
     after: Option<&[u8]>,
     limit: usize,
-) -> Result<ScanPage> {
-    let (page, next) = meta.scan_page(prefix, after, limit).await?;
+) -> Result<StoredPage> {
+    let (page, next) = page_under(meta, prefix, after, limit).await?;
     if page.len() > limit {
         return Err(BoxError::from(format!(
             "{walk} scan_page after {:?} returned {} entries for a limit of {limit} — \
@@ -2412,7 +2448,8 @@ pub(crate) async fn checked_page(
 /// mark it failed to read restarts that mark's grace clock — or, for a value that does not read
 /// as an instant, erases the only evidence a human has to repair. So it walks to the end, and
 /// what it holds at once is one page plus the candidates' own keys, never the ledger. Existence
-/// is all it asks, so no value is decoded here.
+/// is all it asks, so no value is decoded here, and a mark whose value the store refuses to return
+/// is marked all the same.
 pub(crate) async fn marked_among(
     meta: &dyn MetadataStore,
     candidates: &[(DServerId, FragmentId)],
@@ -2686,9 +2723,9 @@ fn emit_cleanup_lost(fault: &str, cleanup: &str) {
 }
 
 /// Emit a persisted walk cursor the pass could **not resume from** — not a bounded key under the
-/// ledger's prefix — on the durability-plane seam (ADR-0011 / ADR-0012): the walk restarts from
-/// the head and the record is rewritten, so no pass fails on it, but a value got there that no
-/// pass wrote, and an operator should know.
+/// ledger's prefix, or a value the store refuses to return — on the durability-plane seam (ADR-0011
+/// / ADR-0012): the walk restarts from the head and the record is rewritten, so no pass fails on
+/// it, but a value got there that no pass wrote, and an operator should know.
 fn emit_unusable_cursor(cursor: &str, len: usize) {
     tracing::warn!(monotonic_counter.gc_unusable_orphan_cursors = 1_u64);
     tracing::warn!(

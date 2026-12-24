@@ -25,7 +25,9 @@
 
 use std::collections::BTreeMap;
 
-use wyrd_core::metadata::{parse_desired_dserver_key, DESIRED_DSERVER_PREFIX};
+use wyrd_core::metadata::{
+    parse_desired_dserver_key, rows_under, value_at, DESIRED_DSERVER_PREFIX,
+};
 use wyrd_traits::{ChunkId, DServerId, MetadataStore, Result, WriteBatch};
 
 use crate::gc::{object_name, referenced_fragments, staged_fragments};
@@ -159,14 +161,19 @@ pub async fn clear_lifecycle(meta: &dyn MetadataStore, dserver: DServerId) -> Re
 
 /// Every D server the operator has marked draining / decommissioning, with its
 /// requested lifecycle — the desired state the rebalance loop reconciles against.
+///
+/// A record whose value is no lifecycle this crate knows, or one the store refuses to return, is
+/// skipped, and every other record is read as before.
 pub async fn draining_servers(
     meta: &dyn MetadataStore,
 ) -> Result<BTreeMap<DServerId, DServerLifecycle>> {
     let mut map = BTreeMap::new();
-    for (key, value) in meta.scan(DESIRED_DSERVER_PREFIX).await? {
+    for (key, value) in rows_under(meta, DESIRED_DSERVER_PREFIX).await? {
         if let Some(id) = parse_desired_dserver_key(&key) {
-            if let Some(lifecycle) = std::str::from_utf8(&value)
-                .ok()
+            // deferred: #1303 — naming a record this skips to the operator.
+            if let Some(lifecycle) = value
+                .read()
+                .and_then(|value| std::str::from_utf8(value).ok())
                 .and_then(DServerLifecycle::parse)
             {
                 map.insert(id, lifecycle);
@@ -236,8 +243,9 @@ pub async fn reconciliation_status(
     // The drain record this query reads is the key the `sidx:` intent writer
     // (`wyrd_core::multipart::stage`, #932) `require_absent`s per selected server
     // (`0016:837-857`), so an intent that lands after the readings below cannot name `dserver`.
-    // The seeded interleaving of the two — deferred: #665.
-    if meta.get(&desired_key(dserver)).await?.is_none() {
+    // The seeded interleaving of the two — deferred: #665. A record is a request whatever its
+    // value holds, one the store refuses to return included.
+    if value_at(meta, &desired_key(dserver)).await?.is_none() {
         return Ok(ReconciliationStatus::NotRequested);
     }
     // The staged class FIRST, then the committed one — the order above, `0016:793-800`. Its

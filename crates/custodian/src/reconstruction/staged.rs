@@ -108,16 +108,18 @@
 //!   whenever every write is legal.
 //!
 //! **What it cannot read, it does not rewrite** (ADR-0045). A session record that will not
-//! decode, or a vacated position whose `orphan:` value is none of the three mark shapes, withholds
-//! the whole repair before anything is written — named NEEDS-HUMAN, the obligation kept, the pass
-//! not certified ([`Assessment::Withheld`]). A destination position whose mark will not decode,
-//! or is already `reclaiming`, is never written: another position is chosen.
+//! decode, or a vacated position whose `orphan:` value is none of the three mark shapes — or
+//! either one whose value the store refuses to return — withholds the whole repair before anything
+//! is written — named NEEDS-HUMAN, the obligation kept, the pass not certified
+//! ([`Assessment::Withheld`]). A destination position whose mark will not decode, or is already
+//! `reclaiming`, is never written: another position is chosen.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 use wyrd_core::metadata::{
-    self, decode_orphan_mark, encode_orphan_mark, orphan_key, EcScheme, OrphanMark,
+    self, decode_orphan_mark, encode_orphan_mark, orphan_key, value_at, EcScheme, OrphanMark,
+    StoredValue,
 };
 use wyrd_core::multipart::{decode_part_record, decode_session_record, PartRecord, SessionState};
 use wyrd_core::write::encode_ec_fragment;
@@ -160,11 +162,10 @@ pub(super) struct StagedReading {
 /// One committed part this pass owes a repair inside, as the walk read it: the snapshot every
 /// repair inside it is built from and pinned to.
 struct StagedPart {
-    /// The owning session's `mpu:` key and its value exactly as the session listing read it. Both
-    /// batches of a re-place require these bytes — `require(mpu == Open@E)` — and every session
-    /// transition rewrites them, bumping the epoch, so any fence fails the re-place.
+    /// The owning session's `mpu:` key and its value exactly as the session listing read it, or its
+    /// refusal, which withholds the repair as bytes that do not decode do ([`assess`]).
     session_key: Vec<u8>,
-    session: Vec<u8>,
+    session: StoredValue,
     /// The part record's key and its value exactly as read — the other pin of both batches,
     /// `require(part == prior)`.
     key: Vec<u8>,
@@ -185,6 +186,10 @@ struct StagedSite {
 pub(super) struct StagedTarget {
     /// Index into [`StagedReading::parts`].
     part: usize,
+    /// The part's session record as read, `Open`. Both batches of the re-place require these
+    /// bytes — `require(mpu == Open@E)` — and every session transition rewrites them, bumping the
+    /// epoch, so any fence fails the re-place.
+    session: Vec<u8>,
     /// One per missing fragment, in the plan's `missing` order.
     destinations: Vec<Destination>,
     /// The part record the adoption writes ([`repointed_part`]).
@@ -248,7 +253,7 @@ pub(super) async fn read(meta: &dyn MetadataStore, queue: &[ChunkId]) -> Result<
             let part = *held.get_or_insert_with(|| {
                 parts.push(StagedPart {
                     session_key: read.session_key.to_vec(),
-                    session: read.session.to_vec(),
+                    session: read.session.clone(),
                     key: read.key.to_vec(),
                     prior: read.value.to_vec(),
                     record: read.record.clone(),
@@ -292,17 +297,17 @@ pub(super) async fn assess(
     // Only an `Open` session's part may be repointed: the re-place is fenced exactly like a part
     // upload, and every other state has fenced it already. Both batches pin these same bytes, so
     // a session fenced after this read fails them too.
-    match decode_session_record(&part.session) {
-        Ok(session) if matches!(session.state(), SessionState::Open {}) => {}
+    let session = match part.session.decoded_with_bytes(decode_session_record) {
+        Ok((read, session)) if matches!(session.state(), SessionState::Open {}) => read.to_vec(),
         Ok(_) => {
             emit_staged(chunk, "session-not-open");
             return Ok(Some(Assessment::Staged));
         }
         Err(fault) => {
-            emit_withheld(chunk, &object_name(&part.session_key), &fault.to_string());
+            emit_withheld(chunk, &object_name(&part.session_key), &fault);
             return Ok(Some(Assessment::Withheld));
         }
-    }
+    };
     let chunk_ref = &part.record.chunks()[site.index];
     // A staged placement is trusted only at exactly one D server per fragment
     // (`crate::gc::StagedSet`'s rule), and the staged class holds a chunk whose record breaks it,
@@ -333,15 +338,19 @@ pub(super) async fn assess(
         return Ok(Some(settled));
     }
 
-    // The mark at each position the move would vacate, read now, so that one no writer can parse
-    // withholds the repair before anything is written (ADR-0045) — and so the adoption can pin the
-    // bytes it replaces.
+    // The mark at each position the move would vacate, read now, so that one no writer can parse,
+    // or the store refuses to return, withholds the repair before anything is written (ADR-0045) —
+    // and so the adoption can pin the bytes it replaces.
     let mut vacated = Vec::with_capacity(gathered.missing.len());
     for &index in &gathered.missing {
         let key = orphan_key(chunk_ref.placement[index], fragment(chunk, index));
-        vacated.push(match ctx.meta.get(&key).await? {
+        vacated.push(match value_at(ctx.meta, &key).await? {
             None => VacatedMark::Absent,
-            Some(current) => match decode_orphan_mark(&current) {
+            Some(StoredValue::Refused(refused)) => {
+                emit_withheld(chunk, &object_name(&key), &refused.to_string());
+                return Ok(Some(Assessment::Withheld));
+            }
+            Some(StoredValue::Read(current)) => match decode_orphan_mark(&current) {
                 Ok(mark) if mark.is_reclaiming() => VacatedMark::Reclaiming,
                 Ok(_) => VacatedMark::Stamped(current.to_vec()),
                 Err(fault) => {
@@ -384,6 +393,7 @@ pub(super) async fn assess(
     Ok(Some(Assessment::Repairable(Box::new(RepairPlan {
         target: Target::Staged(StagedTarget {
             part: site.part,
+            session,
             destinations,
             next,
         }),
@@ -443,7 +453,7 @@ async fn candidate(
             return Ok(None);
         }
     };
-    if ctx.meta.get(&desired_key(dserver)).await?.is_some() {
+    if value_at(ctx.meta, &desired_key(dserver)).await?.is_some() {
         emit_passed_over(chunk, &format!("dserver {dserver}"), "desired-state");
         return Ok(None);
     }
@@ -558,7 +568,7 @@ pub(super) async fn repair(
     let stamp = ctx.clock.now_millis();
     let premark = encode_orphan_mark(&OrphanMark::structured(stamp, move_event(chunk, stamp))?);
     let mut batch = WriteBatch::new()
-        .require(part.session_key.clone(), part.session.clone())
+        .require(part.session_key.clone(), target.session.clone())
         .require(part.key.clone(), part.prior.clone());
     for dest in &target.destinations {
         let key = orphan_key(dest.dserver, fragment(chunk, dest.index));
@@ -647,7 +657,7 @@ pub(super) async fn repair(
     // (`crate::gc`).
     let vacated_mark = encode_orphan_mark(&OrphanMark::legacy(ctx.clock.now_millis()));
     let mut adopt = WriteBatch::new()
-        .require(part.session_key.clone(), part.session.clone())
+        .require(part.session_key.clone(), target.session.clone())
         .require(part.key.clone(), part.prior.clone())
         .put(part.key.clone(), target.next.clone());
     // An aliased chunk's obligation outlives this repair: only its first site is repointed

@@ -52,7 +52,7 @@
 //! `core` seams plus `tracing` — no D-server fleet, no failure-domain topology, no
 //! concrete backend.
 
-use wyrd_core::metadata::{self, ChunkMapError, InodeId, InodeRecord, InodeState};
+use wyrd_core::metadata::{self, rows_under, ChunkMapError, InodeId, InodeRecord, InodeState};
 use wyrd_traits::{ChunkId, CommitOutcome, MetadataStore, Result, WriteBatch};
 
 use crate::gc::object_name;
@@ -124,18 +124,18 @@ pub async fn reconcile(ctx: &BackfillContext<'_>) -> Result<Reconciled> {
     // pass has answered over less than the committed store and certifies nothing.
     let mut incomplete: u64 = 0;
 
-    for (key, value) in ctx.meta.scan(b"inode:").await? {
+    for (key, value) in rows_under(ctx.meta, b"inode:").await? {
         // The record's own bytes are already in hand, so a decode failure is THIS object's
-        // fault and no store's — contained exactly as `gc.rs:366-384` sets out, and
-        // conservatively WITHOUT first asking whether it was committed: reading `state` out
-        // of bytes that will not decode needs a lenient peek, and this pass holds the
-        // ADR-0010 boundary of `traits` / `core` / `tracing` (module docs above), so it
-        // owns no decoder to do it with. Blocking until the record is repaired is the
+        // fault and no store's — nor is a value the store refuses to return — contained exactly as
+        // `gc.rs:366-384` sets out, and conservatively WITHOUT first asking whether it was
+        // committed: reading `state` out of bytes that will not decode needs a lenient peek, and
+        // this pass holds the ADR-0010 boundary of `traits` / `core` / `tracing` (module docs
+        // above), so it owns no decoder to do it with. Blocking until the record is repaired is the
         // fail-closed direction.
-        let record: InodeRecord = match metadata::decode(&value) {
+        let record: InodeRecord = match value.decoded(metadata::decode) {
             Ok(record) => record,
             Err(fault) => {
-                emit_unresolvable(&object_name(&key), &fault.to_string());
+                emit_unresolvable(&object_name(&key), &fault);
                 incomplete += 1;
                 continue;
             }
