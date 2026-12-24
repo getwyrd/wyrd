@@ -9027,6 +9027,759 @@ async fn prop_expiry_sweep_reaches_every_order_with_a_revocation() {
     );
 }
 
+// ---- property 24: two orphan-identity laps race over a lap record the store refuses to return,
+//      with a restore landing among them (#1281) ----
+//
+// A cleanup pass begins a lap by replacing the lap record it read, under a precondition on those
+// bytes. A record the store refuses to return gives no bytes, so its replacement carries none: two
+// passes that both met it both begin, and a restore of a backup holding the same record can land
+// between a pass's reads and its begin. What the begin gives up must cost nothing it judges by: each
+// later write still requires the lap's own bytes, which only the last begin on that store left
+// there, and everything a lap judges is read after its begin.
+//
+// The restored image carries what a stale judgement would hurt: a mark past grace on the live
+// object's fragment, which the store did not hold before. A lap that read the old store and
+// certified over the new one would open GC's gate on that mark. Neither store holds a fence record,
+// so nothing but the lap's own bytes tells them apart.
+mod lap_rows {
+    use super::*;
+    use wyrd_core::metadata::{encode_orphan_mark, orphan_key, OrphanMark};
+    use wyrd_custodian::orphan_identity::LAP_KEY;
+    use wyrd_testkit::ManualClock;
+    use wyrd_traits::{OversizedValue, ScanPage, ValueCeilingExceeded, MAX_VALUE_BYTES};
+
+    const LIVE: ChunkId = 0x1281;
+    const LIVE_INODE: InodeId = 11;
+    /// A fragment nothing references, its mark past grace: GC reclaims it once a lap certifies.
+    const STRAY: ChunkId = 0x1282;
+    /// The clock every pass reads, and the grace GC honours.
+    const NOW: u64 = 1_000_000;
+    const GRACE: u64 = 60_000;
+    /// What the second pass's start and the restore are drawn in: half a hop of the simulated store.
+    /// A pass that reads the lap record of one already begun continues it, so only one that reads
+    /// while the first's begin is in flight, and begins once it has landed, begins over it. That is
+    /// one hop wide, and steps of a whole hop would meet it only where two timers tie.
+    const HALF_HOP: Duration = Duration::from_micros(500);
+    /// How far into the run they are drawn, in half hops: through a whole step, a hop for each read
+    /// and two for each commit. The coverage leg proves that the landings between are reached.
+    const SPAN: u32 = 32;
+
+    /// What a cleanup pass did to its own records, in the order the store answered.
+    #[derive(Clone, Debug)]
+    enum Did {
+        /// Read the lap record.
+        ReadLap,
+        /// Put a lap record in place of the one there.
+        Began { lap: Bytes, landed: bool },
+        /// Any later write: what it required the lap record to hold.
+        Wrote { under: Option<Bytes>, landed: bool },
+    }
+
+    /// One event: the pass, which store it was on (0 before the restore, 1 after), and what it did.
+    type Event = (usize, usize, Did);
+
+    /// The metadata service: the store it serves now, and how many restores replaced it. A restore
+    /// swaps the whole store, so a commit still in flight lands on the one that is gone. Instance
+    /// state only (ADR-0035).
+    struct Service {
+        serving: Mutex<(Arc<SimTikvMetadataStore>, usize)>,
+        log: Mutex<Vec<Event>>,
+    }
+
+    impl Service {
+        fn now(&self) -> (Arc<SimTikvMetadataStore>, usize) {
+            let serving = self.serving.lock().unwrap();
+            (Arc::clone(&serving.0), serving.1)
+        }
+    }
+
+    /// Pass `pass`'s handle on the service: it returns no value past the ceiling, and logs what the
+    /// pass does to the cleanup's records.
+    struct Handle {
+        service: Arc<Service>,
+        pass: usize,
+    }
+
+    /// `rows` and their cursor, or the refusal of the read that met them.
+    pub(super) fn refuse_oversized(
+        rows: Vec<(Vec<u8>, Bytes)>,
+        next: Option<Vec<u8>>,
+    ) -> Result<ScanPage> {
+        let (oversized, admissible): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .partition(|(_, value)| value.len() > MAX_VALUE_BYTES);
+        if oversized.is_empty() {
+            return Ok((admissible, next));
+        }
+        let named = |(key, value): (Vec<u8>, Bytes)| OversizedValue {
+            key,
+            bytes: value.len(),
+        };
+        Err(Box::new(ValueCeilingExceeded {
+            ceiling: MAX_VALUE_BYTES,
+            oversized: oversized.into_iter().map(named).collect(),
+            admissible,
+            next,
+        }))
+    }
+
+    #[async_trait]
+    impl MetadataStore for Handle {
+        async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+            let (store, epoch) = self.service.now();
+            let found = store.get(key).await?;
+            if key == LAP_KEY {
+                let event = (self.pass, epoch, Did::ReadLap);
+                self.service.log.lock().unwrap().push(event);
+            }
+            let row = found.map(|value| (key.to_vec(), value));
+            let (rows, _) = refuse_oversized(row.into_iter().collect(), None)?;
+            Ok(rows.into_iter().next().map(|(_, value)| value))
+        }
+
+        async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+            let (store, _) = self.service.now();
+            refuse_oversized(store.scan(prefix).await?, None).map(|(rows, _)| rows)
+        }
+
+        async fn scan_page(
+            &self,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: usize,
+        ) -> Result<ScanPage> {
+            let (store, _) = self.service.now();
+            let (rows, next) = store.scan_page(prefix, after, limit).await?;
+            refuse_oversized(rows, next)
+        }
+
+        async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+            let under = batch.preconditions.iter().find(|pre| pre.key == LAP_KEY);
+            let under = under.and_then(|pre| pre.expected.clone());
+            // One window holds this ledger whole, so the only lap record a pass puts is a begun one.
+            let lap = batch.puts.iter().find(|(key, _)| key == LAP_KEY);
+            let lap = lap.map(|(_, lap)| lap.clone());
+            let (store, epoch) = self.service.now();
+            let outcome = store.commit(batch).await?;
+            let landed = outcome == CommitOutcome::Committed;
+            let did = match lap {
+                Some(lap) => Did::Began { lap, landed },
+                None => Did::Wrote { under, landed },
+            };
+            let event = (self.pass, epoch, did);
+            self.service.log.lock().unwrap().push(event);
+            Ok(outcome)
+        }
+    }
+
+    /// A store holding the live object, the stray, and a lap record past the ceiling — with the
+    /// marker past it too when `marker_refused`, and none otherwise. Only the `restored` image has a
+    /// mark on the live object's fragment.
+    async fn store(marker_refused: bool, restored: bool) -> Arc<SimTikvMetadataStore> {
+        let store = SimTikvMetadataStore::new();
+        let live = flat_committed_on(&[(LIVE, 1)]);
+        let created = metadata::create(&store, ROOT, "lap-live", LIVE_INODE, &live);
+        assert_eq!(created.await.unwrap(), CommitOutcome::Committed);
+        let refused = Bytes::from(vec![b'x'; MAX_VALUE_BYTES + 1]);
+        let mark = encode_orphan_mark(&OrphanMark::legacy(1));
+        let mut batch = WriteBatch::new()
+            .put(LAP_KEY.to_vec(), refused.clone())
+            .put(orphan_key(2, frag_of(STRAY)), mark.clone());
+        if marker_refused {
+            batch = batch.put(MARKER_KEY.to_vec(), refused);
+        }
+        if restored {
+            batch = batch.put(orphan_key(1, frag_of(LIVE)), mark);
+        }
+        assert_eq!(store.commit(batch).await.unwrap(), CommitOutcome::Committed);
+        Arc::new(store)
+    }
+
+    /// One reconstruction step, whose last leg is the cleanup, over `meta`.
+    async fn step(meta: &Handle, d: &[MemDServer; 4]) -> Reconciled {
+        let clock = ManualClock::new(NOW);
+        let topology = four_domains();
+        let fleet: [(DServerId, &dyn ChunkStore); 4] =
+            [(0, &d[0]), (1, &d[1]), (2, &d[2]), (3, &d[3])];
+        let ctx = ReconstructionContext {
+            meta,
+            fleet: &fleet,
+            topology: &topology,
+            unreachable: &[],
+            clock: &clock,
+            staged_write_window_millis: wyrd_custodian::gc::W_WRITE_MILLIS,
+            operator_fleet_size: fleet.len(),
+            tombstone: wyrd_custodian::Tombstone::Retain,
+        };
+        let coord = MemCoordination::new();
+        let (zone, custodian) = elect(&coord, "zone-lap-race").await;
+        reconcile_step(&zone, &custodian, None, None, Some(&ctx), None, None, NOW)
+            .await
+            .expect("a refused lap record or marker never fails a step")
+    }
+
+    /// Where a run's schedule fell, as the log shows it.
+    #[derive(Clone, Copy, Debug, Default)]
+    struct Reached {
+        /// Both passes begun on one store, and the first lap's next write was refused.
+        overtaken: bool,
+        /// A pass read the lap record on the old store and began over the restored one.
+        begun_over_restore: bool,
+        /// The restore landed under a lap already begun, whose next write was refused.
+        restored_under_a_lap: bool,
+    }
+
+    /// Two passes, the second `lag` half hops in, with a restore `restore_at` in, if any. Asserts the
+    /// property and says what the schedule reached.
+    async fn race(marker_refused: bool, lag: u32, restore_at: Option<u32>) -> Reached {
+        let at = format!("marker {marker_refused}, lag {lag}, restore {restore_at:?}");
+        let d = Arc::new(servers());
+        for (server, chunk) in [(1, LIVE), (2, STRAY)] {
+            d[server]
+                .put_fragment(frag_of(chunk), Bytes::from_static(b"bytes"), None)
+                .await
+                .unwrap();
+        }
+        let restored = store(marker_refused, true).await;
+        let service = Arc::new(Service {
+            serving: Mutex::new((store(marker_refused, false).await, 0)),
+            log: Mutex::new(Vec::new()),
+        });
+        let handle = |pass| Handle {
+            service: Arc::clone(&service),
+            pass,
+        };
+
+        let passes = [(0, 0), (1, lag)].map(|(pass, wait)| {
+            let (meta, d) = (handle(pass), Arc::clone(&d));
+            madsim::task::spawn(async move {
+                // Zero means now (see `RESTORE_NEMESIS_SPAN`).
+                if wait > 0 {
+                    madsim::time::sleep(HALF_HOP * wait).await;
+                }
+                step(&meta, &d).await;
+            })
+        });
+        if let Some(restore_at) = restore_at {
+            if restore_at > 0 {
+                madsim::time::sleep(HALF_HOP * restore_at).await;
+            }
+            *service.serving.lock().unwrap() = (restored, 1);
+        }
+        for pass in passes {
+            pass.await.expect("a step ends");
+        }
+        let raced = service.log.lock().unwrap().clone();
+        let reached = check(&raced, &at);
+
+        // The race may leave no marker (each lap lost to the other's begin, or to the restore), and
+        // then an uncontended pass certifies: a refused record is replaced once, never waited on.
+        let calm = handle(2);
+        for _ in 0..2 {
+            step(&calm, &d).await;
+        }
+        check(&service.log.lock().unwrap(), &at);
+        let marker = calm.get(MARKER_KEY).await.unwrap();
+        let marker = marker.as_deref().and_then(Marker::decode);
+        assert_eq!(marker, Marker::new(None, NOW), "{at}: {raced:?}");
+        assert!(
+            !is_marked(&calm, 1, frag_of(LIVE)).await,
+            "a lap certified over a mark on a live fragment ({at}): {raced:?}"
+        );
+
+        // The gate that marker opens a grace later costs the live object nothing.
+        let coord = MemCoordination::new();
+        let (zone, custodian) = elect(&coord, "zone-lap-gc").await;
+        let fleet: [(DServerId, &dyn ChunkStore); 4] =
+            [(0, &d[0]), (1, &d[1]), (2, &d[2]), (3, &d[3])];
+        let gc = GcContext {
+            meta: &calm,
+            fleet: &fleet,
+            grace_window_millis: GRACE,
+            expired_pending: ExpiredPendingPolicy::Defer,
+        };
+        let later = NOW + GRACE;
+        let swept = reconcile_step(&zone, &custodian, Some(&gc), None, None, None, None, later);
+        assert_eq!(swept.await.unwrap(), Reconciled::Changed, "{at}");
+        let on_disk = |server: usize, chunk| {
+            let frags = d[server].frags.lock().unwrap();
+            frags.contains_key(&frag_of(chunk))
+        };
+        assert!(on_disk(1, LIVE), "GC reclaimed a live fragment ({at})");
+        assert!(!on_disk(2, STRAY), "the gate opened ({at})");
+        reached
+    }
+
+    /// Every write of a lap that landed required that lap's own bytes, on the store they were begun
+    /// on, as the last lap begun there; and what the schedule reached.
+    fn check(log: &[Event], at: &str) -> Reached {
+        let mut reached = Reached::default();
+        // The last begin to land on each store, and each pass's own lap and store.
+        let mut standing: [Option<Bytes>; 2] = [None, None];
+        let mut read_on = [None; 3];
+        let mut begun: [Option<(usize, Bytes)>; 3] = [None, None, None];
+        for (pass, epoch, did) in log {
+            match did {
+                Did::ReadLap => read_on[*pass] = Some(*epoch),
+                Did::Began { lap, landed: true } => {
+                    reached.begun_over_restore |= read_on[*pass] < Some(*epoch);
+                    standing[*epoch] = Some(lap.clone());
+                    begun[*pass] = Some((*epoch, lap.clone()));
+                }
+                Did::Began { landed: false, .. } => {}
+                Did::Wrote { under, landed } => {
+                    let own = begun[*pass].as_ref().map(|(_, lap)| lap);
+                    let last = standing[*epoch].as_ref();
+                    assert!(under.is_some(), "a write under no lap ({at}): {log:?}");
+                    if *landed {
+                        assert_eq!(under.as_ref(), last, "over another lap ({at}): {log:?}");
+                        continue;
+                    }
+                    if own != under.as_ref() {
+                        continue;
+                    }
+                    let begun_on = begun[*pass].as_ref().map(|(epoch, _)| *epoch);
+                    reached.overtaken |= begun_on == Some(*epoch) && own != last;
+                    reached.restored_under_a_lap |= begun_on < Some(*epoch);
+                }
+            }
+        }
+        reached
+    }
+
+    /// The campaign leg: the seed draws whether the marker is refused too, when the second pass
+    /// starts, and whether and when a restore lands.
+    pub(super) async fn prop_two_laps_race_over_a_refused_record(rng: &mut ChaCha8Rng) {
+        let marker_refused = rng.next_u32().is_multiple_of(2);
+        let lag = rng.next_u32() % SPAN;
+        let restore_at = rng.next_u32() % (2 * SPAN);
+        race(
+            marker_refused,
+            lag,
+            (restore_at < SPAN).then_some(restore_at),
+        )
+        .await;
+    }
+
+    /// **Every schedule the property is about is genuinely REACHED**: one lap begun over the other,
+    /// a begin over the restored store by a pass that read the old one, and a restore under a lap
+    /// already begun. Walks the second pass's start with no restore, then the restore's landing with
+    /// both passes at once and apart, asserting the property at every point.
+    pub(super) async fn prop_two_laps_race_reaches_every_schedule() {
+        let mut runs = Vec::new();
+        for at in 0..SPAN {
+            runs.push((at, None));
+            runs.push((0, Some(at)));
+            runs.push((SPAN / 4, Some(at)));
+        }
+        let mut reached = Vec::new();
+        for marker_refused in [false, true] {
+            for &(lag, restore_at) in &runs {
+                reached.push(race(marker_refused, lag, restore_at).await);
+            }
+        }
+        assert!(reached.iter().any(|run| run.overtaken), "{reached:?}");
+        assert!(
+            reached.iter().any(|run| run.begun_over_restore),
+            "{reached:?}"
+        );
+        assert!(
+            reached.iter().any(|run| run.restored_under_a_lap),
+            "{reached:?}"
+        );
+    }
+}
+
+// ---- property 25: a committed move races the writer that replaces or clears the mark it vacates,
+//      which the store refused to return to it (#1281) ----
+//
+// A move marks the position it vacates under a precondition on the mark it read there. A mark the
+// store refuses to return gives no bytes for one, so the move lands without it, and then reads the
+// mark again and writes the position's own in a commit after. Whenever another writer replaces or
+// clears the refused mark, the vacated fragment must end under a mark as young as the move, so GC
+// keeps it for its whole grace and then reclaims it — unless the mark was still refused when the
+// move last read it, and the move named it. A second mover may take the fragment back to the
+// position between the two commits: no mark may then stand there, since the placement names it. Until
+// that mover lands its own pre-mark stands there, and lands it only as written, so the first move
+// must leave it byte for byte.
+mod vacated_rows {
+    use super::lap_rows::refuse_oversized;
+    use super::*;
+    use tracing::Dispatch;
+    use wyrd_core::metadata::{
+        decode_orphan_mark, encode_orphan_mark, inode_key, orphan_key, OrphanMark,
+    };
+    use wyrd_testkit::ManualClock;
+    use wyrd_traits::{ScanPage, MAX_VALUE_BYTES};
+
+    /// The clock every pass and every server reads, and the grace GC honours.
+    const NOW: u64 = 1_000_000;
+    const GRACE: u64 = 60_000;
+    /// What the writers' starts are drawn in: half a hop of the simulated store.
+    const HALF_HOP: Duration = Duration::from_micros(500);
+    /// How far into the move's pass the refused mark changes, in half hops: past the pass's end. The
+    /// coverage leg proves that every landing between is reached.
+    const SPAN: u32 = 48;
+    /// How long the store's answer that the move landed may take to reach it, in half hops, while a
+    /// second mover is at work: past the second mover's whole move.
+    const RIVAL_SPAN: u32 = 16;
+    /// The server the move vacates, gone from its view, and the fragment left there.
+    const VACATED: u16 = 1;
+
+    fn position() -> Vec<u8> {
+        orphan_key(DServerId::from(VACATED), frag(VACATED))
+    }
+
+    /// What another writer makes of the refused mark.
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        /// A mark whose grace ran out long ago stands in its place.
+        Replaced,
+        Cleared,
+    }
+
+    /// What a run did to the vacated position, in the order the store answered.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Did {
+        /// The move read its mark.
+        ReadMark,
+        /// …and that mark was the second mover's pre-mark.
+        MetPremark,
+        /// The move landed.
+        Adopted,
+        /// The other writer's change of the mark landed.
+        Changed,
+        /// The move's own mark, in a commit after it landed.
+        Marked { landed: bool },
+        /// The second mover landed: the placement names the position again.
+        NamedAgain,
+    }
+
+    type Log = Arc<Mutex<Vec<Did>>>;
+
+    /// A pass's handle on the store: it returns no value past the ceiling, and logs what the pass
+    /// does to the vacated position. Instance state only (ADR-0035).
+    struct Handle {
+        store: Arc<SimTikvMetadataStore>,
+        log: Log,
+        /// How long the answer that the move landed takes, in half hops.
+        answer: u32,
+    }
+
+    #[async_trait]
+    impl MetadataStore for Handle {
+        async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+            let found = self.store.get(key).await?;
+            if key == position() {
+                let mut log = self.log.lock().unwrap();
+                log.push(Did::ReadMark);
+                if found == Some(rival_premark()) {
+                    log.push(Did::MetPremark);
+                }
+            }
+            let row = found.map(|value| (key.to_vec(), value));
+            let (rows, _) = refuse_oversized(row.into_iter().collect(), None)?;
+            Ok(rows.into_iter().next().map(|(_, value)| value))
+        }
+
+        async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+            refuse_oversized(self.store.scan(prefix).await?, None).map(|(rows, _)| rows)
+        }
+
+        async fn scan_page(
+            &self,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: usize,
+        ) -> Result<ScanPage> {
+            let (rows, next) = self.store.scan_page(prefix, after, limit).await?;
+            refuse_oversized(rows, next)
+        }
+
+        async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+            let adopts = rewrites_placement(&batch);
+            let marks = batch.puts.iter().any(|(key, _)| *key == position());
+            let outcome = self.store.commit(batch).await?;
+            let landed = outcome == CommitOutcome::Committed;
+            if adopts && landed {
+                self.log.lock().unwrap().push(Did::Adopted);
+                if self.answer > 0 {
+                    madsim::time::sleep(HALF_HOP * self.answer).await;
+                }
+            } else if marks && !adopts {
+                self.log.lock().unwrap().push(Did::Marked { landed });
+            }
+            Ok(outcome)
+        }
+    }
+
+    /// The second mover's pre-mark, stamped by the clock the first move reads.
+    fn rival_premark() -> Bytes {
+        let mark = OrphanMark::structured(NOW, "repoint:the-second-mover").unwrap();
+        encode_orphan_mark(&mark)
+    }
+
+    fn fresh_mark() -> Bytes {
+        encode_orphan_mark(&OrphanMark::legacy(NOW))
+    }
+
+    /// The other writer: `change` the refused mark, if it still stands, `at` half hops from now.
+    async fn change_mark(store: Arc<SimTikvMetadataStore>, log: Log, change: Change, at: u32) {
+        // Zero means now (see `RESTORE_NEMESIS_SPAN`).
+        if at > 0 {
+            madsim::time::sleep(HALF_HOP * at).await;
+        }
+        let batch = WriteBatch::new().require(position(), refused_mark());
+        let batch = match change {
+            Change::Replaced => batch.put(position(), encode_orphan_mark(&OrphanMark::legacy(1))),
+            Change::Cleared => batch.delete(position()),
+        };
+        assert_eq!(store.commit(batch).await.unwrap(), CommitOutcome::Committed);
+        log.lock().unwrap().push(Did::Changed);
+    }
+
+    fn refused_mark() -> Bytes {
+        Bytes::from(vec![b'x'; MAX_VALUE_BYTES + 1])
+    }
+
+    /// The second mover: as soon as it sees the first one's placement, take the fragment back to the
+    /// vacated position by the pre-mark rule — pre-mark it, then place it there and delete the
+    /// pre-mark in one commit — and give up if the pre-mark loses, or the position's mark is one no
+    /// mover replaces. Once the pre-mark stands the placement lands: the first mover, the only other
+    /// writer here by then, leaves it byte for byte.
+    async fn move_back(store: Arc<SimTikvMetadataStore>, log: Log, before: Bytes) {
+        let root = inode_key(INODE);
+        let mut moved = before.clone();
+        for _ in 0..4 * SPAN {
+            if moved != before {
+                break;
+            }
+            moved = store.get(&root).await.unwrap().expect("the root");
+        }
+        assert_ne!(moved, before, "the first move landed");
+        let pins = WriteBatch::new().require(root.clone(), moved.clone());
+        let pins = match store.get(&position()).await.unwrap() {
+            None => pins.require_absent(position()),
+            Some(mark) if decode_orphan_mark(&mark).is_ok() => pins.require(position(), mark),
+            Some(_) => return,
+        };
+        let premark = rival_premark();
+        let premarked = pins.put(position(), premark.clone());
+        if store.commit(premarked).await.unwrap() == CommitOutcome::Conflict {
+            return;
+        }
+        // As long as its write of the fragment would take.
+        madsim::time::sleep(HALF_HOP * 2).await;
+        let stands = store.get(&position()).await.unwrap();
+        assert_eq!(
+            stands,
+            Some(premark.clone()),
+            "the first mover overwrote the second's pre-mark"
+        );
+        let was: InodeRecord = metadata::decode(&moved).unwrap();
+        let back = InodeRecord {
+            version: was.version + 1,
+            ..metadata::decode(&before).unwrap()
+        };
+        let left = was.chunk_map.as_flat().unwrap()[0].placement[usize::from(VACATED)];
+        let adopt = WriteBatch::new()
+            .require(root.clone(), moved)
+            .require(position(), premark)
+            .put(root, metadata::encode(&back))
+            .delete(position())
+            .put(orphan_key(left, frag(VACATED)), fresh_mark());
+        let landed = store.commit(adopt).await.unwrap();
+        assert_eq!(
+            landed,
+            CommitOutcome::Committed,
+            "the second mover's pre-mark did not survive to its placement"
+        );
+        log.lock().unwrap().push(Did::NamedAgain);
+    }
+
+    /// Where a run's schedule fell, as the log shows it.
+    #[derive(Clone, Copy, Debug, Default)]
+    struct Reached {
+        /// The mark changed after the move read it and before the move landed.
+        under_the_move: bool,
+        /// …after the move landed and before it read the mark again.
+        after_the_move: bool,
+        /// …after the move's last read of it, which named it.
+        left: bool,
+        /// The move's own mark lost to the second mover.
+        beaten: bool,
+        /// The move read the second mover's pre-mark, still standing.
+        met_premark: bool,
+        /// The second mover landed after the mark had changed.
+        named_again: bool,
+    }
+
+    /// One move off server 1, whose mark the store refuses, against `change` landing about
+    /// `changed_at` half hops in and, if there is a `rival`, a second mover at work while the first
+    /// waits that long to hear it landed. Asserts the property and says what the schedule reached.
+    async fn race(change: Change, changed_at: u32, rival: Option<u32>) -> Reached {
+        let at = format!("{change:?} at {changed_at}, rival {rival:?}");
+        let clock = ManualClock::new(NOW);
+        let d = servers_on(&clock);
+        let store = Arc::new(SimTikvMetadataStore::new());
+        write_rs_2_1(&*store, &fleet_of(&d)).await;
+        let before = store.get(&inode_key(INODE)).await.unwrap().unwrap();
+        // Certified long ago, so GC's gate is open and the pass's cleanup leg walks nothing.
+        let marker = Marker::new(None, 0).expect("generation none is a marker's");
+        let seeded = WriteBatch::new()
+            .put(position(), refused_mark())
+            .put(MARKER_KEY.to_vec(), marker.encode());
+        assert_eq!(
+            store.commit(seeded).await.unwrap(),
+            CommitOutcome::Committed
+        );
+        repair::enqueue_repair(&*store, CHUNK, "health")
+            .await
+            .unwrap();
+
+        let log = Log::default();
+        let changed = change_mark(Arc::clone(&store), Arc::clone(&log), change, changed_at);
+        let mut writers = vec![madsim::task::spawn(changed)];
+        if rival.is_some() {
+            let back = move_back(Arc::clone(&store), Arc::clone(&log), before);
+            writers.push(madsim::task::spawn(back));
+        }
+        let meta = Handle {
+            store: Arc::clone(&store),
+            log: Arc::clone(&log),
+            answer: rival.unwrap_or_default(),
+        };
+        let audit = AuditCapture::default();
+        let coord = MemCoordination::new();
+        let (zone, custodian) = elect(&coord, "zone-vacated-mark").await;
+        let (topology, fleet) = healthy_view(VACATED, &d);
+        let ctx = ReconstructionContext {
+            meta: &meta,
+            fleet: &fleet,
+            topology: &topology,
+            unreachable: &[],
+            clock: &clock,
+            staged_write_window_millis: wyrd_custodian::gc::W_WRITE_MILLIS,
+            operator_fleet_size: fleet.len(),
+            tombstone: wyrd_custodian::Tombstone::Retain,
+        };
+        let moved = reconcile_step(&zone, &custodian, None, None, Some(&ctx), None, None, NOW)
+            .with_subscriber(Dispatch::new(
+                tracing_subscriber::registry().with(audit.clone()),
+            ))
+            .await;
+        assert_eq!(
+            moved.unwrap(),
+            Reconciled::Changed,
+            "the move landed ({at})"
+        );
+        for writer in writers {
+            writer.await.expect("a writer ends");
+        }
+
+        let log = log.lock().unwrap().clone();
+        let at = format!("{at}: {log:?}");
+        let last = |did: Did| log.iter().rposition(|event| *event == did);
+        let adopted = last(Did::Adopted).expect("the move landed");
+        let changed = last(Did::Changed).expect("the mark changed");
+        let first_read = log.iter().position(|did| *did == Did::ReadMark);
+        let read = last(Did::ReadMark).expect("the move read the mark");
+        let action = |action: &str| {
+            let lines = audit.lines.lock().unwrap();
+            let named = lines.iter().filter(|line| {
+                line.get("action").map(String::as_str) == Some(action)
+                    && line.get("mark").map(String::as_bytes) == Some(&position()[..])
+            });
+            named.count()
+        };
+        // Only a change that came after the move, and after its last read, may be left as it is.
+        let left = changed > read && changed > adopted;
+        let named_left = action("unreadable-vacated-mark");
+        assert_eq!(named_left, usize::from(left), "named if left ({at})");
+        assert_eq!(action("unsettled-vacated-mark"), 0, "settled ({at})");
+
+        let placement = read_inode(&*store).await.chunk_map.as_flat().unwrap()[0]
+            .placement
+            .clone();
+        let named = placement[usize::from(VACATED)] == DServerId::from(VACATED);
+        let mark = store.get(&position()).await.unwrap();
+        if named {
+            assert_eq!(mark, None, "a named position is marked ({at})");
+        } else if !left {
+            let mark = decode_orphan_mark(&mark.expect("a vacated position is marked"));
+            let mark = mark.expect("one of the three shapes");
+            assert_eq!(mark.orphaned_at_millis(), NOW, "an older mark ({at})");
+        }
+        if !left {
+            // A mark as young as the move costs the fragment nothing inside its grace, and nothing
+            // keeps it after. A named one stays.
+            for (now, held) in [(NOW + GRACE - 1, true), (NOW + GRACE + 1, named)] {
+                let fleet: [(DServerId, &dyn ChunkStore); 4] =
+                    [(0, &d[0]), (1, &d[1]), (2, &d[2]), (3, &d[3])];
+                let gc = GcContext {
+                    meta: &meta,
+                    fleet: &fleet,
+                    grace_window_millis: GRACE,
+                    expired_pending: ExpiredPendingPolicy::Defer,
+                };
+                let swept =
+                    reconcile_step(&zone, &custodian, Some(&gc), None, None, None, None, now);
+                swept.await.expect("the GC pass never fails");
+                let kept = d[usize::from(VACATED)].get_fragment(frag(VACATED)).await;
+                assert_eq!(kept.unwrap().is_some(), held, "GC at {now} ({at})");
+            }
+        }
+        Reached {
+            under_the_move: first_read < Some(changed) && changed < adopted,
+            after_the_move: adopted < changed && changed < read,
+            left,
+            beaten: log.contains(&Did::Marked { landed: false }),
+            met_premark: log.contains(&Did::MetPremark),
+            named_again: last(Did::NamedAgain) > Some(changed),
+        }
+    }
+
+    /// The campaign leg: the seed draws what becomes of the refused mark, when, and whether a second
+    /// mover takes the fragment back, with how long the first waits to hear it landed.
+    pub(super) async fn prop_a_refused_vacated_mark_never_costs_the_grace(rng: &mut ChaCha8Rng) {
+        let change = if rng.next_u32().is_multiple_of(2) {
+            Change::Replaced
+        } else {
+            Change::Cleared
+        };
+        let changed_at = rng.next_u32() % SPAN;
+        let rival = rng.next_u32() % (2 * RIVAL_SPAN);
+        race(change, changed_at, (rival < RIVAL_SPAN).then_some(rival)).await;
+    }
+
+    /// **Every schedule the property is about is genuinely REACHED**: the mark changes under the
+    /// move, between the move and its second read, and after that read; and the second mover lands,
+    /// beats the move's own mark, and has its pre-mark read by the move. Walks the change over the
+    /// whole pass, then, wherever it fell under the move, a second mover and the first one's wait
+    /// beside it, asserting the property at every point.
+    pub(super) async fn prop_a_refused_vacated_mark_race_reaches_every_schedule() {
+        let mut reached = Vec::new();
+        for change in [Change::Replaced, Change::Cleared] {
+            for changed_at in 0..SPAN {
+                let alone = race(change, changed_at, None).await;
+                reached.push(alone);
+                if alone.under_the_move {
+                    for answer in 0..RIVAL_SPAN {
+                        reached.push(race(change, changed_at, Some(answer)).await);
+                    }
+                }
+            }
+        }
+        let any = |of: fn(&Reached) -> bool| reached.iter().any(of);
+        assert!(any(|run| run.under_the_move), "{reached:?}");
+        assert!(any(|run| run.after_the_move), "{reached:?}");
+        assert!(any(|run| run.left), "{reached:?}");
+        assert!(any(|run| run.beaten), "{reached:?}");
+        assert!(any(|run| run.met_premark), "{reached:?}");
+        assert!(any(|run| run.named_again), "{reached:?}");
+    }
+}
+
 // ---- #625: the multipart reaper's seeded Tier-0 rows (proposal 0016 decision 6) ----
 
 /// The reaper's interleavings (`0016:2254-2278`), each forced at the exact reaper step it names
@@ -13249,6 +14002,30 @@ dst_campaign_test! {
 }
 
 dst_campaign_test! {
+    async fn two_laps_race_over_a_refused_lap_record() {
+        lap_rows::prop_two_laps_race_over_a_refused_record(&mut rand_seed()).await;
+    }
+}
+
+dst_campaign_test! {
+    async fn two_laps_race_reaches_every_schedule() {
+        lap_rows::prop_two_laps_race_reaches_every_schedule().await;
+    }
+}
+
+dst_campaign_test! {
+    async fn a_refused_vacated_mark_never_costs_the_grace() {
+        vacated_rows::prop_a_refused_vacated_mark_never_costs_the_grace(&mut rand_seed()).await;
+    }
+}
+
+dst_campaign_test! {
+    async fn a_refused_vacated_mark_race_reaches_every_schedule() {
+        vacated_rows::prop_a_refused_vacated_mark_race_reaches_every_schedule().await;
+    }
+}
+
+dst_campaign_test! {
     async fn gc_expired_lease_reclaim_reaches_both_outcomes() {
         prop_gc_expired_lease_reclaim_reaches_both_outcomes().await;
     }
@@ -13518,6 +14295,8 @@ dst_replay_test! {
             prop_telemetry_provider_released_by_its_last_owner(&mut rng).await;
             prop_gc_expired_lease_reclaim_never_outruns_a_pinned_batch(&mut rng).await;
             prop_expiry_sweep_never_deletes_a_revoked_lease(&mut rng).await;
+            lap_rows::prop_two_laps_race_over_a_refused_record(&mut rng).await;
+            vacated_rows::prop_a_refused_vacated_mark_never_costs_the_grace(&mut rng).await;
         }
     }
 }

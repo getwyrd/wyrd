@@ -3329,3 +3329,58 @@ async fn the_read_through_remembers_every_value_it_hands_out() {
     );
     assert_eq!(meta.get(b"k:4").await.unwrap(), None);
 }
+
+/// A store that refuses every read for the value under `k:2`, with the rows beside it.
+struct Refusing(Vec<(Vec<u8>, Bytes)>);
+
+impl Refusing {
+    fn refusal<T>(&self) -> Result<T> {
+        Err(Box::new(ValueCeilingExceeded {
+            ceiling: 10,
+            oversized: vec![wyrd_traits::OversizedValue {
+                key: b"k:2".to_vec(),
+                bytes: 11,
+            }],
+            admissible: self.0.clone(),
+            next: None,
+        }))
+    }
+}
+
+#[async_trait]
+impl MetadataStore for Refusing {
+    async fn get(&self, _: &[u8]) -> Result<Option<Bytes>> {
+        self.refusal()
+    }
+
+    async fn scan(&self, _: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+        self.refusal()
+    }
+
+    async fn scan_page(&self, _: &[u8], _: Option<&[u8]>, _: usize) -> Result<ScanPage> {
+        self.refusal()
+    }
+
+    async fn commit(&self, _: WriteBatch) -> Result<CommitOutcome> {
+        unreachable!("the read-through commits nothing")
+    }
+}
+
+/// The rows a refusal carries are handed out with it, so they are remembered; the refused one has
+/// no value to remember, and the refusal reaches the caller as it was.
+#[tokio::test]
+async fn the_read_through_remembers_the_rows_beside_a_refused_one() {
+    let rows = [("k:1", "one"), ("k:3", "three")]
+        .map(|(key, value)| (key.as_bytes().to_vec(), Bytes::from(value)));
+    let meta = Refusing(rows.to_vec());
+
+    let observed = Observed::new(&meta);
+    let scanned = observed.scan(b"k:").await.unwrap_err();
+    let paged = observed.scan_page(b"k:", None, 3).await.unwrap_err();
+    for fault in [scanned, paged] {
+        let refusal = fault.downcast_ref::<ValueCeilingExceeded>().unwrap();
+        assert_eq!(refusal.oversized[0].key, b"k:2");
+        assert_eq!(refusal.admissible, rows);
+    }
+    assert_eq!(observed.into_seen(), [rows.clone(), rows].concat());
+}

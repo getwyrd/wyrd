@@ -6,6 +6,9 @@
 //! refused key back in its place among the rows, so a reader decides that once per row and never
 //! handles the error itself. Any other error, and a refusal that does not name what was read, is
 //! the store's own and passes through unchanged.
+//!
+//! Public because the custodian's readers follow the same rule over the same namespaces
+//! (`wyrd-custodian`): one merge of a refused page and one wording of a refusal, not two.
 
 use wyrd_traits::{BoxError, OversizedValue, ValueCeilingExceeded};
 
@@ -14,7 +17,7 @@ use crate::multipart::RecordError;
 
 /// One stored value, as a read of its key answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum StoredValue {
+pub enum StoredValue {
     /// The store returned its bytes.
     Read(Bytes),
     /// The store refused it as past its ceiling.
@@ -23,9 +26,11 @@ pub(crate) enum StoredValue {
 
 /// What is known of a value the store refused: how long it is, and the ceiling it passed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RefusedValue {
-    pub(crate) bytes: usize,
-    pub(crate) ceiling: usize,
+pub struct RefusedValue {
+    /// The value's length.
+    pub bytes: usize,
+    /// The ceiling it passed.
+    pub ceiling: usize,
 }
 
 impl fmt::Display for RefusedValue {
@@ -51,8 +56,40 @@ impl RefusedValue {
 impl StoredValue {
     /// Whether the value is exactly `bytes`. A refused value never is: `bytes` came from a read
     /// or an encoder, and this value is one no read returns.
-    pub(crate) fn is(&self, bytes: &Bytes) -> bool {
+    pub fn is(&self, bytes: &[u8]) -> bool {
         matches!(self, Self::Read(found) if found == bytes)
+    }
+
+    /// The value as `decoder` reads it, or why it has none: the decoder's own fault, or the store's
+    /// refusal, as a reader that contains either reports it.
+    pub fn decoded<'v, T, E: fmt::Display>(
+        &'v self,
+        decoder: impl FnOnce(&'v [u8]) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, String> {
+        self.decoded_with_bytes(decoder).map(|(_, decoded)| decoded)
+    }
+
+    /// [`Self::decoded`], with the bytes it was decoded from, for a reader that also requires them
+    /// in a commit.
+    pub fn decoded_with_bytes<'v, T, E: fmt::Display>(
+        &'v self,
+        decoder: impl FnOnce(&'v [u8]) -> std::result::Result<T, E>,
+    ) -> std::result::Result<(&'v Bytes, T), String> {
+        match self {
+            Self::Read(value) => match decoder(value) {
+                Ok(decoded) => Ok((value, decoded)),
+                Err(fault) => Err(fault.to_string()),
+            },
+            Self::Refused(refused) => Err(refused.to_string()),
+        }
+    }
+
+    /// The value's bytes, if the store returned them.
+    pub fn read(&self) -> Option<&Bytes> {
+        match self {
+            Self::Read(value) => Some(value),
+            Self::Refused(_) => None,
+        }
     }
 
     /// The value as `decoder` reads a record of `namespace`. A refused value is a malformed
@@ -82,10 +119,10 @@ impl StoredValue {
 }
 
 /// Rows of one read, each key with its value or its refusal.
-pub(crate) type StoredRows = Vec<(Vec<u8>, StoredValue)>;
+pub type StoredRows = Vec<(Vec<u8>, StoredValue)>;
 
 /// The value under `key` ([`MetadataStore::get`]).
-pub(crate) async fn value_at(
+pub async fn value_at(
     store: &(impl MetadataStore + ?Sized),
     key: &[u8],
 ) -> Result<Option<StoredValue>> {
@@ -122,7 +159,7 @@ pub fn refused_rows(fault: &BoxError) -> &[OversizedValue] {
 }
 
 /// Every row under `prefix` ([`MetadataStore::scan`]).
-pub(crate) async fn rows_under(
+pub async fn rows_under(
     store: &(impl MetadataStore + ?Sized),
     prefix: &[u8],
 ) -> Result<StoredRows> {
@@ -134,7 +171,7 @@ pub(crate) async fn rows_under(
 
 /// One page of `prefix` after `after` ([`MetadataStore::scan_page`]), with its cursor. A refused
 /// row is a row of the page.
-pub(crate) async fn page_under(
+pub async fn page_under(
     store: &(impl MetadataStore + ?Sized),
     prefix: &[u8],
     after: Option<&[u8]>,
@@ -278,6 +315,35 @@ mod tests {
             Some(&store.0),
             "unchanged"
         );
+    }
+
+    /// A value decodes to what its decoder makes of it, with the bytes it came from; one that does
+    /// not, and one the store refused, each say why, and neither is bytes a commit could require.
+    #[test]
+    fn a_value_is_decoded_or_says_why_not() {
+        let decoder = |value: &[u8]| match value {
+            b"good" => Ok(4),
+            _ => Err("not good"),
+        };
+        let good = StoredValue::Read(Bytes::from_static(b"good"));
+        let bad = StoredValue::Read(Bytes::from_static(b"bad"));
+        let refused = RefusedValue {
+            bytes: 11,
+            ceiling: 10,
+        };
+        let refusal = refused.to_string();
+        let refused = StoredValue::Refused(refused);
+
+        assert_eq!(good.decoded(decoder), Ok(4));
+        let bytes = Bytes::from_static(b"good");
+        assert_eq!(good.decoded_with_bytes(decoder), Ok((&bytes, 4)));
+        assert_eq!(good.read(), Some(&bytes));
+        assert!(good.is(b"good") && !good.is(b"bad"));
+
+        assert_eq!(bad.decoded(decoder), Err("not good".to_owned()));
+        assert_eq!(refused.decoded(decoder), Err(refusal));
+        assert_eq!(refused.read(), None);
+        assert!(!refused.is(b"") && !refused.is(b"good"));
     }
 
     /// The oversized rows go back among the admissible ones where their keys put them: first,

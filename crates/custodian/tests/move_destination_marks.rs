@@ -38,8 +38,10 @@
 //!   never written: with no other free domain the repair is refused, names the position on the
 //!   audit seam, and leaves the mark byte-identical. A **vacated** position whose mark is
 //!   `reclaiming` or unreadable still holds those exact bytes after the adoption, and one whose
-//!   mark changes after the adoption read it makes the adoption lose. A destination mark GC swaps
-//!   to `reclaiming` between the assessment and the pre-mark makes the pre-mark lose, and the pass
+//!   mark changes after the adoption read it makes the adoption lose — unless the store refused to
+//!   return that mark (#1281): the adoption then lands, and a commit after it marks the position
+//!   afresh, but only while the placement does not name it again. A destination mark GC swaps to
+//!   `reclaiming` between the assessment and the pre-mark makes the pre-mark lose, and the pass
 //!   does not certify. A repair with no free domain and no mark anywhere is blocked for want of
 //!   capacity, never named as refused, and the pass does not certify over it either.
 //! * **(D5)** GC records its reclaim intent on the destination's mark while the move is in flight,
@@ -121,7 +123,8 @@ use wyrd_metadata_redb::RedbMetadataStore;
 use wyrd_testkit::{Clock, ManualClock};
 use wyrd_traits::{
     ChunkId, ChunkStore, CommitOutcome, DServerId, FragmentId, Health, MetadataStore,
-    Result as StoreResult, WriteBatch, WriteDeadlineExpired,
+    OversizedValue, Result as StoreResult, ValueCeilingExceeded, WriteBatch, WriteDeadlineExpired,
+    MAX_VALUE_BYTES,
 };
 
 // ─────────────────────────────── fixtures ───────────────────────────────
@@ -406,6 +409,8 @@ enum Act {
     After(Hold),
     /// Apply these puts first — another writer that got there first — then the commit.
     PlantFirst(Vec<(Vec<u8>, Bytes)>),
+    /// Delete this key first, as another writer, then the commit.
+    DeleteFirst(Vec<u8>),
 }
 
 struct Hook {
@@ -437,6 +442,13 @@ fn premarks_free(batch: &WriteBatch) -> bool {
         && marks_free(batch, |mark| {
             !mark.is_reclaiming() && mark.event().is_some_and(|e| e.starts_with("repoint:"))
         })
+}
+
+/// A commit that marks the vacated position on [`SOURCE`] and rewrites no placement record: the one
+/// that settles a mark the adoption could not pin.
+fn marks_source_alone(batch: &WriteBatch) -> bool {
+    let position = orphan_key(SOURCE, moved());
+    !repoints(batch) && batch.puts.iter().any(|(key, _)| *key == position)
 }
 
 /// GC's reclaim-intent commit on the free server's position: its mark swapped to `reclaiming`.
@@ -482,8 +494,22 @@ impl Store {
 
 #[async_trait]
 impl MetadataStore for Store {
+    /// A value past the ceiling is refused with the typed error (#1281). No range read here meets
+    /// one, so `scan` and `scan_page` pass through.
     async fn get(&self, key: &[u8]) -> StoreResult<Option<Bytes>> {
-        self.inner.get(key).await
+        let found = self.inner.get(key).await?;
+        match found.as_ref().map(|value| value.len()) {
+            Some(bytes) if bytes > MAX_VALUE_BYTES => Err(Box::new(ValueCeilingExceeded {
+                ceiling: MAX_VALUE_BYTES,
+                oversized: vec![OversizedValue {
+                    key: key.to_vec(),
+                    bytes,
+                }],
+                admissible: Vec::new(),
+                next: None,
+            })),
+            _ => Ok(found),
+        }
     }
 
     async fn scan(&self, prefix: &[u8]) -> StoreResult<Vec<(Vec<u8>, Bytes)>> {
@@ -518,6 +544,11 @@ impl MetadataStore for Store {
             }
             Some(Act::PlantFirst(puts)) => {
                 self.plant(puts).await;
+                self.inner.commit(batch).await
+            }
+            Some(Act::DeleteFirst(key)) => {
+                let landed = self.inner.commit(WriteBatch::new().delete(key)).await;
+                assert_eq!(landed.unwrap(), CommitOutcome::Committed);
                 self.inner.commit(batch).await
             }
         }
@@ -1119,6 +1150,18 @@ impl Rig {
         self.assert_complete().await;
     }
 
+    /// The record holding the moved chunk's placement, as stored: the flat root, or the segmented
+    /// object's first `seg:` record.
+    async fn placement_record(&self) -> (Vec<u8>, Bytes) {
+        let root = self.root().await;
+        let key = match root.chunk_map.segmented() {
+            Some(map) => md::seg_key(map.group(), map.segments()[0].index).unwrap(),
+            None => md::inode_key(INODE),
+        };
+        let stored = self.store.value(&key).await.expect("the record");
+        (key, stored)
+    }
+
     /// A sibling's repoint in the segmented object's first `seg:` record, the one holding the
     /// moved chunk: the record's key, and its bytes with the first filler chunk moved from server
     /// 3 to server 4 — where this also moves its fragment. The root is not touched.
@@ -1565,6 +1608,101 @@ async fn d4_vacated_raced(shape: Shape) {
 on_both_shapes!(d4_vacated_raced =>
     d4_a_flat_repairs_adoption_loses_to_a_vacated_mark_changed_after_its_read,
     d4_a_segmented_repairs_adoption_loses_to_a_vacated_mark_changed_after_its_read);
+
+/// A repair about to move the fragment off server 5, which is gone from the pass's view but still
+/// holds it, under a mark the store refuses to return. GC's gate has been open since before the
+/// move. The rig, and the instant the move runs at.
+async fn refused_vacated_mark(shape: Shape) -> (Rig, u64) {
+    let rig = Rig::new(shape).await;
+    rig.repair(&SERVERS).await;
+    rig.clock.advance(GRACE + 1);
+    rig.plant_mark(SOURCE, &vec![b'x'; MAX_VALUE_BYTES + 1])
+        .await;
+    repair::enqueue_repair(&rig.store, CHUNK, "scrub")
+        .await
+        .unwrap();
+    let at = rig.clock.now_millis();
+    (rig, at)
+}
+
+/// **(D4, the vacated position, refused and raced)** The store refuses to return the vacated
+/// position's mark, so the adoption cannot pin it, and another writer replaces it with a mark whose
+/// grace has run, or clears it, just before the adoption commits. The adoption lands, and the
+/// position is marked at the move all the same: GC keeps the fragment there for the whole of that
+/// mark's grace, and then reclaims it.
+async fn d4_vacated_refused_raced(shape: Shape) {
+    let position = orphan_key(SOURCE, moved());
+    let stale = vec![(position.clone(), Bytes::from_static(STALE))];
+    for racer in [Act::PlantFirst(stale), Act::DeleteFirst(position)] {
+        let (rig, at) = refused_vacated_mark(shape).await;
+        rig.store.arm(repoints, racer);
+
+        assert_eq!(rig.repair(&WITHOUT_SOURCE).await, Reconciled::Changed);
+
+        assert_eq!(rig.placement().await, vec![3, 4, FREE]);
+        rig.clock.advance(GRACE - 1);
+        rig.gc_until_quiet(&SERVERS).await;
+        assert!(
+            rig.fleet.holds(SOURCE, moved()).is_some(),
+            "GC reclaimed the vacated fragment inside its grace"
+        );
+        assert_eq!(rig.mark(SOURCE).await, Some(legacy(at)));
+        rig.clock.advance(2);
+        rig.gc_until_quiet(&SERVERS).await;
+        assert!(
+            rig.fleet.holds(SOURCE, moved()).is_none(),
+            "GC kept the vacated fragment past its grace"
+        );
+        rig.assert_no_mark_on_placement().await;
+        rig.assert_complete().await;
+    }
+}
+
+on_both_shapes!(d4_vacated_refused_raced =>
+    d4_a_flat_repair_marks_a_vacated_position_whose_refused_mark_changed,
+    d4_a_segmented_repair_marks_a_vacated_position_whose_refused_mark_changed);
+
+/// **(D4, the vacated position's second mark, raced)** That later mark is written only on a position
+/// the placement still does not name. The record that places the chunk is rewritten just before it
+/// commits: for another reason, and the position is marked all the same; or to place the fragment
+/// back on server 5, and no mark is written on a named position.
+async fn d4_vacated_refused_settling_raced(shape: Shape) {
+    for named_again in [false, true] {
+        let (rig, at) = refused_vacated_mark(shape).await;
+        let before = rig.placement_record().await;
+        let position = orphan_key(SOURCE, moved());
+        rig.store.arm(repoints, Act::DeleteFirst(position));
+        let settling = Hold::default();
+        rig.store
+            .arm(marks_source_alone, Act::Before(settling.clone()));
+        let rewrite = async {
+            let rewritten = match shape {
+                _ if named_again => before,
+                Shape::Segmented => rig.sibling_repoint().await,
+                Shape::Flat => {
+                    let mut root = rig.root().await;
+                    root.version += 1;
+                    (md::inode_key(INODE), md::encode(&root))
+                }
+            };
+            rig.store.plant(vec![rewritten]).await;
+        };
+
+        let (outcome, reached) = held(&settling, rig.repair(&WITHOUT_SOURCE), rewrite).await;
+
+        assert!(reached, "the vacated position was never marked afresh");
+        assert_eq!(outcome, Reconciled::Changed);
+        let named = if named_again { SOURCE } else { FREE };
+        assert_eq!(rig.placement().await, vec![3, 4, named]);
+        let expected = (!named_again).then(|| legacy(at));
+        assert_eq!(rig.mark(SOURCE).await, expected, "named {named_again}");
+        rig.assert_no_mark_on_placement().await;
+    }
+}
+
+on_both_shapes!(d4_vacated_refused_settling_raced =>
+    d4_a_flat_repair_never_marks_a_vacated_position_named_again,
+    d4_a_segmented_repair_never_marks_a_vacated_position_named_again);
 
 /// **(D4, D9: the destination, raced)** Server 2's position carries a stale legacy mark when the
 /// repair is assessed, and GC swaps it to `reclaiming` before the pre-mark commits — the wrapper

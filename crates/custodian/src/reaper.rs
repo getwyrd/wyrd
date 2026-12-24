@@ -123,7 +123,8 @@
 //!
 //!    A fence of any arm that loses is classified from what the store then holds, by the one
 //!    classifier the client Abort uses ([`lost`]): a session that moved, or a conflict no read
-//!    explains (a pinned slot), is contention, judged again next pass; an obligation key already
+//!    explains (a pinned slot), is contention, judged again next pass — a session record the store
+//!    then refuses to return moved too, since it returned the one judged; an obligation key already
 //!    present beside the **unchanged** session is damage — no writer leaves one there — so the
 //!    session is held and named, never reported as contention pass after pass.
 //!
@@ -231,6 +232,7 @@
 //! [`ReaperPolicy::tombstone`], the input the retirement leg reads from it. The deployment shapes
 //! beyond the fleet loop and the one-shot are 625.2's.
 
+use wyrd_core::metadata::{refused_rows, value_at, StoredValue};
 use wyrd_core::multipart::abort::{fence_batch, lost, Lost};
 use wyrd_core::multipart::{
     decode_admission_record, decode_owned_entry, decode_part_summary, decode_session_record,
@@ -480,9 +482,10 @@ pub enum AdmissionProfile {
         /// The profile `mpuctl` stores.
         stored: Budget,
     },
-    /// `mpuctl` does not decode: the profile is unknown, so it is treated as differing.
+    /// `mpuctl` does not decode, or the store refuses to return it: the profile is unknown, so it
+    /// is treated as differing.
     Unreadable {
-        /// The decode fault.
+        /// The decode fault, or the refusal.
         fault: String,
     },
 }
@@ -503,17 +506,15 @@ pub async fn check_admission_profile(
     meta: &dyn MetadataStore,
     local: &Budget,
 ) -> Result<AdmissionProfile> {
-    let Some(value) = meta.get(MPUCTL_KEY).await? else {
+    let Some(value) = value_at(meta, MPUCTL_KEY).await? else {
         return Ok(AdmissionProfile::Absent);
     };
-    Ok(match decode_admission_record(&value) {
+    Ok(match value.decoded(decode_admission_record) {
         Ok(ledger) if ledger.profile() == local => AdmissionProfile::Matches(ledger),
         Ok(ledger) => AdmissionProfile::Differs {
             stored: *ledger.profile(),
         },
-        Err(fault) => AdmissionProfile::Unreadable {
-            fault: fault.to_string(),
-        },
+        Err(fault) => AdmissionProfile::Unreadable { fault },
     })
 }
 
@@ -730,7 +731,7 @@ fn refusal(found: &AdmissionProfile, profile: &Budget) -> Option<String> {
             "the stored mpuctl profile {stored:?} differs from this custodian's {profile:?}"
         )),
         AdmissionProfile::Unreadable { fault } => {
-            Some(format!("the stored mpuctl ledger does not decode: {fault}"))
+            Some(format!("the stored mpuctl ledger cannot be read: {fault}"))
         }
     }
 }
@@ -769,7 +770,8 @@ enum Resume<'a> {
     /// After `key`. `clean` is whether every earlier pass of the lap — from the head to `key` —
     /// fenced nothing, lost no fence, held nothing and left no fence in doubt ([`CLEAN_LAP_TAG`]).
     After { key: &'a [u8], clean: bool },
-    /// Not a position ([`is_resumable_cursor`]): named, and read as the head.
+    /// Not a position ([`is_resumable_cursor`]), or a value the store refuses to return: named, and
+    /// read as the head.
     Unusable,
 }
 
@@ -809,8 +811,8 @@ fn cursor_value(key: &[u8], clean: bool) -> Vec<u8> {
 /// *never reap* failure mode (`0016:2270`). From the head, every pass judges what the store does
 /// return, a budget's worth a pass, and holds the fault each time it reaches it.
 async fn walk(ctx: &ReaperContext<'_>, pass: &mut Pass) {
-    let stored = match ctx.meta.get(REAPER_CURSOR_KEY).await {
-        Ok(stored) => stored.map(|value| value.to_vec()),
+    let stored = match value_at(ctx.meta, REAPER_CURSOR_KEY).await {
+        Ok(stored) => stored,
         Err(fault) => {
             // Where to start is unknown: held, the listing judged by a later pass.
             hold(
@@ -824,12 +826,19 @@ async fn walk(ctx: &ReaperContext<'_>, pass: &mut Pass) {
     };
     // Where this pass starts, and whether the lap it goes on with is clean so far. A pass that
     // starts at the head starts a lap, which is clean until something happens in it.
-    let (start, lap_clean) = match read_cursor(stored.as_deref()) {
+    let resume = match &stored {
+        Some(StoredValue::Refused(_)) => Resume::Unusable,
+        Some(StoredValue::Read(cursor)) => read_cursor(Some(cursor)),
+        None => read_cursor(None),
+    };
+    let (start, lap_clean) = match resume {
         Resume::Head => (None, true),
         Resume::After { key, clean } => (Some(key.to_vec()), clean),
         Resume::Unusable => {
             // Rewritten below: the head this pass starts from is not what is stored.
-            emit_unusable_cursor(stored.as_deref().unwrap_or_default());
+            if let Some(stored) = &stored {
+                emit_unusable_cursor(stored);
+            }
             (None, true)
         }
     };
@@ -902,7 +911,7 @@ async fn walk(ctx: &ReaperContext<'_>, pass: &mut Pass) {
     };
     let unchanged = match &stored {
         None => resume.is_empty(),
-        Some(stored) => *stored == resume,
+        Some(stored) => stored.is(&resume),
     };
     if !unchanged {
         if let Err(fault) = ctx
@@ -935,7 +944,12 @@ fn is_resumable_cursor(cursor: &[u8]) -> bool {
 
 /// Judge the session listed at `key` as `value` (module doc, steps 3 and 4). A store fault reading
 /// its ranges is the caller's to hold.
-async fn visit(ctx: &ReaperContext<'_>, pass: &mut Pass, key: &[u8], value: &[u8]) -> Result<()> {
+async fn visit(
+    ctx: &ReaperContext<'_>,
+    pass: &mut Pass,
+    key: &[u8],
+    value: &StoredValue,
+) -> Result<()> {
     let upload = match parse_mpu_key(key) {
         Ok(upload) => upload,
         Err(fault) => {
@@ -943,10 +957,10 @@ async fn visit(ctx: &ReaperContext<'_>, pass: &mut Pass, key: &[u8], value: &[u8
             return Ok(());
         }
     };
-    let record = match decode_session_record(value) {
-        Ok(record) => record,
+    let (value, record) = match value.decoded_with_bytes(decode_session_record) {
+        Ok(read) => read,
         Err(fault) => {
-            hold(pass, key, "session-undecodable", &fault.to_string());
+            hold(pass, key, "session-undecodable", &fault);
             return Ok(());
         }
     };
@@ -1215,8 +1229,9 @@ struct SlotSeen {
 
 /// The session's `slot:` range, every record decoded — or why it cannot be judged. Read FIRST,
 /// before `psum:` (`0016:1810-1823`). At most `MAX_INFLIGHT_PARTS` records exist by key space; a
-/// record outside `[0, MAX_INFLIGHT_PARTS)`, or one that does not decode, leaves the range
-/// unjudgeable, and the session is held rather than judged on part of it.
+/// record outside `[0, MAX_INFLIGHT_PARTS)`, or one that does not decode or that the store refuses
+/// to return, leaves the range unjudgeable, and the session is held rather than judged on part of
+/// it.
 async fn read_slots(
     ctx: &ReaperContext<'_>,
     upload: &UploadId,
@@ -1251,13 +1266,13 @@ async fn read_slots(
                 }
                 Err(fault) => return Ok(Err(format!("{}: {fault}", object_name(key)))),
             };
-            let slot = match decode_slot_record(value) {
-                Ok(slot) => slot,
+            let (bytes, slot) = match value.decoded_with_bytes(decode_slot_record) {
+                Ok(read) => read,
                 Err(fault) => return Ok(Err(format!("{}: {fault}", object_name(key)))),
             };
             slots.push(SlotSeen {
                 index,
-                bytes: value.to_vec(),
+                bytes: bytes.to_vec(),
                 reserved_at_millis: slot.reserved_at_millis(),
                 lease_expiry_millis: slot.lease_expiry_millis(),
             });
@@ -1272,8 +1287,8 @@ async fn read_slots(
 /// The newest `committed_at_millis` of the session's `psum:` range (`None` when it is empty) —
 /// or why it cannot be judged. Read SECOND, after `slot:`. Paged, never held whole; a range longer
 /// than `MAX_PARTS_PER_SESSION` plus the in-flight overshoot, a key that does not name a part of
-/// the session ([`parse_psum_key`]), or a summary that does not decode, leaves it unjudgeable: a
-/// summary under a key that names no part is no part's progress.
+/// the session ([`parse_psum_key`]), or a summary that does not decode or that the store refuses to
+/// return, leaves it unjudgeable: a summary under a key that names no part is no part's progress.
 async fn latest_psum(
     ctx: &ReaperContext<'_>,
     upload: &UploadId,
@@ -1302,7 +1317,7 @@ async fn latest_psum(
             if let Err(fault) = parse_psum_key(key) {
                 return Ok(Err(format!("{}: {fault}", object_name(key))));
             }
-            match decode_part_summary(value) {
+            match value.decoded(decode_part_summary) {
                 Ok(summary) => {
                     latest = latest.max(Some(summary.committed_at_millis));
                 }
@@ -1319,7 +1334,8 @@ async fn latest_psum(
 /// Whether any owned `sidx:` entry of the session holds a lease unexpired at `now` — or why the
 /// range cannot be judged. Stops at the first live lease. A range longer than
 /// `MAX_INFLIGHT_PARTS × MAX_PART_CHUNKS`, or an entry that does not decode under its key, leaves
-/// it unjudgeable: an undecodable entry's lease is unknown, so it cannot be counted lapsed.
+/// it unjudgeable: the lease of an entry that does not decode, or that the store refuses to return,
+/// is unknown, so it cannot be counted lapsed.
 async fn owned_lease_live(
     ctx: &ReaperContext<'_>,
     upload: &UploadId,
@@ -1344,7 +1360,7 @@ async fn owned_lease_live(
             if read > bound {
                 return Ok(Err(format!("more than {bound} owned entries")));
             }
-            match decode_owned_entry(key, value) {
+            match value.decoded(|value| decode_owned_entry(key, value)) {
                 Ok((_, _, entry)) if entry.lease_expiry_millis() > now => return Ok(Ok(true)),
                 Ok(_) => {}
                 Err(fault) => return Ok(Err(format!("{}: {fault}", object_name(key)))),
@@ -1559,6 +1575,10 @@ async fn fence(
 /// the operator abort's rule (`wyrd_core::multipart::abort`, `lost_any`), which that module keeps
 /// private: the first key read as [`Lost::Moved`] or [`Lost::Taken`] decides, with the key it was
 /// read at; [`Lost::Unexplained`] only when every key is.
+///
+/// A session record the store refuses to return is not the one `read`, which it returned: it moved,
+/// as one that no longer decodes did. The classifier passes that refusal on, having no bytes for
+/// [`Lost::Moved`] to carry, and carries none here; no caller reads them.
 async fn lost_any(
     meta: &dyn MetadataStore,
     key: &[u8],
@@ -1568,7 +1588,13 @@ async fn lost_any(
     let mut last = Vec::new();
     for obligation in obligations {
         let obligation_key = obligation.key();
-        match lost(meta, key, read, &obligation_key).await? {
+        let found = match lost(meta, key, read, &obligation_key).await {
+            Err(fault) if refused_rows(&fault).iter().any(|row| row.key == key) => {
+                Lost::Moved(None)
+            }
+            found => found?,
+        };
+        match found {
             Lost::Unexplained => last = obligation_key,
             decided => return Ok((decided, obligation_key)),
         }
@@ -1661,14 +1687,18 @@ fn emit_profile_refused(stopped_after: Option<&Pass>, detail: &str) {
 
 /// The persisted listing position is not an `mpu:` key a backend accepts
 /// ([`is_resumable_cursor`]): read from the head, and rewritten. A value past the key bound is
-/// named by its length and its head, never logged whole.
-fn emit_unusable_cursor(cursor: &[u8]) {
-    let head = &cursor[..cursor.len().min(64)];
+/// named by its length and its head, never logged whole, and one the store refused to return by its
+/// length and the refusal.
+fn emit_unusable_cursor(stored: &StoredValue) {
+    let (cursor, len) = match stored {
+        StoredValue::Read(cursor) => (object_name(&cursor[..cursor.len().min(64)]), cursor.len()),
+        StoredValue::Refused(refused) => (refused.to_string(), refused.bytes),
+    };
     tracing::warn!(
         target: "wyrd.custodian.reaper.audit",
         action = "unusable-reaper-cursor",
-        cursor = %object_name(head),
-        len = cursor.len(),
+        cursor = %cursor,
+        len,
         "the multipart reaper could not resume from the persisted listing position (not an mpu: \
          key, or longer than any key a backend accepts); restarting from the head and rewriting \
          it — operator signal",

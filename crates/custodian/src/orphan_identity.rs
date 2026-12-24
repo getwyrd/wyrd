@@ -68,7 +68,8 @@
 //! When classes overlap the verdict is the most conservative any of them gives: **block > leave >
 //! drop**. A drop needs every class that names the position to allow it.
 //!
-//! - an undecodable mark ⇒ leave, never acted on (ADR-0045 decision 3);
+//! - an undecodable mark, or one the store refuses to return ⇒ leave, never acted on (ADR-0045
+//!   decision 3);
 //! - (b) a `reclaiming` mark ⇒ leave (no writer replaces one, `metadata.rs:154-169`): **block** when
 //!   the committed or the staged class, or a whole-chunk namer, names the position; otherwise GC
 //!   finishes it once the gate opens;
@@ -148,16 +149,18 @@
 //!   (`crate::retirement::sessions`);
 //! - a committed move pre-marks only a destination the placement does not name, and deletes the
 //!   mark at one it does — a fragment rebuilt in place (`crate::premark`,
-//!   `crates/custodian/src/premark.rs:26-49`, `:472-486`); the staged re-place keeps the same rule
-//!   against its part record (`crates/custodian/src/reconstruction/staged.rs:558-583`, #1175);
+//!   `crates/custodian/src/premark.rs:29-52`, `:500-514`); the staged re-place keeps the same rule
+//!   against its part record (`crates/custodian/src/reconstruction/staged.rs:568-593`, #1175);
 //! - a vacated position is marked in the adoption that stops naming it
-//!   (`crates/custodian/src/premark.rs:546-563`,
-//!   `crates/custodian/src/reconstruction/staged.rs:648-677`);
+//!   (`crates/custodian/src/premark.rs:577-600`,
+//!   `crates/custodian/src/reconstruction/staged.rs:658-687`) — or, when the store refused to
+//!   return the mark there, in a commit after it that requires the placement record not to name the
+//!   position again (`crates/custodian/src/premark.rs:641-690`);
 //! - GC moves a mark to `reclaiming` only on a position its own reading found unnamed
-//!   (`crate::gc`, `record_intents`, `crates/custodian/src/gc.rs:827` onward).
+//!   (`crate::gc`, `record_intents`, `crates/custodian/src/gc.rs:828` onward).
 //!
 //! One exception is an inconsistent record, already flagged for a human: a chunk two staged parts
-//! name (`aliased-staged-record`, `crates/custodian/src/reconstruction/staged.rs:150-157`) is
+//! name (`aliased-staged-record`, `crates/custodian/src/reconstruction/staged.rs:152-159`) is
 //! re-placed at its first site only, so a position that move vacates can stay named by the other.
 //! The marks the lap exists for — a restored image's, an older custodian's — are one-time
 //! populations, which its own walk handles. A writer added later that leaves a mark on a named
@@ -174,9 +177,16 @@
 //! A lap **begins by writing its record** ([`LAP_KEY`]), before it judges anything, and every drop,
 //! lap-state and marker commit of the lap requires that record's exact bytes, and the latter two
 //! the fence record's as read. A concurrent pass that moved the lap, or a restore landing in
-//! between, makes the pass write nothing. The fence alone would not do: restoring the same backup
-//! twice writes the same fence bytes both times. The lap record does: it names a generation no
-//! image can hold a lap record for, and the second restore removes it.
+//! between, makes the pass write nothing. The one record a pass cannot require is one the store
+//! refuses to return, as an oversized lap record or marker: the begin, or the marker's write,
+//! leaves out that key's precondition and replaces the record all the same ([`require_as_read`]).
+//! That loses nothing the promise above rests on. The begin precedes every read the pass judges
+//! from, so nothing judged is older than it; every commit after it still requires this lap's own
+//! bytes and the fence as read, and of any two passes that replaced one refused lap record only
+//! the later has its bytes there. So whatever lands in between costs at most one more lap. The
+//! fence alone would not do: restoring the same backup twice writes the same fence bytes both
+//! times. The lap record does: it names a generation no image can hold a lap record for, and the
+//! second restore removes it.
 //!
 //! Nor is the record's absence, or anything a later pass could write again, what those commits
 //! rest on. Each lap's record carries an **incarnation** drawn when the lap begins
@@ -211,9 +221,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use wyrd_core::metadata::identity_marker::{canonical, fence_text, fields, parse_fence};
 use wyrd_core::metadata::{
-    self, decode_orphan_mark, orphan_key, parse_orphan_key, seg_key, seg_range_prefix,
+    self, decode_orphan_mark, orphan_key, parse_orphan_key, seg_key, seg_range_prefix, value_at,
     ChunkMapError, ChunkRef, InodeRecord, InodeState, OrphanMark, SegmentGroup, SegmentRecord,
-    ORPHAN_PREFIX,
+    StoredValue, ORPHAN_PREFIX,
 };
 use wyrd_core::multipart::{
     decode_fence_generation, decode_owned_entry, decode_part_record, decode_retire_obligation,
@@ -224,11 +234,12 @@ use wyrd_core::multipart::{
 use wyrd_testkit::Clock;
 use wyrd_traits::{
     BoxError, ChunkId, CommitOutcome, DServerId, FragmentId, MetadataStore, Result, ScanPage,
-    WriteBatch,
+    ValueCeilingExceeded, WriteBatch,
 };
 
 use crate::gc::{
-    checked_page, object_name, staged_page, staged_placement, DELTA_CLOCK_MILLIS, ORPHAN_WINDOW,
+    checked_page, object_name, position_name, staged_page, staged_placement, DELTA_CLOCK_MILLIS,
+    ORPHAN_WINDOW,
 };
 use crate::reconciliation::Reconciled;
 use crate::reconstruction::ReconstructionContext;
@@ -248,9 +259,11 @@ pub use wyrd_core::metadata::{Marker, MARKER_KEY};
 /// Written and deleted only by [`reconcile`]: written at the head by the pass that begins a lap,
 /// rewritten by every pass that ends inside the ledger, deleted by the pass that ends a lap
 /// (certified or not). Every write is conditioned on the bytes the pass read, so two passes never
-/// both move it. Under `custodian:`, beside [`MARKER_KEY`], so
-/// no reference-set scan or ledger walk reads it. A value that does not decode exactly, or that
-/// names another generation, restarts the lap from the head: it is a position, never evidence.
+/// both move it — but for a value the store refuses to return, which the pass that begins the next
+/// lap replaces without that condition ([`require_as_read`]). Under `custodian:`, beside
+/// [`MARKER_KEY`], so no reference-set scan or ledger walk reads it. A value that does not decode
+/// exactly, that the store refuses to return, or that names another generation, restarts the lap
+/// from the head: it is a position, never evidence.
 pub const LAP_KEY: &[u8] = b"custodian:orphan-identity-lap";
 
 /// The most staged records whose identity one marked position keeps ([`Evidence::staged`]).
@@ -420,30 +433,37 @@ fn parse_incarnation(text: &str) -> Option<u64> {
     }
 }
 
-/// The restore-fence record as one read found it: its bytes, which a lap-state or marker write is
-/// conditioned on, and the generation they name — or why they name none.
+/// The restore-fence record as one read found it: its value, which a lap-state or marker write is
+/// conditioned on, and the generation it names — or why it names none, as one the store refuses to
+/// return does.
 struct Fence {
-    bytes: Option<Bytes>,
+    value: Option<StoredValue>,
     generation: std::result::Result<Option<u64>, String>,
 }
 
 impl Fence {
     async fn read(meta: &dyn MetadataStore) -> Result<Self> {
-        let bytes = meta.get(MPUFENCE_KEY).await?;
-        let generation = match bytes.as_deref() {
+        let value = value_at(meta, MPUFENCE_KEY).await?;
+        let generation = match &value {
             None => Ok(None),
-            Some(value) => decode_fence_generation(value)
-                .map(|fence| Some(fence.generation()))
-                .map_err(|fault| fault.to_string()),
+            Some(value) => value
+                .decoded(decode_fence_generation)
+                .map(|fence| Some(fence.generation())),
         };
-        Ok(Self { bytes, generation })
+        Ok(Self { value, generation })
     }
 }
 
 /// Add a precondition that `key` still holds `read` — the bytes, or the absence, a pass read.
-fn require_as_read(batch: WriteBatch, key: &[u8], read: Option<&Bytes>) -> WriteBatch {
+///
+/// A value the store refused gave no bytes to require, so it adds none. Only the lap record and the
+/// marker reach here refused (a fence that cannot be read runs no lap), and neither is evidence:
+/// each is only replaced, by a batch that requires the fence as read, and past the begin this lap's
+/// own record too (module doc, *Completion*).
+fn require_as_read(batch: WriteBatch, key: &[u8], read: Option<&StoredValue>) -> WriteBatch {
     match read {
-        Some(bytes) => batch.require(key.to_vec(), bytes.clone()),
+        Some(StoredValue::Read(bytes)) => batch.require(key.to_vec(), bytes.clone()),
+        Some(StoredValue::Refused(_)) => batch,
         None => batch.require_absent(key.to_vec()),
     }
 }
@@ -455,11 +475,11 @@ fn require_as_read(batch: WriteBatch, key: &[u8], read: Option<&Bytes>) -> Write
 ///
 /// Open only while the marker decodes exactly, names the restore-fence generation the fence record
 /// holds now, and certified at least one grace window ago. Anything else — no marker, a marker
-/// that does not decode, a fence record that does not decode, another generation, a certification
-/// younger than one grace — is closed, and GC then holds every `Stamped` and `reclaiming` mark. A
-/// certification ahead of the clock (the clock was set back since) reads as younger than one grace
-/// here, which is the safe side; the cleanup, not this gate, walks the ledger again to replace it
-/// ([`run`]).
+/// that does not decode, a fence record that does not decode, either of them refused by the store,
+/// another generation, a certification younger than one grace — is closed, and GC then holds every
+/// `Stamped` and `reclaiming` mark. A certification ahead of the clock (the clock was set back
+/// since) reads as younger than one grace here, which is the safe side; the cleanup, not this gate,
+/// walks the ledger again to replace it ([`run`]).
 ///
 /// One clock (ADR-0009): the certification instant is the loop clock's, read by the certifying
 /// cleanup step (`crate::reconcile_step` hands both the same source), and `now_millis` is the GC
@@ -470,8 +490,8 @@ pub(crate) async fn gate_open(
     now_millis: u64,
     grace_window_millis: u64,
 ) -> Result<bool> {
-    let marker = meta.get(MARKER_KEY).await?;
-    let Some(marker) = marker.as_deref().and_then(Marker::decode) else {
+    let marker = value_at(meta, MARKER_KEY).await?;
+    let Some(marker) = decode_marker(marker.as_ref()) else {
         return Ok(false);
     };
     let fence = Fence::read(meta).await?;
@@ -482,6 +502,13 @@ pub(crate) async fn gate_open(
             >= marker
                 .certified_at_millis()
                 .saturating_add(grace_window_millis))
+}
+
+/// The marker a read of [`MARKER_KEY`] found: none for a value that does not decode exactly, or
+/// that the store refuses to return.
+fn decode_marker(read: Option<&StoredValue>) -> Option<Marker> {
+    let bytes = read.and_then(StoredValue::read)?;
+    Marker::decode(bytes)
 }
 
 // ─────────────────────────────── one pass ───────────────────────────────
@@ -565,11 +592,9 @@ pub(crate) async fn run(
             return Ok(pass);
         }
     };
-    let marker = meta.get(MARKER_KEY).await?;
-    if let Some(valid) = marker
-        .as_deref()
-        .and_then(Marker::decode)
-        .filter(|marker| marker.fence_generation() == generation)
+    let marker = value_at(meta, MARKER_KEY).await?;
+    if let Some(valid) =
+        decode_marker(marker.as_ref()).filter(|marker| marker.fence_generation() == generation)
     {
         let reading = now_millis.max(clock.now_millis());
         if !ahead_of(valid.certified_at_millis(), reading) {
@@ -585,30 +610,33 @@ pub(crate) async fn run(
         // The marker stays valid meanwhile; only its instant is ahead.
         emit_marker_ahead(valid.certified_at_millis(), reading);
     }
-    let stored = meta.get(LAP_KEY).await?;
-    let resumed = stored.as_ref().and_then(|bytes| {
+    let stored = value_at(meta, LAP_KEY).await?;
+    let resumed = stored.as_ref().and_then(StoredValue::read);
+    let resumed = resumed.and_then(|bytes| {
         Lap::decode(bytes)
             .filter(|lap| lap.fence_generation == generation)
             .map(|lap| (lap, bytes.clone()))
     });
-    // A value that does not decode exactly, or a lap of another generation (a restore landed
-    // since it began): restart from the head. The value is a position, never evidence, so this
-    // costs a lap and nothing else.
+    // A value that does not decode exactly or that the store refuses to return, or a lap of another
+    // generation (a restore landed since it began): restart from the head. The value is a position,
+    // never evidence, so this costs a lap and nothing else.
     let restarted = stored.is_some() && resumed.is_none();
     let (lap, lap_bytes) = match resumed {
         Some(resumed) => resumed,
         None => {
-            if restarted {
-                emit_lap_restarted(&object_name(stored.as_deref().unwrap_or_default()));
+            if let Some(unusable) = &stored {
+                emit_lap_restarted(&position_name(unusable).0);
             }
             // Begin the lap by writing its record, before anything is judged: every later commit
             // of the lap requires these bytes, which no restored image carries and no other lap
             // writes — the incarnation is this lap's alone, whatever the clock reads (`Lap`). The
             // write requires the fence, the marker and the lap record as read, so a restore, a
             // certification or another pass's begin since this pass's reads makes it write nothing.
+            // A marker or lap record the store refused has no bytes to require: what lands at that
+            // key meanwhile is replaced here, before anything is judged, and costs a lap at most.
             let begun = Lap::begin(generation, incarnation());
             let bytes = Bytes::from(begun.encode());
-            let batch = require_as_read(WriteBatch::new(), MPUFENCE_KEY, fence.bytes.as_ref());
+            let batch = require_as_read(WriteBatch::new(), MPUFENCE_KEY, fence.value.as_ref());
             let batch = require_as_read(batch, MARKER_KEY, marker.as_ref());
             let batch = require_as_read(batch, LAP_KEY, stored.as_ref())
                 .put(LAP_KEY.to_vec(), bytes.clone());
@@ -636,6 +664,10 @@ pub(crate) async fn run(
     let mut drops = Vec::new();
     let mut blocked = false;
     for (position, judged) in reading.marks_in_position_order() {
+        // Never acted on: a mark that does not decode, or that the store refused to return.
+        let Some((value, _)) = &judged.mark else {
+            continue;
+        };
         match judged.verdict() {
             Verdict::Leave => {}
             Verdict::Block(cause, record) => {
@@ -645,7 +677,7 @@ pub(crate) async fn run(
             Verdict::Drop(guard) => drops.push(Drop {
                 position,
                 key: judged.key.clone(),
-                value: judged.value.clone(),
+                value: value.clone(),
                 guard,
             }),
         }
@@ -667,7 +699,7 @@ pub(crate) async fn run(
     // record, or a concurrent pass that moved the lap, since this pass's first reads makes the
     // write lose, and the pass writes nothing.
     let guarded = || {
-        require_as_read(WriteBatch::new(), MPUFENCE_KEY, fence.bytes.as_ref())
+        require_as_read(WriteBatch::new(), MPUFENCE_KEY, fence.value.as_ref())
             .require(LAP_KEY.to_vec(), lap_bytes.clone())
     };
     let batch = match (&walked.last, walked.at_end, clean) {
@@ -755,12 +787,11 @@ struct StagedNamer {
     upload: UploadId,
     kind: StagedKind,
     key: Vec<u8>,
-    /// The record's bytes exactly as this pass read them: what a drop requires of a `part:` record
-    /// its verdict read. Shared by reference with the page that held them.
-    value: Bytes,
-    /// Whether the record names the position through a placement the staged rule trusts
-    /// ([`staged_placement`]); `false` when it names the position's chunk whole.
-    trusted: bool,
+    /// The record's bytes exactly as this pass read them, when it names the position through a
+    /// placement the staged rule trusts ([`staged_placement`]): what a drop requires of a `part:`
+    /// record its verdict read, shared by reference with the page that held them. `None` when it
+    /// names the position's chunk whole, which licenses no drop.
+    trusted: Option<Bytes>,
     /// The present `retire:bytes:` obligation that owes this `part:` record by its payload, with
     /// its bytes as read — set by the obligation reading, never for an owned entry. Such a record
     /// is an ended upload's: that teardown's namer, and no longer the staged class (module doc).
@@ -879,7 +910,7 @@ impl Evidence {
     fn teardown_whole(&self) -> Option<&[u8]> {
         self.staged
             .iter()
-            .find(|namer| namer.owed_by.is_some() && !namer.trusted)
+            .find(|namer| namer.owed_by.is_some() && namer.trusted.is_none())
             .map(|namer| namer.key.as_slice())
     }
 
@@ -888,21 +919,21 @@ impl Evidence {
     /// this pass read it.
     fn teardown_guard(&self) -> Option<Guard> {
         self.staged.iter().find_map(|namer| {
-            let owed_by = namer.owed_by.as_ref().filter(|_| namer.trusted)?;
+            let (record, owed_by) = (namer.trusted.as_ref()?, namer.owed_by.as_ref()?);
             Some(Guard {
-                records: vec![(namer.key.clone(), namer.value.clone()), owed_by.clone()],
+                records: vec![(namer.key.clone(), record.clone()), owed_by.clone()],
             })
         })
     }
 }
 
-/// What a window read of one mark holds: its key and value exactly as read, what they decode to,
-/// and the evidence the class readings gather for its position.
+/// What a window read of one mark holds: its key, its value exactly as read with what it decodes
+/// to, and the evidence the class readings gather for its position.
 #[derive(Debug)]
 struct Judged {
     key: Vec<u8>,
-    value: Bytes,
-    mark: Option<OrphanMark>,
+    /// `None` for a value that does not decode, or that the store refused to return.
+    mark: Option<(Bytes, OrphanMark)>,
     /// The retirement token a structured, not-`reclaiming` mark names, if any: its own obligation.
     own: Option<RetireToken>,
     evidence: Evidence,
@@ -968,8 +999,8 @@ impl Judged {
     /// The per-mark rules (module doc), most conservative first.
     fn verdict(&self) -> Verdict {
         let ev = &self.evidence;
-        let Some(mark) = &self.mark else {
-            // Undecodable: never acted on (ADR-0045 decision 3).
+        let Some((_, mark)) = &self.mark else {
+            // Undecodable or refused: never acted on (ADR-0045 decision 3).
             return Verdict::Leave;
         };
         let committed = ev
@@ -1110,7 +1141,7 @@ impl Reading {
             for (key, value) in page {
                 match parse_orphan_key(&key).filter(|&(d, f)| orphan_key(d, f) == key) {
                     Some(position) => {
-                        self.add_mark(position, key.clone(), value);
+                        self.add_mark(position, key.clone(), &value);
                         last = Some(position);
                     }
                     // Not a mark of any position: GC never acts on it, so neither does the lap. The
@@ -1139,12 +1170,15 @@ impl Reading {
         }
     }
 
-    fn add_mark(&mut self, position: Position, key: Vec<u8>, value: Bytes) {
-        let mark = decode_orphan_mark(&value).ok();
+    fn add_mark(&mut self, position: Position, key: Vec<u8>, value: &StoredValue) {
+        let mark = value
+            .decoded_with_bytes(decode_orphan_mark)
+            .ok()
+            .map(|(read, mark)| (read.clone(), mark));
         let own = mark
             .as_ref()
-            .filter(|mark| !mark.is_reclaiming())
-            .and_then(OrphanMark::retire_token);
+            .filter(|(_, mark)| !mark.is_reclaiming())
+            .and_then(|(_, mark)| mark.retire_token());
         if mark.is_some() {
             self.by_chunk
                 .entry(position.1.chunk)
@@ -1161,7 +1195,6 @@ impl Reading {
             position,
             Judged {
                 key,
-                value,
                 mark,
                 own,
                 evidence: Evidence::default(),
@@ -1226,9 +1259,9 @@ impl Reading {
         }
     }
 
-    fn owned_entry(&mut self, key: &[u8], value: &Bytes, diagnostics: &mut Diagnostics) {
-        match decode_owned_entry(key, value) {
-            Ok((_part, chunk, entry)) => {
+    fn owned_entry(&mut self, key: &[u8], value: &StoredValue, diagnostics: &mut Diagnostics) {
+        match value.decoded_with_bytes(|value| decode_owned_entry(key, value)) {
+            Ok((read, (_part, chunk, entry))) => {
                 let Ok((upload, _, _)) = parse_sidx_key(key) else {
                     // `decode_owned_entry` parsed this key already.
                     return;
@@ -1240,29 +1273,32 @@ impl Reading {
                     len: 0,
                     placement: staged.placement().to_vec(),
                 };
-                self.staged_chunk(&upload, StagedKind::Residue, (key, value), &planned);
+                self.staged_chunk(&upload, StagedKind::Residue, (key, read), &planned);
             }
             Err(fault) => match parse_sidx_key(key) {
-                // The value is damaged; the key still names its chunk, which it then holds whole.
+                // The value is damaged, or refused by the store; the key still names its chunk,
+                // which it then holds whole.
                 Ok((upload, _part, chunk)) => {
                     let positions = self.positions_of(chunk);
-                    self.name_staged(&upload, StagedKind::Residue, (key, value), false, positions);
+                    self.name_staged(&upload, StagedKind::Residue, key, None, positions);
                 }
-                Err(_) => self.unreadable(diagnostics, key, &fault.to_string()),
+                Err(_) => self.unreadable(diagnostics, key, &fault),
             },
         }
     }
 
-    fn part(&mut self, key: &[u8], value: &Bytes, diagnostics: &mut Diagnostics) {
-        let parsed = parse_part_key(key)
-            .and_then(|(upload, n)| decode_part_record(value).map(|record| (upload, n, record)));
-        match parsed {
-            Ok((upload, n, record)) => {
+    fn part(&mut self, key: &[u8], value: &StoredValue, diagnostics: &mut Diagnostics) {
+        let (upload, n) = match parse_part_key(key) {
+            Ok(parsed) => parsed,
+            Err(fault) => return self.unreadable(diagnostics, key, &fault.to_string()),
+        };
+        match value.decoded_with_bytes(decode_part_record) {
+            Ok((read, record)) => {
                 for chunk in record.chunks() {
-                    self.staged_chunk(&upload, StagedKind::Part(n.get()), (key, value), chunk);
+                    self.staged_chunk(&upload, StagedKind::Part(n.get()), (key, read), chunk);
                 }
             }
-            Err(fault) => self.unreadable(diagnostics, key, &fault.to_string()),
+            Err(fault) => self.unreadable(diagnostics, key, &fault),
         }
     }
 
@@ -1272,12 +1308,12 @@ impl Reading {
         &mut self,
         upload: &UploadId,
         kind: StagedKind,
-        record: (&[u8], &Bytes),
+        (key, read): (&[u8], &Bytes),
         chunk: &ChunkRef,
     ) {
-        let (trusted, positions): (bool, Vec<Position>) = match staged_placement(chunk) {
+        let (trusted, positions): (Option<&Bytes>, Vec<Position>) = match staged_placement(chunk) {
             Ok(frags) => (
-                true,
+                Some(read),
                 frags
                     .map(|(index, dserver)| {
                         (
@@ -1291,19 +1327,19 @@ impl Reading {
                     .filter(|position| self.marks.contains_key(position))
                     .collect(),
             ),
-            Err(_) => (false, self.positions_of(chunk.id)),
+            Err(_) => (None, self.positions_of(chunk.id)),
         };
-        self.name_staged(upload, kind, record, trusted, positions);
+        self.name_staged(upload, kind, key, trusted, positions);
     }
 
-    /// The staged record `record` (its key, and its bytes as read) names `positions` — through a
-    /// placement the staged rule trusts, or, when `trusted` is `false`, its chunk whole.
+    /// The staged record at `key` names `positions` — through a placement the staged rule trusts,
+    /// with its bytes as read, or, when `trusted` is `None`, its chunk whole.
     fn name_staged(
         &mut self,
         upload: &UploadId,
         kind: StagedKind,
-        (key, value): (&[u8], &Bytes),
-        trusted: bool,
+        key: &[u8],
+        trusted: Option<&Bytes>,
         positions: Vec<Position>,
     ) {
         for position in positions {
@@ -1321,8 +1357,7 @@ impl Reading {
                 upload: upload.clone(),
                 kind,
                 key: key.to_vec(),
-                value: value.clone(),
-                trusted,
+                trusted: trusted.cloned(),
                 owed_by: None,
             });
             if kept && !listed {
@@ -1366,13 +1401,14 @@ impl Reading {
         &mut self,
         meta: &dyn MetadataStore,
         key: &[u8],
-        value: &Bytes,
+        value: &StoredValue,
         diagnostics: &mut Diagnostics,
     ) -> Result<()> {
-        let record: InodeRecord = match metadata::decode(value) {
-            Ok(record) => record,
+        let decoded = value.decoded_with_bytes(metadata::decode::<InodeRecord>);
+        let (value, record) = match decoded {
+            Ok(decoded) => decoded,
             Err(fault) => {
-                self.unreadable(diagnostics, key, &fault.to_string());
+                self.unreadable(diagnostics, key, &fault);
                 return Ok(());
             }
         };
@@ -1506,13 +1542,14 @@ impl Reading {
         &mut self,
         meta: &dyn MetadataStore,
         key: &[u8],
-        value: &Bytes,
+        value: &StoredValue,
         diagnostics: &mut Diagnostics,
     ) -> Result<()> {
-        let (token, payload) = match decode_retire_obligation(key, value) {
-            Ok((_mode, token, payload)) => (token, payload),
+        let decoded = value.decoded_with_bytes(|value| decode_retire_obligation(key, value));
+        let (value, (_mode, token, payload)) = match decoded {
+            Ok(decoded) => decoded,
             Err(fault) => {
-                self.unreadable(diagnostics, key, &fault.to_string());
+                self.unreadable(diagnostics, key, &fault);
                 // Its marks' own obligation is present all the same, owing nothing this pass can
                 // read: every staged record naming them is unowed.
                 if let Ok((_, token)) = parse_retire_key(key) {
@@ -1649,10 +1686,11 @@ impl Reading {
                     );
                     continue;
                 }
-                let segment = match metadata::decode::<SegmentRecord>(bytes) {
-                    Ok(segment) => segment,
+                let decoded = bytes.decoded_with_bytes(metadata::decode::<SegmentRecord>);
+                let (bytes, segment) = match decoded {
+                    Ok(decoded) => decoded,
                     Err(fault) => {
-                        self.unreadable(diagnostics, seg, &fault.to_string());
+                        self.unreadable(diagnostics, seg, &fault);
                         continue;
                     }
                 };
@@ -1843,8 +1881,8 @@ async fn commit_drops(
                     emit_dropped(drop.position);
                     continue;
                 }
-                match meta.get(&drop.key).await? {
-                    Some(now) if now == drop.value => {
+                match value_at(meta, &drop.key).await? {
+                    Some(now) if now.is(&drop.value) => {
                         pass.unsettled += 1;
                         pass.diagnostics
                             .note_mark(Cause::UnsettledDrop, drop.position, &drop.key);
@@ -1861,8 +1899,9 @@ async fn commit_drops(
 // ──────────────────────────── the read-through ────────────────────────────
 
 /// A read-only view of a store that remembers every value it hands out, so the committed reading
-/// can require the exact bytes the shared resolver read without reading any of them again.
-/// Built per root and dropped after it: it holds at most that root's `seg:` range and its re-read.
+/// can require the exact bytes the shared resolver read without reading any of them again. The rows
+/// a read hands out beside values the store refused are values it hands out too. Built per root and
+/// dropped after it: it holds at most that root's `seg:` range and its re-read.
 struct Observed<'a> {
     inner: &'a dyn MetadataStore,
     seen: Mutex<Vec<(Vec<u8>, Bytes)>>,
@@ -1883,6 +1922,16 @@ impl<'a> Observed<'a> {
             .push((key.to_vec(), value.clone()));
     }
 
+    /// Remember the rows `fault` carries, if it is the store's refusal of others: the read's caller
+    /// is handed them with it.
+    fn remember_carried(&self, fault: &BoxError) {
+        if let Some(refusal) = fault.downcast_ref::<ValueCeilingExceeded>() {
+            for (key, value) in &refusal.admissible {
+                self.remember(key, value);
+            }
+        }
+    }
+
     fn into_seen(self) -> Vec<(Vec<u8>, Bytes)> {
         self.seen
             .into_inner()
@@ -1901,7 +1950,8 @@ impl MetadataStore for Observed<'_> {
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
-        let rows = self.inner.scan(prefix).await?;
+        let rows = self.inner.scan(prefix).await;
+        let rows = rows.inspect_err(|fault| self.remember_carried(fault))?;
         for (key, value) in &rows {
             self.remember(key, value);
         }
@@ -1914,7 +1964,8 @@ impl MetadataStore for Observed<'_> {
         after: Option<&[u8]>,
         limit: usize,
     ) -> Result<ScanPage> {
-        let (rows, next) = self.inner.scan_page(prefix, after, limit).await?;
+        let page = self.inner.scan_page(prefix, after, limit).await;
+        let (rows, next) = page.inspect_err(|fault| self.remember_carried(fault))?;
         for (key, value) in &rows {
             self.remember(key, value);
         }
