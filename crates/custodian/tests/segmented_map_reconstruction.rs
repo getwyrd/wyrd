@@ -771,3 +771,119 @@ async fn an_empty_queue_reads_nothing_and_answers_satisfied() {
         "with an empty queue the committed namespace is not read at all"
     );
 }
+
+// ---- leg 7: a chunk several committed references name is reported, once, with all of them ----
+
+/// The action and counter of a duplicate report.
+const DUPLICATE: &str = "duplicate-chunk-reference";
+const DUPLICATES: &str = "reconstruction_duplicate_chunk_references";
+
+/// Whether the one duplicate report counts `references` and names exactly `named`, in order.
+fn reports(logged: &str, references: usize, named: &str) -> bool {
+    rows(logged, DUPLICATE) == 1
+        && ticks(logged, DUPLICATES) == 1
+        && logged.contains(&format!(r#""references":{references},"named":"{named}""#))
+}
+
+/// A chunk id is minted, never shared, so a second committed reference is damage (#700). The
+/// first in key order is still the one repaired and its obligation still drains; the report is
+/// the only difference, and it names both objects.
+#[tokio::test]
+async fn a_chunk_two_objects_name_is_reported_and_the_first_is_repaired() {
+    let (meta, d0, d2) = doubles();
+    seed(&meta, &d0, 1, UnderReplicated { chunks: &FLAT[..1] }).await;
+    seed(&meta, &d0, 2, UnderReplicated { chunks: &FLAT[..1] }).await;
+    enqueue(&meta, &FLAT[..1]).await;
+
+    let (outcome, logged) = run(&meta, (&d0, &d2)).await;
+
+    assert_eq!(outcome.unwrap(), Reconciled::Changed, "{logged}");
+    assert!(reports(&logged, 2, "inode:1@0, inode:2@0"), "{logged}");
+    assert_eq!(committed(&meta, 1).await, (vec![vec![0, 2]], 2));
+    assert_eq!(committed(&meta, 2).await, (vec![vec![0, 1]], 1));
+    assert!(queued(&meta).await.is_empty());
+
+    // Queued again, the first reference is whole, so the obligation drains; the second is still
+    // damaged, and the report is what says so.
+    enqueue(&meta, &FLAT[..1]).await;
+    let (outcome, logged) = run(&meta, (&d0, &d2)).await;
+    assert_eq!(outcome.unwrap(), Reconciled::Satisfied, "{logged}");
+    assert!(reports(&logged, 2, "inode:1@0, inode:2@0"), "{logged}");
+}
+
+/// Every reference is in the one line, whatever holds it: a flat object, a `seg:` record, and
+/// one object naming the chunk twice, told apart by the byte each reference covers.
+#[tokio::test]
+async fn one_report_holds_every_reference_flat_segmented_or_repeated() {
+    let (meta, d0, d2) = doubles();
+    let chunk = SEG[1];
+    seed(&meta, &d0, 1, UnderReplicated { chunks: &[chunk] }).await;
+    seed(&meta, &d0, 2, HEALTHY_SEGMENTED).await;
+    let twice = [chunk, FLAT[0], chunk];
+    seed(&meta, &d0, 3, UnderReplicated { chunks: &twice }).await;
+    enqueue(&meta, &[chunk]).await;
+
+    let (outcome, logged) = run(&meta, (&d0, &d2)).await;
+
+    assert_eq!(outcome.unwrap(), Reconciled::Changed, "{logged}");
+    let named = "inode:1@0, inode:2@8, inode:3@0, inode:3@16";
+    assert!(reports(&logged, 4, named), "{logged}");
+}
+
+/// The line is bounded and the count is not: ten references, eight of them named.
+#[tokio::test]
+async fn a_report_names_eight_references_and_counts_them_all() {
+    let (meta, d0, d2) = doubles();
+    seed(
+        &meta,
+        &d0,
+        1,
+        UnderReplicated {
+            chunks: &[FLAT[0]; 10],
+        },
+    )
+    .await;
+    enqueue(&meta, &FLAT[..1]).await;
+
+    let (outcome, logged) = run(&meta, (&d0, &d2)).await;
+
+    assert!(outcome.is_ok(), "{logged}");
+    let named: Vec<_> = (0..8)
+        .map(|i| format!("inode:1@{}", i * CHUNK_LEN))
+        .collect();
+    assert!(reports(&logged, 10, &named.join(", ")), "{logged}");
+}
+
+/// Nothing is reported about a chunk named once, nor about a duplicate the pass owes nothing on:
+/// it reads the whole namespace but holds only what is queued.
+#[tokio::test]
+async fn only_a_queued_chunk_named_twice_is_reported() {
+    let (meta, d0, d2) = doubles();
+    seed(&meta, &d0, 1, UnderReplicated { chunks: &FLAT }).await;
+    seed(&meta, &d0, 2, UnderReplicated { chunks: &FLAT[1..] }).await;
+    enqueue(&meta, &FLAT[..1]).await;
+
+    let (outcome, logged) = run(&meta, (&d0, &d2)).await;
+
+    assert_eq!(outcome.unwrap(), Reconciled::Changed, "{logged}");
+    assert_eq!(rows(&logged, DUPLICATE), 0, "{logged}");
+    assert_eq!(ticks(&logged, DUPLICATES), 0, "{logged}");
+}
+
+/// A store fault later in the walk ends the pass, but not before the duplicate it had already
+/// met is reported (leg 5's rule).
+#[tokio::test]
+async fn a_duplicate_met_before_a_store_fault_is_still_reported() {
+    let (meta, d0, d2) = doubles();
+    seed(&meta, &d0, 1, UnderReplicated { chunks: &FLAT[..1] }).await;
+    seed(&meta, &d0, 2, UnderReplicated { chunks: &FLAT[..1] }).await;
+    seed(&meta, &d0, 3, HEALTHY_SEGMENTED).await;
+    enqueue(&meta, &FLAT[..1]).await;
+    meta.faulting.store(true, Ordering::SeqCst);
+
+    let (outcome, logged) = run(&meta, (&d0, &d2)).await;
+
+    let err = outcome.expect_err("the store fault still ends the pass");
+    assert!(err.to_string().contains(STORE_FAULT), "{err}");
+    assert!(reports(&logged, 2, "inode:1@0, inode:2@0"), "{logged}");
+}
