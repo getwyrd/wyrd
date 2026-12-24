@@ -54,7 +54,8 @@
 //! renewal, a release — loses its swap and keeps its chunk, at no cost to any other. The revoked
 //! entry stays until the chunk's last fragment is gone ([`reconcile`]), so a pass that dies
 //! part-way, or a chunk whose fragments take several passes, always leaves a record naming what is
-//! left as garbage; every reader of the namespace reads it as a lease long expired.
+//! left as garbage. To every writer it reads as a lease long expired, and core's expiry sweep
+//! (`core::sweep_expired_leases`) leaves it to this loop.
 //!
 //! **No expired-lease reclaim while a retirement is owed** (proposal 0016 decision 4 rule 1,
 //! #1085). A delete or overwrite whose removed map is retired through one obligation, and a
@@ -131,6 +132,7 @@ pub(crate) use wyrd_core::metadata::orphan_key;
 use wyrd_core::metadata::{
     self, decode_orphan_mark, encode_orphan_mark, parse_orphan_key, ChunkMapError, ChunkRef,
     EcScheme, InodeRecord, InodeState, MalformedPlacement, OrphanMark, PendingEntry, ORPHAN_PREFIX,
+    REVOKED_EXPIRY_MILLIS,
 };
 use wyrd_core::multipart::{
     decode_owned_entry, decode_part_record, parse_mpu_key, parse_part_key, parse_sidx_key,
@@ -389,17 +391,6 @@ const STAGED_PAGE: usize = 512;
 // The derivation above, held at compile time: a retuned page or part cap that breaks it fails the
 // build here.
 const _: () = assert!(STAGED_PAGE as u64 * MAX_PART_CHUNKS as u64 <= U_REF);
-
-/// The expiry of a **revoked** lease: the terminal shape GC moves a `pending:` entry to before it
-/// may delete any of its chunk's bytes ([`revoke_expired_leases`]).
-///
-/// Zero, because a lease is live only while its expiry is past the reader's clock
-/// (`metadata::renew_pending` and the leased commits refuse at `expiry <= now`), and no clock reads
-/// less than zero — not even the CLI's fixed one, which reads zero. So no writer, however far its
-/// clock is behind this pass's, reads a revoked entry as a lease it may pin or renew. The entry
-/// stays an ordinary lease to every reader of the namespace, so a custodian of an earlier build
-/// reclaims under it as under any expired one.
-const REVOKED_EXPIRY_MILLIS: u64 = 0;
 
 pub(crate) fn parse_pending_chunk(key: &[u8]) -> Option<ChunkId> {
     std::str::from_utf8(key)
