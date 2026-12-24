@@ -32,11 +32,11 @@
 //!   every position it names all the same (`(placement[i], (chunk, i))`), where a write the Abort
 //!   left in flight may still land (`wyrd_core::multipart::stage`, *The write deadline*);
 //! * **then, for an `Aborting` session's untrusted entry** — that one, or one whose value will not
-//!   decode under a key naming its chunk (`parse_sidx_key`, the chunk GC's hold takes) — every
-//!   other fragment bearing its chunk id that the fleet's listings find. This is retirement by
-//!   chunk id (the parent module's *Untrusted records*), only on a pass that sees the whole fleet;
-//!   otherwise, and for a `Completed` session, such an entry is held before anything of it is
-//!   marked.
+//!   decode, or that the store refuses to return, under a key naming its chunk (`parse_sidx_key`,
+//!   the chunk GC's hold takes) — every other fragment bearing its chunk id that the fleet's
+//!   listings find. This is retirement by chunk id (the parent module's *Untrusted records*), only
+//!   on a pass that sees the whole fleet; otherwise, and for a `Completed` session, such an entry
+//!   is held before anything of it is marked.
 //!
 //! **Where the walk stands inside an entry** is kept in the store, since one entry may name more
 //! positions than a step reads (a placement is as long as its scheme, up to 510, or as its damage):
@@ -62,8 +62,10 @@
 //! as read, so a step that commits after another drainer's terminal delete leaves none behind —
 //! and the step that deletes the entry it names deletes or moves it; the terminal delete removes
 //! it with the session. Absent, or a count of zero, means "at the first position". One that does
-//! not name an entry of this session is no evidence: the step reads from the first position and
-//! rewrites it.
+//! not name an entry of this session, or that the store refuses to return, is no evidence: the step
+//! reads from the first position and rewrites it. A refused one has no bytes to require, so it is
+//! replaced or cleared without them. That overwrites at worst the place another drainer kept: the
+//! count this step writes is of positions it read marked or marks in the same batch.
 //! Fragments the listings find are never counted in it — a listing is no fixed order (the parent
 //! module's *Untrusted records*) — so every step that reaches them reads them all, and an entry
 //! with more listed fragments than one step reads ([`super::LISTED_PER_CHUNK`]) is held
@@ -97,13 +99,15 @@
 //! **An entry is deleted only in a step after the one whose commit marked its last position**:
 //! once every position it names already carries this walk's mark — read so in this step, or
 //! counted by the bookmark — and, for one retired by chunk id, every fragment this step's listing
-//! shows was read so in this step; under `require(sidx == the bytes read)`. So no batch both marks
-//! a position and deletes the entry that names it, and between the two commits each position
-//! carries both (decision 4 rule 2, `0016:1123`). A step reads the scan position, the bookmark,
-//! one page — and the range's first page as well when nothing is left after the position, or one
-//! row more to learn whether an entry follows a page it holds whole — and at most
-//! [`super::MARKS_PER_STEP`] marks, lists the fleet at most once, and its batch carries two
-//! operations per mark, two per deleted entry and three for the bookmark, within
+//! shows was read so in this step; under `require(sidx == the bytes read)`. An entry whose bytes
+//! the store refuses to return is deleted under the session record as read instead: that record is
+//! `Aborting`, and no writer puts an entry of a session past `Open`, so the entry still there is
+//! the one this step read. So no batch both marks a position and deletes the entry that names it,
+//! and between the two commits each position carries both (decision 4 rule 2, `0016:1123`). A step
+//! reads the scan position, the bookmark, one page — and the range's first page as well when
+//! nothing is left after the position, or one row more to learn whether an entry follows a page it
+//! holds whole — and at most [`super::MARKS_PER_STEP`] marks, lists the fleet at most once, and its
+//! batch carries two operations per mark, two per deleted entry and three for the bookmark, within
 //! [`MAX_BATCH_OPS`] and [`MAX_BATCH_BYTES`].
 //!
 //! **What a step costs the pass.** A step whose batch marks or deletes something is one of the
@@ -144,13 +148,14 @@
 //! their own under the same session precondition: a slot carries no bytes, and nothing reserves one
 //! once the session has left `Open`.
 //!
-//! A ledger that is absent, will not decode or counts no session is held
+//! A ledger that is absent, cannot be read or counts no session is held
 //! ([`Hold::AdmissionLedger`]), and so is the session: the count is not this leg's to guess.
 
 use std::collections::{BTreeSet, HashSet};
 
 use wyrd_core::metadata::{
-    self, encode_orphan_mark, orphan_key, seg_group_prefix, seggrp_key, ChunkRef, OrphanMark,
+    self, encode_orphan_mark, orphan_key, seg_group_prefix, seggrp_key, value_at, ChunkRef,
+    OrphanMark, StoredValue,
 };
 use wyrd_core::multipart::{
     decode_admission_record, decode_owned_entry, decode_session_record, parse_mpu_key,
@@ -167,7 +172,7 @@ use super::{
     listing_past_step, ByChunk, Drain, Held, Hold, Listed, Pass, Verdict, LISTED_PER_CHUNK,
     MARKS_PER_STEP,
 };
-use crate::gc::{checked_page, object_name, staged_placement};
+use crate::gc::{checked_page, object_name, position_name, staged_placement};
 use crate::reconciliation::Reconciled;
 
 /// The most session records one page of the listing holds: 1.6 MB at the value ceiling.
@@ -290,7 +295,7 @@ pub(super) async fn reconcile(ctx: &Drain<'_>, by_chunk: &ByChunk<'_>) -> Result
                 // Whatever the rest owes waits for the next pass, which reads from the head.
                 break 'listing;
             }
-            visit(ctx, by_chunk, &mut pass, key, value.to_vec()).await?;
+            visit(ctx, by_chunk, &mut pass, key, value.clone()).await?;
         }
         match (next, page.into_iter().last()) {
             (Some(_), Some((last, _))) => after = Some(last),
@@ -323,9 +328,9 @@ enum Walked {
 
 /// What a terminal-delete attempt came to.
 enum Ended {
-    /// The session record moved, or a slot batch committed: judge the session again from these
-    /// bytes.
-    Again(Vec<u8>),
+    /// The session record moved, or a slot batch committed: judge the session again from this
+    /// reading of it.
+    Again(StoredValue),
     /// Done for this pass: deleted, retained, waiting, or held.
     Stop,
 }
@@ -337,7 +342,7 @@ async fn visit(
     by_chunk: &ByChunk<'_>,
     pass: &mut Pass,
     key: &[u8],
-    value: Vec<u8>,
+    value: StoredValue,
 ) -> Result<()> {
     let upload_id = match parse_mpu_key(key) {
         Ok(upload_id) => upload_id,
@@ -347,12 +352,12 @@ async fn visit(
             return Ok(());
         }
     };
-    let mut prior = value;
+    let mut listed = value;
     loop {
-        let session = match decode_session_record(&prior) {
-            Ok(session) => session,
+        let (prior, session) = match listed.decoded_with_bytes(decode_session_record) {
+            Ok(read) => read,
             Err(fault) => {
-                let detail = format!("the session record will not decode: {fault}");
+                let detail = format!("the session record cannot be read: {fault}");
                 hold(pass, key, &Held::of(Hold::Undecodable, detail));
                 return Ok(());
             }
@@ -367,14 +372,14 @@ async fn visit(
             return Ok(());
         }
         let event = format!("{upload_id}:{}", session.epoch());
-        let stored = (key, prior.as_slice());
+        let stored = (key, prior.as_ref());
         match walk_step(ctx, by_chunk, pass, stored, &upload_id, aborting, &event).await? {
             Walked::Empty => {}
             Walked::Again => continue,
             Walked::Stop => return Ok(()),
         }
-        match terminal(ctx, pass, key, &upload_id, &session, &prior, aborting).await? {
-            Ended::Again(now) => prior = now,
+        match terminal(ctx, pass, key, &upload_id, &session, prior, aborting).await? {
+            Ended::Again(now) => listed = now,
             Ended::Stop => return Ok(()),
         }
     }
@@ -397,9 +402,9 @@ enum Read {
 
 /// Read the owned entry at `key` of `upload_id`'s range, stored as `value`, through the
 /// namespace's one decode entry point ([`decode_owned_entry`]).
-fn read_entry(upload_id: &UploadId, key: &[u8], value: &[u8]) -> Read {
+fn read_entry(upload_id: &UploadId, key: &[u8], value: &StoredValue) -> Read {
     let record = Some(key.to_vec());
-    match decode_owned_entry(key, value) {
+    match value.decoded(|value| decode_owned_entry(key, value)) {
         Ok((_, chunk, entry)) => {
             let staged = entry.staged();
             // The planned placement in the shape the staged rule is stated over; an owned entry
@@ -446,7 +451,7 @@ fn read_entry(upload_id: &UploadId, key: &[u8], value: &[u8]) -> Read {
             Ok((owner, _, chunk)) if owner == *upload_id => {
                 let held = Held {
                     reason: Hold::RecordUnreadable,
-                    detail: format!("the owned entry of chunk {chunk} will not decode: {fault}"),
+                    detail: format!("the owned entry of chunk {chunk} cannot be read: {fault}"),
                     position: None,
                     record,
                 };
@@ -491,6 +496,8 @@ struct OwnedStep<'s> {
     /// The `orphan:` keys this step's batch marks.
     queued: HashSet<Vec<u8>>,
     batch: WriteBatch,
+    /// Whether the batch must require the session record as read ([`OwnedStep::delete`]).
+    pins_session: bool,
     marked: usize,
     deleted: usize,
     held: Vec<Held>,
@@ -548,7 +555,7 @@ impl OwnedStep<'_> {
                 Arm::Unreadable(fault) => {
                     self.held.push(Held {
                         reason: Hold::UnreadableMark,
-                        detail: format!("the mark is none of the three shapes: {fault}"),
+                        detail: format!("the mark cannot be read: {fault}"),
                         position: Some(mark_key),
                         record: Some(entry.to_vec()),
                     });
@@ -575,18 +582,29 @@ impl OwnedStep<'_> {
     }
 
     /// Queue the delete of the entry at `key`, under `require(sidx == value)`, if the budget holds
-    /// it.
-    fn delete(&mut self, key: &[u8], value: &[u8]) -> bool {
-        let cost = 2 * key.len() + value.len();
+    /// it. A value the store refused gives no bytes to require, so the step's batch requires the
+    /// session record instead, whose operation and bytes are reserved (module doc, *An entry is
+    /// deleted only in a step after…*).
+    fn delete(&mut self, key: &[u8], value: &StoredValue) -> bool {
+        let read = value.read();
+        let cost = 2 * key.len() + read.map_or(0, |read| read.len());
         if self.ops_left < 2 || self.bytes_left < cost {
             return false;
         }
         self.ops_left -= 2;
         self.bytes_left -= cost;
         let batch = std::mem::take(&mut self.batch);
-        self.batch = batch
-            .require(key.to_vec(), value.to_vec())
-            .delete(key.to_vec());
+        self.batch = match read {
+            Some(read) => batch.require(key.to_vec(), read.clone()),
+            // deferred: #660 — seeded DST coverage of a session record that moves under this delete;
+            // `an_unread_owned_entry_outlives_a_session_that_changed` forces it once
+            // (`tests/oversized_value_readers.rs`).
+            None => {
+                self.pins_session = true;
+                batch
+            }
+        }
+        .delete(key.to_vec());
         self.deleted += 1;
         true
     }
@@ -611,10 +629,14 @@ async fn walk_step(
     let (session_key, record) = session;
     let range = sidx_range(upload_id);
     let scan_key = owned_scan_key(upload_id);
-    let stored_scan = meta.get(&scan_key).await?.map(|value| value.to_vec());
-    // A position, never evidence: one that names nothing of this range is named to the operator
-    // and read as the head.
-    let mut after = stored_scan.clone().filter(|at| at.starts_with(&range));
+    let stored_scan = value_at(meta, &scan_key).await?;
+    // A position, never evidence: one that names nothing of this range, or that the store refuses
+    // to return, is named to the operator and read as the head.
+    let mut after = stored_scan
+        .as_ref()
+        .and_then(StoredValue::read)
+        .filter(|at| at.starts_with(&range))
+        .map(|at| at.to_vec());
     if let (Some(stored), None) = (&stored_scan, &after) {
         emit_unusable(session_key, UNUSABLE_POSITION, stored);
     }
@@ -644,10 +666,10 @@ async fn walk_step(
         }
     };
     let bookmark_key = owned_walk_key(upload_id);
-    let stored = meta.get(&bookmark_key).await?.map(|value| value.to_vec());
-    let resume = stored
-        .as_deref()
-        .and_then(decode_bookmark)
+    let stored = value_at(meta, &bookmark_key).await?;
+    let stored_bytes = stored.as_ref().and_then(StoredValue::read);
+    let resume = stored_bytes
+        .and_then(|value| decode_bookmark(value))
         .filter(|(entry, _)| entry.starts_with(&range));
     if let (Some(stored), None) = (&stored, resume) {
         emit_unusable(session_key, UNUSABLE_BOOKMARK, stored);
@@ -660,11 +682,11 @@ async fn walk_step(
             || (more.is_some() && keys.last().is_some_and(|last| named > last.as_slice()))
     });
 
-    let mut entries: Vec<(Vec<u8>, Vec<u8>, Read)> = page
+    let mut entries: Vec<(Vec<u8>, StoredValue, Read)> = page
         .into_iter()
         .map(|(key, value)| {
             let read = read_entry(upload_id, &key, &value);
-            (key, value.to_vec(), read)
+            (key, value, read)
         })
         .collect();
     // The entry the bookmark names is walked first, with the step's whole budget: entries before
@@ -694,7 +716,7 @@ async fn walk_step(
     // it goes under are reserved before any mark.
     let longest = entries.iter().map(|(key, _, _)| key.len()).max();
     let bookmark_bytes = 2 * bookmark_key.len()
-        + stored.as_ref().map_or(0, Vec::len)
+        + stored_bytes.map_or(0, |stored| stored.len())
         + longest.unwrap_or_default()
         + 4
         + session_key.len()
@@ -708,6 +730,7 @@ async fn walk_step(
         bytes_left: (MAX_BATCH_BYTES as usize).saturating_sub(bookmark_bytes),
         queued: HashSet::new(),
         batch: WriteBatch::new(),
+        pins_session: false,
         marked: 0,
         deleted: 0,
         held: Vec::new(),
@@ -814,6 +837,7 @@ async fn walk_step(
 
     let OwnedStep {
         mut batch,
+        mut pins_session,
         marked,
         deleted,
         held,
@@ -844,23 +868,33 @@ async fn walk_step(
         Some((key, covered)) => u32::try_from(covered)
             .ok()
             .map(|covered| encode_bookmark(&key, covered)),
-        None if elsewhere => stored.clone(),
+        None if elsewhere => stored_bytes.map(|stored| stored.to_vec()),
         None => None,
     };
-    let moved = bookmark != stored;
+    let moved = match (&bookmark, &stored) {
+        (None, None) => false,
+        (Some(bookmark), Some(stored)) => !stored.is(bookmark),
+        _ => true,
+    };
     if moved {
         batch = match &stored {
-            Some(read) => batch.require(bookmark_key.clone(), read.clone()),
+            Some(StoredValue::Read(read)) => batch.require(bookmark_key.clone(), read.clone()),
+            // No bytes to require: replaced or cleared without them (module doc).
+            Some(StoredValue::Refused(_)) => batch,
             None => batch.require_absent(bookmark_key.clone()),
         };
         batch = match bookmark {
             // Put only while the session record is the one read: a step that commits after
             // another drainer's terminal delete leaves no bookmark behind a session that is gone.
-            Some(value) => batch
-                .require(session_key.to_vec(), record.to_vec())
-                .put(bookmark_key, value),
+            Some(value) => {
+                pins_session = true;
+                batch.put(bookmark_key, value)
+            }
             None => batch.delete(bookmark_key),
         };
+    }
+    if pins_session {
+        batch = batch.require(session_key.to_vec(), record.to_vec());
     }
 
     if passing {
@@ -973,24 +1007,25 @@ async fn terminal(
     let nonce = session.segment_nonce();
     let (adopted, _) =
         checked_page(meta, &seg_group_prefix(nonce), "retire-seg-group", None, 1).await?;
-    let Some(ledger) = meta.get(MPUCTL_KEY).await? else {
+    let Some(ledger) = value_at(meta, MPUCTL_KEY).await? else {
         let fault = "the `mpuctl` admission ledger is absent beside a session to delete";
         return ledger_unusable(meta, pass, key, prior, fault.to_owned()).await;
     };
-    let released = match decode_admission_record(&ledger).map(|read| read.release_one()) {
-        Ok(Some(released)) => released,
-        Ok(None) => {
+    let read = ledger.decoded_with_bytes(decode_admission_record);
+    let (ledger, released) = match read.map(|(bytes, read)| (bytes, read.release_one())) {
+        Ok((ledger, Some(released))) => (ledger, released),
+        Ok((_, None)) => {
             let fault = "the `mpuctl` admission ledger counts no session, beside a session to \
                          delete";
             return ledger_unusable(meta, pass, key, prior, fault.to_owned()).await;
         }
         Err(fault) => {
-            let fault = format!("the `mpuctl` admission ledger will not decode: {fault}");
+            let fault = format!("the `mpuctl` admission ledger cannot be read: {fault}");
             return ledger_unusable(meta, pass, key, prior, fault).await;
         }
     };
     batch = batch
-        .require(MPUCTL_KEY.to_vec(), ledger)
+        .require(MPUCTL_KEY.to_vec(), ledger.clone())
         .delete(key.to_vec())
         // The walk's bookmark goes with the entry it names, and its scan position when the walk
         // is back at the head; this removes one that damage, or another drainer, left.
@@ -1028,13 +1063,13 @@ async fn ledger_unusable(
     prior: &[u8],
     fault: String,
 ) -> Result<Ended> {
-    match meta.get(key).await? {
-        Some(now) if now.as_ref() == prior => {
+    match value_at(meta, key).await? {
+        Some(now) if now.is(prior) => {
             let detail = format!("{fault}: the count it would release is unknown — needs a human");
             hold(pass, key, &Held::of(Hold::AdmissionLedger, detail));
             Ok(Ended::Stop)
         }
-        Some(now) => Ok(Ended::Again(now.to_vec())),
+        Some(now) => Ok(Ended::Again(now)),
         None => Ok(Ended::Stop),
     }
 }
@@ -1056,16 +1091,16 @@ async fn settle(
                 emit_terminal(key, slots);
                 return Ok(Ended::Stop);
             }
-            match meta.get(key).await? {
-                Some(now) if pass.steps_left > 0 => Ok(Ended::Again(now.to_vec())),
+            match value_at(meta, key).await? {
+                Some(now) if pass.steps_left > 0 => Ok(Ended::Again(now)),
                 _ => Ok(Ended::Stop),
             }
         }
         // The session record or the ledger moved since it was read. A record gone is another
         // drainer's terminal delete, which released the slot: nothing is left to do. One still
         // present is judged again from its new bytes.
-        Ok(CommitOutcome::Conflict) => match meta.get(key).await? {
-            Some(now) if pass.steps_left > 0 => Ok(Ended::Again(now.to_vec())),
+        Ok(CommitOutcome::Conflict) => match value_at(meta, key).await? {
+            Some(now) if pass.steps_left > 0 => Ok(Ended::Again(now)),
             _ => Ok(Ended::Stop),
         },
         Err(fault) => {
@@ -1113,15 +1148,15 @@ fn emit_terminal(key: &[u8], slots: usize) {
 }
 
 /// Name a record the owned walk of the session at `key` keeps for itself — its bookmark or its scan
-/// position, as `action` says — whose `stored` value names nothing of the session's range: no
-/// evidence and no position, so the walk reads from the head of the range and from every entry's
-/// first position, and rewrites it.
-fn emit_unusable(key: &[u8], action: &'static str, stored: &[u8]) {
+/// position, as `action` says — whose `stored` value names nothing of the session's range, or is
+/// one the store refuses to return: no evidence and no position, so the walk reads from the head of
+/// the range and from every entry's first position, and rewrites it.
+fn emit_unusable(key: &[u8], action: &'static str, stored: &StoredValue) {
     tracing::warn!(
         target: "wyrd.custodian.retirement.audit",
         action,
         key = %object_name(key),
-        stored = %object_name(stored),
+        stored = %position_name(stored).0,
         "a record the owned walk keeps for itself names nothing of the session's range; it is read \
          as absent and rewritten — operator signal",
     );

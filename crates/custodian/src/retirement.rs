@@ -229,7 +229,7 @@ pub use sessions::{owned_scan_key, owned_walk_key, OWNED_SCAN_PREFIX, OWNED_WALK
 use std::collections::{BTreeMap, BTreeSet};
 
 use wyrd_core::metadata::{
-    self, seg_key, seg_range_prefix, InodeId, SegmentGroup, MAX_VALUE_BYTES,
+    self, seg_key, seg_range_prefix, value_at, InodeId, SegmentGroup, StoredValue, MAX_VALUE_BYTES,
 };
 use wyrd_core::multipart::{
     decode_retire_obligation, part_key, psum_key, retire_key, retire_session_range, PartNumber,
@@ -241,7 +241,7 @@ use wyrd_traits::{
     ChunkId, ChunkStore, CommitOutcome, DServerId, FragmentId, MetadataStore, Result, WriteBatch,
 };
 
-use crate::gc::{checked_page, object_name, DELTA_CLOCK_MILLIS};
+use crate::gc::{checked_page, object_name, position_name, DELTA_CLOCK_MILLIS};
 use crate::reconciliation::Reconciled;
 use crate::reconstruction::ReconstructionContext;
 
@@ -351,8 +351,9 @@ pub(crate) const LEDGER_KEY_MAX_LEN: usize = 10_000;
 /// pass answers [`Reconciled::Blocked`]. Holding one never stops the walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hold {
-    /// The value does not decode against its key ([`decode_retire_obligation`]), or the key is
-    /// not a `retire:` key the grammar spells. Acting on it would mean guessing what it owes.
+    /// The value does not decode against its key ([`decode_retire_obligation`]), the store refuses
+    /// to return it, or the key is not a `retire:` key the grammar spells. Acting on it would mean
+    /// guessing what it owes.
     Undecodable,
     /// The value the step would put back, with its advanced cursor, is past [`MAX_VALUE_BYTES`].
     /// The store would refuse it for good, so it is never sent. An obligation installed within
@@ -372,8 +373,8 @@ pub enum Hold {
     /// next visit re-reads the obligation, which shows whether it landed.
     CommitFailed,
     /// A `session` component whose session still owns staged residue — its `sidx:` range is not
-    /// empty — and is not one the owned walk drains ([`sessions`]): its record is absent, will not
-    /// decode, or is not past `Open`. The obligation is then the only deleter in reach of those
+    /// empty — and is not one the owned walk drains ([`sessions`]): its record is absent, cannot be
+    /// read, or is not past `Open`. The obligation is then the only deleter in reach of those
     /// entries, so it stays. (A session in `Aborting` or `Completed` is walked, and the obligation
     /// waits for the walk instead, with nothing at fault.)
     OwnedResidue,
@@ -386,10 +387,10 @@ pub enum Hold {
     /// whole. For an `Aborting` session on a whole-fleet pass such a `part:` or `sidx:` record is
     /// retired by chunk id instead (module doc, *Untrusted records*).
     UntrustedPlacement,
-    /// A record the obligation names is absent, will not decode, or sits under a key that is not
-    /// the record the obligation names: the positions it held are unknown, so nothing of it is
-    /// marked or deleted. A `part:` value that will not decode is never retired by chunk id either
-    /// (its key names no chunk): it needs a human.
+    /// A record the obligation names is absent, will not decode, is one the store refuses to
+    /// return, or sits under a key that is not the record the obligation names: the positions it
+    /// held are unknown, so nothing of it is marked or deleted. A `part:` value that will not
+    /// decode is never retired by chunk id either (its key names no chunk): it needs a human.
     RecordUnreadable,
     /// An untrusted record of an `Aborting` session, met on a pass whose fleet is short of the
     /// operator's configured fleet — a server left out at startup or unreachable this pass — or
@@ -403,13 +404,13 @@ pub enum Hold {
     /// *Untrusted records*), so it is held, the record and every fragment of the chunk kept —
     /// needs a human (operator repair).
     ListingPastStep,
-    /// The `mpuctl` admission ledger a terminal session delete must decrement is absent, will not
-    /// decode, or counts no session. The session record stays, and so does the ledger: a count
+    /// The `mpuctl` admission ledger a terminal session delete must decrement is absent, cannot be
+    /// read, or counts no session. The session record stays, and so does the ledger: a count
     /// this drain cannot read is not one it may rewrite — needs a human.
     AdmissionLedger,
     /// An `orphan:` mark the drain met is none of the three shapes
-    /// (`metadata::decode_orphan_mark`): it is kept byte-identical, as GC keeps it, and nothing
-    /// after it is marked.
+    /// (`metadata::decode_orphan_mark`), or one the store refuses to return: it is kept
+    /// byte-identical, as GC keeps it, and nothing after it is marked.
     UnreadableMark,
     /// A `reclaiming` mark over a position a record the drain keeps still names — a `part:` record
     /// it deletes only once the position carries its own mark. GC never finishes such a mark (the
@@ -782,15 +783,12 @@ pub async fn drain_publication(
     upload_id: &UploadId,
     superseded: Option<(InodeId, u64)>,
 ) -> Result<Reconciled> {
-    // Each obligation with the bytes its page read, or none to read them at its first step.
-    let mut owed: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+    // Each obligation as its page read it, or none to read it at its first step.
+    let mut owed: Vec<(Vec<u8>, Option<StoredValue>)> = Vec::new();
     for mode in [RetireMode::Records, RetireMode::Bytes] {
         let range = retire_session_range(mode, upload_id);
         let (page, _) = checked_page(meta, &range, "retire-publication", None, LEDGER_PAGE).await?;
-        owed.extend(
-            page.into_iter()
-                .map(|(key, value)| (key, Some(value.to_vec()))),
-        );
+        owed.extend(page.into_iter().map(|(key, value)| (key, Some(value))));
     }
     if let Some((inode, version)) = superseded {
         let token = RetireToken::Generation { inode, version };
@@ -814,8 +812,8 @@ pub async fn drain_publication(
         while pass.steps_left > 0 {
             let value = match read.take() {
                 Some(value) => value,
-                None => match meta.get(&key).await? {
-                    Some(value) => value.to_vec(),
+                None => match value_at(meta, &key).await? {
+                    Some(value) => value,
                     // Drained: its last step deleted it.
                     None => break,
                 },
@@ -872,15 +870,20 @@ impl Walk<'_> {
 /// ledger, or over its `retire:records:` range alone ([`Walk`]).
 async fn walk_ledger(meta: &dyn MetadataStore, walk: Walk<'_>) -> Result<Reconciled> {
     let (prefix, cursor_key, page_name) = walk.range();
-    let stored = meta.get(cursor_key).await?.map(|value| value.to_vec());
-    let start = match stored.as_deref() {
-        None | Some([]) => None,
-        // A position outside this walk's own range is not one it wrote: read as the head.
-        Some(key) if key.starts_with(prefix) && key.len() <= LEDGER_KEY_MAX_LEN => {
+    let stored = value_at(meta, cursor_key).await?;
+    let start = match &stored {
+        None => None,
+        Some(StoredValue::Read(key)) if key.is_empty() => None,
+        // A position outside this walk's own range is not one it wrote: read as the head, as one
+        // the store refuses to return is.
+        Some(StoredValue::Read(key))
+            if key.starts_with(prefix) && key.len() <= LEDGER_KEY_MAX_LEN =>
+        {
             Some(key.to_vec())
         }
-        Some(key) => {
-            emit_unusable_cursor(&object_name(cursor_key), &object_name(key), key.len());
+        Some(unusable) => {
+            let (key, len) = position_name(unusable);
+            emit_unusable_cursor(&object_name(cursor_key), &key, len);
             None
         }
     };
@@ -910,7 +913,7 @@ async fn walk_ledger(meta: &dyn MetadataStore, walk: Walk<'_>) -> Result<Reconci
                 break 'walk;
             }
             pass.visits_left -= 1;
-            visit(meta, walk, &mut pass, &key, value.to_vec()).await?;
+            visit(meta, walk, &mut pass, &key, value).await?;
             position = Some(key);
         }
         if next.is_none() {
@@ -929,7 +932,7 @@ async fn walk_ledger(meta: &dyn MetadataStore, walk: Walk<'_>) -> Result<Reconci
     };
     let unchanged = match &stored {
         None => resume.is_empty(),
-        Some(stored) => *stored == resume,
+        Some(stored) => stored.is(&resume),
     };
     if !unchanged {
         meta.commit(WriteBatch::new().put(cursor_key, resume))
@@ -964,14 +967,15 @@ async fn visit(
     walk: Walk<'_>,
     pass: &mut Pass,
     key: &[u8],
-    value: Vec<u8>,
+    value: StoredValue,
 ) -> Result<()> {
-    let mut prior = value;
+    let mut stored = value;
     loop {
-        let (mode, token, payload) = match decode_retire_obligation(key, &prior) {
+        let decoded = stored.decoded_with_bytes(|read| decode_retire_obligation(key, read));
+        let (prior, (mode, token, payload)) = match decoded {
             Ok(decoded) => decoded,
             Err(fault) => {
-                hold(pass, key, Hold::Undecodable, &fault.to_string());
+                hold(pass, key, Hold::Undecodable, &fault);
                 return Ok(());
             }
         };
@@ -992,7 +996,7 @@ async fn visit(
         }
         pass.steps_left -= 1;
         let planned = match marking {
-            None => match plan(meta, key, &prior, &token, &payload).await? {
+            None => match plan(meta, key, prior, &token, &payload).await? {
                 Ok(step) => Planned::Step(step),
                 Err((reason, detail)) => Planned::Held(Held::of(reason, detail)),
             },
@@ -1001,7 +1005,7 @@ async fn visit(
                 // after this step read its obligation — never the pass's `now_millis`, which was
                 // read before reconstruction ran and could predate an obligation installed since.
                 let stamp_millis = clock.now_millis();
-                marks::plan(meta, key, &prior, &token, &payload, stamp_millis, by_chunk).await?
+                marks::plan(meta, key, prior, &token, &payload, stamp_millis, by_chunk).await?
             }
         };
         let step = match planned {
@@ -1017,7 +1021,7 @@ async fn visit(
             }
         };
         let (deleted, marked) = (step.deletes.len(), step.marks.len());
-        let mut batch = WriteBatch::new().require(key.to_vec(), prior.clone());
+        let mut batch = WriteBatch::new().require(key.to_vec(), prior.to_vec());
         for mark in step.marks {
             batch = match mark.prior {
                 // Arm (b): the mark the step read, replaced only if it still holds those bytes.
@@ -1042,8 +1046,8 @@ async fn visit(
             // read the obligation again and plan from what is there now — every mark re-read, so
             // a mark GC moved to `reclaiming` meanwhile is met as one, never re-stamped — or stop
             // if it is gone (its drain finished).
-            Ok(CommitOutcome::Conflict) => match meta.get(key).await? {
-                Some(now) => prior = now.to_vec(),
+            Ok(CommitOutcome::Conflict) => match value_at(meta, key).await? {
+                Some(now) => stored = now,
                 None => return Ok(()),
             },
             Err(fault) => {
@@ -1387,9 +1391,10 @@ fn emit_wait(key: &[u8], reason: &'static str) {
     );
 }
 
-/// Name a resume point a walk cannot use: not a key of the range it reads, or longer than any key
-/// a backend accepts. The walk restarts from the head of its range and rewrites it. `record` is
-/// the position record that held it — the whole walk's, or the records drain's own.
+/// Name a resume point a walk cannot use: not a key of the range it reads, longer than any key a
+/// backend accepts, or a value the store refuses to return. The walk restarts from the head of its
+/// range and rewrites it. `record` is the position record that held it — the whole walk's, or the
+/// records drain's own.
 fn emit_unusable_cursor(record: &str, cursor: &str, len: usize) {
     tracing::warn!(
         target: "wyrd.custodian.retirement.audit",

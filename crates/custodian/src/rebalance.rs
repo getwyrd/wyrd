@@ -68,7 +68,9 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use wyrd_core::metadata::{self, ChunkMapError, ChunkRef, InodeId, InodeRecord, InodeState};
+use wyrd_core::metadata::{
+    self, rows_under, value_at, ChunkMapError, ChunkRef, InodeId, InodeRecord, InodeState,
+};
 use wyrd_core::placement::{FailureDomain, Topology};
 use wyrd_core::repair;
 use wyrd_traits::{ChunkId, ChunkStore, DServerId, FragmentId, MetadataStore, Result};
@@ -340,16 +342,16 @@ async fn plan_evacuations(
     let mut objects: Vec<EvacObject> = Vec::new();
     let mut plans = Vec::new();
     let mut contained = BTreeSet::new();
-    for (key, value) in meta.scan(b"inode:").await? {
+    for (key, value) in rows_under(meta, b"inode:").await? {
         // The record's own bytes are in hand, so a decode failure is THIS object's fault
-        // and no store's — contained, and conservatively without first asking whether the
-        // record was committed (reading `state` out of bytes that will not decode needs a
-        // lenient peek this crate owns no decoder for; blocking until the record is
-        // repaired is the fail-closed direction).
-        let record: InodeRecord = match metadata::decode(&value) {
+        // and no store's, and so is a value the store refuses to return — contained, and
+        // conservatively without first asking whether the record was committed (reading `state` out
+        // of bytes that will not decode needs a lenient peek this crate owns no decoder for;
+        // blocking until the record is repaired is the fail-closed direction).
+        let record: InodeRecord = match value.decoded(metadata::decode) {
             Ok(record) => record,
             Err(fault) => {
-                contain(&mut contained, &key, &fault.to_string());
+                contain(&mut contained, &key, &fault);
                 continue;
             }
         };
@@ -666,7 +668,9 @@ async fn evacuate_chunk(
 
     // The rest is the destination-pre-mark rule ([`premark`]): pre-mark, authorize, copy, and
     // adopt in the commit that repoints the placement. A crash at any point leaves only
-    // collectable garbage — each copy under its pre-mark — never a torn chunk (`0005:298-299`).
+    // collectable garbage — each copy under its pre-mark — never a torn chunk (`0005:298-299`). A
+    // vacated mark the store refuses to return is settled after that commit, and a crash before then
+    // is the one exception ([`premark`]'s module doc).
     //
     // deferred: #682 — the seeded Tier-0 DST property for this move's interleavings (pre-mark,
     // copy and adoption against GC and a supersede); until it lands they are scripted in this
@@ -699,7 +703,13 @@ async fn evacuate_chunk(
     // ADOPT. Lost: the placement moved under us, and each copy stays under its pre-mark, which
     // GC reclaims after grace; the drain is re-assessed next pass.
     if !premarked
-        .adopt(ctx.meta, ctx.clock, batch, &destinations)
+        .adopt(
+            ctx.meta,
+            ctx.clock,
+            batch,
+            &destinations,
+            emit_vacated_mark_left,
+        )
         .await?
     {
         return Ok(EvacOutcome::Conflict);
@@ -760,10 +770,10 @@ async fn confirm_refusal(
 /// Whether the object's root still holds exactly the generation the move was planned from —
 /// the bytes [`metadata::repoint_chunk`]'s root pin would require, read fresh. A store fault
 /// is the pass's, not the object's, and ends it; the read is bounded by the `MetadataStore`
-/// implementation (#508/#636).
+/// implementation (#508/#636). A root the store refuses to return holds other bytes than those.
 async fn still_current(meta: &dyn MetadataStore, object: &EvacObject) -> Result<bool> {
-    let current = meta.get(&metadata::inode_key(object.inode_id)).await?;
-    Ok(current.as_deref() == Some(&metadata::encode(&object.prior)[..]))
+    let current = value_at(meta, &metadata::inode_key(object.inode_id)).await?;
+    Ok(current.is_some_and(|current| current.is(&metadata::encode(&object.prior))))
 }
 
 fn parse_inode_key(key: &[u8]) -> Option<InodeId> {
@@ -883,6 +893,34 @@ fn emit_destination_passed_over(
                 "an evacuation passed over a destination whose orphan mark it cannot read; the mark is left in place and another position is chosen, or the move waits — NEEDS-HUMAN",
             );
         }
+    }
+}
+
+/// Emit the `orphan:` mark at a position an evacuation has just vacated that the store refused to
+/// return and the evacuation left ([`premark::MarkLeft`]) on the same seam: the fragment has moved,
+/// and the mark is left as it is — NEEDS-HUMAN. The same action strings reconstruction publishes.
+fn emit_vacated_mark_left(dserver: DServerId, frag: FragmentId, left: &premark::MarkLeft) {
+    let chunk = wyrd_traits::chunk_hex(frag.chunk);
+    let mark = crate::gc::object_name(&crate::gc::orphan_key(dserver, frag));
+    match left {
+        premark::MarkLeft::Unreadable(fault) => tracing::warn!(
+            target: "wyrd.custodian.rebalance.audit",
+            action = "unreadable-vacated-mark",
+            chunk = %chunk,
+            mark = %mark,
+            fault = %fault,
+            "an evacuation vacated a position whose orphan mark it cannot read; the mark is left \
+             in place, and the vacated bytes are kept until it is repaired — NEEDS-HUMAN",
+        ),
+        premark::MarkLeft::Unsettled(fault) => tracing::warn!(
+            target: "wyrd.custodian.rebalance.audit",
+            action = "unsettled-vacated-mark",
+            chunk = %chunk,
+            mark = %mark,
+            fault = %fault,
+            "an evacuation vacated a position and could not mark it afresh; GC may reclaim the \
+             vacated bytes inside their grace, or keep them for ever — NEEDS-HUMAN",
+        ),
     }
 }
 

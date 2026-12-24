@@ -118,8 +118,8 @@
 use std::collections::BTreeSet;
 
 use wyrd_core::metadata::{
-    self, decode_orphan_mark, encode_orphan_mark, orphan_key, seg_key, seg_range_prefix, ChunkRef,
-    OrphanMark, SegmentGroup, SegmentRecord, MAX_SEGMENT_INDEX,
+    self, decode_orphan_mark, encode_orphan_mark, orphan_key, seg_key, seg_range_prefix, value_at,
+    ChunkRef, OrphanMark, SegmentGroup, SegmentRecord, StoredValue, MAX_SEGMENT_INDEX,
 };
 use wyrd_core::multipart::{
     decode_part_record, decode_retire_obligation, decode_session_record, mpu_key, parse_part_key,
@@ -247,20 +247,22 @@ async fn owned_residue(meta: &dyn MetadataStore, token: &RetireToken) -> Result<
     let Some((first, _)) = left.first() else {
         return Ok(None);
     };
-    let walked = match meta.get(&mpu_key(upload_id)).await? {
-        Some(value) => matches!(
-            decode_session_record(&value).map(|session| session.state().clone()),
-            Ok(SessionState::Aborting {} | SessionState::Completed { .. })
-        ),
-        None => false,
-    };
+    let session = value_at(meta, &mpu_key(upload_id)).await?;
+    let walked = session.is_some_and(|session| {
+        session.decoded(decode_session_record).is_ok_and(|session| {
+            matches!(
+                session.state(),
+                SessionState::Aborting {} | SessionState::Completed { .. }
+            )
+        })
+    });
     if walked {
         return Ok(Some(Planned::Wait(OWNED_RESIDUE_FIRST)));
     }
     Ok(Some(Planned::Held(Held {
         reason: Hold::OwnedResidue,
         detail: "the session still owns staged residue under its `sidx:` range, and its record is \
-                 absent, will not decode or is not past `Open`, so no owned walk empties it; this \
+                 absent, cannot be read or is not past `Open`, so no owned walk empties it; this \
                  obligation stays"
             .to_owned(),
         position: None,
@@ -269,16 +271,15 @@ async fn owned_residue(meta: &dyn MetadataStore, token: &RetireToken) -> Result<
 }
 
 /// Whether the session token's `retire:records:` obligation owes no segments any more — absent, or
-/// owing none. One that will not decode might owe them, so the drain waits on it (the records leg
-/// holds it and names it).
+/// owing none. One that will not decode, or that the store refuses to return, might owe them, so
+/// the drain waits on it (the records leg holds it and names it).
 async fn segments_drained(meta: &dyn MetadataStore, token: &RetireToken) -> Result<bool> {
     let key = retire_key(RetireMode::Records, token);
-    Ok(match meta.get(&key).await? {
+    Ok(match value_at(meta, &key).await? {
         None => true,
-        Some(value) => match decode_retire_obligation(&key, &value) {
-            Ok((_, _, owed)) => owed.segments().is_none(),
-            Err(_) => false,
-        },
+        Some(value) => value
+            .decoded(|value| decode_retire_obligation(&key, value))
+            .is_ok_and(|(_, _, owed)| owed.segments().is_none()),
     })
 }
 
@@ -292,14 +293,16 @@ pub(super) enum Arm {
     Other(Vec<u8>),
     /// (0): a `reclaiming` mark, whatever event it carries.
     Reclaiming,
-    /// None of the three shapes, with the fault.
+    /// None of the three shapes, or one the store refuses to return, with the fault.
     Unreadable(String),
 }
 
 /// Read the mark at `key` and say which arm of the guard it takes for `event`.
 pub(super) async fn read_arm(meta: &dyn MetadataStore, key: &[u8], event: &str) -> Result<Arm> {
-    let Some(stored) = meta.get(key).await? else {
-        return Ok(Arm::Absent);
+    let stored = match value_at(meta, key).await? {
+        None => return Ok(Arm::Absent),
+        Some(StoredValue::Refused(refused)) => return Ok(Arm::Unreadable(refused.to_string())),
+        Some(StoredValue::Read(stored)) => stored,
     };
     Ok(match decode_orphan_mark(&stored) {
         Err(fault) => Arm::Unreadable(fault.to_string()),
@@ -481,7 +484,7 @@ impl<'s> Walk<'s> {
                 Arm::Unreadable(fault) => {
                     self.stop = Some(Stop::Held(Held {
                         reason: Hold::UnreadableMark,
-                        detail: format!("the mark is none of the three shapes: {fault}"),
+                        detail: format!("the mark cannot be read: {fault}"),
                         position: Some(key),
                         record: entry.record.clone(),
                     }));
@@ -523,13 +526,12 @@ impl<'s> Walk<'s> {
             None => {
                 // Out of the positions' share of the step's reads, so the step's bound holds.
                 self.reads_left -= 1;
-                let aborting = match self.meta.get(&mpu_key(upload_id)).await? {
-                    Some(value) => matches!(
-                        decode_session_record(&value).map(|session| session.state().clone()),
-                        Ok(SessionState::Aborting {})
-                    ),
-                    None => false,
-                };
+                let session = value_at(self.meta, &mpu_key(upload_id)).await?;
+                let aborting = session.is_some_and(|session| {
+                    session
+                        .decoded(decode_session_record)
+                        .is_ok_and(|session| matches!(session.state(), SessionState::Aborting {}))
+                });
                 *self.aborting.insert(aborting)
             }
         };
@@ -731,8 +733,8 @@ async fn parts_set(
         visited += 1;
         let from = from_for(at, n);
         let key = part_key(upload_id, part_number(n));
-        let value = walk.meta.get(&key).await?;
-        let loaded = load_part(upload_id, n, key, value.as_deref());
+        let value = value_at(walk.meta, &key).await?;
+        let loaded = load_part(upload_id, n, key, value.as_ref());
         walk.part(upload_id, n, from, loaded).await?;
     }
 }
@@ -786,7 +788,7 @@ async fn parts_all(
                 return Ok(walk.held_at_cursor(held));
             }
         }
-        let loaded = load_part(upload_id, n, key, Some(value.as_ref()));
+        let loaded = load_part(upload_id, n, key, Some(&value));
         walk.part(upload_id, n, from_for(at, n), loaded).await?;
         last = Some(n);
     }
@@ -858,12 +860,13 @@ struct PartEntry {
 
 /// Part `n`'s record at `key`, read as `value`, as an entry: its trusted chunks' positions at the
 /// placement it records, each held to the staged rule, the chunks the rule refuses set apart, and
-/// its `part:` and `psum:` records to delete. Absent or undecodable, it is a hold.
+/// its `part:` and `psum:` records to delete. Absent, undecodable or refused by the store, it is a
+/// hold.
 fn load_part(
     upload_id: &UploadId,
     n: u32,
     key: Vec<u8>,
-    value: Option<&[u8]>,
+    value: Option<&StoredValue>,
 ) -> std::result::Result<PartEntry, Held> {
     let unreadable = |detail: String, key: &Vec<u8>| Held {
         reason: Hold::RecordUnreadable,
@@ -877,7 +880,7 @@ fn load_part(
             &key,
         ));
     };
-    let record = match decode_part_record(value) {
+    let record = match value.decoded(decode_part_record) {
         Ok(record) => record,
         Err(fault) => {
             // Never retired by chunk id: the key names no chunk, so finding the record's bytes
@@ -1057,12 +1060,12 @@ async fn segments(
             }
         }
         let from = from_for(at, index);
-        let segment = match metadata::decode::<SegmentRecord>(&value) {
+        let segment = match value.decoded(metadata::decode::<SegmentRecord>) {
             Ok(segment) => segment,
             Err(fault) => {
                 let held = Held {
                     reason: Hold::RecordUnreadable,
-                    detail: fault.to_string(),
+                    detail: fault,
                     position: None,
                     record: Some(key),
                 };
