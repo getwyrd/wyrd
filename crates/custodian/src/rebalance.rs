@@ -32,7 +32,7 @@
 //! **copied**, not reconstructed; the shared piece is the failure-domain selector and
 //! the atomic repoint, not the decode.
 //!
-//! Five load-bearing invariants:
+//! Six load-bearing invariants:
 //!
 //! - **Spread wins** (`0005:302-303`, durability is gate-zero): where a move cannot keep
 //!   the chunk on `n` distinct domains (no free distinct domain remains off the draining
@@ -60,6 +60,11 @@
 //!   record holds its `ChunkRef` — the flat inode record or one `seg:` record — through the
 //!   one placement move reconstruction also uses ([`metadata::repoint_chunk`]), so a
 //!   decommission converges over a multipart object instead of waiting on it forever.
+//! - **No drain request is lost without a word** (#1303): a row under the drain prefix that
+//!   cannot be read is named on the durability seam and left as it is, and the pass answers
+//!   [`Reconciled::Blocked`]. Which lifecycle was asked for is in the value, so the server is
+//!   **held**, not emptied (ADR-0045 decision 3): nothing moves off it, and nothing is moved onto
+//!   it. A readable record of the same server is a request in its own right and is carried out.
 //!
 //! Dependency boundary (ADR-0010, `0005:421-422`): the loop stays over the
 //! `traits` / `core` seams plus `tracing` — the placement selector and the fragment
@@ -165,6 +170,7 @@ struct EvacPlan {
 /// One rebalance reconciliation pass over `ctx`, its moves timed by the context's clock
 /// ([`RebalanceContext::clock`]). Dispatched only from [`crate::reconcile_step`] (the fenced
 /// control point) — never a parallel entry. Returns [`Reconciled::Blocked`] if the pass
+/// met a drain record it could not read ([`desired_state::DrainRecords::unreadable`]),
 /// contained a committed object it could not read or rewrite ([`EvacScan::contained`]), or a
 /// planned move did **not** persist ([`EvacOutcome::persisted`]); [`Reconciled::Changed`] if
 /// every planned move landed and at least one placement record was repointed; and
@@ -177,11 +183,28 @@ pub(crate) async fn reconcile(ctx: &RebalanceContext<'_>) -> Result<Reconciled> 
     emit_domain_utilization(ctx.topology);
 
     // Read the operator's desired state: which D servers are draining/decommissioning.
-    let draining = desired_state::draining_servers(ctx.meta).await?;
-    if draining.is_empty() {
-        return Ok(Reconciled::Satisfied);
+    let drains = desired_state::drain_records(ctx.meta).await?;
+    // Name every record that could not be read before any work, so a later store fault cannot
+    // cost the operator its name.
+    for record in &drains.unreadable {
+        emit_unreadable_drain(record);
     }
-    let draining_set: BTreeSet<DServerId> = draining.keys().copied().collect();
+    let unread = !drains.unreadable.is_empty();
+    if drains.readable.is_empty() {
+        return Ok(if unread {
+            Reconciled::Blocked
+        } else {
+            Reconciled::Satisfied
+        });
+    }
+    let draining_set: BTreeSet<DServerId> = drains.readable.keys().copied().collect();
+    // Emptied or held, a server somebody asked to retire takes no fragment.
+    let excluded: BTreeSet<DServerId> = drains
+        .unreadable
+        .iter()
+        .filter_map(|record| record.dserver)
+        .chain(draining_set.iter().copied())
+        .collect();
 
     // Plan an evacuation for each committed chunk with a fragment on a draining server.
     let mut scan = plan_evacuations(ctx.meta, ctx.topology, &draining_set).await?;
@@ -196,7 +219,7 @@ pub(crate) async fn reconcile(ctx: &RebalanceContext<'_>) -> Result<Reconciled> 
     let mut unmoved = false;
     for plan in &scan.plans {
         let object = &scan.objects[plan.object];
-        let outcome = evacuate_chunk(ctx, &stores, object, plan, &draining_set).await?;
+        let outcome = evacuate_chunk(ctx, &stores, object, plan, &excluded).await?;
         // Apply the ONE certification rule to the outcome itself, and apply it FIRST — ahead
         // of the arms that merely name it, so the drain's answer neither depends on an arm nor
         // can be dropped by one. An arm forgetting to withhold certification is the whole
@@ -228,7 +251,7 @@ pub(crate) async fn reconcile(ctx: &RebalanceContext<'_>) -> Result<Reconciled> 
         }
     }
 
-    Ok(if !scan.contained.is_empty() || unmoved {
+    Ok(if unread || !scan.contained.is_empty() || unmoved {
         // Refuse to certify. Whatever was evacuated above is durable either way — every
         // plan was built from a record this pass READ, and a refusal wrote nothing. What
         // answering `Changed` / `Satisfied` would destroy is the only signal that this pass
@@ -536,7 +559,7 @@ impl EvacOutcome {
 }
 
 /// Evacuate `plan`'s fragment(s) off the draining server(s): copy each to a healthy
-/// non-draining D server in a distinct failure domain, then repoint the chunk's
+/// D server outside `excluded` in a distinct failure domain, then repoint the chunk's
 /// placement record with **one version-conditional commit**, by the destination-pre-mark rule
 /// every committed move keeps ([`crate::premark`]). Its time is read from the context's clock
 /// ([`RebalanceContext::clock`]).
@@ -545,16 +568,18 @@ async fn evacuate_chunk(
     stores: &HashMap<DServerId, &dyn ChunkStore>,
     object: &EvacObject,
     plan: &EvacPlan,
-    draining: &BTreeSet<DServerId>,
+    excluded: &BTreeSet<DServerId>,
 ) -> Result<EvacOutcome> {
-    // Select re-placement servers from the NON-draining pool, in domains distinct from
-    // the survivors — so an evacuation never lands back on a draining server and never
-    // collapses the chunk's spread. **Spread wins**: if no free distinct domain remains,
-    // the selector refuses and the move is aborted (`0005:302-303`). A position whose mark is
-    // already `reclaiming`, or is none of the three shapes, is passed over and named, and another
-    // is chosen — the server may still take another of the fragments — with the same refusal
-    // when no assignment is left ([`premark::choose`]).
-    let pool = ctx.topology.excluding(draining);
+    // Select re-placement servers from those with NO drain record, readable or not, in domains
+    // distinct from the survivors — so an evacuation never lands on a server that is to be
+    // retired and never collapses the chunk's spread. **Spread wins**: if no free distinct
+    // domain remains, the selector refuses and the move is aborted (`0005:302-303`). A position
+    // whose mark is already `reclaiming`, or is none of the three shapes, is passed over and
+    // named, and another is chosen — the server may still take another of the fragments — with
+    // the same refusal when no assignment is left ([`premark::choose`]).
+    // deferred: #1120 — a drain recorded after the pass read the records does not stop a move
+    // already under way: nothing in the move's commit requires its destination's record absent.
+    let pool = ctx.topology.excluding(excluded);
     let admission =
         premark::Committed::new(ctx.meta, &pool, plan.chunk_id, emit_destination_passed_over);
     let Some(chosen) =
@@ -845,6 +870,27 @@ fn emit_unresolvable(object: &str, fault: &str) {
         inode = %object,
         fault = %fault,
         "rebalance could not read a committed object's chunk map; the object is skipped, the rest of the store still drains, and this pass certifies NOTHING until the record is repaired — operator signal",
+    );
+}
+
+/// Emit a drain record this pass could **not read** on the same seam: its value is no lifecycle, or
+/// one the store refuses to return, or its key names no D server. The request stands and is named
+/// by the store's own key, escaped ([`crate::gc::object_name`]) — NEEDS-HUMAN. The record is
+/// left byte for byte (ADR-0045 decision 3), so the message says what the operator can do about it:
+/// write it again or delete it, or only delete it where the key names no D server, since no value
+/// makes such a record readable.
+fn emit_unreadable_drain(record: &desired_state::UnreadableDrain) {
+    let held = match record.dserver {
+        Some(_) => "the server it names takes no evacuated fragment, and is emptied only if another record of it can be read; this pass certifies NOTHING until the record is written again or deleted",
+        None => "its key names no D server, so writing it again does not help; this pass certifies NOTHING until the record is deleted",
+    };
+    tracing::warn!(monotonic_counter.rebalance_unreadable_drain_records = 1_u64);
+    tracing::warn!(
+        target: "wyrd.custodian.rebalance.audit",
+        action = "unreadable-drain-record",
+        record = %crate::gc::object_name(&record.key),
+        fault = %record.fault,
+        "rebalance could not read a drain record and left it in place; {held} — NEEDS-HUMAN",
     );
 }
 
