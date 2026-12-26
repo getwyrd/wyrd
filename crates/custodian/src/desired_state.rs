@@ -162,25 +162,69 @@ pub async fn clear_lifecycle(meta: &dyn MetadataStore, dserver: DServerId) -> Re
 /// Every D server the operator has marked draining / decommissioning, with its
 /// requested lifecycle — the desired state the rebalance loop reconciles against.
 ///
-/// A record whose value is no lifecycle this crate knows, or one the store refuses to return, is
-/// skipped, and every other record is read as before.
+/// It lists a server that has a **readable** record, whatever its other records hold. A record that
+/// cannot be read is a drain request too, but not one this map can carry: the rebalance loop reads
+/// both through `drain_records`, and names the unreadable ones to the operator.
 pub async fn draining_servers(
     meta: &dyn MetadataStore,
 ) -> Result<BTreeMap<DServerId, DServerLifecycle>> {
-    let mut map = BTreeMap::new();
+    Ok(drain_records(meta).await?.readable)
+}
+
+/// Every row under the drain prefix, as one read of it found them.
+pub(crate) struct DrainRecords {
+    /// The servers a readable record names, each with its requested lifecycle.
+    pub(crate) readable: BTreeMap<DServerId, DServerLifecycle>,
+    /// Every other row, in the order the store returned them.
+    pub(crate) unreadable: Vec<UnreadableDrain>,
+}
+
+/// A row under the drain prefix that cannot be carried out: it does not say which lifecycle was
+/// asked for, or of which server.
+pub(crate) struct UnreadableDrain {
+    /// The row's key, as the store spells it.
+    pub(crate) key: Vec<u8>,
+    /// The server the key names, if it names one. Two keys can name one server
+    /// (`desired:dserver:2`, `desired:dserver:02`), so it may be in [`DrainRecords::readable`] too.
+    pub(crate) dserver: Option<DServerId>,
+    /// Why the row cannot be read.
+    pub(crate) fault: String,
+}
+
+/// Read every row under the drain prefix. None is dropped: a row is either readable or listed as
+/// unreadable, whatever is wrong with it.
+pub(crate) async fn drain_records(meta: &dyn MetadataStore) -> Result<DrainRecords> {
+    let mut readable = BTreeMap::new();
+    let mut unreadable = Vec::new();
     for (key, value) in rows_under(meta, DESIRED_DSERVER_PREFIX).await? {
-        if let Some(id) = parse_desired_dserver_key(&key) {
-            // deferred: #1303 — naming a record this skips to the operator.
-            if let Some(lifecycle) = value
-                .read()
-                .and_then(|value| std::str::from_utf8(value).ok())
-                .and_then(DServerLifecycle::parse)
-            {
-                map.insert(id, lifecycle);
+        let dserver = parse_desired_dserver_key(&key);
+        let fault = match (dserver, value.decoded(decode_lifecycle)) {
+            (Some(id), Ok(lifecycle)) => {
+                readable.insert(id, lifecycle);
+                continue;
             }
-        }
+            (Some(_), Err(fault)) => fault,
+            (None, _) => "the key names no D server".to_owned(),
+        };
+        unreadable.push(UnreadableDrain {
+            key,
+            dserver,
+            fault,
+        });
     }
-    Ok(map)
+    Ok(DrainRecords {
+        readable,
+        unreadable,
+    })
+}
+
+/// The lifecycle a drain record's value asks for. The fault gives the value's length and not the
+/// value, which may be of any size.
+fn decode_lifecycle(value: &[u8]) -> std::result::Result<DServerLifecycle, String> {
+    let label = std::str::from_utf8(value)
+        .map_err(|_| format!("the value ({} bytes) is not UTF-8", value.len()))?;
+    DServerLifecycle::parse(label)
+        .ok_or_else(|| format!("the value ({} bytes) is no known lifecycle", value.len()))
 }
 
 /// The [`ReconciliationStatus`] of `dserver`'s desired state — the observable

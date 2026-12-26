@@ -200,8 +200,13 @@ fn expired(taken_millis: u64, now: u64) -> bool {
 
 /// Whether the bucket `name` is empty (module doc): no dirent under the bucket's prefix, and no
 /// `Open` or `Completing` session on a key in it. A session key or record that does not decode is
-/// an error, never skipped (ADR-0045): the bucket is not judged empty past a session it cannot
-/// read.
+/// an error that names the key, never skipped (ADR-0045): the bucket is not judged empty past a
+/// session it cannot read. A record the store refuses to return as too large is one of these.
+///
+/// The sessions are judged in key order, and the first that decides gives the answer: a live one of
+/// the bucket keeps it, even where a damaged one follows. The seam leaves a scan's order
+/// unspecified, so they are sorted here. Otherwise the same records could be answered differently
+/// by two stores, or by one store that returned a damaged value and then refused it.
 async fn is_empty(meta: &impl MetadataStore, name: &str) -> Result<bool> {
     let in_bucket = format!("{name}/");
     // One bounded page: a dirent is enough to keep the bucket, however many there are, and
@@ -221,7 +226,9 @@ async fn is_empty(meta: &impl MetadataStore, name: &str) -> Result<bool> {
     if occupied {
         return Ok(false);
     }
-    for (key, value) in meta.scan(MPU_PREFIX).await? {
+    let mut sessions = metadata::rows_under(meta, MPU_PREFIX).await?;
+    sessions.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    for (key, value) in sessions {
         let torn = |reason: &dyn std::fmt::Display| -> BoxError {
             format!(
                 "delete bucket {name}: the session record at {} is invalid: {reason}",
@@ -230,7 +237,9 @@ async fn is_empty(meta: &impl MetadataStore, name: &str) -> Result<bool> {
             .into()
         };
         parse_mpu_key(&key).map_err(|err| torn(&err))?;
-        let session = decode_session_record(&value).map_err(|err| torn(&err))?;
+        let session = value
+            .decoded(decode_session_record)
+            .map_err(|err| torn(&err))?;
         if session.parent() != ROOT || !session.object().starts_with(&in_bucket) {
             continue;
         }
@@ -334,7 +343,8 @@ async fn release_then(
 mod tests {
     use super::*;
     use crate::tests::{oversized, refusal, Failing, Refusing};
-    use wyrd_traits::WriteBatch;
+    use wyrd_core::multipart::{mpu_key, UploadId};
+    use wyrd_traits::{ScanPage, WriteBatch};
 
     #[test]
     fn a_fence_expires_at_the_window_and_never_ahead_of_the_clock() {
@@ -390,6 +400,132 @@ mod tests {
         for read in reads {
             let fault = pollster::block_on(is_empty(&Failing::with(read), NAME)).unwrap_err();
             assert_eq!(fault.to_string(), read().to_string());
+        }
+    }
+
+    /// The key of session `n`; they sort by `n`.
+    fn session_key(n: u32) -> Vec<u8> {
+        mpu_key(&UploadId::new(format!("{n:032x}")).unwrap())
+    }
+
+    /// Session `n`, an open upload on `object`.
+    fn live(n: u32, object: &str) -> (Vec<u8>, Bytes) {
+        let record = format!(
+            r#"{{"parent":{ROOT},"object":"{object}","created_at_millis":1,"clock_source":"wall","segment_nonce":"{n:032x}","epoch":0,"attempts":0,"state":{{"kind":"Open"}}}}"#
+        );
+        (session_key(n), Bytes::from(record))
+    }
+
+    type Rows = Vec<(Vec<u8>, Bytes)>;
+
+    /// `store`, whose answer to a `scan` comes through `scanned`.
+    struct Scanning<S, F> {
+        store: S,
+        scanned: F,
+    }
+
+    #[async_trait::async_trait]
+    impl<S, F> MetadataStore for Scanning<S, F>
+    where
+        S: MetadataStore,
+        F: Fn(Result<Rows>) -> Result<Rows> + Send + Sync,
+    {
+        async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+            self.store.get(key).await
+        }
+
+        async fn scan(&self, prefix: &[u8]) -> Result<Rows> {
+            (self.scanned)(self.store.scan(prefix).await)
+        }
+
+        async fn scan_page(
+            &self,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: usize,
+        ) -> Result<ScanPage> {
+            self.store.scan_page(prefix, after, limit).await
+        }
+
+        async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+            self.store.commit(batch).await
+        }
+    }
+
+    /// `store`, returning a scan's rows from the last key to the first, as the seam allows: it leaves
+    /// their order unspecified. A refusal lists its rows in key order whatever the store.
+    fn descending(store: impl MetadataStore) -> impl MetadataStore {
+        let scanned = |found: Result<Rows>| found.map(|rows| rows.into_iter().rev().collect());
+        Scanning { store, scanned }
+    }
+
+    type Ended = std::result::Result<ContainerDeleteAnswer, String>;
+
+    /// How a delete of `photos` ended on `store`, once no fence of it is left there.
+    fn deleted(store: &impl MetadataStore) -> Ended {
+        let answered = pollster::block_on(delete_held(store, NAME));
+        let fence = pollster::block_on(store.get(&metadata::bucket_fence_key(NAME)));
+        assert_eq!(fence.unwrap(), None, "no fence is left");
+        answered.map_err(|fault| fault.to_string())
+    }
+
+    /// How a delete of `photos` ends beside `sessions`, on each kind of store: one that refuses an
+    /// oversized value and one that returns it, each scanning in key order and in descending order.
+    fn deleted_beside(sessions: &[(Vec<u8>, Bytes)]) -> [(&'static str, Ended); 4] {
+        let refusing = || bucket_and(sessions.iter().cloned());
+        let plain = || refusing().redb;
+        [
+            ("refusing", deleted(&refusing())),
+            ("plain", deleted(&plain())),
+            ("refusing, descending", deleted(&descending(refusing()))),
+            ("plain, descending", deleted(&descending(plain()))),
+        ]
+    }
+
+    /// #1312: a live upload of the bucket keeps it when it sorts before a session that cannot be
+    /// read, whether the store refuses that session or returns bytes that do not decode, and in
+    /// whatever order it scans.
+    #[test]
+    fn a_live_upload_before_an_oversized_session_keeps_the_bucket() {
+        let sessions = [live(1, "photos/cat"), (session_key(2), oversized())];
+        for (store, answered) in deleted_beside(&sessions) {
+            assert_eq!(answered, Ok(ContainerDeleteAnswer::NotEmpty), "{store}");
+        }
+    }
+
+    /// #1312: with no live upload of the bucket before it, a session that cannot be read is an error
+    /// that names it: the bucket is judged neither empty nor full past it.
+    #[test]
+    fn an_oversized_session_no_live_upload_precedes_is_an_error_that_names_it() {
+        let damaged = (session_key(2), oversized());
+        let named = String::from_utf8(session_key(2)).unwrap();
+        let named = format!("the session record at {named} is invalid");
+        for sessions in [
+            vec![damaged.clone()],
+            vec![damaged.clone(), live(3, "photos/cat")],
+            vec![live(1, "photos-archive/cat"), damaged],
+        ] {
+            for (store, answered) in deleted_beside(&sessions) {
+                let fault = answered.expect_err(store);
+                assert!(fault.contains(&named), "{store}: {fault}");
+            }
+        }
+    }
+
+    /// A refusal of the session scan that names a key outside `mpu:`, on either side of it, does not
+    /// say what the scan met. So it is the store's own error, though a live upload of the bucket is
+    /// among the rows it carries.
+    #[test]
+    fn a_refusal_of_the_session_scan_that_names_another_row_is_the_stores_error() {
+        for other in ["pending:1", "bucket:other"] {
+            let misnaming = |rows| refusal([other.into()], (rows, None));
+            let upload = live(1, "photos/cat");
+            let store = Scanning {
+                store: bucket_and([upload.clone()]),
+                scanned: |scanned: Result<Rows>| Err(misnaming(scanned?)),
+            };
+            let fault = deleted(&store).expect_err(other);
+            assert_eq!(fault, misnaming(vec![upload]).to_string());
         }
     }
 

@@ -158,13 +158,24 @@ pub fn refused_rows(fault: &BoxError) -> &[OversizedValue] {
         .map_or(&[], |refusal| &refusal.oversized)
 }
 
-/// Every row under `prefix` ([`MetadataStore::scan`]).
+/// Every row under `prefix` ([`MetadataStore::scan`]). A refusal that names any key outside
+/// `prefix` is not this scan's, whatever else it names, and is the store's own error.
+///
+/// The order is the scan's, which the seam leaves unspecified; the rows of a refused scan come in
+/// key order. A reader whose outcome depends on which row it meets first has to sort them.
 pub async fn rows_under(
     store: &(impl MetadataStore + ?Sized),
     prefix: &[u8],
 ) -> Result<StoredRows> {
     match store.scan(prefix).await {
         Ok(rows) => Ok(all_read(rows)),
+        Err(fault)
+            if refused_rows(&fault)
+                .iter()
+                .any(|row| !row.key.starts_with(prefix)) =>
+        {
+            Err(fault)
+        }
         Err(fault) => with_refused(fault).map(|(rows, _)| rows),
     }
 }
@@ -308,13 +319,18 @@ mod tests {
                 "unchanged"
             );
         }
-        let store = raising(&[], &["p:1"], None);
-        let fault = pollster::block_on(rows_under(&store, b"p:")).unwrap_err();
-        assert_eq!(
-            fault.downcast_ref::<ValueCeilingExceeded>(),
-            Some(&store.0),
-            "unchanged"
-        );
+        for store in [
+            raising(&[], &["p:1"], None),
+            raising(&["q:1"], &["p:1"], None),
+            raising(&["p:1", "q:1"], &["p:2"], None),
+        ] {
+            let fault = pollster::block_on(rows_under(&store, b"p:")).unwrap_err();
+            assert_eq!(
+                fault.downcast_ref::<ValueCeilingExceeded>(),
+                Some(&store.0),
+                "unchanged"
+            );
+        }
     }
 
     /// A value decodes to what its decoder makes of it, with the bytes it came from; one that does

@@ -10,7 +10,7 @@
 //! |---|---|
 //! | present | `require(mpuctl == prior bytes)`, admitted only while `prior.count < prior.max_sessions` (the **stored** limit) and only when the caller's [`Budget`] equals `prior.profile` ([`Refusal::ProfileSkew`] otherwise) |
 //! | absent | `require_absent(mpuctl)`, and a bootstrap ledger `{count: 1, max_sessions, profile}` from the caller's [`Budget`] |
-//! | either | `require_absent(mpu:<id>)`, `require_absent(seggrp:<nonce>)`, the bucket precondition on the bucket as first read (`require(bucket:<name> == the marker bytes read)`, its creation identity as read, `require_absent` on its deletion fence: [`metadata::require_bucket`]); put the session, put the `seggrp:` marker, put the ledger at `count + 1` |
+//! | either | `require_absent(mpu:<id>)`, `require_absent(seggrp:<nonce>)`, the bucket precondition on the bucket as this create pinned it (`require(bucket:<name> == the marker bytes read)`, its creation identity as read, `require_absent` on its deletion fence: [`metadata::require_bucket`]); put the session, put the `seggrp:` marker, put the ledger at `count + 1` |
 //!
 //! So every `mpu:` session and `seggrp:` marker a create installs is counted by `mpuctl` in the
 //! same batch, and every session it installs is one its caller is told about: by
@@ -42,7 +42,7 @@ use super::{
     UploadId, MAX_UPLOAD_ID_ATTEMPTS, MPUCTL_KEY,
 };
 use crate::metadata::{
-    self, value_at, InodeId, SegmentNonce, StoredValue, MAX_VALUE_BYTES, SEGGRP_MARKER,
+    self, value_at, BucketNow, InodeId, SegmentNonce, StoredValue, MAX_VALUE_BYTES, SEGGRP_MARKER,
 };
 
 /// What one `CreateMultipartUpload` asks for. Every field is the caller's: core composes no
@@ -110,8 +110,8 @@ pub enum CreateError {
     /// The upload id is a **report**, not a usable session: it says a batch under that id may
     /// land, not that one did. Re-read it; never retry the create.
     InDoubt(Box<InDoubt>),
-    /// The stored `mpuctl` ledger is not a valid admission record. No batch of this create is in
-    /// doubt.
+    /// The stored `mpuctl` ledger is not a valid admission record, or is a value the store refuses
+    /// as too large to read. No batch of this create is in doubt.
     Ledger(RecordError),
     /// A store operation failed. No batch of this create is in doubt.
     Store(BoxError),
@@ -155,7 +155,8 @@ pub enum Unsettled {
     /// a fresh identity would leave it admitted, counted and unnamed. Nor is it a fresh
     /// session to answer `Created` for. So the create reports the identity instead.
     SessionMoved,
-    /// The stored `mpuctl` ledger is not a valid admission record.
+    /// The stored `mpuctl` ledger is not a valid admission record, or is a value the store refuses
+    /// as too large to read.
     Ledger(RecordError),
     /// A store operation failed.
     Store(BoxError),
@@ -225,10 +226,11 @@ impl std::error::Error for CreateError {
 /// # The batch
 ///
 /// One per attempt, built from a fresh read of `mpu:<id>`, `seggrp:<nonce>`, `mpuctl` and the
-/// bucket as a write pins it ([`metadata::BucketPin::read`]): see the module table. A **full**
+/// bucket as a write pins it ([`metadata::BucketPin::read`] until this create holds a pin,
+/// [`metadata::BucketPin::read_again`] from then on): see the module table. A **full**
 /// ledger (at its stored `max_sessions`) is [`Backpressure::SessionCap`], an absent bucket marker
 /// is [`Refusal::NoSuchBucket`], and so is a bucket a delete holds (its deletion fence standing,
-/// ADR-0046 decision 5) and a bucket that changed after this create first read it: an immutable
+/// ADR-0046 decision 5) and a bucket that changed after this create pinned it: an immutable
 /// marker or a creation identity that changed belongs to a bucket deleted and created again
 /// (ADR-0046 decision 2). Each refusal writes nothing. The session record is built **once** per identity, clock stamp included, so every
 /// batch under an identity puts exactly the same bytes, R.
@@ -354,7 +356,9 @@ pub async fn create_session(
         }));
     }
     let contention_budget = budget.admission_cas_attempts();
-    // The bucket as this create first read it: a later read must find exactly this creation.
+    // The bucket this create pinned: as the first read that came with no identity collision found
+    // it. A read that came with one pins nothing. From then on a read must find exactly this
+    // creation.
     let mut pinned: Option<metadata::BucketPin> = None;
     let mut collisions = 0u32;
     let mut losses = 0u32;
@@ -362,7 +366,7 @@ pub async fn create_session(
     let mut lost = false;
     let mut doubt = Doubt::default();
     loop {
-        let view = match View::read(store, &identity, request.bucket).await {
+        let view = match View::read(store, &identity, request.bucket, pinned.as_ref()).await {
             Ok(view) => view,
             Err(fault) => return finish(store, &identity, doubt, Ending::Store(fault)).await,
         };
@@ -407,24 +411,21 @@ pub async fn create_session(
             continue;
         }
 
-        // The bucket: present, not held by a delete, and the same creation this create first
-        // read.
-        let current = match (view.bucket, &pinned) {
-            (Some(current), Some(first)) if current != *first => None,
-            (current, _) => current,
-        };
-        let Some(current) = current else {
+        // The bucket: present, not held by a delete, and the creation this create pinned, if it
+        // has.
+        let Some(current) = view.bucket else {
             return finish(store, &identity, doubt, Refusal::NoSuchBucket.into()).await;
         };
         let current = pinned.get_or_insert(current).clone();
 
         // The ledger, against its stored limit and its stored profile.
-        let prior = match view.ledger {
-            None => None,
-            Some(bytes) => match decode_admission_record(&bytes) {
-                Ok(record) => Some((bytes, record)),
-                Err(torn) => return finish(store, &identity, doubt, Ending::Ledger(torn)).await,
-            },
+        let ledger = view.ledger.map(|ledger| {
+            let bytes = ledger.into_bytes("mpuctl")?;
+            decode_admission_record(&bytes).map(|record| (bytes, record))
+        });
+        let prior = match ledger.transpose() {
+            Ok(prior) => prior,
+            Err(torn) => return finish(store, &identity, doubt, Ending::Ledger(torn)).await,
         };
         let next = match &prior {
             None => AdmissionRecord::bootstrap(*budget),
@@ -652,8 +653,9 @@ async fn finish(
 struct View {
     session: Option<StoredValue>,
     group: Option<StoredValue>,
-    ledger: Option<Bytes>,
-    /// The bucket as a write pins it: `None` when it has no record or a delete holds it.
+    ledger: Option<StoredValue>,
+    /// The bucket as a write pins it: `None` when it has no record or a delete holds it, or when
+    /// it is not the one this create pinned.
     bucket: Option<metadata::BucketPin>,
 }
 
@@ -661,16 +663,28 @@ impl View {
     /// The identity's own two keys first: the absence read every identity gets before its first
     /// commit, and the read that settles an unknown outcome. Then the ledger and the bucket (its
     /// marker, creation identity and deletion fence) the batch is built from.
+    ///
+    /// `pinned` is the bucket this create pinned, if it has. A read then only asks whether the
+    /// bucket is still that one, so a marker or a creation identity the store refuses as too large
+    /// answers it: it is not. A read before that takes the pin, and with either refused there are
+    /// no bytes to require, so it fails.
     async fn read(
         store: &impl MetadataStore,
         identity: &Identity,
         bucket: &str,
+        pinned: Option<&metadata::BucketPin>,
     ) -> Result<Self, BoxError> {
         Ok(Self {
             session: value_at(store, &identity.session_key).await?,
             group: value_at(store, &identity.group_key).await?,
-            ledger: store.get(MPUCTL_KEY).await?,
-            bucket: metadata::BucketPin::read(store, bucket).await?,
+            ledger: value_at(store, MPUCTL_KEY).await?,
+            bucket: match pinned {
+                None => metadata::BucketPin::read(store, bucket).await?,
+                Some(first) => match first.read_again(store).await? {
+                    BucketNow::Unchanged => Some(first.clone()),
+                    BucketNow::Removed | BucketNow::Held | BucketNow::Changed => None,
+                },
+            },
         })
     }
 }

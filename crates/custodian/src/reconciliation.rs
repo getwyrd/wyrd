@@ -29,7 +29,8 @@ pub enum Reconciled {
     /// least one committed object's chunk map could not be read
     /// (`crate::gc::ReferenceSet::unresolvable`) — or one staged multipart record
     /// (`crate::gc::StagedSet::unresolvable`), or, for scrub, a staged chunk's part placement
-    /// could not be used — so the set the loop reasoned over is incomplete.
+    /// could not be used — so the set the loop reasoned over is incomplete. Rebalance answers it
+    /// for a drain record it could not read too (`crate::desired_state::DrainRecords::unreadable`).
     ///
     /// A third outcome rather than a flavour of the other two, because it is a different
     /// **claim**. `Satisfied` says every referenced fragment was checked and matched — over

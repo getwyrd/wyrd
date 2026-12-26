@@ -1647,8 +1647,7 @@ async fn movers_pass_an_object(stands: Stands) {
     }
 }
 
-/// A drain record that names no lifecycle asks for nothing; the drains on both sides are carried
-/// out.
+/// A drain record that names no lifecycle is not carried out; the drains on both sides are.
 async fn rebalance_passes_a_drain_record(stands: Stands) {
     let key = desired_dserver_key(2);
     let object = chunk(0x51, [1, 2, 4]);
