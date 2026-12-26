@@ -628,7 +628,16 @@ pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Re
     // on leaves a record this walk may miss, and one still running may settle its own at any time;
     // each delete below allows for both. None is settled while a retirement is owed: that is read
     // inside, after both classes, and only if there is a record to settle.
-    let settled = crate::vacated::settle_all(ctx.meta, &referenced, &staged).await?;
+    // One beside a `reclaiming` mark is settled only once the grace it states is over, judged on
+    // this pass's `now_millis` and window, as the sweep judges a stamped mark.
+    let settled = crate::vacated::settle_all(
+        ctx.meta,
+        &referenced,
+        &staged,
+        now_millis,
+        ctx.grace_window_millis,
+    )
+    .await?;
 
     let mut cleanup = Cleanup::new(ctx.meta);
     let mut sweep = Sweep {
@@ -875,7 +884,9 @@ impl<'p, 'a> Sweep<'p, 'a> {
                 // read: no commit of this pass licenses the delete, so it looks for each by its key.
                 // The record first and the mark after it: were the mark cleared since the window was
                 // read, whoever settles the record, this pass included, deletes it in the commit that
-                // leaves a fresh mark, and one of the two is there to be found.
+                // leaves a fresh mark, and one of the two is there to be found. Beside a mark another
+                // writer made `reclaiming`, no window having elapsed, the record stands until the
+                // fragment's grace is over (`crate::vacated`, #1326).
                 let key = orphan_key(dserver, frag);
                 if crate::vacated::owed_at(self.ctx.meta, dserver, frag).await? {
                     self.settlement_hold(dserver, frag, "settlement-owed");
