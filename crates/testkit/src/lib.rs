@@ -867,7 +867,10 @@ impl Clock for Sim {
 /// # Errors
 ///
 /// [`ZeroPageLimit`](wyrd_traits::ZeroPageLimit) when the page bound resolves to
-/// zero, and whatever the double's own `scan` raises.
+/// zero, and whatever the double's own `scan` raises, unchanged. So a
+/// [`ValueCeilingExceeded`](wyrd_traits::ValueCeilingExceeded) from a `scan` that
+/// refuses an oversized value carries the whole scan's rows, not one page's: a double
+/// whose pages have to walk past such a value needs a `scan_page` of its own.
 pub async fn test_double_scan_page<S>(
     store: &S,
     prefix: &[u8],

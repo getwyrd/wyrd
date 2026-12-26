@@ -13,6 +13,11 @@
 //! whole population must be FILLED across chunks and carry its resume cursor, and the walk
 //! over the same range must return every key exactly once in byte order.
 //!
+//! The **value ceiling** (#674) has that blind spot too: the shared clauses meet an oversized
+//! value in the first and only chunk. `an_oversized_row_counts_across_internal_chunks` puts one on
+//! each side of a chunk boundary, where a loop that forgot the rows it refused in an earlier chunk
+//! would overfill the page.
+//!
 //! **Endpoint-gated**, exactly like `tests/conformance.rs`: with no
 //! `WYRD_TIKV_PD_ENDPOINTS` set (a laptop or a PDCA worktree with no TiKV) it
 //! **skips cleanly** so `cargo xtask ci` stays green; `cargo xtask tikv-conformance`
@@ -267,6 +272,131 @@ fn run_scan_page(endpoints: Vec<String>) {
     });
 }
 
+/// **A row refused in one chunk still counts in the next** (#674, contract clause 6).
+///
+/// TiKV stores a value past the ceiling and the client receives it, so this backend refuses it on
+/// receipt, inside the loops that assemble one `scan` or one page out of several chunks. Across
+/// all of them a refused row counts towards the page bound, so that a page never holds more than
+/// `limit` rows, and towards the scan cap.
+#[test]
+fn an_oversized_row_counts_across_internal_chunks() {
+    let Some(endpoints) = pd_endpoints() else {
+        eprintln!(
+            "wyrd-metadata-tikv: WYRD_TIKV_PD_ENDPOINTS not set — skipping the at-scale \
+             value-ceiling run (clean skip; the gate stays green without a TiKV)."
+        );
+        return;
+    };
+    run_oversized(endpoints);
+}
+
+#[cfg(feature = "tikv")]
+fn run_oversized(endpoints: Vec<String>) {
+    use wyrd_metadata_tikv::paging::{ScanCapExceeded, PAGE_SIZE};
+    use wyrd_metadata_tikv::TikvMetadataStore;
+    use wyrd_traits::{BoxError, MetadataStore, ValueCeilingExceeded, WriteBatch, MAX_VALUE_BYTES};
+
+    let chunk = PAGE_SIZE as usize;
+    let count = chunk + chunk / 2 + 7;
+    // Early in the first chunk, on both sides of the boundary, and the last row of all.
+    let oversized = [3, chunk - 1, chunk, count - 1];
+    let key = |i: usize| format!("dir:{i:08}");
+
+    type Keys = Vec<String>;
+    fn text(key: Vec<u8>) -> String {
+        String::from_utf8(key).expect("the fixture's keys are text")
+    }
+    /// What a read refused: its oversized keys, its healthy keys, and its cursor.
+    fn refused<T>(answer: Result<T, BoxError>) -> (Keys, Keys, Option<String>) {
+        let Err(fault) = answer else {
+            panic!("a read over an oversized value answered Ok");
+        };
+        let refusal = *fault
+            .downcast::<ValueCeilingExceeded>()
+            .expect("the seam's typed refusal");
+        let named = refusal.oversized.into_iter().map(|value| {
+            assert_eq!(value.bytes, MAX_VALUE_BYTES + 1);
+            text(value.key)
+        });
+        (
+            named.collect(),
+            refusal
+                .admissible
+                .into_iter()
+                .map(|(key, _)| text(key))
+                .collect(),
+            refusal.next.map(text),
+        )
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    runtime.block_on(async {
+        let namespace = format!("wyrd-scan/{}/oversized/", std::process::id()).into_bytes();
+        let store = TikvMetadataStore::connect(endpoints)
+            .await
+            .expect("connect to TiKV")
+            .with_namespace(namespace);
+
+        let mut batch = WriteBatch::new();
+        for i in 0..count {
+            let value = if oversized.contains(&i) {
+                vec![b'x'; MAX_VALUE_BYTES + 1]
+            } else {
+                format!("v{i}").into_bytes()
+            };
+            batch = batch.put(key(i).into_bytes(), value);
+        }
+        store.commit(batch).await.expect("bulk commit");
+
+        // The keys of rows `from..to` as a refused read carries them: oversized, then healthy.
+        let split = |from: usize, to: usize| -> (Keys, Keys) {
+            let (over, healthy): (Vec<usize>, Vec<usize>) =
+                (from..to).partition(|i| oversized.contains(i));
+            (
+                over.into_iter().map(key).collect(),
+                healthy.into_iter().map(key).collect(),
+            )
+        };
+
+        // A page past one chunk but short of the population. A loop that forgot the first chunk's
+        // refused rows would put more than `limit` keys on it and move its cursor.
+        let limit = chunk + 11;
+        let (over, healthy, next) = refused(store.scan_page(b"dir:", None, limit).await);
+        assert_eq!((over, healthy), split(0, limit), "the first page's rows");
+        let next = next.expect("a full page carries a cursor");
+        assert_eq!(next, key(limit - 1));
+        // Resumed from the cursor of the refused page, the rest and nothing twice.
+        let (over, healthy, next) =
+            refused(store.scan_page(b"dir:", Some(next.as_bytes()), limit).await);
+        assert_eq!((over, healthy), split(limit, count), "the last page's rows");
+        assert_eq!(next, None, "the prefix is exhausted");
+
+        // One page of the whole population ends on an oversized row, which is then its cursor.
+        let (over, healthy, next) = refused(store.scan_page(b"dir:", None, count).await);
+        assert_eq!((over, healthy), split(0, count), "the whole range's rows");
+        assert_eq!(next, Some(key(count - 1)));
+
+        // `scan` is complete exactly at its cap. One lower, the oversized rows make it a breach,
+        // though the healthy ones alone would fit.
+        let store = store.with_scan_cap(count);
+        let (over, healthy, next) = refused(store.scan(b"dir:").await);
+        assert_eq!((over, healthy), split(0, count), "the scan's rows");
+        assert_eq!(next, None, "a scan has no cursor");
+        let store = store.with_scan_cap(count - 1);
+        let Err(fault) = store.scan(b"dir:").await else {
+            panic!("a scan past its cap answered Ok, over oversized values too");
+        };
+        assert!(
+            fault.downcast_ref::<ScanCapExceeded>().is_some(),
+            "past the cap the breach outranks the refusal; got: {fault}"
+        );
+    });
+}
+
 #[cfg(not(feature = "tikv"))]
 fn run(endpoints: Vec<String>) {
     let _ = endpoints;
@@ -275,6 +405,12 @@ fn run(endpoints: Vec<String>) {
 
 #[cfg(not(feature = "tikv"))]
 fn run_scan_page(endpoints: Vec<String>) {
+    let _ = endpoints;
+    feature_off();
+}
+
+#[cfg(not(feature = "tikv"))]
+fn run_oversized(endpoints: Vec<String>) {
     let _ = endpoints;
     feature_off();
 }

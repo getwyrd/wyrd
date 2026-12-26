@@ -7,13 +7,13 @@
 //! case runs on two stores holding the same rows, among them a value of 100,001 bytes that does
 //! not decode either, and states one outcome for both:
 //!
-//! * [`Refusing`], redb behind a wrapper that raises the typed error for such a value. No shipped
-//!   store raises it yet;
-//! * plain in-memory redb. While it hands the value over, the reader meets bytes it cannot decode.
-//!   Once redb raises the error itself, this is the shipped path to it.
+//! * [`Refusing`], redb behind a wrapper that raises the typed error for such a value, whatever
+//!   redb itself answers;
+//! * plain in-memory redb, which raises it itself (#1282): the shipped path to it. Of a store that
+//!   hands the value over, the same outcome holds: the reader meets bytes it cannot decode.
 //!
 //! Where the two outcomes differ, a case asks the store it runs on which it is
-//! ([`Leg::refuses`]), so nothing here changes when redb starts to refuse.
+//! ([`Leg::refuses`]), so nothing here depends on which redb does.
 //!
 //! Where a reader stops on both, the first may report the store's own error and the second the
 //! damaged record. Two cases meet that: a read **by name** whose root is oversized, and a part

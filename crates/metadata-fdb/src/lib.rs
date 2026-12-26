@@ -107,12 +107,21 @@
 //! page and stores three keys, so it can see neither the paging loop nor the cap; both are
 //! pinned by `crates/metadata-fdb/tests/scan.rs` against the live server.
 //!
+//! # No oversized value is returned
+//!
+//! FoundationDB refuses a value past 100,000 bytes on **write** (`2103 value_too_large`), the
+//! number the contract's value ceiling is taken from, so a row a read would have to refuse
+//! cannot be there. `store` checks what it reads anyway (#674), so that it holds the clause
+//! itself and not through a limit of FoundationDB's. The refusal is a property of the row: it
+//! is final, and never enters a retry loop.
+//!
 //! # Errors a caller can tell apart
 //!
 //! Every `Err` this store returns is downcastable to something more specific than a
 //! string: a bare `foundationdb::FdbError` for a single backend fault,
 //! [`classify::CommitUnknownResult`] for 1021, [`paging::ScanCapExceeded`] for a cap
-//! breach, and `RetryBudgetExhausted` — whose `source()` is the last `FdbError` — when a
+//! breach, `wyrd_traits::ValueCeilingExceeded` for an oversized value, and
+//! `RetryBudgetExhausted` — whose `source()` is the last `FdbError` — when a
 //! bounded retry ran out. No path returns a `String`-backed error, so a caller can always
 //! tell a transient `transaction_too_old` from a permanent `value_too_large`.
 //!
@@ -959,8 +968,8 @@ mod store {
         Database, FdbError, KeySelector, RangeOption, Transaction, TransactionCommitError,
     };
     use wyrd_traits::{
-        page_cursor, page_is_full, page_limit, page_start, BoxError, CommitOutcome, MetadataStore,
-        PageStart, Result, ScanPage, WriteBatch,
+        admit_value, page_is_full, page_limit, page_start, BoxError, CommitOutcome, MetadataStore,
+        PageStart, ReadRows, Result, ScanPage, WriteBatch,
     };
 
     use crate::classify::{self, CommitClass};
@@ -1385,18 +1394,18 @@ mod store {
         /// `more()` paging. Every page shares `trx`'s one read version — the consistent cut.
         ///
         /// Bounded by [`Self::scan_cap`](FdbMetadataStore): once the accumulated set passes
-        /// the cap the scan abandons `out` and reports [`ScanFailure::CapExceeded`], so **no
+        /// the cap the scan abandons `rows` and reports [`ScanFailure::CapExceeded`], so **no
         /// partial `Vec` can escape** (#262, ADR-0011).
         async fn scan_once(
             &self,
             trx: &Transaction,
             start: Vec<u8>,
             end: Vec<u8>,
-        ) -> std::result::Result<Vec<(Vec<u8>, Bytes)>, ScanFailure> {
+        ) -> std::result::Result<ReadRows, ScanFailure> {
             let mut range = RangeOption::from((start, end));
             range.mode = StreamingMode::WantAll;
 
-            let mut out: Vec<(Vec<u8>, Bytes)> = Vec::new();
+            let mut rows = ReadRows::default();
             let mut iteration = 1;
             loop {
                 let values = trx
@@ -1405,17 +1414,18 @@ mod store {
                     .map_err(ScanFailure::Fdb)?;
                 for kv in values.iter() {
                     if let Some(logical) = keyspace::logical(&self.prefix, kv.key()) {
-                        out.push((logical, Bytes::copy_from_slice(kv.value())));
+                        rows.push(logical, kv.value(), Bytes::copy_from_slice);
                     }
                 }
                 // Checked after each page and BEFORE FDB's cursor is consulted, so an
-                // over-cap set can never slip through as a "complete" final page.
-                if paging::after_page(out.len(), self.scan_cap) == PageStep::CapExceeded {
+                // over-cap set can never slip through as a "complete" final page. An
+                // oversized row counts, and the cap outranks its refusal.
+                if paging::after_page(rows.count(), self.scan_cap) == PageStep::CapExceeded {
                     return Err(ScanFailure::CapExceeded);
                 }
                 match range.next_range(&values) {
                     Some(next) => range = next,
-                    None => return Ok(out),
+                    None => return Ok(rows),
                 }
                 iteration += 1;
             }
@@ -1437,7 +1447,7 @@ mod store {
             begin_exclusive: bool,
             end: Vec<u8>,
             limit: usize,
-        ) -> std::result::Result<Vec<(Vec<u8>, Bytes)>, FdbError> {
+        ) -> std::result::Result<ReadRows, FdbError> {
             let mut range = RangeOption::from((begin.clone(), end));
             if begin_exclusive {
                 // FDB's own key selector IS the exclusive cursor — "the first key
@@ -1448,29 +1458,33 @@ mod store {
             range.limit = Some(limit);
             range.mode = StreamingMode::WantAll;
 
-            let mut out: Vec<(Vec<u8>, Bytes)> = Vec::new();
+            let mut rows = ReadRows::default();
             let mut iteration = 1;
             loop {
                 let values = trx.get_range(&range, iteration, false).await?;
                 for kv in values.iter() {
+                    // The range is bounded by `limit` too, so this never drops a row: it
+                    // keeps the page inside its bound whatever the client hands back.
+                    if page_is_full(rows.count(), limit) {
+                        break;
+                    }
                     if let Some(logical) = keyspace::logical(&self.prefix, kv.key()) {
-                        out.push((logical, Bytes::copy_from_slice(kv.value())));
+                        rows.push(logical, kv.value(), Bytes::copy_from_slice);
                     }
                 }
                 // The seam's fullness rule, not a comparison spelled again here: the
-                // condition this loop stops on IS the condition `page_cursor` emits
+                // condition this loop stops on IS the condition `into_page` emits
                 // the resume cursor from ([`page_is_full`]). Spelled apart, an
                 // off-by-one stops the fill early and the short page it returns is
                 // then labelled `next: None` — a walk that silently skips the rest of
                 // the prefix, which is the exact defect a live-cluster mutation of
                 // this line demonstrated (#634, iteration-5 adversarial review).
-                if page_is_full(out.len(), limit) {
-                    out.truncate(limit);
-                    return Ok(out);
+                if page_is_full(rows.count(), limit) {
+                    return Ok(rows);
                 }
                 match range.next_range(&values) {
                     Some(next) => range = next,
-                    None => return Ok(out),
+                    None => return Ok(rows),
                 }
                 iteration += 1;
             }
@@ -1797,7 +1811,12 @@ mod store {
             let mut last: Option<FdbError> = None;
             for attempt in 1..=MAX_ATTEMPTS {
                 match trx.get(&physical, false).await {
-                    Ok(value) => return Ok(value.map(|v| Bytes::copy_from_slice(&v))),
+                    // Returned, not retried: an oversized value is a fault of the row.
+                    Ok(value) => {
+                        return value
+                            .map(|v| admit_value(key, v, |v| Bytes::copy_from_slice(&v)))
+                            .transpose()
+                    }
                     Err(err) if err.is_retryable() => {
                         last = Some(err);
                         if attempt == MAX_ATTEMPTS {
@@ -1837,7 +1856,8 @@ mod store {
             let mut last: Option<FdbError> = None;
             for attempt in 1..=MAX_ATTEMPTS {
                 match self.scan_once(&trx, start.clone(), end.clone()).await {
-                    Ok(out) => return Ok(out),
+                    // Returned, not retried: an oversized value is a fault of the row.
+                    Ok(rows) => return rows.into_rows(),
                     // Fail loud — return NO partial Vec (#262). Deterministic in the data:
                     // retrying would re-read the same over-cap range and fail again.
                     Err(ScanFailure::CapExceeded) => {
@@ -1893,8 +1913,9 @@ mod store {
         /// # Errors
         ///
         /// [`wyrd_traits::ZeroPageLimit`] when the page bound resolves to zero
-        /// (`limit == 0`, or a store configured `with_scan_cap(0)`), or the driver's
-        /// own error once the retry budget is exhausted.
+        /// (`limit == 0`, or a store configured `with_scan_cap(0)`),
+        /// [`wyrd_traits::ValueCeilingExceeded`] when the page met an oversized value, or
+        /// the driver's own error once the retry budget is exhausted.
         async fn scan_page(
             &self,
             prefix: &[u8],
@@ -1925,15 +1946,13 @@ mod store {
                     .scan_page_once(&trx, begin.clone(), begin_exclusive, end.clone(), limit)
                     .await
                 {
-                    Ok(items) => {
-                        // A short page means the range is exhausted at this instant; a
-                        // full one may have more behind it and carries the last key as
-                        // the cursor. An empty page therefore never carries one — a
-                        // non-terminal answer with no progress is what makes a drain
-                        // loop forever.
-                        let next = page_cursor(&items, limit);
-                        return Ok((items, next));
-                    }
+                    // A short page means the range is exhausted at this instant; a
+                    // full one may have more behind it and carries the last key as
+                    // the cursor. An empty page therefore never carries one — a
+                    // non-terminal answer with no progress is what makes a drain
+                    // loop forever. An oversized value is returned as an error here
+                    // and not retried: it is a fault of the row.
+                    Ok(rows) => return rows.into_page(limit),
                     Err(err) if err.is_retryable() => {
                         last = Some(err);
                         if attempt == MAX_ATTEMPTS {

@@ -20,14 +20,18 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use pollster::block_on;
 use wyrd_metadata_conformance as conformance;
-use wyrd_traits::{CommitOutcome, MetadataStore, Result, WriteBatch};
+use wyrd_traits::{
+    page_is_full, page_limit, page_start, BoxError, CommitOutcome, CommitUnknownResult,
+    MetadataStore, OversizedValue, PageStart, Result, ScanCapExceeded, ScanPage, TransientFault,
+    ValueCeilingExceeded, WriteBatch, MAX_VALUE_BYTES,
+};
 
 // ---- Violating store 1: a read cache that pins after the SECOND write -----
 //
@@ -540,4 +544,461 @@ fn lying_commit_store_passes_every_other_contract() {
         conformance::contract_rename_race_yields_conflict(&LyingCommitStore::default()).await;
         conformance::contract_scan_is_consistent_cut(&LyingCommitStore::default()).await;
     });
+}
+
+// ---- Violating stores 6: the value ceiling (contract clause 6; #674) ----------------
+//
+// One store, right but for the one [`Fault`] it is built with, so each test shows what one mistake
+// costs. It splits its rows by hand instead of through `wyrd_traits::ReadRows`, which makes most of
+// these mistakes impossible to write. The first four settings are no mistakes: the contract leaves
+// each of them open, so the whole suite must pass them. A clause that rejects one tells a backend
+// author that the contract says something it does not.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    /// None: an oversized value is stored, and refused on read.
+    None,
+    /// None: an oversized value is refused on write, for good.
+    RefusedOnWrite,
+    /// None: a page stops after this many rows, whatever `limit` allows, and its cursor says so.
+    ShortPages(usize),
+    /// None: a scan that returns its rows returns them in reverse key order. A refusal carries them
+    /// in key order all the same.
+    UnorderedScans,
+    /// Every read returns the value, as redb's did.
+    Returned,
+    /// Every read leaves the row out and says nothing.
+    LeftOut,
+    /// `get` and pages refuse the value, but a scan returns it.
+    ScanReturnsIt,
+    /// `get` and scans refuse the value, but a page returns it.
+    PageReturnsIt,
+    /// `get` and scans refuse the value, but a page leaves the row out and says nothing.
+    PageLeavesItOut,
+    /// An oversized commit is answered with an unknown result, and never seen to land.
+    UnknownOnWrite,
+    /// An oversized commit is answered with an error that invites a retry.
+    TransientOnWrite,
+    /// An oversized commit is refused the first time and taken the second.
+    RefusedOnce,
+    /// A value of exactly the ceiling is refused too.
+    OneByteEarly,
+    /// The refusal names the oversized row and drops the healthy ones.
+    NothingCarried,
+    /// The refusal carries the healthy rows in reverse key order.
+    CarriedOutOfOrder,
+    /// A page stops at the oversized row and says the prefix ends there.
+    EndsAtIt,
+    /// A refused page's cursor is its last healthy row, though the oversized one came after.
+    CursorBeforeIt,
+    /// A page counts its healthy rows alone towards `limit`.
+    PageCountsHealthyRows,
+    /// The scan cap counts the healthy rows alone.
+    CapCountsHealthyRows,
+    /// The oversized value is reported before the cap is checked.
+    ReportedBeforeTheCap,
+}
+
+/// What a store may not do.
+const MISTAKES: [Fault; 16] = [
+    Fault::Returned,
+    Fault::LeftOut,
+    Fault::ScanReturnsIt,
+    Fault::PageReturnsIt,
+    Fault::PageLeavesItOut,
+    Fault::UnknownOnWrite,
+    Fault::TransientOnWrite,
+    Fault::RefusedOnce,
+    Fault::OneByteEarly,
+    Fault::NothingCarried,
+    Fault::CarriedOutOfOrder,
+    Fault::EndsAtIt,
+    Fault::CursorBeforeIt,
+    Fault::PageCountsHealthyRows,
+    Fault::CapCountsHealthyRows,
+    Fault::ReportedBeforeTheCap,
+];
+
+struct CeilingStore {
+    truth: Mutex<BTreeMap<Vec<u8>, Bytes>>,
+    cap: usize,
+    fault: Fault,
+    refused: Mutex<bool>,
+}
+
+type Row = (Vec<u8>, Bytes);
+
+impl CeilingStore {
+    fn new(fault: Fault, cap: usize) -> Self {
+        Self {
+            truth: Mutex::default(),
+            cap,
+            fault,
+            refused: Mutex::new(false),
+        }
+    }
+
+    fn is_oversized(&self, value: &Bytes) -> bool {
+        match self.fault {
+            Fault::Returned => false,
+            Fault::OneByteEarly => value.len() >= MAX_VALUE_BYTES,
+            _ => value.len() > MAX_VALUE_BYTES,
+        }
+    }
+
+    /// What a read that met `rows` answers.
+    fn answer(&self, rows: Vec<Row>, next: Option<Vec<u8>>) -> Result<ScanPage> {
+        let (oversized, mut healthy): (Vec<Row>, Vec<Row>) = rows
+            .into_iter()
+            .partition(|(_, value)| self.is_oversized(value));
+        if oversized.is_empty() || self.fault == Fault::LeftOut {
+            return Ok((healthy, next));
+        }
+        let next = match self.fault {
+            Fault::CursorBeforeIt => next.and(healthy.last().map(|(key, _)| key.clone())),
+            _ => next,
+        };
+        if self.fault == Fault::CarriedOutOfOrder {
+            healthy.reverse();
+        }
+        Err(BoxError::from(ValueCeilingExceeded {
+            ceiling: MAX_VALUE_BYTES,
+            oversized: oversized
+                .into_iter()
+                .map(|(key, value)| OversizedValue {
+                    key,
+                    bytes: value.len(),
+                })
+                .collect(),
+            admissible: match self.fault {
+                Fault::NothingCarried => Vec::new(),
+                _ => healthy,
+            },
+            next,
+        }))
+    }
+
+    /// What a page that met `rows` answers.
+    fn page(&self, mut rows: Vec<Row>, next: Option<Vec<u8>>) -> Result<ScanPage> {
+        match self.fault {
+            Fault::PageReturnsIt => Ok((rows, next)),
+            Fault::PageLeavesItOut => {
+                rows.retain(|(_, value)| !self.is_oversized(value));
+                let last = rows.last().map(|(key, _)| key.clone());
+                Ok((rows, next.and(last)))
+            }
+            _ => self.answer(rows, next),
+        }
+    }
+
+    fn healthy_rows(&self, rows: &[Row]) -> usize {
+        rows.iter()
+            .filter(|(_, value)| !self.is_oversized(value))
+            .count()
+    }
+}
+
+#[async_trait]
+impl MetadataStore for CeilingStore {
+    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        let found = self.truth.lock().unwrap().get(key).cloned();
+        let row = found.map(|value| (key.to_vec(), value));
+        let (rows, _) = self.answer(row.into_iter().collect(), None)?;
+        Ok(rows.into_iter().next().map(|(_, value)| value))
+    }
+
+    async fn scan(&self, prefix: &[u8]) -> Result<Vec<Row>> {
+        let rows: Vec<Row> = {
+            let truth = self.truth.lock().unwrap();
+            let under = truth.iter().filter(|(key, _)| key.starts_with(prefix));
+            under.map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let counted = match self.fault {
+            Fault::CapCountsHealthyRows => self.healthy_rows(&rows),
+            _ => rows.len(),
+        };
+        let reported_first =
+            self.fault == Fault::ReportedBeforeTheCap && self.healthy_rows(&rows) < rows.len();
+        if counted > self.cap && !reported_first {
+            return Err(BoxError::from(ScanCapExceeded {
+                cap: self.cap,
+                prefix: prefix.to_vec(),
+            }));
+        }
+        if self.fault == Fault::ScanReturnsIt {
+            return Ok(rows);
+        }
+        let (mut rows, _) = self.answer(rows, None)?;
+        if self.fault == Fault::UnorderedScans {
+            rows.reverse();
+        }
+        Ok(rows)
+    }
+
+    async fn scan_page(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<ScanPage> {
+        let mut limit = page_limit(limit, self.cap, prefix)?;
+        if let Fault::ShortPages(rows) = self.fault {
+            limit = limit.min(rows);
+        }
+        let start = page_start(prefix, after);
+        let mut rows: Vec<Row> = Vec::new();
+        for (key, value) in self.truth.lock().unwrap().iter() {
+            let ahead = match start {
+                PageStart::Prefix => true,
+                PageStart::After(cursor) => key.as_slice() > cursor,
+                PageStart::PastPrefix => false,
+            };
+            if !key.starts_with(prefix) || !ahead {
+                continue;
+            }
+            rows.push((key.clone(), value.clone()));
+            if self.fault == Fault::EndsAtIt && self.is_oversized(value) {
+                return self.page(rows, None);
+            }
+            let counted = match self.fault {
+                Fault::PageCountsHealthyRows => self.healthy_rows(&rows),
+                _ => rows.len(),
+            };
+            if page_is_full(counted, limit) {
+                let next = Some(key.clone());
+                return self.page(rows, next);
+            }
+        }
+        self.page(rows, None)
+    }
+
+    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+        if batch
+            .puts
+            .iter()
+            .any(|(_, value)| value.len() > MAX_VALUE_BYTES)
+        {
+            let refused_before = std::mem::replace(&mut *self.refused.lock().unwrap(), true);
+            let definite = || Err(BoxError::from("the value is too large"));
+            match self.fault {
+                Fault::RefusedOnWrite => return definite(),
+                Fault::RefusedOnce if !refused_before => return definite(),
+                Fault::UnknownOnWrite => {
+                    return Err(BoxError::from(CommitUnknownResult {
+                        backend: "violating",
+                        code: None,
+                        detail: "the oversized batch".into(),
+                        may_still_commit: true,
+                    }))
+                }
+                Fault::TransientOnWrite => {
+                    return Err(BoxError::from(TransientFault::new("the oversized batch")))
+                }
+                _ => {}
+            }
+        }
+        let mut truth = self.truth.lock().unwrap();
+        let holds = batch
+            .preconditions
+            .iter()
+            .all(|pre| truth.get(&pre.key).cloned() == pre.expected);
+        if !holds {
+            return Ok(CommitOutcome::Conflict);
+        }
+        for key in &batch.deletes {
+            truth.remove(key);
+        }
+        truth.extend(batch.puts);
+        Ok(CommitOutcome::Committed)
+    }
+}
+
+fn run_the_ceiling_clause(fault: Fault) {
+    let store = CeilingStore::new(fault, wyrd_traits::SCAN_CAP);
+    block_on(conformance::contract_reads_refuse_an_oversized_value(
+        &store,
+    ));
+}
+
+fn run_the_cap_clause(fault: Fault) {
+    let cap = conformance::LOWERED_SCAN_CAP;
+    let store = CeilingStore::new(fault, cap);
+    block_on(conformance::contract_scan_cap_counts_an_oversized_row(
+        &store, cap,
+    ));
+}
+
+/// Drive `fault`'s store as a backend's driver drives its own: through both runners.
+fn run_the_whole_suite(fault: Fault) {
+    block_on(async {
+        let store = |cap| async move { CeilingStore::new(fault, cap) };
+        conformance::run_all(|_| store(wyrd_traits::SCAN_CAP)).await;
+        conformance::run_all_cap_scoped(|_, cap| store(cap)).await;
+    });
+}
+
+#[test]
+fn a_store_that_refuses_on_read_or_on_write_passes_the_whole_suite() {
+    run_the_whole_suite(Fault::None);
+    run_the_whole_suite(Fault::RefusedOnWrite);
+}
+
+/// A page bound is a bound, not a size to fill: a page may hold the row before the oversized one,
+/// that row alone or the two of them, and leave the rest to its cursor.
+#[test]
+fn a_store_whose_pages_stop_short_passes_the_whole_suite() {
+    run_the_whole_suite(Fault::ShortPages(1));
+    run_the_whole_suite(Fault::ShortPages(2));
+}
+
+/// The order of the rows a scan returns is its own. Only a refusal carries them in key order.
+#[test]
+fn a_store_whose_scans_come_in_any_order_passes_the_whole_suite() {
+    run_the_whole_suite(Fault::UnorderedScans);
+}
+
+/// Each runner drives its clause, so a backend's driver has nothing to add.
+#[test]
+#[should_panic(expected = "get met a value past the ceiling")]
+fn run_all_drives_the_ceiling_clause() {
+    run_the_whole_suite(Fault::Returned);
+}
+
+#[test]
+#[should_panic(expected = "an oversized row counts as a row")]
+fn run_all_cap_scoped_drives_the_cap_clause() {
+    run_the_whole_suite(Fault::CapCountsHealthyRows);
+}
+
+/// Every mistake is invisible to the clauses that commit only small values.
+#[test]
+fn the_ceiling_faults_pass_the_rest_of_the_suite() {
+    for fault in MISTAKES {
+        let store = || CeilingStore::new(fault, wyrd_traits::SCAN_CAP);
+        let cap = conformance::LOWERED_SCAN_CAP;
+        block_on(async {
+            conformance::contract_commit_and_get(&store()).await;
+            conformance::contract_scan_by_prefix(&store()).await;
+            conformance::contract_require_absent_gates(&store()).await;
+            conformance::contract_require_value_gates(&store()).await;
+            conformance::contract_read_after_commit(&store()).await;
+            conformance::contract_scan_is_consistent_cut(&store()).await;
+            conformance::contract_scan_page_orders_by_raw_bytes(&store()).await;
+            conformance::contract_scan_page_cursor_is_exclusive(&store()).await;
+            conformance::contract_scan_page_limit_bounds_the_page(&store()).await;
+            conformance::contract_scan_page_escapes_the_scan_cap(
+                &CeilingStore::new(fault, cap),
+                cap,
+            )
+            .await;
+        });
+    }
+}
+
+#[test]
+#[should_panic(expected = "get met a value past the ceiling")]
+fn a_store_that_returns_an_oversized_value_fails_the_ceiling_clause() {
+    run_the_ceiling_clause(Fault::Returned);
+}
+
+#[test]
+#[should_panic(expected = "get met a value past the ceiling")]
+fn a_store_that_leaves_an_oversized_row_out_fails_the_ceiling_clause() {
+    run_the_ceiling_clause(Fault::LeftOut);
+}
+
+#[test]
+#[should_panic(expected = "a scan met a value past the ceiling")]
+fn a_store_whose_scan_alone_returns_an_oversized_value_fails_the_ceiling_clause() {
+    run_the_ceiling_clause(Fault::ScanReturnsIt);
+}
+
+#[test]
+#[should_panic(expected = "scan_page returned a value past the ceiling")]
+fn a_store_whose_page_alone_returns_an_oversized_value_fails_the_ceiling_clause() {
+    run_the_ceiling_clause(Fault::PageReturnsIt);
+}
+
+#[test]
+#[should_panic(expected = "the walk must name the oversized row exactly once")]
+fn a_store_whose_page_leaves_an_oversized_row_out_fails_the_ceiling_clause() {
+    run_the_ceiling_clause(Fault::PageLeavesItOut);
+}
+
+#[test]
+#[should_panic(expected = "an unknown result is not a refusal")]
+fn a_store_that_answers_an_oversized_commit_with_unknown_fails_the_ceiling_clause() {
+    run_the_ceiling_clause(Fault::UnknownOnWrite);
+}
+
+#[test]
+#[should_panic(expected = "an unknown result is not a refusal")]
+fn a_store_that_answers_an_oversized_commit_with_unknown_fails_the_cap_clause() {
+    run_the_cap_clause(Fault::UnknownOnWrite);
+}
+
+#[test]
+#[should_panic(expected = "whose class is not terminal")]
+fn a_store_that_invites_a_retry_of_an_oversized_commit_fails_the_ceiling_clause() {
+    run_the_ceiling_clause(Fault::TransientOnWrite);
+}
+
+#[test]
+#[should_panic(expected = "must be the same every time")]
+fn a_store_that_takes_an_oversized_value_on_the_retry_fails_the_ceiling_clause() {
+    run_the_ceiling_clause(Fault::RefusedOnce);
+}
+
+#[test]
+#[should_panic(expected = "get must return a value of exactly")]
+fn a_store_whose_ceiling_is_one_byte_low_fails_the_ceiling_clause() {
+    run_the_ceiling_clause(Fault::OneByteEarly);
+}
+
+#[test]
+#[should_panic(expected = "must carry every other row")]
+fn a_store_whose_refusal_drops_the_healthy_rows_fails_the_ceiling_clause() {
+    run_the_ceiling_clause(Fault::NothingCarried);
+}
+
+#[test]
+#[should_panic(expected = "must carry its rows in key order")]
+fn a_store_whose_refusal_is_out_of_order_fails_the_ceiling_clause() {
+    run_the_ceiling_clause(Fault::CarriedOutOfOrder);
+}
+
+#[test]
+#[should_panic(expected = "must carry its rows in key order")]
+fn a_store_whose_refusal_is_out_of_order_fails_the_cap_clause() {
+    run_the_cap_clause(Fault::CarriedOutOfOrder);
+}
+
+#[test]
+#[should_panic(expected = "must still deliver every healthy row once")]
+fn a_store_whose_walk_ends_at_the_oversized_row_fails_the_ceiling_clause() {
+    run_the_ceiling_clause(Fault::EndsAtIt);
+}
+
+#[test]
+#[should_panic(expected = "`next` must be the last key returned")]
+fn a_store_whose_cursor_stops_before_the_oversized_row_fails_the_ceiling_clause() {
+    run_the_ceiling_clause(Fault::CursorBeforeIt);
+}
+
+#[test]
+#[should_panic(expected = "a page must not exceed the caller's limit")]
+fn a_store_whose_page_does_not_count_the_oversized_row_fails_the_ceiling_clause() {
+    run_the_ceiling_clause(Fault::PageCountsHealthyRows);
+}
+
+#[test]
+#[should_panic(expected = "an oversized row counts as a row")]
+fn a_store_whose_cap_does_not_count_the_oversized_row_fails_the_cap_clause() {
+    run_the_cap_clause(Fault::CapCountsHealthyRows);
+}
+
+#[test]
+#[should_panic(expected = "an oversized row counts as a row")]
+fn a_store_that_reports_the_oversized_value_before_the_cap_fails_the_cap_clause() {
+    run_the_cap_clause(Fault::ReportedBeforeTheCap);
 }

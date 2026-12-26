@@ -609,10 +609,10 @@ pub use wyrd_traits::MAX_VALUE_BYTES;
 /// The split is measured, not asserted in prose: `crates/core/tests/segmented_map_record.rs`
 /// encodes a worst-case `MAX_ROOT_SEGMENTS` root and requires (a) the table root inside
 /// this budget and (b) that same root carrying object metadata filling the whole reserve
-/// still inside [`MAX_VALUE_BYTES`]. A record whose metadata exceeds the reserve is
-/// refused by the tightest backend when it is *published* — a clean create failure, the
-/// same one an equally large flat record already meets today, and not a durability
-/// hazard: an object that was published fits, and repairs re-encode the same fields.
+/// still inside [`MAX_VALUE_BYTES`]. A record whose metadata takes it past the ceiling is
+/// refused when it is *published*, before anything is written, whichever backend holds the
+/// store: the committer of a segmented root weighs it, as every flat commit weighs its record
+/// ([`InodeRecord::encoded_for_commit`]), so no object is published that no read returns.
 /// Bounding a caller-supplied header belongs to the protocol gateway, not to the record
 /// shape. The `const` assertion below keeps the two halves tied if either is edited.
 pub const MAX_ROOT_VALUE_BYTES: usize = 50_000;
@@ -630,7 +630,7 @@ const _: () = assert!(MAX_ROOT_VALUE_BYTES * 2 <= MAX_VALUE_BYTES);
 /// is worth retrying next pass, this shape never is until something shrinks the record.
 /// Without it the write either reaches [`MetadataStore::commit`] as a raw backend `Err`
 /// indistinguishable from a transient fault, or — on a store with no native enforcement —
-/// commits a record that can then never be re-written, and `:333-341` above is what that
+/// commits a record that can then never be read or re-written, and `:333-341` above is what that
 /// costs: *a root that cannot be re-written is an object whose placement can never be
 /// repaired* (every repair is `require(inode, encode(prior)) + put(inode, encode(next))`).
 ///
@@ -701,3 +701,9 @@ mod placement_move;
 /// `crates/server/tests/last_modified_monotonic.rs`.
 #[cfg(test)]
 mod overwrite_modified_rule;
+
+/// The write side of the value ceiling (#1282): every commit of a whole inode record refuses one no
+/// store could read back, as the typed [`InodeOverCeiling`] and with nothing written, and one of
+/// exactly the ceiling is published, read and deleted.
+#[cfg(test)]
+mod inode_ceiling;

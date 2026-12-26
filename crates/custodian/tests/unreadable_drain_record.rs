@@ -79,7 +79,8 @@ impl Damage {
 // ─────────────────────────────── the store ───────────────────────────────
 
 /// In-memory redb that refuses to return a value past the ceiling, as the seam's contract has it:
-/// with the typed error, which carries the rows read beside it. No shipped store does yet (#1282).
+/// with the typed error, which carries the rows read beside it. redb does so itself (#1282); the
+/// wrapper does whatever redb answers.
 struct Store(RedbMetadataStore);
 
 fn refuse_oversized(rows: Vec<(Vec<u8>, Bytes)>, next: Option<Vec<u8>>) -> StoreResult<ScanPage> {
@@ -299,9 +300,20 @@ impl Zone {
         assert!(held.iter().all(|id| id.chunk != chunk_of(inode)));
     }
 
-    /// The row's bytes as redb holds them, whatever the wrapper would say of them.
+    /// The row's bytes as redb holds them. It returns none past the ceiling, but it compares them:
+    /// a commit that requires the ones [`Damage::Refused`] plants, and writes nothing, lands only
+    /// over exactly those.
     async fn stored(&self, key: &[u8]) -> Option<Bytes> {
-        self.store.0.get(key).await.unwrap()
+        let fault = match self.store.0.get(key).await {
+            Ok(found) => return found,
+            Err(fault) => fault,
+        };
+        assert!(fault.is::<ValueCeilingExceeded>(), "{fault}");
+        let planted = Damage::Refused.value();
+        let required = WriteBatch::new().require(key.to_vec(), planted.clone());
+        let compared = self.store.0.commit(required).await.unwrap();
+        assert_eq!(compared, CommitOutcome::Committed, "other bytes: {fault}");
+        Some(planted)
     }
 
     /// One rebalance pass.

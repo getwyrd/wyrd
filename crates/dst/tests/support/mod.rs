@@ -70,6 +70,11 @@
 //!   compare-and-set is a *full-value* precondition and FDB stores keys/values
 //!   byte-identically (`crates/metadata-fdb/src/lib.rs:873-875`). As with the
 //!   simulated-TiKV choice above, **the human ratifies this at sign-off.**
+//! * **An oversized value is refused on write.** FoundationDB stores no value past 100,000
+//!   bytes: its client answers `2103 value_too_large` for the batch and never sends it. So the
+//!   model refuses the batch with a **definite** error, before the resolver and the nemesis see
+//!   it and without drawing from the RNG (#674). The simulated TiKV refuses such a value on
+//!   **read** instead, as TiKV, which stores one, has to.
 //! * **No `Undeterminable` `CommitOutcome`.** The production driver models the
 //!   ambiguous outcome as `Err(wyrd_traits::CommitUnknownResult)`, never `Ok(Conflict)`
 //!   (`crates/metadata-fdb/src/lib.rs:67-73`, `:150-153`). The model reproduces exactly
@@ -86,9 +91,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use wyrd_traits::{
-    page_cursor, page_limit, page_start, BoxError, CommitOutcome, CommitUnknownResult,
-    MetadataStore, PageStart, Precondition, Result, ScanCapExceeded, ScanPage, WriteBatch,
-    SCAN_CAP,
+    admit_value, page_limit, page_start, BoxError, CommitOutcome, CommitUnknownResult,
+    MetadataStore, PageStart, Precondition, ReadRows, Result, ScanCapExceeded, ScanPage,
+    WriteBatch, MAX_VALUE_BYTES, SCAN_CAP,
 };
 
 /// How faithfully the model renders a commit's async shape.
@@ -221,29 +226,41 @@ fn apply(truth: &mut BTreeMap<Vec<u8>, Bytes>, batch: &WriteBatch) {
     }
 }
 
+/// The value at `key`, or the refusal every production backend raises for one past the
+/// ceiling (#674).
+fn get_admitted(truth: &BTreeMap<Vec<u8>, Bytes>, key: &[u8]) -> Result<Option<Bytes>> {
+    truth
+        .get(key)
+        .map(|value| admit_value(key, value, Bytes::clone))
+        .transpose()
+}
+
 /// Every pair under `prefix`, or the fail-loud [`ScanCapExceeded`] both production
 /// backends raise past their cap (#262, ADR-0011; #516) — the model mirrors the
 /// production adapter's error semantics rather than materializing an unbounded
-/// `Vec` the real backends refuse.
+/// `Vec` the real backends refuse. An oversized row counts towards the cap, and
+/// within it is refused as the real backends refuse it (#674).
 fn scan_capped(
     truth: &BTreeMap<Vec<u8>, Bytes>,
     prefix: &[u8],
     cap: usize,
 ) -> Result<Vec<(Vec<u8>, Bytes)>> {
-    let hits: Vec<(Vec<u8>, Bytes)> = truth
+    let mut rows = ReadRows::default();
+    for (key, value) in truth
         .range((Bound::Included(prefix.to_vec()), Bound::Unbounded))
         .take_while(|(key, _)| key.starts_with(prefix))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
+    {
+        rows.push(key.clone(), value, Bytes::clone);
+    }
     // `>` not `>=`, the boundary all three backends agreed on: exactly `cap` keys
     // is a legal complete result.
-    if hits.len() > cap {
+    if rows.count() > cap {
         return Err(BoxError::from(ScanCapExceeded {
             cap,
             prefix: prefix.to_vec(),
         }));
     }
-    Ok(hits)
+    rows.into_rows()
 }
 
 /// One `scan_page` page out of the model's sorted truth (#634).
@@ -258,7 +275,7 @@ fn page_from_truth(
     prefix: &[u8],
     after: Option<&[u8]>,
     limit: usize,
-) -> ScanPage {
+) -> Result<ScanPage> {
     // Where the page starts is the seam's shared rule, all three arms, exactly as in
     // the real backends: an `after` below the range must not walk out of the
     // namespace the caller asked for — nor answer an empty, falsely-terminal page —
@@ -266,19 +283,21 @@ fn page_from_truth(
     let lower = match page_start(prefix, after) {
         PageStart::After(cursor) => Bound::Excluded(cursor.to_vec()),
         PageStart::Prefix => Bound::Included(prefix.to_vec()),
-        PageStart::PastPrefix => return (Vec::new(), None),
+        PageStart::PastPrefix => return Ok((Vec::new(), None)),
     };
-    let items: Vec<(Vec<u8>, Bytes)> = truth
+    let mut rows = ReadRows::default();
+    for (key, value) in truth
         .range((lower, Bound::Unbounded))
         .take_while(|(key, _)| key.starts_with(prefix))
         .take(limit)
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
+    {
+        rows.push(key.clone(), value, Bytes::clone);
+    }
     // A short page means the prefix is exhausted; an empty one therefore never
     // carries a cursor (no progress + not terminal is what makes a drain loop
-    // forever). Same shared decision the production backends use.
-    let next = page_cursor(&items, limit);
-    (items, next)
+    // forever). Same shared decision the production backends use, which counts an
+    // oversized row as a row of the page (#674).
+    rows.into_page(limit)
 }
 
 impl SimTikvMetadataStore {
@@ -364,7 +383,7 @@ impl MetadataStore for SimTikvMetadataStore {
         if self.fidelity == Fidelity::AwaitInsideCommit {
             network_hop().await; // a snapshot read is a network round-trip too.
         }
-        Ok(self.inner.lock().unwrap().truth.get(key).cloned())
+        get_admitted(&self.inner.lock().unwrap().truth, key)
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -389,7 +408,7 @@ impl MetadataStore for SimTikvMetadataStore {
             network_hop().await; // one page is one round-trip.
         }
         let inner = self.inner.lock().unwrap();
-        Ok(page_from_truth(&inner.truth, prefix, after, limit))
+        page_from_truth(&inner.truth, prefix, after, limit)
     }
 
     async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
@@ -417,6 +436,28 @@ pub const SIM_COMMIT_UNKNOWN_RESULT: i32 = 1021;
 /// 1031 promises nothing" (`crates/metadata-fdb/src/lib.rs:165`). Mirrors `:172` and the
 /// `may_still_commit` = `true` arm at `:247-249`.
 pub const SIM_TRANSACTION_TIMED_OUT: i32 = 1031;
+
+/// FDB error `2103 value_too_large` — the batch puts a value past [`MAX_VALUE_BYTES`]. The
+/// client refuses it as the batch is staged, so nothing is ever sent.
+pub const SIM_VALUE_TOO_LARGE: i32 = 2103;
+
+/// A **definite** simulated-FDB commit failure: the batch was not applied and never will be.
+///
+/// The model's stand-in for the bare `FdbError` the production driver surfaces for every code
+/// `classify::classify_commit_error` calls a fault. Never a [`CommitUnknownResult`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SimFdbFault {
+    /// The FDB error code.
+    pub code: i32,
+}
+
+impl std::fmt::Display for SimFdbFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "simulated FoundationDB error {}", self.code)
+    }
+}
+
+impl std::error::Error for SimFdbFault {}
 
 /// The simulated undeterminable commit outcome: the batch **may or may not** have been
 /// applied and the client cannot tell.
@@ -790,6 +831,24 @@ impl SimFdbMetadataStore {
         // yields here, and — unlike TiKV's prewrite — takes nothing with it.
         network_hop().await;
 
+        // An oversized put is refused by the client (`2103 value_too_large`), so the batch goes
+        // no further: no commit RPC, no resolver, no nemesis, and no draw from the RNG. The
+        // production driver reads the preconditions before it stages the puts
+        // (`commit_conditional`), so one that already fails is still the batch's answer.
+        if batch
+            .puts
+            .iter()
+            .any(|(_, value)| value.len() > MAX_VALUE_BYTES)
+        {
+            let inner = self.inner.lock().unwrap();
+            if !preconditions_hold(&inner.truth, &batch.preconditions) {
+                return Ok(CommitOutcome::Conflict);
+            }
+            return Err(BoxError::from(SimFdbFault {
+                code: SIM_VALUE_TOO_LARGE,
+            }));
+        }
+
         // Phase 2 — the commit RPC. The client is now in flight and cannot observe the
         // resolver's verdict until the reply arrives. This is the window 1021/1031 live in.
         network_hop().await;
@@ -891,7 +950,7 @@ impl MetadataStore for SimFdbMetadataStore {
         network_hop().await;
         let mut inner = self.inner.lock().unwrap();
         inner.settle_in_flight(false);
-        Ok(inner.truth.get(key).cloned())
+        get_admitted(&inner.truth, key)
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -918,7 +977,7 @@ impl MetadataStore for SimFdbMetadataStore {
         network_hop().await;
         let mut inner = self.inner.lock().unwrap();
         inner.settle_in_flight(false);
-        Ok(page_from_truth(&inner.truth, prefix, after, limit))
+        page_from_truth(&inner.truth, prefix, after, limit)
     }
 
     async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {

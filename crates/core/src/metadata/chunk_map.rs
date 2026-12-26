@@ -321,16 +321,11 @@ pub enum ChunkMapError {
     /// that generation.
     ///
     /// What this refusal *is*: the resolver will neither **decode** such a row nor
-    /// **retain** it, so nothing downstream of here is sized by it. What it is **not**:
-    /// a claim that no memory was spent on it. Values arrive from the seam already
-    /// materialised — [`MetadataStore::scan_page`] hands back `Vec<(Vec<u8>, Bytes)>`
-    /// and [`MetadataStore::get`] an `Option<Bytes>` — so the byte a store commits to a
-    /// caller's heap is committed before any caller can look at it. Bounding *that* is
-    /// the seam's, not this function's (the trait inherits each backend's native value
-    /// limit and surfaces it as `Err`, `crates/traits/src/lib.rs:995-999`); it is
-    /// tracked as getwyrd/wyrd#674 and is deliberately not chased with a mechanism here.
-    /// A store that refuses the value itself ([`wyrd_traits::ValueCeilingExceeded`]) is
-    /// answered with this same variant, carrying the length and ceiling the store named.
+    /// **retain** it, so nothing downstream of here is sized by it. The store does not hand
+    /// the value over either: clause 6 of the [`MetadataStore`] contract has it refuse the
+    /// read ([`wyrd_traits::ValueCeilingExceeded`]), and this variant carries the length and
+    /// ceiling the store named. What it is **not**: a claim that no memory was spent on the
+    /// row. A store may have to read a value before it can see its length.
     ///
     /// The ceiling is the **value** ceiling `V`, twice the `V / 2` a publishable segment
     /// value is bounded by (`0016:1467`, the `MAX_SEG_CHUNKS` row), so no record a

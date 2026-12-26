@@ -52,7 +52,9 @@
 //! `core` seams plus `tracing` — no D-server fleet, no failure-domain topology, no
 //! concrete backend.
 
-use wyrd_core::metadata::{self, rows_under, ChunkMapError, InodeId, InodeRecord, InodeState};
+use wyrd_core::metadata::{
+    self, rows_under, ChunkMapError, InodeId, InodeOverCeiling, InodeRecord, InodeState,
+};
 use wyrd_traits::{ChunkId, CommitOutcome, MetadataStore, Result, WriteBatch};
 
 use crate::gc::object_name;
@@ -96,7 +98,9 @@ fn parse_inode_key(key: &[u8]) -> Option<InodeId> {
 /// its chunks live in `seg:` records and rewriting one is the segmented write path's, so
 /// the record is left BYTE-IDENTICAL, its empty placements stay on the gauge, and the pass
 /// refuses to certify a drain it did not complete. A segmented object that needs no fill
-/// is ordinary and healthy — it declines nothing and blocks nothing.
+/// is ordinary and healthy — it declines nothing and blocks nothing. A fill that would take a
+/// flat record past the value ceiling, where no store could read it back, is left unwritten in
+/// the same way.
 ///
 /// **What this pass may write is decided from the generation the scan returned**, never
 /// from what a resolve answered after restarting onto a newer root — and that holds here by
@@ -246,10 +250,20 @@ pub async fn reconcile(ctx: &BackfillContext<'_>) -> Result<Reconciled> {
             // `Last-Modified` or drop the content type.
             ..record.clone()
         };
+        // The explicit vectors make the record longer. One that no store could read back is not
+        // written: the object is readable now, through the identity fallback.
+        let encoded = match next.encoded_for_commit(inode_id) {
+            Ok(encoded) => encoded,
+            Err(refusal) => {
+                emit_ceiling_refused(&object_name(&key), to_fill.len(), &refusal);
+                incomplete += 1;
+                continue;
+            }
+        };
         let inode_key = metadata::inode_key(inode_id);
         let batch = WriteBatch::new()
             .require(inode_key.clone(), metadata::encode(&record))
-            .put(inode_key, metadata::encode(&next));
+            .put(inode_key, encoded);
 
         match ctx.meta.commit(batch).await? {
             CommitOutcome::Committed => {
@@ -365,6 +379,23 @@ fn emit_declined(object: &str, placements: usize) {
         inode = %object,
         placements,
         "backfill DECLINED the fill for a committed object whose scanned generation keeps its chunks in `seg:` records (the segmented write path is #682); nothing at all was written for it, the empty placements it read stay on the remaining gauge, and this pass certifies nothing",
+    );
+}
+
+/// Emit a fill **refused** because the filled record would cross the value ceiling
+/// ([`InodeRecord::encoded_for_commit`]), under the `action` rebalance and reconstruction refuse a
+/// move with for the same reason. The object stays readable as it is, but no later pass can fill it
+/// until its record shrinks, so the pass does not certify.
+fn emit_ceiling_refused(object: &str, placements: usize, refusal: &InodeOverCeiling) {
+    tracing::warn!(monotonic_counter.backfill_ceiling_refused = 1_u64);
+    tracing::warn!(
+        target: "wyrd.custodian.backfill.audit",
+        action = "refused-ceiling",
+        inode = %object,
+        placements,
+        bytes = refusal.bytes,
+        ceiling = refusal.ceiling,
+        "backfill refused a fill whose record would cross the value ceiling; nothing was written for it, its empty placements stay on the remaining gauge, and this pass certifies nothing — NEEDS-HUMAN: the object's record must shrink before its placements can be made explicit",
     );
 }
 

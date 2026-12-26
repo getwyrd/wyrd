@@ -65,9 +65,6 @@
 //! **Two actors settle it.** The move that wrote it tries at once ([`crate::premark`], `settle`).
 //! Whatever it leaves, because it stopped, or could not tell that it landed, or nobody could read
 //! the mark still, every GC pass finishes ([`settle_all`]).
-//!
-//! No shipped store refuses a value yet (#1282 makes them), so today a move writes one of these only
-//! over a mark that does not decode.
 
 use bytes::Bytes;
 use wyrd_core::metadata::{
@@ -570,6 +567,13 @@ mod tests {
             self.0.get(key).await.unwrap()
         }
 
+        /// Whether `key` holds exactly `value`, found out by a commit that requires it and writes
+        /// nothing: redb returns no value past the ceiling, but it compares one.
+        async fn holds(&self, key: Vec<u8>, value: &Bytes) -> bool {
+            let required = WriteBatch::new().require(key, value.clone());
+            self.0.commit(required).await.unwrap() == CommitOutcome::Committed
+        }
+
         async fn settle_at(&self, now: u64) -> Settled {
             let referenced = referenced_fragments(self).await.unwrap();
             let staged = staged_fragments(self).await.unwrap();
@@ -734,7 +738,7 @@ mod tests {
             assert_eq!(pass().await, Reconciled::Partial, "the others are due");
             assert_eq!(*disk.0.lock().unwrap(), BTreeSet::from(held));
             for chunk in held {
-                assert_eq!(store.value(&record(chunk)).await, Some(damaged.clone()));
+                assert!(store.holds(record(chunk), &damaged).await, "{chunk:#x}");
                 let left = store.value(&mark(chunk)).await;
                 assert_eq!(left.as_ref(), marks.get(&mark(chunk)), "{chunk:#x}");
             }

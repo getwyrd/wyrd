@@ -45,6 +45,8 @@ const DECLINED: &str = "action=\"declined-segmented\";";
 const UNREADABLE: &str = "action=\"unresolvable-chunk-map\";";
 const DECLINES: &str = "monotonic_counter.backfill_declined_records=1;";
 const UNREADS: &str = "monotonic_counter.backfill_unresolvable_records=1;";
+const CEILING_REFUSED: &str = "action=\"refused-ceiling\";";
+const CEILING_REFUSALS: &str = "monotonic_counter.backfill_ceiling_refused=1;";
 const REMAINING: &str = "gauge.backfill_placement_remaining";
 const INCOMPLETE: &str = "gauge.backfill_placement_incomplete";
 
@@ -376,6 +378,55 @@ async fn one_reading_of_the_namespace_per_pass() {
     assert_eq!(gauge(&logged, REMAINING), Some(base), "{logged}");
     // (the other half of this leg — at most S `seg:` range reads over a store of S segmented
     // objects — is asserted on leg 1's store, which already holds S = 2 of them.)
+}
+
+// ---- (2b) a fill that would make the record unreadable is refused (#1282) ----
+
+/// Filling a placement makes the record longer, and no store returns one past the value ceiling. So
+/// a fill that would take a readable object past it is not written: the object keeps the identity
+/// fallback it is read by, the operator is told, and the pass does not certify. A fill that lands
+/// exactly on the ceiling is ordinary.
+#[tokio::test]
+async fn a_fill_that_would_make_its_record_unreadable_is_refused_and_does_not_certify() {
+    for (over, outcome_wanted) in [(0, Reconciled::Changed), (1, Reconciled::Blocked)] {
+        let meta = MemMeta::default();
+        seed(&meta, FLAT, Shape::Flat(&[])).await;
+        // The wide object sorts first, so the one after it shows the walk went on.
+        let mut wide = InodeRecord {
+            size: CHUNK_LEN,
+            chunk_map: vec![chunk(DAMAGED, 0, &FULL)].into(),
+            state: InodeState::Committed,
+            version: 2,
+            content_type: Some(String::new()),
+            ..Default::default()
+        };
+        // Padded as the fill would leave it, then stored as it is found: one version earlier, its
+        // placement empty.
+        let pad = metadata::MAX_VALUE_BYTES + over - metadata::encode(&wide).len();
+        wide.content_type = Some("x".repeat(pad));
+        let filled = metadata::encode(&wide);
+        assert_eq!(filled.len(), metadata::MAX_VALUE_BYTES + over);
+        wide.version = 1;
+        wide.chunk_map = vec![chunk(DAMAGED, 0, &[])].into();
+        let stored = metadata::encode(&wide);
+        assert!(stored.len() < metadata::MAX_VALUE_BYTES, "readable now");
+        let key = metadata::inode_key(DAMAGED);
+        commit(&meta, WriteBatch::new().put(key.clone(), stored.clone())).await;
+
+        let (outcome, logged) = run_pass(&meta).await;
+
+        assert_eq!(outcome.unwrap(), outcome_wanted, "{logged}");
+        assert_eq!(placement(&meta, FLAT).await, FULL, "the walk went on");
+        let now = meta.get(&key).await.unwrap();
+        let want = if over == 0 { filled } else { stored };
+        assert!(now == Some(want), "{over} bytes past the ceiling");
+        assert_hits(&logged, CEILING_REFUSED, over, "named on the audit seam");
+        assert_hits(&logged, CEILING_REFUSALS, over, "and counted");
+        assert_hits(&logged, DECLINED, 0, "not the segmented decline");
+        // Its placement is still owed, and the pass could not stand its count behind the object.
+        assert_eq!(gauge(&logged, REMAINING), Some(over as u64), "{logged}");
+        assert_eq!(gauge(&logged, INCOMPLETE), Some(over as u64), "{logged}");
+    }
 }
 
 // ---- (5) the over-containment guard: a store fault is not one object's map ----

@@ -22,16 +22,13 @@ use super::*;
 //   prefix, never a global `seg:` scan (`0016:2393-2400`); and each page asks for
 //   `SEGMENT_PAGE_LIMIT` rows — this reader's constant, never the root's claim, so no
 //   record sizes a page.
-// * The BYTES a read materialises are NOT bounded here, and cannot be: `scan_page`
-//   returns `Vec<(Vec<u8>, Bytes)>` and `get` returns `Option<Bytes>`, so a value is
-//   already in the caller's heap when it arrives (`crates/traits/src/lib.rs:1105`,
-//   `:1017`). The trait assigns that bound to the seam — a backend's native limits are
-//   inherited and surface as `Err` (`crates/traits/src/lib.rs:995-999`) — and it is
-//   tracked as getwyrd/wyrd#674. `SegmentValueOverCeiling` below is therefore exactly
-//   what its doc says: this resolver will not decode or retain an over-ceiling row. It
-//   is NOT a claim that no memory was spent on one. A store that refuses such a value
-//   itself (`ValueCeilingExceeded`) hands back its key and length instead, and every read
-//   here gives that row the answer it gives an over-ceiling or undecodable one.
+// * The BYTES a read returns are the SEAM's bound: no store returns a value over
+//   `MAX_VALUE_BYTES` (`MetadataStore` contract clause 6). It refuses the read with
+//   `ValueCeilingExceeded`, which carries the value's key and length and every other row,
+//   and every read here gives that row the answer it gives an undecodable one
+//   (`SegmentValueOverCeiling` below, for a segment). So a page costs this resolver at
+//   most `SEGMENT_PAGE_LIMIT` admissible values. That is not a budget for a page as a
+//   whole, and it says nothing of what a store spends before it can see a length.
 // * The TIME an await may take is the BACKEND's: "a backend must bound its own waiting
 //   rather than block a caller forever on an unreachable cluster"
 //   (`crates/traits/src/lib.rs:1000-1012`), which is why each networked driver imposes
@@ -222,8 +219,8 @@ enum GroupRange {
 /// A row past the claim, a key this module's grammar refuses, or a value past
 /// [`MAX_VALUE_BYTES`] ends the walk where it is met — so the rows this function keeps
 /// are at most the root's claim, and the pages it asks for at most one more than
-/// `claim / SEGMENT_PAGE_LIMIT`. (What the store has already spent materialising a page
-/// it hands back is the seam's bound, not this walk's — getwyrd/wyrd#674.)
+/// `claim / SEGMENT_PAGE_LIMIT`. (What one value in a page may cost is the seam's bound, not
+/// this walk's: clause 6 of the [`MetadataStore`] contract.)
 ///
 /// Rows are collected into a [`BTreeMap`] keyed by their **parsed** index — never the
 /// order a page returned them in: the paging contract states byte-lexicographic key

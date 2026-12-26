@@ -19,7 +19,9 @@
 
 use bytes::Bytes;
 use wyrd_traits::{
-    CommitOutcome, MetadataStore, ScanCapExceeded, ScanPage, WriteBatch, ZeroPageLimit,
+    classify, BoxError, CommitOutcome, CommitUnknownResult, ErrorClass, MetadataStore,
+    OversizedValue, ScanCapExceeded, ScanPage, ValueCeilingExceeded, WriteBatch, ZeroPageLimit,
+    MAX_VALUE_BYTES,
 };
 
 /// `commit` lands every put atomically and `get` reads them back; a missing key
@@ -330,47 +332,59 @@ async fn checked_page(
         .scan_page(prefix, after, limit)
         .await
         .unwrap_or_else(|e| panic!("scan_page({prefix:?}, {after:?}, {limit}) failed: {e}"));
+    let keys: Vec<&[u8]> = items.iter().map(|(key, _)| key.as_slice()).collect();
+    assert_page_shape(&keys, next.as_deref(), prefix, after, limit);
+    (items, next)
+}
 
+/// The assertions of [`checked_page`], on the keys of one page in the order they came back.
+fn assert_page_shape(
+    keys: &[&[u8]],
+    next: Option<&[u8]>,
+    prefix: &[u8],
+    after: Option<&[u8]>,
+    limit: usize,
+) {
     assert!(
-        items.len() <= limit,
+        keys.len() <= limit,
         "a page must not exceed the caller's limit: asked for {limit}, got {}",
-        items.len()
+        keys.len()
     );
-    for (key, _) in &items {
+    for key in keys {
         assert!(
             key.starts_with(prefix),
             "scan_page must return only keys under the prefix {prefix:?}, got {key:?}"
         );
     }
-    for pair in items.windows(2) {
+    for pair in keys.windows(2) {
         assert!(
-            pair[0].0 < pair[1].0,
+            pair[0] < pair[1],
             "scan_page must order by raw byte-lexicographic key — {:?} came back \
              before {:?}. A continuation over an order the caller cannot predict \
              is a continuation that can skip a key, and a skipped `retire:` \
              obligation retains its bytes forever (0016:2653-2656)",
-            pair[0].0,
-            pair[1].0
+            pair[0],
+            pair[1]
         );
     }
-    if let (Some(cursor), Some((first, _))) = (after, items.first()) {
+    if let (Some(cursor), Some(first)) = (after, keys.first()) {
         assert!(
-            first.as_slice() > cursor,
+            *first > cursor,
             "a page must start strictly after the cursor {cursor:?}, but it began \
              at {first:?} — an inclusive cursor re-yields the boundary key on \
              every lap, so the walk never ends (0016:2656)"
         );
     }
-    match (&next, items.last()) {
-        (Some(returned), Some((last, _))) => {
+    match (next, keys.last()) {
+        (Some(returned), Some(last)) => {
             assert_eq!(
-                returned, last,
+                returned, *last,
                 "`next` must be the last key returned, so the caller can resume \
                  from it (0016:2657-2658)"
             );
             if let Some(cursor) = after {
                 assert!(
-                    returned.as_slice() > cursor,
+                    returned > cursor,
                     "the cursor must advance: a non-terminal page came back with \
                      `next` = {returned:?}, which is not past the {cursor:?} it \
                      was called with — the next lap would re-read this page forever"
@@ -384,7 +398,6 @@ async fn checked_page(
         ),
         (None, _) => {}
     }
-    (items, next)
 }
 
 /// Walk the whole `prefix` with pages of `limit`, returning the `(key, value)`
@@ -1508,6 +1521,371 @@ pub async fn contract_blind_batch_is_never_conflict(store: &impl MetadataStore) 
     }
 }
 
+// ---- The value ceiling (contract clause 6; #674) ----------------------------
+//
+// No read returns a value longer than `MAX_VALUE_BYTES`. A store may hold the clause on read, by
+// refusing the value with the typed error, or on write, by never storing one. These clauses accept
+// either, and hold each to all of what the contract asks of it, and to no more: how full a page is,
+// and the order of the rows a `scan` returns, stay the store's own. `tests/demonstrated_red.rs`
+// has the stores that show both sides: each that breaks one part fails here and passes the rest of
+// the suite, and each that uses a freedom passes here too.
+
+/// `len` bytes, no two neighbours alike, so a value cut short or shifted is not equal to it.
+fn patterned(len: usize) -> Bytes {
+    (0..len).map(|i| (i % 251) as u8).collect()
+}
+
+/// The typed refusal a read answered with, naming `key`'s oversized value and no other.
+///
+/// The answer is never printed: what a store must not return here is a value of 100 KB.
+fn refusal_of<T>(answer: Result<T, BoxError>, key: &[u8], read: &str) -> Box<ValueCeilingExceeded> {
+    let Err(fault) = answer else {
+        panic!(
+            "{read} met a value past the ceiling of {MAX_VALUE_BYTES} bytes and answered Ok: it \
+             either returned the value, or left the row out without a word"
+        );
+    };
+    let refusal = fault
+        .downcast::<ValueCeilingExceeded>()
+        .unwrap_or_else(|fault| {
+            panic!(
+                "{read} must refuse a value past the ceiling with the SEAM's \
+                 ValueCeilingExceeded, so a caller tells a damaged row from a failing store \
+                 whichever store it holds; got: {fault}"
+            )
+        });
+    assert_eq!(refusal.ceiling, MAX_VALUE_BYTES, "the ceiling {read} names");
+    let named = OversizedValue {
+        key: key.to_vec(),
+        bytes: MAX_VALUE_BYTES + 1,
+    };
+    assert_eq!(
+        refusal.oversized,
+        [named],
+        "{read} must name exactly the oversized rows it met"
+    );
+    refusal
+}
+
+/// Assert that a `scan` of `prefix` refuses `key`'s oversized value and carries every row of
+/// `healthy`, in key order. `read` names the scan in a failure.
+///
+/// The rows a `scan` **returns** may come in any order, so every clause sorts those before it
+/// compares them. These are not that: the contract has a refusal carry its rows in key order,
+/// whichever read raised it ([`ValueCeilingExceeded::admissible`]), so that a reader can merge them
+/// by key with the rows refused. So they are not sorted here, which would hide a breach.
+async fn assert_refused_scan(
+    store: &impl MetadataStore,
+    prefix: &[u8],
+    key: &[u8],
+    healthy: &[(Vec<u8>, Bytes)],
+    read: &str,
+) {
+    let refusal = refusal_of(store.scan(prefix).await, key, read);
+    assert!(
+        refusal.admissible.is_sorted_by(|(a, _), (b, _)| a < b),
+        "{read} must carry its rows in key order when it refuses an oversized value, though the \
+         rows a scan returns may come in any order: a reader merges them by key with the refused \
+         ones; got {:?}",
+        rendered(&refusal.admissible)
+    );
+    assert_pairs_eq(
+        &refusal.admissible,
+        healthy,
+        &format!(
+            "{read} that meets an oversized value must carry every other row, or it is a \
+             truncated scan (clause 5)"
+        ),
+    );
+    assert_eq!(refusal.next, None, "a scan has no cursor");
+}
+
+/// Read one page that may meet `key`'s oversized value, returning its healthy rows, whether it
+/// met that value, and its cursor. The page rules are asserted over the **merged** keys, since an
+/// oversized row is a row of the page: `bound` is the most of them one page may hold.
+async fn merged_page(
+    store: &impl MetadataStore,
+    prefix: &[u8],
+    after: Option<&[u8]>,
+    limit: usize,
+    bound: usize,
+    key: &[u8],
+) -> (Vec<(Vec<u8>, Bytes)>, bool, Option<Vec<u8>>) {
+    let answer = store.scan_page(prefix, after, limit).await;
+    let (rows, met, next) = match answer {
+        Ok((rows, next)) => {
+            assert!(
+                rows.iter().all(|(_, value)| value.len() <= MAX_VALUE_BYTES),
+                "scan_page returned a value past the ceiling of {MAX_VALUE_BYTES} bytes"
+            );
+            (rows, false, next)
+        }
+        Err(fault) => {
+            let refusal = *refusal_of::<()>(Err(fault), key, "scan_page");
+            (refusal.admissible, true, refusal.next)
+        }
+    };
+    let mut keys: Vec<&[u8]> = rows.iter().map(|(key, _)| key.as_slice()).collect();
+    if met {
+        // Where the oversized row belongs among the healthy ones, whose own order stands.
+        keys.insert(keys.partition_point(|healthy| *healthy < key), key);
+    }
+    assert_page_shape(&keys, next.as_deref(), prefix, after, bound);
+    (rows, met, next)
+}
+
+/// Walk `prefix` in pages of `limit`, resuming from each page's `next` whether the page was
+/// answered or refused, and assert that every row of `healthy` came back once, in order, and
+/// `key`'s oversized value was named once.
+///
+/// This is the only way the clauses judge a page's rows, however large its `limit`: the contract
+/// bounds a page from above and lets it stop short, before the oversized row, at it or after it, as
+/// long as its cursor says so. A clause that wanted every row on one page would fail a store the
+/// contract allows (see [`assert_page_is_next_of`]).
+async fn assert_walk_past(
+    store: &impl MetadataStore,
+    prefix: &[u8],
+    limit: usize,
+    bound: usize,
+    key: &[u8],
+    healthy: &[(Vec<u8>, Bytes)],
+) {
+    let mut pairs: Vec<(Vec<u8>, Bytes)> = Vec::new();
+    let mut named = 0;
+    let mut after: Option<Vec<u8>> = None;
+    for lap in 1..=LAP_BUDGET {
+        let (rows, met, next) =
+            merged_page(store, prefix, after.as_deref(), limit, bound, key).await;
+        pairs.extend(rows);
+        named += usize::from(met);
+        match next {
+            Some(cursor) => after = Some(cursor),
+            None => break,
+        }
+        assert!(
+            lap < LAP_BUDGET,
+            "the walk past an oversized value did not terminate"
+        );
+    }
+    assert_pairs_eq(
+        &pairs,
+        healthy,
+        "a walk resumed from the cursor a refused page carries must still deliver every healthy \
+         row once: a row lost there is lost to every drain and to GC's reference walk",
+    );
+    assert_eq!(
+        named, 1,
+        "the walk must name the oversized row exactly once: the cursor passes it as it passes \
+         any other row"
+    );
+}
+
+/// `fault` refuses a batch for good: the store knows it was not applied, and that no retry will
+/// change that.
+fn assert_definite(fault: &BoxError) {
+    assert!(
+        fault.downcast_ref::<CommitUnknownResult>().is_none(),
+        "a commit with an unknown result is not a refusal of an oversized value: the batch may \
+         still land, and no number of repeats or of reads that find nothing settles that; got: \
+         {fault}"
+    );
+    assert_eq!(
+        classify(fault.as_ref()),
+        ErrorClass::Terminal,
+        "a value's size does not change, so a store that refuses it on write must not answer \
+         with an error whose class is not terminal; got: {fault}"
+    );
+}
+
+/// A store that answered `fault` to `oversized`, a batch of one value past the ceiling under
+/// `key`, refused it on **write**: definitely, every time, and leaving nothing behind, so that
+/// `prefix` reads as the `healthy` rows alone.
+///
+/// What this cannot show is that the size was the reason. The same batch with an admissible value
+/// has to commit for that.
+async fn assert_refused_on_write(
+    store: &impl MetadataStore,
+    fault: BoxError,
+    oversized: WriteBatch,
+    prefix: &[u8],
+    key: &[u8],
+    healthy: &[(Vec<u8>, Bytes)],
+) {
+    assert_definite(&fault);
+    match store.commit(oversized).await {
+        Err(again) => assert_definite(&again),
+        Ok(outcome) => panic!(
+            "a refusal of an oversized value must be the same every time, but the same batch \
+             answered {outcome:?} the second time, after: {fault}"
+        ),
+    }
+    match store.get(key).await {
+        Ok(None) => {}
+        Ok(Some(_)) => panic!("get returned a value the store refused to write"),
+        Err(fault) => panic!("a value refused on write must not be there to read; got: {fault}"),
+    }
+    let mut rows = store.scan(prefix).await.unwrap();
+    rows.sort();
+    assert_pairs_eq(&rows, healthy, "a refused write leaves a scan as it was");
+    assert_pairs_eq(
+        &walk(store, prefix, 2, LAP_BUDGET).await,
+        healthy,
+        "a refused write leaves a paged walk as it was",
+    );
+}
+
+/// **Clause 6 — no read returns a value longer than [`MAX_VALUE_BYTES`]**, and a healthy key
+/// beside one is still delivered exactly once.
+///
+/// An oversized value is committed between healthy rows. A store that takes it must refuse it on
+/// every read: `get`, `scan` and `scan_page` each answer with the typed error naming that key. The
+/// `scan` carries every healthy row beside it, in key order. A page carries its own, and the page
+/// rules hold over the two merged, so a walk resumed from a refused page's own cursor loses nothing,
+/// whether one page had room for every row or not. A store that refuses the value on write instead
+/// must do so definitely ([`CommitUnknownResult`] is no refusal), and about the size.
+///
+/// On both, the ceiling is inclusive: a value of exactly [`MAX_VALUE_BYTES`] then commits under the
+/// same key and comes back byte for byte from every read.
+///
+/// PROVISIONAL(#674): the decision this encodes is that issue's alone, with no ratified ADR yet
+/// (ADR-0044). The clause binds every backend all the same.
+pub async fn contract_reads_refuse_an_oversized_value(store: &impl MetadataStore) {
+    const PREFIX: &[u8] = b"ceiling:";
+    let key = b"ceiling:b-oversized".to_vec();
+    let healthy: Vec<(Vec<u8>, Bytes)> = [
+        ("ceiling:a", "first"),
+        ("ceiling:c", "second"),
+        ("ceiling:d", "third"),
+    ]
+    .map(|(key, value)| (key.into(), value.into()))
+    .into();
+    let mut batch = WriteBatch::new();
+    for (key, value) in &healthy {
+        batch = batch.put(key.clone(), value.clone());
+    }
+    let outcome = store.commit(batch).await.unwrap();
+    assert_eq!(outcome, CommitOutcome::Committed);
+
+    // Alone in its batch, so whatever the store answers is about this value.
+    let oversized = WriteBatch::new().put(key.clone(), patterned(MAX_VALUE_BYTES + 1));
+    let answer = store.commit(oversized.clone()).await;
+    // Whatever that was, the value itself is never handed over.
+    match store.get(&key).await {
+        Ok(None) => {}
+        read => assert!(refusal_of(read, &key, "get").admissible.is_empty()),
+    }
+    match answer {
+        Ok(CommitOutcome::Committed) => {
+            let refusal = refusal_of(store.get(&key).await, &key, "get");
+            assert_eq!(refusal.next, None, "a get has no cursor");
+
+            assert_refused_scan(store, PREFIX, &key, &healthy, "a scan").await;
+
+            // The four rows, the oversized one included, need two pages at the least, may just fill
+            // one, and may leave room in it.
+            for limit in [2, 4, 5] {
+                assert_walk_past(store, PREFIX, limit, limit, &key, &healthy).await;
+            }
+        }
+        Ok(CommitOutcome::Conflict) => panic!(
+            "a batch with no preconditions must never conflict: a store that will not take an \
+             oversized value owes its writer an Err"
+        ),
+        Err(fault) => {
+            assert_refused_on_write(store, fault, oversized, PREFIX, &key, &healthy).await;
+        }
+    }
+
+    // One byte less and the same batch commits: the size was the reason.
+    let exact = patterned(MAX_VALUE_BYTES);
+    let outcome = store
+        .commit(WriteBatch::new().put(key.clone(), exact.clone()))
+        .await
+        .unwrap_or_else(|fault| {
+            panic!("a value of exactly {MAX_VALUE_BYTES} bytes is admissible; got: {fault}")
+        });
+    assert_eq!(outcome, CommitOutcome::Committed);
+    let read = store.get(&key).await.unwrap_or_else(|fault| {
+        panic!("get must return a value of exactly {MAX_VALUE_BYTES} bytes; got: {fault}")
+    });
+    // Compared here and not in an `assert_eq!`, whose message would print the value.
+    let whole = "a value of exactly the ceiling must come back byte for byte from";
+    assert!(read.as_ref() == Some(&exact), "{whole} get");
+    let mut rows = healthy;
+    rows.insert(1, (key, exact));
+    let mut scanned = store.scan(PREFIX).await.unwrap();
+    scanned.sort();
+    assert!(scanned == rows, "{whole} scan");
+    let walked = walk(store, PREFIX, 5, LAP_BUDGET).await;
+    assert!(walked == rows, "{whole} scan_page");
+}
+
+/// **Clause 6 against clause 5 — an oversized row counts towards the scan cap, and a breach of the
+/// cap outranks the refusal.** Asserted against a store whose effective cap the driver has lowered
+/// to `cap`, as in [`contract_scan_page_escapes_the_scan_cap`].
+///
+/// The oversized row sorts first, so a store that stops counting at it, or answers for it before it
+/// has read the rest, is caught. With one row fewer than the cap beside it the `scan` is exactly at
+/// the cap, and refuses the value, carrying them all. With one more it is past the cap and says so,
+/// though the healthy rows alone would still fit. `scan_page` walks past both: each page holds at
+/// most `cap` rows, the oversized one included.
+///
+/// A store that refuses the value on write has no such row, and is held to what
+/// [`contract_reads_refuse_an_oversized_value`] asks of that refusal.
+///
+/// PROVISIONAL(#674): as that clause.
+pub async fn contract_scan_cap_counts_an_oversized_row(store: &impl MetadataStore, cap: usize) {
+    assert!(
+        cap >= 2,
+        "the clause needs a healthy row beside the oversized one, both within the cap; got {cap}"
+    );
+    const PREFIX: &[u8] = b"overcap:";
+    let key = b"overcap:first".to_vec();
+    let mut healthy: Vec<(Vec<u8>, Bytes)> = (0..cap)
+        .map(|i| {
+            let value = Bytes::from(format!("v{i}"));
+            (format!("overcap:row:{i:06}").into_bytes(), value)
+        })
+        .collect();
+    let (last_key, last_value) = healthy.pop().expect("a cap of at least 2");
+    let mut batch = WriteBatch::new();
+    for (key, value) in &healthy {
+        batch = batch.put(key.clone(), value.clone());
+    }
+    let outcome = store.commit(batch).await.unwrap();
+    assert_eq!(outcome, CommitOutcome::Committed);
+
+    let oversized = WriteBatch::new().put(key.clone(), patterned(MAX_VALUE_BYTES + 1));
+    match store.commit(oversized.clone()).await {
+        Ok(outcome) => assert_eq!(outcome, CommitOutcome::Committed),
+        Err(fault) => {
+            assert_refused_on_write(store, fault, oversized, PREFIX, &key, &healthy).await;
+            return;
+        }
+    }
+
+    // Exactly at the cap, the oversized row included: not a breach.
+    assert_refused_scan(store, PREFIX, &key, &healthy, "a scan exactly at its cap").await;
+
+    // One row past it.
+    let one_more = WriteBatch::new().put(last_key.clone(), last_value.clone());
+    let outcome = store.commit(one_more).await.unwrap();
+    assert_eq!(outcome, CommitOutcome::Committed);
+    healthy.push((last_key, last_value));
+    let Err(fault) = store.scan(PREFIX).await else {
+        panic!("a scan past its cap answered Ok, over a value past the ceiling too");
+    };
+    let breach = fault.downcast_ref::<ScanCapExceeded>().unwrap_or_else(|| {
+        panic!(
+            "past the cap a scan must answer ScanCapExceeded: an oversized row counts as a row, \
+             and the breach outranks its refusal; got: {fault}"
+        )
+    });
+    assert_eq!(breach.cap, cap, "the breach reports the store's own cap");
+
+    assert_walk_past(store, PREFIX, usize::MAX, cap, &key, &healthy).await;
+}
+
 /// Drive **every** contract in this suite against a fresh store per clause.
 ///
 /// A backend runs the whole contract by calling this ONE function, so there is no
@@ -1543,11 +1921,12 @@ where
         .await;
     contract_scan_page_no_skip_for_stable_keys(&make_store("scan_page_no_skip").await).await;
     contract_scan_page_limit_bounds_the_page(&make_store("scan_page_limit").await).await;
+    contract_reads_refuse_an_oversized_value(&make_store("value_ceiling").await).await;
 }
 
 /// Drive every clause that needs a store whose per-scan **cap** the driver has
-/// lowered — today the cap-escape clause (#634 legs B and E) and the zero-cap
-/// refusal.
+/// lowered — today the cap-escape clause (#634 legs B and E), the zero-cap
+/// refusal and the oversized row's count towards the cap (#674).
 ///
 /// A separate runner, not a fourth argument to [`run_all`], because the cap knob is
 /// a per-backend *inherent* method (`RedbMetadataStore::with_scan_cap`,
@@ -1571,6 +1950,11 @@ where
     .await;
     contract_scan_page_refuses_a_zero_page_bound(&make_store("scan_page_zero_cap", 0).await, 0)
         .await;
+    contract_scan_cap_counts_an_oversized_row(
+        &make_store("value_ceiling_cap", LOWERED_SCAN_CAP).await,
+        LOWERED_SCAN_CAP,
+    )
+    .await;
 }
 
 // ---- the `B_ops` calibration (#1098): not a contract clause, and not in `run_all` ----
