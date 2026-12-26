@@ -737,51 +737,88 @@ impl NamePin {
     }
 
     /// Whether the name's dirent holds the bytes this pin read, now. One read: it says nothing
-    /// about any other key at the same instant ([`Self::binds`] does).
+    /// about any other key at the same instant ([`Self::bound_root`] does).
     pub async fn holds(&self, store: &dyn MetadataStore) -> Result<bool> {
-        holds_bytes(store, &self.key, &self.bytes).await
+        Ok(value_at(store, &self.key)
+            .await?
+            .is_some_and(|found| found.is(&self.bytes)))
+    }
+
+    /// The name's dirent and the record at the id it names, read at **one instant**: one
+    /// [`MetadataStore::get_many`] of the two keys (ADR-0051), which a store answers from a
+    /// single read version. [`BoundRoot::Bound`] says the dirent held the bytes this pin read
+    /// and the id held exactly what the arm carries, together; [`BoundRoot::Moved`] that the
+    /// dirent did not.
+    ///
+    /// This is the exact check that separate reads cannot make. An id can be issued to another
+    /// object and back to a new object under the same name between two reads, and the dirent
+    /// then reads back byte-equal although the root read in between was the other object's. A
+    /// root naming no chunk (an empty object) can even come back byte for byte. Read at one
+    /// instant, neither can happen between the two keys.
+    ///
+    /// A read, not a guard: it says what held at that instant and pins nothing. A commit that
+    /// acts on the answer still carries [`Self::require`].
+    ///
+    /// # Errors
+    ///
+    /// The store's own error, unchanged: a failed read says nothing about what either key held.
+    /// A value the store refuses as too large to read fails the whole read, naming the key
+    /// ([`refusal_of`]); a refused **dirent** is reported as [`BoundRoot::Moved`], since the
+    /// bytes this pin read were under the ceiling and the dirent no longer holds them. Also an
+    /// error if the store answers other than one entry for each of the two keys, which cannot
+    /// be paired with them.
+    async fn bound_root(&self, store: &dyn MetadataStore) -> Result<BoundRoot> {
+        let root_key = inode_key(self.inode);
+        let answered = match store.get_many(&[&self.key, &root_key]).await {
+            Err(refused) if refusal_of(&refused, &self.key).is_some() => {
+                return Ok(BoundRoot::Moved);
+            }
+            read => read?,
+        };
+        let [dirent, root] = <[Option<Bytes>; 2]>::try_from(answered).map_err(|answered| {
+            format!(
+                "get_many answered {} entries for a name's dirent and its record — refused \
+                 rather than paired with the wrong keys",
+                answered.len()
+            )
+        })?;
+        if dirent.as_ref() != Some(&self.bytes) {
+            return Ok(BoundRoot::Moved);
+        }
+        Ok(BoundRoot::Bound(root))
     }
 
     /// Whether, at **one instant**, the name's dirent holds the bytes this pin read and the id
-    /// it names holds `root`, byte for byte (`None`: holds no record): a commit carrying those
-    /// two preconditions and nothing else. A store checks a batch's preconditions atomically
-    /// against committed state (`MetadataStore` contract clause 2), so `Committed` says both
-    /// held together and `Conflict` that one did not. The batch writes nothing either way.
+    /// it names holds `root`, byte for byte ([`Self::bound_root`]). A record the store now
+    /// refuses as too large to read is not `root`, which some read returned.
     ///
-    /// This is the exact check, for where separate reads cannot settle the question: a root
-    /// whose bytes can leave the id and come back between two reads of it
-    /// ([`resolve_named_chunk_map`]), and an error about what the id held, which is the name's
-    /// to report only if the name bound it. It costs a commit, which on the embedded store is a
-    /// serialized write transaction, so it is spent only there, never on every read. An error
-    /// from the check is the check's own: it says nothing about what the id held.
-    pub async fn binds(&self, store: &dyn MetadataStore, root: Option<&Bytes>) -> Result<bool> {
-        let at = inode_key(self.inode);
-        let batch = self.require(WriteBatch::new());
-        let batch = match root {
-            Some(root) => batch.require(at, root.clone()),
-            None => batch.require_absent(at),
-        };
-        Ok(store.commit(batch).await? == CommitOutcome::Committed)
+    /// For a finding made by reads **after** the one that showed the binding (a segmented
+    /// map's range, a commit's refusal): it is the name's to report only if the name still
+    /// binds the record it was made about. An error from the check is the check's own: it says
+    /// nothing about what the id held.
+    pub async fn still_binds(&self, store: &dyn MetadataStore, root: &Bytes) -> Result<bool> {
+        match self.bound_root(store).await {
+            Err(refused) if refusal_of(&refused, &inode_key(self.inode)).is_some() => Ok(false),
+            read => Ok(read? == BoundRoot::Bound(Some(root.clone()))),
+        }
     }
 
     /// What the id this pin names holds, read for a commit that will act on it by the name (the
     /// gateway's overwrite, [`commit_named_chunk_map_superseding_leased`]).
     ///
-    /// A record that decodes is returned as read: the commit acting on it requires this pin and
-    /// that record together, so it lands only while both hold. Anything else is a finding about
-    /// what the id held, and the id may have been issued again since the name was read, so it
-    /// is reported only once [`Self::binds`] shows the name bound exactly that finding (the raw
-    /// bytes, or no record at all) at one instant: no record is then
-    /// [`NamedPrior::Dangling`], and bytes that will not decode are their decode error. If the
-    /// name has moved, the answer is [`NamedPrior::Moved`]. If the check fails, its own error is
-    /// returned, never the finding it could not confirm.
+    /// The name's dirent and the id's record are read at one instant ([`Self::bound_root`]), so
+    /// every answer is about what the name bound then: a record that decodes is
+    /// [`NamedPrior::Record`], no record is [`NamedPrior::Dangling`], bytes that will not
+    /// decode are their decode error, and a dirent that no longer holds the bytes this pin read
+    /// is [`NamedPrior::Moved`]. If the read fails, its own error is returned.
     ///
-    /// A record the store refuses as too large to read has no bytes to put to that check, so it
-    /// is never reported as this name's record: the answer is [`NamedPrior::Moved`] if the
-    /// name's dirent has changed, and the store's own error unchanged if it has not.
+    /// A record the store refuses as too large to read fails that read and leaves no bytes to
+    /// report, so it is never reported as this name's record: the answer is
+    /// [`NamedPrior::Moved`] if the name's dirent has changed, and the store's own error
+    /// unchanged if it has not.
     pub async fn prior(&self, store: &dyn MetadataStore) -> Result<NamedPrior> {
         let root_key = inode_key(self.inode);
-        let root = match store.get(&root_key).await {
+        let root = match self.bound_root(store).await {
             Err(refused) if refusal_of(&refused, &root_key).is_some() => {
                 return if self.holds(store).await? {
                     Err(refused)
@@ -789,44 +826,39 @@ impl NamePin {
                     Ok(NamedPrior::Moved)
                 };
             }
-            read => read?,
+            read => match read? {
+                BoundRoot::Moved => return Ok(NamedPrior::Moved),
+                BoundRoot::Bound(root) => root,
+            },
         };
-        let decoded = root
-            .as_ref()
-            .map(|bytes| decode::<InodeRecord>(bytes))
-            .transpose();
-        if let Ok(Some(record)) = decoded {
-            return Ok(NamedPrior::Record(record));
-        }
-        if !self.binds(store, root.as_ref()).await? {
-            return Ok(NamedPrior::Moved);
-        }
-        match decoded {
-            Ok(_) => Ok(NamedPrior::Dangling),
-            Err(err) => Err(err),
+        match root {
+            None => Ok(NamedPrior::Dangling),
+            Some(bytes) => Ok(NamedPrior::Record(decode::<InodeRecord>(&bytes)?)),
         }
     }
 }
 
-/// Whether `key` holds exactly `bytes`, now. A value the store refuses is not `bytes`, which some
-/// read returned.
-async fn holds_bytes(store: &dyn MetadataStore, key: &[u8], bytes: &Bytes) -> Result<bool> {
-    Ok(value_at(store, key)
-        .await?
-        .is_some_and(|found| found.is(bytes)))
+/// What one read of a name's dirent and its id's record found ([`NamePin::bound_root`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BoundRoot {
+    /// The dirent held the bytes the pin read, and at that same instant the id held these
+    /// bytes (`None`: no record).
+    Bound(Option<Bytes>),
+    /// The dirent did not hold the bytes the pin read: the name is unbound or bound anew.
+    Moved,
 }
 
 /// What a pinned name's id holds, for a commit by the name ([`NamePin::prior`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NamedPrior {
-    /// The record the id held when read. Not yet shown to be the name's: the commit acting on it
-    /// requires the name's dirent and this record together.
+    /// The record the id held while the name bound it, the two read at one instant. It may have
+    /// moved since: the commit acting on it requires the name's dirent and this record together.
     Record(InodeRecord),
-    /// The id held no record while the name bound it, the two seen at one instant: a dirent
+    /// The id held no record while the name bound it, the two read at one instant: a dirent
     /// naming nothing.
     Dangling,
-    /// The name no longer binds what was read at its id. A commit pinned on the name could only
-    /// lose.
+    /// The name's dirent no longer holds what the pin read. A commit pinned on the name could
+    /// only lose.
     Moved,
 }
 
@@ -873,6 +905,8 @@ pub async fn resolve_named_record(
         parent,
         name,
         |_| {},
+        // The record is the answer: nothing is read past the root.
+        |_| false,
         |record, _| std::future::ready(Ok(Resolution::Answer(record))),
     )
     .await
@@ -885,32 +919,33 @@ pub async fn resolve_named_record(
 /// [`NameBindingUnstable`] when the binding would not hold still.
 ///
 /// **The binding.** The answer is a generation the name bound at one instant inside this
-/// call. The name's dirent is read, then its id's root, then (for a segmented map) the
-/// group's range; the answer is returned only once the name is confirmed to bind that very
-/// root still, and otherwise the read starts again from the name. Re-reading the dirent alone
-/// would not do: the id can be issued to another object and back to a new object under the
-/// same name inside one lookup, and the dirent then reads back byte-equal although the root
-/// read in between was the other object's.
+/// call. The name's dirent is read, to learn its id; then the dirent and the id's root are read
+/// together, at one instant ([`NamePin::bound_root`], one `get_many`). If the dirent still holds
+/// the bytes first read, the name bound exactly that root at that instant; if it does not, the
+/// read starts again from the name.
 ///
-/// How the binding is confirmed depends on whether the root's bytes can come back once they
-/// are replaced. A root that names a chunk or a segment group cannot: every write names chunk
-/// ids no earlier write named (the coordination-free minter, ADR-0019) or a segment group of
-/// its own (a fresh 128-bit nonce), and an overwrite raises the version. Such a root read
-/// twice, with the dirent read again between, was that root the whole time, so the name bound
-/// it when the dirent was read again: two reads confirm it. A root that names neither, an
-/// **empty** object, can come back byte for byte, written at the same id again by another
-/// empty object, and then no number of separate reads tells the two apart. It is confirmed by
-/// one commit carrying only the two preconditions ([`NamePin::binds`]): atomic and exact, and
-/// spent on empty objects only.
+/// Reading the two keys one after the other would not do, however often: the id can be issued
+/// to another object and back to a new object under the same name inside one lookup, and the
+/// dirent then reads back byte-equal although the root read in between was the other object's.
+/// The root of an **empty** object can come back byte for byte as well.
 ///
-/// **Errors.** An error raised about the record read (bytes that will not decode, a segment
-/// its group cannot account for) is reported only once that same atomic check shows the name
-/// still binds the record. If the name has moved, the error was about an object the name no
-/// longer binds, and the read starts again from the name. If the check itself fails, the
-/// check's own error is reported, never the one it was asked about: that error is not known to
-/// be about the name's object. A root the store refuses as too large to read leaves no bytes to
-/// check: the read starts again if the name's dirent has changed, and otherwise the store's own
-/// error is reported unchanged, never as the record's fault.
+/// What follows depends on whether the answer needs a read past the root. A flat chunk map and
+/// the record itself (HEAD) do not: they are the root's own bytes, so the instant that showed
+/// the binding is the instant the answer is from, and nothing more is read. A **segmented** map
+/// is read from its group's range afterwards, so the binding is shown once more when that read
+/// is done, by the same read of the two keys ([`NamePin::still_binds`]): the root's bytes name
+/// a segment group of their own (a fresh 128-bit nonce) and cannot come back once replaced, so
+/// a root that is the same at both instants was the name's root throughout.
+///
+/// **Errors.** A root whose bytes will not decode was read at the instant the name bound it, so
+/// the error is the name's and is reported as it is. An error raised by a later read (a segment
+/// its group cannot account for) is reported only once the name is shown to bind that root
+/// still. If the name has moved, the error was about an object the name no longer binds, and
+/// the read starts again from the name. If the check itself fails, the check's own error is
+/// reported, never the one it was asked about: that error is not known to be about the name's
+/// object. A root the store refuses as too large to read leaves no bytes to check: the read
+/// starts again if the name's dirent has changed, and otherwise the store's own error is
+/// reported unchanged, never as the record's fault.
 ///
 /// **The restart.** A segmented generation found retired mid-resolve (decision 7(h)) restarts
 /// from the **name**, never from the root's key: an overwrite of the name is served from its
@@ -939,21 +974,26 @@ async fn resolve_named_chunk_map_noting(
         parent,
         name,
         decoded,
+        // A flat map is the root's own value; a segmented one is read from its group's range.
+        |record| record.chunk_map.as_flat().is_none(),
         |record, root_key| async move { resolve_snapshot_owned(store, &root_key, record).await },
     )
     .await
 }
 
 /// The one loop behind [`resolve_named_record`] and [`resolve_named_chunk_map`]: read the
-/// name, read its id's root, `serve` that snapshot (without restarting), then confirm the name
-/// still binds that root. A generation `serve` finds superseded, a binding that moved, or an
-/// error about a record the name no longer binds, is retried from the name. `decoded` sees each
-/// committed root as decoded, before `serve` takes it.
+/// name, read the name and its id's root at one instant, and `serve` that root (without
+/// restarting). An answer `serve` takes from the root alone is returned as it is; one it read
+/// past the root for (`reads_past_root`) is returned once the name is shown to bind that root
+/// still. A generation `serve` finds superseded, a binding that moved, or an error about a
+/// record the name no longer binds, is retried from the name. `decoded` sees each committed
+/// root as decoded, before `serve` takes it.
 async fn resolve_named<T, Fut>(
     store: &dyn MetadataStore,
     parent: InodeId,
     name: &str,
     decoded: impl Fn(&InodeRecord),
+    reads_past_root: impl Fn(&InodeRecord) -> bool,
     serve: impl Fn(InodeRecord, Vec<u8>) -> Fut,
 ) -> Result<Option<T>>
 where
@@ -964,53 +1004,50 @@ where
             return Ok(None);
         };
         let root_key = inode_key(pin.inode());
-        let root = match store.get(&root_key).await {
-            // No bytes, so nothing `binds` could confirm: the store's own error while the
-            // dirent still reads as it did, and a restart from the name once it does not.
+        let root = match pin.bound_root(store).await {
+            // No bytes to report: the store's own error while the dirent still reads as it
+            // did, and a restart from the name once it does not.
             Err(refused) if refusal_of(&refused, &root_key).is_some() => {
                 if pin.holds(store).await? {
                     return Err(refused);
                 }
                 continue;
             }
-            read => read?,
+            read => match read? {
+                // Rebound or unbound since the pin was read: start again from the name.
+                BoundRoot::Moved => continue,
+                BoundRoot::Bound(root) => root,
+            },
         };
+        // From here `root` is what the name bound, at one instant inside this call.
         let Some(root) = root else {
             return Ok(None);
         };
         // Typed, not raw, as on the by-id restart: the root is one object's record, so bytes
-        // that will not parse are that object's fault ([`decode_root_record`]).
-        let served = match decode_root_record(&root) {
-            Ok(record) if record.state != InodeState::Committed => return Ok(None),
-            Ok(record) => {
-                decoded(&record);
-                let repeatable = root_can_repeat(&record);
-                serve(record, root_key.clone())
-                    .await
-                    .map(|served| (served, repeatable))
-            }
-            Err(err) => Err(err.into()),
-        };
-        match served {
-            Ok((Resolution::Answer(answer), repeatable)) => {
-                let confirmed = if repeatable {
-                    pin.binds(store, Some(&root)).await?
-                } else {
-                    pin.holds(store).await? && holds_bytes(store, &root_key, &root).await?
-                };
-                if confirmed {
+        // that will not parse are that object's fault ([`decode_root_record`]), and the object
+        // is the one the name bound.
+        let record = decode_root_record(&root)?;
+        if record.state != InodeState::Committed {
+            return Ok(None);
+        }
+        decoded(&record);
+        let read_on = reads_past_root(&record);
+        match serve(record, root_key).await {
+            Ok(Resolution::Answer(answer)) => {
+                if !read_on || pin.still_binds(store, &root).await? {
                     return Ok(Some(answer));
                 }
             }
             // Deleted under the read: nothing later to restart onto, as for an id.
-            Ok((Resolution::Gone, _)) => return Ok(None),
+            Ok(Resolution::Gone) => return Ok(None),
             // Retired under the read: start again from the name, which may have moved.
-            Ok((Resolution::Superseded, _)) => {}
-            // About the record read under the id: the name's to report only while the name
-            // still binds that record. A moved binding starts again from the name; a check
-            // that fails reports itself (`?`), never the error it could not confirm.
+            Ok(Resolution::Superseded) => {}
+            // Raised by a read past the root, about the record read under the id: the name's
+            // to report only while the name still binds that record. A moved binding starts
+            // again from the name; a check that fails reports itself (`?`), never the error it
+            // could not confirm.
             Err(err) => {
-                if pin.binds(store, Some(&root)).await? {
+                if pin.still_binds(store, &root).await? {
                     return Err(err);
                 }
             }
@@ -1020,16 +1057,6 @@ where
         attempts: NAMED_ATTEMPTS,
     }
     .into())
-}
-
-/// Whether a root's exact bytes can be written at its id again after they are replaced. Only
-/// a flat root naming no chunk can (an empty object): every other root names chunk ids or a
-/// segment group that no other write names ([`resolve_named_chunk_map`]).
-fn root_can_repeat(record: &InodeRecord) -> bool {
-    record
-        .chunk_map
-        .as_flat()
-        .is_some_and(<[ChunkRef]>::is_empty)
 }
 
 /// The name-addressed lookup moves a flat chunk list out of the record it decoded (#686 on the

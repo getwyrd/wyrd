@@ -380,9 +380,9 @@ where
     /// key deleted, or its id issued to another object, since the lookup loses with
     /// [`GatewayError::Conflict`] too: it never writes over that other object, and never
     /// answers with an error about it (a refusal to retire it, a record that will not decode, no
-    /// record at all) unless one atomic check shows the key bound what was found
-    /// ([`metadata::NamePin::prior`], [`metadata::NamePin::binds`]); a check that fails answers
-    /// its own error.
+    /// record at all) unless one read of the key's entry and the record together shows the key
+    /// bound what was found ([`metadata::NamePin::prior`], [`metadata::NamePin::still_binds`]); a
+    /// check that fails answers its own error.
     ///
     /// On an **overwrite** the prior object's fragments are superseded; they are orphaned in
     /// the *same atomic commit* that swaps the chunk map ([`write::commit_named_overwrite`] →
