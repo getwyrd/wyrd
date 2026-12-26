@@ -91,8 +91,9 @@ const B: usize = 65_536;
 /// pass's own ledger cleanup carries.
 const W: usize = 1_000;
 /// **CW**, the production conditional batch (`gc::CONDITIONAL_BATCH`, half of
-/// `multipart::MAX_BATCH_OPS`): the most marks one **conditional** commit — a reclaim intent's
-/// swap, the sweep's delete, each a precondition plus a mutation — carries. The bound is the
+/// `multipart::MAX_BATCH_OPS`): the most marks one **conditional** commit carries — the sweep's
+/// delete, a precondition plus a mutation; a reclaim intent's swap costs one more operation and so
+/// rides smaller commits (`gc::INTENT_BATCH`, pinned in `gc_reclaim_intent.rs`). The bound is the
 /// transaction's operation budget, not its byte budget (PR #821 review). Pinned by literal too.
 const CW: usize = 250;
 

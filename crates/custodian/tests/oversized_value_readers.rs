@@ -39,8 +39,8 @@ use wyrd_coordination_mem::MemCoordination;
 use wyrd_core::erasure;
 use wyrd_core::metadata::{
     self as md, desired_dserver_key, encode_orphan_mark, inode_key, orphan_key, pending_key,
-    seg_key, seggrp_key, ChunkMap, ChunkRef, EcScheme, InodeId, InodeRecord, InodeState,
-    OrphanMark, SegmentGroup, SegmentNonce, SegmentRecord, SegmentRef, SegmentedMap,
+    seg_key, seggrp_key, vacated_key, ChunkMap, ChunkRef, EcScheme, InodeId, InodeRecord,
+    InodeState, OrphanMark, SegmentGroup, SegmentNonce, SegmentRecord, SegmentRef, SegmentedMap,
 };
 use wyrd_core::multipart::{
     decode_admission_record, decode_owned_entry, decode_part_record, decode_retire_obligation,
@@ -1666,7 +1666,8 @@ async fn rebalance_passes_a_drain_record(stands: Stands) {
 }
 
 /// A position a committed move vacates may hold a mark no writer can read: the move goes on, the
-/// mark is left byte for byte, and one the store refused is named.
+/// mark is left byte for byte, and one the store refused is named. Either way the move leaves one
+/// more row beside the mark: the settlement record, which carries the mark it owes the position.
 async fn a_committed_move_leaves_a_vacated_mark(stands: Stands) {
     let object = moving(0x51);
     let vacated = orphan_key(1, frag(object.id, 0));
@@ -1681,6 +1682,9 @@ async fn a_committed_move_leaves_a_vacated_mark(stands: Stands) {
         outcome.moved(&inode_key(10), &object);
         outcome.left(&vacated);
         assert_eq!(outcome.vacated_marks_left, stands.refusals().await);
+        let owed = encode_orphan_mark(&OrphanMark::legacy(T0));
+        let record = outcome.value(&vacated_key(1, frag(object.id, 0)));
+        assert_eq!(record, Some(without_draws(&owed).as_str()));
     }
 }
 

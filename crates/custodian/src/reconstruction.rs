@@ -341,12 +341,14 @@ pub(crate) async fn reconcile(
     let mut repair_blocked = 0usize;
     // Whether this pass kept at least one obligation queued because a staged multipart record
     // — never a committed map — names its chunk and this pass may not repair it
-    // (`Assessment::Staged`), or withheld a staged repair over a record it cannot read
-    // (`Assessment::Withheld`). This pass may not drain it (nothing resolved it, and a staged
+    // (`Assessment::Staged`). This pass may not drain it (nothing resolved it, and a staged
     // record still names or holds the chunk, so deleting it would be a discard), so it
     // withholds certification below exactly as `reading.incomplete` does for an object this
     // pass could not read.
     let mut staged_kept = false;
+    // Whether this pass withheld a repair it owes over a record it cannot read
+    // (`Assessment::Withheld`): the obligation stays queued, so the pass does not certify.
+    let mut withheld = false;
     // Whether this pass could not make a repair it owes, or REFUSED one — no free failure domain
     // to place the rebuild (`Assessment::Blocked`), every usable destination ruled out by its
     // mark (`Assessment::Refused`), a move stopped short of its adoption: the pre-mark too old
@@ -417,10 +419,10 @@ pub(crate) async fn reconcile(
             // never-drained, never-repaired condition. A committed part's chunk in an `Open`
             // upload is assessed like a committed one instead, and lands in the arms above.
             Assessment::Staged => staged_kept = true,
-            // A staged repair withheld because a record it would have to rewrite cannot be read
-            // (named NEEDS-HUMAN where it was met, `staged::assess`): kept, and never
-            // certified over, for the same reason.
-            Assessment::Withheld => staged_kept = true,
+            // A repair withheld because a record it would have to rewrite or pin cannot be read
+            // (named NEEDS-HUMAN where it was met, `staged::assess` or `assess`): kept, and never
+            // certified over. OFF the repairable-backlog gauge too, since only a human ends it.
+            Assessment::Withheld => withheld = true,
         }
     }
 
@@ -548,15 +550,20 @@ pub(crate) async fn reconcile(
 
     // A hole in what this pass may claim: an object it could not read (at the reading or at the
     // move's own re-read), a staged record it could not read, an obligation it kept queued on a
-    // staged record's word rather than a committed one, one it refused because the record it
-    // would leave behind could not survive, or a repair it planned and left undone — no free
-    // failure domain, a destination mark, a stale pre-mark, a write refused or unverified, a
-    // pre-mark or an adoption that lost, or a plan the move found stale as it prepared it. A CAS
-    // lost to a root that moved is a hole too: a changed root does not show this chunk was
-    // repaired (a sibling chunk's repoint rewrites a flat root and leaves this one's fragment
-    // missing), the obligation is still queued, and only the next pass's own reading can say
-    // whether it is still owed.
-    let hole = reading.incomplete || staged_incomplete || staged_kept || ceiling_refused || refused;
+    // staged record's word rather than a committed one, a repair it withheld over a record it
+    // cannot read, one it refused because the record it would leave behind could not survive, or a
+    // repair it planned and left undone — no free failure domain, a destination mark, a stale
+    // pre-mark, a write refused or unverified, a pre-mark or an adoption that lost, an adoption
+    // held, or a plan the move found stale as it prepared it. A CAS lost to a root that moved is a
+    // hole too: a changed root does not show this chunk was repaired (a sibling chunk's repoint
+    // rewrites a flat root and leaves this one's fragment missing), the obligation is still queued,
+    // and only the next pass's own reading can say whether it is still owed.
+    let hole = reading.incomplete
+        || staged_incomplete
+        || staged_kept
+        || withheld
+        || ceiling_refused
+        || refused;
     Ok(if hole {
         // **This pass certifies only over the reading it performed.** It either could not
         // read every committed object, or held back a repair it may not perform — either way
@@ -907,11 +914,12 @@ enum Assessment {
     /// "no record names it", and neither does "no COMMITTED record names it" while a staged
     /// one still does.
     Staged,
-    /// A staged repair **withheld** because a record it would have to rewrite or pin cannot be
-    /// read — the upload's session record, or the `orphan:` mark at a position the move would
-    /// vacate — so it is never rewritten (ADR-0045). Nothing is written, the obligation stays
-    /// queued, the record is named NEEDS-HUMAN where it was met, and the pass does not certify,
-    /// as for [`Self::Staged`].
+    /// A repair **withheld** because a record it would have to rewrite or pin cannot be read, so
+    /// it is never rewritten (ADR-0045): for a staged repair the upload's session record, or the
+    /// `orphan:` mark at a position the move would vacate; for a committed one, which leaves such a
+    /// mark and records what it owes beside it, a settlement record the store refuses to return
+    /// ([`premark::held`]). Nothing is written, the obligation stays queued, the record is named
+    /// NEEDS-HUMAN where it was met, and the pass does not certify, as for [`Self::Staged`].
     Withheld,
 }
 
@@ -1026,6 +1034,24 @@ async fn assess(
             Assessment::Blocked
         });
     };
+    // Withheld before anything is rebuilt or written where a position the move would vacate holds
+    // a mark nobody can read and a settlement record the store refuses to return: a human clears
+    // the record, and a later pass makes the move ([`premark`]'s module doc).
+    let vacated: Vec<(DServerId, FragmentId)> = chosen
+        .iter()
+        .filter(|(index, dserver, _)| placement[*index] != *dserver)
+        .map(|&(index, _, _)| {
+            let frag = FragmentId {
+                chunk,
+                index: index as u16,
+            };
+            (placement[index], frag)
+        })
+        .collect();
+    if let Some(held) = premark::held(ctx.meta, &vacated).await? {
+        emit_repair_held(&held);
+        return Ok(Assessment::Withheld);
+    }
 
     Ok(Assessment::Repairable(Box::new(RepairPlan {
         target: Target::Committed(CommittedTarget {
@@ -1230,9 +1256,11 @@ enum RepairOutcome {
     /// A committed repair ([`premark`]) **stopped short of its adoption**, its reason with it: the
     /// pre-mark aged past `W_repoint` before the writes were authorized (`pre-mark-stale`), the D
     /// server refused a write at or past its deadline (`write-deadline-expired`) or could not
-    /// certify it landed in time (`write-unverified`), or the pre-mark or the adoption lost its
+    /// certify it landed in time (`write-unverified`), the pre-mark or the adoption lost its
     /// precondition while the object's root still held the generation the move was planned from
-    /// (`pre-mark-lost`, `adoption-lost`; [`lost`]). Nothing was adopted and the obligation
+    /// (`pre-mark-lost`, `adoption-lost`; [`lost`]), or the adoption was held over a settlement
+    /// record the store had come to refuse since the assessment (`adoption-held`;
+    /// [`premark::Adoption::Held`]). Nothing was adopted and the obligation
     /// stays queued — every fragment written to a new position under its pre-mark, one rebuilt
     /// in place on a position the placement still names. Unlike [`Self::Aborted`], a repair the
     /// pass still owes for a reason of its own, so the pass does not certify over it, and the
@@ -1398,9 +1426,9 @@ async fn repair_chunk(
     // The rest is the destination-pre-mark rule ([`premark`]): pre-mark, authorize, write, and
     // adopt in the commit that repoints the placement and drains the obligation. A crash at any
     // point leaves only collectable garbage — each written fragment under its pre-mark, or on a
-    // position the placement still names — never a torn chunk (`0005:277`), and no mark on a
-    // named position. A vacated mark the store refuses to return is settled after that commit, and
-    // a crash before then is the one exception ([`premark`]'s module doc).
+    // position the placement still names, and each vacated fragment under its mark or, where nobody
+    // can read the one there, its settlement record (`crate::vacated`) — never a torn chunk
+    // (`0005:277`), and no mark on a named position.
     let repoint = batch.delete(repair::repair_key(chunk_id));
     // PRE-MARK every destination before anything is written — a fragment rebuilt in place gets
     // none, and its position's stale mark, if any, is deleted instead. A lost precondition is a
@@ -1431,8 +1459,9 @@ async fn repair_chunk(
     }
     // ADOPT. Lost: a record or a mark the adoption pins moved under us, and each rebuilt fragment
     // stays under its pre-mark, or on a position the placement still names; the obligation stays
-    // queued for the next pass, and the pass does not certify over it ([`lost`]).
-    if premarked
+    // queued for the next pass, and the pass does not certify over it ([`lost`]). Held: the same,
+    // and the next assessment withholds the repair until a human clears the record.
+    let adoption = premarked
         .adopt(
             ctx.meta,
             ctx.clock,
@@ -1440,11 +1469,15 @@ async fn repair_chunk(
             &destinations,
             emit_vacated_mark_left,
         )
-        .await?
-    {
-        return Ok(RepairOutcome::Committed);
+        .await?;
+    match adoption {
+        premark::Adoption::Landed => Ok(RepairOutcome::Committed),
+        premark::Adoption::Lost => lost(ctx.meta, object, "adoption-lost").await,
+        premark::Adoption::Held(held) => {
+            emit_repair_held(&held);
+            Ok(RepairOutcome::Stopped("adoption-held"))
+        }
     }
-    lost(ctx.meta, object, "adoption-lost").await
 }
 
 /// What a committed repair answers when its pre-mark or its adoption lost its precondition —
@@ -1709,7 +1742,7 @@ fn emit_conflict(chunk: ChunkId) {
 /// line saying why), `unresolvable-chunk-map` (the move found its object's records unusable;
 /// that action's row names the object), or why a committed repair stopped short of its adoption
 /// ([`RepairOutcome::Stopped`]: `pre-mark-stale`, `write-deadline-expired`,
-/// `write-unverified`, `pre-mark-lost`, `adoption-lost`). Like
+/// `write-unverified`, `pre-mark-lost`, `adoption-lost`, `adoption-held`). Like
 /// [`emit_conflict`], this offsets the up-front [`emit_repaired`] increment — the
 /// obligation stays queued and the durability-plane success identity holds
 /// (`reconstruction_repaired − conflict − aborted − ceiling_refused`), so an aborted plan
@@ -1761,9 +1794,12 @@ fn emit_destination_passed_over(
     }
 }
 
-/// Emit the `orphan:` mark at a position a committed repair has just vacated that the store refused
-/// to return and the repair left ([`premark::MarkLeft`]) on the same seam: the chunk is repaired,
-/// and the mark is left as it is — NEEDS-HUMAN. The same action strings rebalance publishes.
+/// Emit the `orphan:` mark at a position a committed repair has just vacated that nobody could read
+/// and the repair left ([`premark::MarkLeft`]) on the same seam: the chunk is repaired, the mark is
+/// left as it is, and any bytes there are kept until it is settled. One the store still refuses
+/// waits for a human (NEEDS-HUMAN), and so does one whose settlement record does not decode, which is
+/// named by the record's key; one that may have changed since waits for a GC pass. The same action
+/// strings rebalance publishes.
 fn emit_vacated_mark_left(dserver: DServerId, frag: FragmentId, left: &premark::MarkLeft) {
     let chunk = wyrd_traits::chunk_hex(frag.chunk);
     let mark = object_name(&metadata::orphan_key(dserver, frag));
@@ -1783,10 +1819,43 @@ fn emit_vacated_mark_left(dserver: DServerId, frag: FragmentId, left: &premark::
             chunk = %chunk,
             mark = %mark,
             fault = %fault,
-            "a committed repair vacated a position and could not mark it afresh; GC may reclaim any \
-             bytes there inside their grace, or keep them for ever — NEEDS-HUMAN",
+            "a committed repair vacated a position and could not mark it afresh; any bytes there \
+             are kept until a GC pass has marked them; their grace is counted from the repair, so \
+             once it is over they may be reclaimed as soon as they are marked",
+        ),
+        premark::MarkLeft::Unrecorded(fault) => tracing::warn!(
+            target: "wyrd.custodian.reconstruction.audit",
+            action = "unreadable-vacated-record",
+            chunk = %chunk,
+            mark = %mark,
+            record = %object_name(&metadata::vacated_key(dserver, frag)),
+            fault = %fault,
+            "a committed repair vacated a position whose settlement record it cannot read; the \
+             record and the mark are left in place, no pass settles them, and any bytes there are \
+             kept until the record is repaired — NEEDS-HUMAN",
         ),
     }
+}
+
+/// Emit a committed repair **held** on the same seam, by the settlement record that holds it
+/// ([`premark::held`], [`premark::Adoption::Held`]) — NEEDS-HUMAN. The placement was not changed, the
+/// record and the mark beside it are left byte for byte, the obligation stays queued, and the pass
+/// does not certify. The action string every pass that meets such a record publishes, so one grep
+/// finds them all.
+fn emit_repair_held(held: &premark::Held) {
+    tracing::warn!(monotonic_counter.reconstruction_held_repairs = 1_u64);
+    tracing::warn!(
+        target: "wyrd.custodian.reconstruction.audit",
+        action = "unreadable-vacated-record",
+        chunk = %wyrd_traits::chunk_hex(held.frag.chunk),
+        mark = %object_name(&metadata::orphan_key(held.dserver, held.frag)),
+        record = %object_name(&metadata::vacated_key(held.dserver, held.frag)),
+        fault = %held.fault,
+        "reconstruction held a committed repair: it can read neither the orphan mark nor the \
+         settlement record at a position the repair would vacate; the placement still names the \
+         position, both records are left in place, and the obligation stays queued until the \
+         settlement record is cleared — NEEDS-HUMAN",
+    );
 }
 
 /// Emit a committed repair **refused at its assessment** on the same seam: every usable

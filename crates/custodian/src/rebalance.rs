@@ -494,8 +494,10 @@ enum EvacOutcome {
     Conflict,
     /// The move could not proceed — spread could not be preserved (no free distinct
     /// domain), or a fragment was missing / corrupt / off-fleet; nothing was committed.
-    /// Every cause here is **transient**: it clears when a domain frees up, a server
-    /// returns to the fleet view, or the fragment is reconstructed.
+    /// Every cause here but one is **transient**: it clears when a domain frees up, a server
+    /// returns to the fleet view, or the fragment is reconstructed. The one that waits for a human
+    /// is a move held over a settlement record the store refuses to return, which is named where it
+    /// is met ([`emit_move_held`]).
     Aborted,
     /// The repoint would have crossed the backend value ceiling
     /// ([`metadata::flat_value_ceiling_crossed`]), so it was refused before anything at all
@@ -562,6 +564,25 @@ async fn evacuate_chunk(
     else {
         return Ok(EvacOutcome::Aborted);
     };
+    // Held before anything is copied where a position the move would vacate holds a mark nobody can
+    // read and a settlement record the store refuses to return: a human clears the record, and a
+    // later pass makes the move ([`premark`]'s module doc). None of the fragments is moved in place:
+    // the pool holds no draining server.
+    let vacated: Vec<(DServerId, FragmentId)> = plan
+        .evac
+        .iter()
+        .map(|&index| {
+            let frag = FragmentId {
+                chunk: plan.chunk_id,
+                index: index as u16,
+            };
+            (plan.placement[index], frag)
+        })
+        .collect();
+    if let Some(held) = premark::held(ctx.meta, &vacated).await? {
+        emit_move_held(&held);
+        return Ok(EvacOutcome::Aborted);
+    }
 
     // Resolve every fragment this move would copy — its source and target stores, and its
     // intact bytes — WITHOUT writing any of them yet.
@@ -668,9 +689,9 @@ async fn evacuate_chunk(
 
     // The rest is the destination-pre-mark rule ([`premark`]): pre-mark, authorize, copy, and
     // adopt in the commit that repoints the placement. A crash at any point leaves only
-    // collectable garbage — each copy under its pre-mark — never a torn chunk (`0005:298-299`). A
-    // vacated mark the store refuses to return is settled after that commit, and a crash before then
-    // is the one exception ([`premark`]'s module doc).
+    // collectable garbage — each copy under its pre-mark, and each vacated fragment under its mark
+    // or, where nobody can read the one there, its settlement record (`crate::vacated`) — never a
+    // torn chunk (`0005:298-299`).
     //
     // deferred: #682 — the seeded Tier-0 DST property for this move's interleavings (pre-mark,
     // copy and adoption against GC and a supersede); until it lands they are scripted in this
@@ -701,8 +722,9 @@ async fn evacuate_chunk(
         return Ok(EvacOutcome::Aborted);
     }
     // ADOPT. Lost: the placement moved under us, and each copy stays under its pre-mark, which
-    // GC reclaims after grace; the drain is re-assessed next pass.
-    if !premarked
+    // GC reclaims after grace; the drain is re-assessed next pass. Held: the same, and the next pass
+    // holds the move before it copies anything, until a human clears the record.
+    let adoption = premarked
         .adopt(
             ctx.meta,
             ctx.clock,
@@ -710,9 +732,15 @@ async fn evacuate_chunk(
             &destinations,
             emit_vacated_mark_left,
         )
-        .await?
-    {
-        return Ok(EvacOutcome::Conflict);
+        .await?;
+    match adoption {
+        premark::Adoption::Landed => {}
+        premark::Adoption::Lost => return Ok(EvacOutcome::Conflict),
+        premark::Adoption::Held(held) => {
+            emit_move_held(&held);
+            emit_move_aborted(plan.chunk_id, "adoption-held");
+            return Ok(EvacOutcome::Aborted);
+        }
     }
     emit_evacuated(plan.chunk_id, destinations.len());
     Ok(EvacOutcome::Committed)
@@ -896,9 +924,12 @@ fn emit_destination_passed_over(
     }
 }
 
-/// Emit the `orphan:` mark at a position an evacuation has just vacated that the store refused to
-/// return and the evacuation left ([`premark::MarkLeft`]) on the same seam: the fragment has moved,
-/// and the mark is left as it is — NEEDS-HUMAN. The same action strings reconstruction publishes.
+/// Emit the `orphan:` mark at a position an evacuation has just vacated that nobody could read and
+/// the evacuation left ([`premark::MarkLeft`]) on the same seam: the fragment has moved, the mark is
+/// left as it is, and the vacated bytes are kept until it is settled. One the store still refuses
+/// waits for a human (NEEDS-HUMAN), and so does one whose settlement record does not decode, which is
+/// named by the record's key; one that may have changed since waits for a GC pass. The same action
+/// strings reconstruction publishes.
 fn emit_vacated_mark_left(dserver: DServerId, frag: FragmentId, left: &premark::MarkLeft) {
     let chunk = wyrd_traits::chunk_hex(frag.chunk);
     let mark = crate::gc::object_name(&crate::gc::orphan_key(dserver, frag));
@@ -918,17 +949,50 @@ fn emit_vacated_mark_left(dserver: DServerId, frag: FragmentId, left: &premark::
             chunk = %chunk,
             mark = %mark,
             fault = %fault,
-            "an evacuation vacated a position and could not mark it afresh; GC may reclaim the \
-             vacated bytes inside their grace, or keep them for ever — NEEDS-HUMAN",
+            "an evacuation vacated a position and could not mark it afresh; the vacated bytes are \
+             kept until a GC pass has marked them; their grace is counted from the move, so once it \
+             is over they may be reclaimed as soon as they are marked",
+        ),
+        premark::MarkLeft::Unrecorded(fault) => tracing::warn!(
+            target: "wyrd.custodian.rebalance.audit",
+            action = "unreadable-vacated-record",
+            chunk = %chunk,
+            mark = %mark,
+            record = %crate::gc::object_name(&metadata::vacated_key(dserver, frag)),
+            fault = %fault,
+            "an evacuation vacated a position whose settlement record it cannot read; the record \
+             and the mark are left in place, no pass settles them, and the vacated bytes are kept \
+             until the record is repaired — NEEDS-HUMAN",
         ),
     }
 }
 
+/// Emit an evacuation **held** on the same seam, by the settlement record that holds it
+/// ([`premark::held`], [`premark::Adoption::Held`]) — NEEDS-HUMAN. The placement was not changed, the
+/// record and the mark beside it are left byte for byte, and the drain does not certify. The action
+/// string every pass that meets such a record publishes, so one grep finds them all.
+fn emit_move_held(held: &premark::Held) {
+    tracing::warn!(monotonic_counter.rebalance_held_moves = 1_u64);
+    tracing::warn!(
+        target: "wyrd.custodian.rebalance.audit",
+        action = "unreadable-vacated-record",
+        chunk = %wyrd_traits::chunk_hex(held.frag.chunk),
+        mark = %crate::gc::object_name(&crate::gc::orphan_key(held.dserver, held.frag)),
+        record = %crate::gc::object_name(&metadata::vacated_key(held.dserver, held.frag)),
+        fault = %held.fault,
+        "rebalance held an evacuation: it can read neither the orphan mark nor the settlement \
+         record at a position the move would vacate; the fragment stays on the draining server, \
+         both records are left in place, and the drain waits until the settlement record is \
+         cleared — NEEDS-HUMAN",
+    );
+}
+
 /// Emit why an evacuation stopped after pre-marking its destinations and before adopting them
-/// on the same seam: its pre-mark aged past `W_repoint` before the
-/// copies were authorized (`pre-mark-stale`), or the D server refused a copy past its deadline
-/// (`write-deadline-expired`) or could not certify it landed in time (`write-unverified`).
-/// Every copy it wrote stays under its pre-mark, and the drain does not certify.
+/// on the same seam: its pre-mark aged past `W_repoint` before the copies were authorized
+/// (`pre-mark-stale`), the D server refused a copy past its deadline (`write-deadline-expired`) or
+/// could not certify it landed in time (`write-unverified`), or the adoption was held
+/// (`adoption-held`, [`emit_move_held`]). Every copy it wrote stays under its pre-mark, and the
+/// drain does not certify.
 fn emit_move_aborted(chunk: ChunkId, reason: &'static str) {
     tracing::info!(
         target: "wyrd.custodian.rebalance.audit",
