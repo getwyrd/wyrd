@@ -9391,17 +9391,34 @@ mod lap_rows {
 }
 
 // ---- property 25: a committed move races the writer that replaces or clears the mark it vacates,
-//      which the store refused to return to it (#1281) ----
+//      which nobody could read when the move did (#1281, #1311) ----
 //
-// A move marks the position it vacates under a precondition on the mark it read there. A mark the
-// store refuses to return gives no bytes for one, so the move lands without it, and then reads the
-// mark again and writes the position's own in a commit after. Whenever another writer replaces or
-// clears the refused mark, the vacated fragment must end under a mark as young as the move, so GC
-// keeps it for its whole grace and then reclaims it — unless the mark was still refused when the
-// move last read it, and the move named it. A second mover may take the fragment back to the
-// position between the two commits: no mark may then stand there, since the placement names it. Until
-// that mover lands its own pre-mark stands there, and lands it only as written, so the first move
-// must leave it byte for byte.
+// A move marks the position it vacates under a precondition on the mark it read there. No writer
+// replaces a mark nobody can read, so over one that the store refuses to return, or that does not
+// decode, the move records in the commit that lands it that the mark is owed, and then reads the mark
+// again and writes the position's own in a commit after. A refused one gives no bytes for the
+// precondition either, so the move lands though it changes; over the other the move loses if it
+// does. Whenever another writer replaces or clears the mark, GC must keep the vacated fragment for
+// its whole grace, counted from the move, and then reclaim it, and nothing the move recorded may be
+// left. That holds however the move's pass ends:
+//
+// - it goes on to its second commit, or finds the mark still unreadable;
+// - it STOPS anywhere, between the two commits among them: a commit already sent still lands;
+// - and while a GC pass overlaps it, from before the move lands to after the mark is settled. The
+//   two commits are a read apart, too close for a pass to judge the position in between, so the
+//   store's answer that the move landed may come LATE, as a slow network's does.
+//
+// What the move records is the evidence only if it can pin the record already there. A custodian
+// older than the record may have left one at the position, though none may run on such a store, and
+// the store may refuse to return that too: the move then has nothing to require, and must not be made
+// while it is there.
+//
+// A second mover may take the fragment back to the position between the two commits: no mark may then
+// stand there, since the placement names it, and GC never deletes it. Until that mover lands its own
+// pre-mark stands there, and lands it only as written, so the first move must leave it byte for
+// byte.
+//
+// Every GC pass here runs under the deployed `ExpiredPendingPolicy::Defer`.
 mod vacated_rows {
     use super::lap_rows::refuse_oversized;
     use super::*;
@@ -9417,12 +9434,15 @@ mod vacated_rows {
     const GRACE: u64 = 60_000;
     /// What the writers' starts are drawn in: half a hop of the simulated store.
     const HALF_HOP: Duration = Duration::from_micros(500);
-    /// How far into the move's pass the refused mark changes, in half hops: past the pass's end. The
-    /// coverage leg proves that every landing between is reached.
+    /// How far into the move's pass the unreadable mark changes, in half hops: past the pass's end.
+    /// The coverage leg proves that every landing between is reached.
     const SPAN: u32 = 48;
-    /// How long the store's answer that the move landed may take to reach it, in half hops, while a
-    /// second mover is at work: past the second mover's whole move.
-    const RIVAL_SPAN: u32 = 16;
+    /// How long the store's answer that the move landed may take to reach it, in half hops: past a
+    /// second mover's whole move, and past a GC pass from its reading of the placements to its swap.
+    /// The coverage leg proves both.
+    const ANSWER: u32 = 32;
+    /// How long a commit already sent may take to land once its pass has stopped, in half hops.
+    const LANDS: u32 = 8;
     /// The server the move vacates, gone from its view, and the fragment left there.
     const VACATED: u16 = 1;
 
@@ -9430,7 +9450,31 @@ mod vacated_rows {
         orphan_key(DServerId::from(VACATED), frag(VACATED))
     }
 
-    /// What another writer makes of the refused mark.
+    /// The key of the position's settlement record, spelled out: a persisted format.
+    fn record() -> Vec<u8> {
+        let frag = frag(VACATED);
+        format!("vacated:{VACATED}:{}:{}", frag.chunk, frag.index).into_bytes()
+    }
+
+    /// Why nobody can read the mark at the position the move vacates.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Damage {
+        /// The store refuses to return it: the move lands whatever becomes of it.
+        Refused,
+        /// It is none of the three shapes: the move requires its exact bytes.
+        Undecodable,
+    }
+
+    impl Damage {
+        fn mark(self) -> Bytes {
+            match self {
+                Self::Refused => Bytes::from(vec![b'x'; MAX_VALUE_BYTES + 1]),
+                Self::Undecodable => Bytes::from("no mark"),
+            }
+        }
+    }
+
+    /// What another writer makes of the unreadable mark.
     #[derive(Clone, Copy, Debug)]
     enum Change {
         /// A mark whose grace ran out long ago stands in its place.
@@ -9450,27 +9494,51 @@ mod vacated_rows {
         /// The other writer's change of the mark landed.
         Changed,
         /// The move's own mark, in a commit after it landed.
-        Marked { landed: bool },
+        Marked {
+            landed: bool,
+        },
         /// The second mover landed: the placement names the position again.
         NamedAgain,
+        /// The move's pass stopped before its end.
+        Stopped,
+        /// The overlapping GC pass began, settled the position under a mark of its own, sent its
+        /// swap of the mark there to `reclaiming`, and ended.
+        GcBegan,
+        GcMarked,
+        GcSwapped {
+            landed: bool,
+        },
+        GcEnded,
     }
 
     type Log = Arc<Mutex<Vec<Did>>>;
 
+    /// Whose pass a [`Handle`] serves.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum By {
+        Move,
+        Gc,
+    }
+
     /// A pass's handle on the store: it returns no value past the ceiling, and logs what the pass
-    /// does to the vacated position. Instance state only (ADR-0035).
+    /// does to the vacated position. A commit is a task of its own, so one already sent lands though
+    /// its pass has stopped. Instance state only (ADR-0035).
     struct Handle {
         store: Arc<SimTikvMetadataStore>,
         log: Log,
+        by: By,
         /// How long the answer that the move landed takes, in half hops.
         answer: u32,
+        /// The subscriber around the whole run, which holds the spans the simulator parents a new
+        /// task to; the one that captures a pass's audit does not.
+        outside: Dispatch,
     }
 
     #[async_trait]
     impl MetadataStore for Handle {
         async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
             let found = self.store.get(key).await?;
-            if key == position() {
+            if key == position() && self.by == By::Move {
                 let mut log = self.log.lock().unwrap();
                 log.push(Did::ReadMark);
                 if found == Some(rival_premark()) {
@@ -9498,18 +9566,31 @@ mod vacated_rows {
 
         async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
             let adopts = rewrites_placement(&batch);
-            let marks = batch.puts.iter().any(|(key, _)| *key == position());
-            let outcome = self.store.commit(batch).await?;
-            let landed = outcome == CommitOutcome::Committed;
-            if adopts && landed {
-                self.log.lock().unwrap().push(Did::Adopted);
-                if self.answer > 0 {
-                    madsim::time::sleep(HALF_HOP * self.answer).await;
-                }
-            } else if marks && !adopts {
-                self.log.lock().unwrap().push(Did::Marked { landed });
+            let mark = batch.puts.iter().find(|(key, _)| *key == position());
+            let marks = mark.is_some();
+            let swaps = mark.is_some_and(|(_, mark)| {
+                decode_orphan_mark(mark).is_ok_and(|mark| mark.is_reclaiming())
+            });
+            let (store, log, by) = (Arc::clone(&self.store), Arc::clone(&self.log), self.by);
+            let commit = async move {
+                let outcome = store.commit(batch).await?;
+                let landed = outcome == CommitOutcome::Committed;
+                let did = match by {
+                    By::Move if adopts => landed.then_some(Did::Adopted),
+                    By::Move => marks.then_some(Did::Marked { landed }),
+                    By::Gc if swaps => Some(Did::GcSwapped { landed }),
+                    By::Gc => (marks && landed).then_some(Did::GcMarked),
+                };
+                log.lock().unwrap().extend(did);
+                Ok(outcome)
+            };
+            let sent =
+                tracing::dispatcher::with_default(&self.outside, || madsim::task::spawn(commit));
+            let outcome = sent.await.expect("the commit's task ends");
+            if adopts && self.answer > 0 && matches!(outcome, Ok(CommitOutcome::Committed)) {
+                madsim::time::sleep(HALF_HOP * self.answer).await;
             }
-            Ok(outcome)
+            outcome
         }
     }
 
@@ -9523,30 +9604,39 @@ mod vacated_rows {
         encode_orphan_mark(&OrphanMark::legacy(NOW))
     }
 
-    /// The other writer: `change` the refused mark, if it still stands, `at` half hops from now.
-    async fn change_mark(store: Arc<SimTikvMetadataStore>, log: Log, change: Change, at: u32) {
+    /// The other writer: `change` the unreadable `mark`, and clear any record beside it, `at` half
+    /// hops from now.
+    async fn change_mark(
+        store: Arc<SimTikvMetadataStore>,
+        log: Log,
+        mark: Bytes,
+        change: Change,
+        at: u32,
+        stray: bool,
+    ) {
         // Zero means now (see `RESTORE_NEMESIS_SPAN`).
         if at > 0 {
             madsim::time::sleep(HALF_HOP * at).await;
         }
-        let batch = WriteBatch::new().require(position(), refused_mark());
+        let batch = WriteBatch::new().require(position(), mark);
         let batch = match change {
             Change::Replaced => batch.put(position(), encode_orphan_mark(&OrphanMark::legacy(1))),
             Change::Cleared => batch.delete(position()),
         };
-        assert_eq!(store.commit(batch).await.unwrap(), CommitOutcome::Committed);
+        let batch = if stray { batch.delete(record()) } else { batch };
+        // No writer replaces the mark, but the move's commit may hold its key while it lands.
+        while store.commit(batch.clone()).await.unwrap() == CommitOutcome::Conflict {
+            madsim::time::sleep(HALF_HOP).await;
+        }
         log.lock().unwrap().push(Did::Changed);
     }
 
-    fn refused_mark() -> Bytes {
-        Bytes::from(vec![b'x'; MAX_VALUE_BYTES + 1])
-    }
-
     /// The second mover: as soon as it sees the first one's placement, take the fragment back to the
-    /// vacated position by the pre-mark rule — pre-mark it, then place it there and delete the
-    /// pre-mark in one commit — and give up if the pre-mark loses, or the position's mark is one no
-    /// mover replaces. Once the pre-mark stands the placement lands: the first mover, the only other
-    /// writer here by then, leaves it byte for byte.
+    /// vacated position by the pre-mark rule — pre-mark it, deleting what the first one recorded as
+    /// owed there, then place it there and delete the pre-mark in one commit — and give up if the
+    /// first never lands, the pre-mark loses, or the position's mark is one no mover replaces. Once
+    /// the pre-mark stands the placement lands: the first mover and GC, the only other writers here
+    /// by then, leave it byte for byte.
     async fn move_back(store: Arc<SimTikvMetadataStore>, log: Log, before: Bytes) {
         let root = inode_key(INODE);
         let mut moved = before.clone();
@@ -9556,15 +9646,19 @@ mod vacated_rows {
             }
             moved = store.get(&root).await.unwrap().expect("the root");
         }
-        assert_ne!(moved, before, "the first move landed");
+        if moved == before {
+            return;
+        }
         let pins = WriteBatch::new().require(root.clone(), moved.clone());
         let pins = match store.get(&position()).await.unwrap() {
             None => pins.require_absent(position()),
-            Some(mark) if decode_orphan_mark(&mark).is_ok() => pins.require(position(), mark),
+            Some(mark) if decode_orphan_mark(&mark).is_ok_and(|mark| !mark.is_reclaiming()) => {
+                pins.require(position(), mark)
+            }
             Some(_) => return,
         };
         let premark = rival_premark();
-        let premarked = pins.put(position(), premark.clone());
+        let premarked = pins.put(position(), premark.clone()).delete(record());
         if store.commit(premarked).await.unwrap() == CommitOutcome::Conflict {
             return;
         }
@@ -9574,7 +9668,7 @@ mod vacated_rows {
         assert_eq!(
             stands,
             Some(premark.clone()),
-            "the first mover overwrote the second's pre-mark"
+            "another writer overwrote the second mover's pre-mark"
         );
         let was: InodeRecord = metadata::decode(&moved).unwrap();
         let back = InodeRecord {
@@ -9597,6 +9691,24 @@ mod vacated_rows {
         log.lock().unwrap().push(Did::NamedAgain);
     }
 
+    /// What else is at work, or goes wrong, around the move and the change of the mark: each instant
+    /// in half hops from the run's start.
+    #[derive(Clone, Copy, Debug, Default)]
+    struct Around {
+        /// How long the move waits to hear that it landed: what the others may fall in, between its
+        /// two commits.
+        answer: u32,
+        /// A second mover is at work.
+        rival: bool,
+        /// The move's pass stops then, if it has not ended.
+        stops: Option<u32>,
+        /// A GC pass over the whole fleet begins then.
+        gc: Option<u32>,
+        /// An older custodian's settlement record stands at the position, and the store refuses to
+        /// return it. The writer that changes the mark clears it.
+        stray: bool,
+    }
+
     /// Where a run's schedule fell, as the log shows it.
     #[derive(Clone, Copy, Debug, Default)]
     struct Reached {
@@ -9612,13 +9724,26 @@ mod vacated_rows {
         met_premark: bool,
         /// The second mover landed after the mark had changed.
         named_again: bool,
+        /// The pass stopped after the move landed, with the mark changed and not settled.
+        stopped_between: bool,
+        /// The move lost to the change of a mark it could require.
+        lost: bool,
+        /// The move was held, for a record that nobody could read stood beside such a mark.
+        held: bool,
+        /// A GC pass began before the move landed.
+        gc_early: bool,
+        /// Between the move's two commits, a GC pass settled the position itself.
+        gc_settled: bool,
+        /// …and, having read the ledger once the mark was old and past its grace, went on to send its
+        /// swap of that old mark, which lost.
+        gc_swapped: bool,
     }
 
-    /// One move off server 1, whose mark the store refuses, against `change` landing about
-    /// `changed_at` half hops in and, if there is a `rival`, a second mover at work while the first
-    /// waits that long to hear it landed. Asserts the property and says what the schedule reached.
-    async fn race(change: Change, changed_at: u32, rival: Option<u32>) -> Reached {
-        let at = format!("{change:?} at {changed_at}, rival {rival:?}");
+    /// One move off server 1, whose mark is damaged, against `change` landing about `changed_at` half
+    /// hops in, with whatever is `around` them. Asserts the property and says what the schedule
+    /// reached.
+    async fn race(damage: Damage, change: Change, changed_at: u32, around: Around) -> Reached {
+        let at = format!("{damage:?}, {change:?} at {changed_at}, {around:?}");
         let clock = ManualClock::new(NOW);
         let d = servers_on(&clock);
         let store = Arc::new(SimTikvMetadataStore::new());
@@ -9627,8 +9752,13 @@ mod vacated_rows {
         // Certified long ago, so GC's gate is open and the pass's cleanup leg walks nothing.
         let marker = Marker::new(None, 0).expect("generation none is a marker's");
         let seeded = WriteBatch::new()
-            .put(position(), refused_mark())
+            .put(position(), damage.mark())
             .put(MARKER_KEY.to_vec(), marker.encode());
+        let seeded = if around.stray {
+            seeded.put(record(), Damage::Refused.mark())
+        } else {
+            seeded
+        };
         assert_eq!(
             store.commit(seeded).await.unwrap(),
             CommitOutcome::Committed
@@ -9638,17 +9768,22 @@ mod vacated_rows {
             .unwrap();
 
         let log = Log::default();
-        let changed = change_mark(Arc::clone(&store), Arc::clone(&log), change, changed_at);
+        let (writes, logs) = (Arc::clone(&store), Arc::clone(&log));
+        let stray = around.stray;
+        let changed = change_mark(writes, logs, damage.mark(), change, changed_at, stray);
         let mut writers = vec![madsim::task::spawn(changed)];
-        if rival.is_some() {
+        if around.rival {
             let back = move_back(Arc::clone(&store), Arc::clone(&log), before);
             writers.push(madsim::task::spawn(back));
         }
-        let meta = Handle {
+        let handle = |by| Handle {
             store: Arc::clone(&store),
             log: Arc::clone(&log),
-            answer: rival.unwrap_or_default(),
+            by,
+            answer: around.answer,
+            outside: tracing::dispatcher::get_default(Dispatch::clone),
         };
+        let (meta, gc_meta) = (handle(By::Move), handle(By::Gc));
         let audit = AuditCapture::default();
         let coord = MemCoordination::new();
         let (zone, custodian) = elect(&coord, "zone-vacated-mark").await;
@@ -9663,16 +9798,39 @@ mod vacated_rows {
             operator_fleet_size: fleet.len(),
             tombstone: wyrd_custodian::Tombstone::Retain,
         };
-        let moved = reconcile_step(&zone, &custodian, None, None, Some(&ctx), None, None, NOW)
-            .with_subscriber(Dispatch::new(
-                tracing_subscriber::registry().with(audit.clone()),
-            ))
-            .await;
-        assert_eq!(
-            moved.unwrap(),
-            Reconciled::Changed,
-            "the move landed ({at})"
-        );
+        let whole: [(DServerId, &dyn ChunkStore); 4] =
+            [(0, &d[0]), (1, &d[1]), (2, &d[2]), (3, &d[3])];
+        let gc = GcContext {
+            meta: &gc_meta,
+            fleet: &whole,
+            grace_window_millis: GRACE,
+            expired_pending: ExpiredPendingPolicy::Defer,
+        };
+        let did = |did| log.lock().unwrap().push(did);
+        let moving = async {
+            let pass = reconcile_step(&zone, &custodian, None, None, Some(&ctx), None, None, NOW)
+                .with_subscriber(Dispatch::new(
+                    tracing_subscriber::registry().with(audit.clone()),
+                ));
+            // Past the end of any pass, unless it is to stop.
+            let stops = around.stops.unwrap_or(100 * SPAN);
+            let ended = madsim::time::timeout(HALF_HOP * stops, pass).await.ok();
+            if ended.is_none() {
+                did(Did::Stopped);
+                madsim::time::sleep(HALF_HOP * LANDS).await;
+            }
+            ended
+        };
+        let collecting = async {
+            let Some(begins) = around.gc else { return };
+            madsim::time::sleep(HALF_HOP * begins).await;
+            did(Did::GcBegan);
+            reconcile_step(&zone, &custodian, Some(&gc), None, None, None, None, NOW)
+                .await
+                .expect("the GC pass never fails");
+            did(Did::GcEnded);
+        };
+        let (ended, ()) = futures_util::future::join(moving, collecting).await;
         for writer in writers {
             writer.await.expect("a writer ends");
         }
@@ -9680,93 +9838,216 @@ mod vacated_rows {
         let log = log.lock().unwrap().clone();
         let at = format!("{at}: {log:?}");
         let last = |did: Did| log.iter().rposition(|event| *event == did);
-        let adopted = last(Did::Adopted).expect("the move landed");
+        let adopted = last(Did::Adopted);
         let changed = last(Did::Changed).expect("the mark changed");
         let first_read = log.iter().position(|did| *did == Did::ReadMark);
-        let read = last(Did::ReadMark).expect("the move read the mark");
-        let action = |action: &str| {
-            let lines = audit.lines.lock().unwrap();
-            let named = lines.iter().filter(|line| {
-                line.get("action").map(String::as_str) == Some(action)
-                    && line.get("mark").map(String::as_bytes) == Some(&position()[..])
-            });
-            named.count()
-        };
+        let read = last(Did::ReadMark);
         // Only a change that came after the move, and after its last read, may be left as it is.
-        let left = changed > read && changed > adopted;
-        let named_left = action("unreadable-vacated-mark");
-        assert_eq!(named_left, usize::from(left), "named if left ({at})");
-        assert_eq!(action("unsettled-vacated-mark"), 0, "settled ({at})");
-
+        let left = Some(changed) > read && Some(changed) > adopted;
         let placement = read_inode(&*store).await.chunk_map.as_flat().unwrap()[0]
             .placement
             .clone();
         let named = placement[usize::from(VACATED)] == DServerId::from(VACATED);
-        let mark = store.get(&position()).await.unwrap();
-        if named {
-            assert_eq!(mark, None, "a named position is marked ({at})");
-        } else if !left {
-            let mark = decode_orphan_mark(&mark.expect("a vacated position is marked"));
-            let mark = mark.expect("one of the three shapes");
+        let as_young = |mark: Option<Bytes>| {
+            let mark = mark.unwrap_or_else(|| panic!("a vacated position has no mark ({at})"));
+            let mark = decode_orphan_mark(&mark).expect("one of the three shapes");
             assert_eq!(mark.orphaned_at_millis(), NOW, "an older mark ({at})");
-        }
-        if !left {
-            // A mark as young as the move costs the fragment nothing inside its grace, and nothing
-            // keeps it after. A named one stays.
-            for (now, held) in [(NOW + GRACE - 1, true), (NOW + GRACE + 1, named)] {
-                let fleet: [(DServerId, &dyn ChunkStore); 4] =
-                    [(0, &d[0]), (1, &d[1]), (2, &d[2]), (3, &d[3])];
-                let gc = GcContext {
-                    meta: &meta,
-                    fleet: &fleet,
-                    grace_window_millis: GRACE,
-                    expired_pending: ExpiredPendingPolicy::Defer,
+        };
+        let ended = ended.map(|answer| answer.expect("the move's pass never fails"));
+        let held = {
+            let lines = audit.lines.lock().unwrap();
+            let action = |line: &BTreeMap<String, String>| line.get("action").cloned();
+            lines
+                .iter()
+                .any(|line| action(line).as_deref() == Some("unreadable-vacated-record"))
+        };
+        assert!(!held || around.stray && adopted.is_none(), "{at}");
+        if let Some(answer) = ended {
+            // The move lands, unless it was held or the mark it requires changed under it.
+            let lands = !held
+                && match damage {
+                    Damage::Refused => true,
+                    Damage::Undecodable => adopted.is_some(),
                 };
-                let swept =
-                    reconcile_step(&zone, &custodian, Some(&gc), None, None, None, None, now);
-                swept.await.expect("the GC pass never fails");
-                let kept = d[usize::from(VACATED)].get_fragment(frag(VACATED)).await;
-                assert_eq!(kept.unwrap().is_some(), held, "GC at {now} ({at})");
+            let expected = if lands {
+                Reconciled::Changed
+            } else {
+                Reconciled::Blocked
+            };
+            assert_eq!(answer, expected, "{at}");
+            let action = |action: &str| {
+                let lines = audit.lines.lock().unwrap();
+                let named = lines.iter().filter(|line| {
+                    line.get("action").map(String::as_str) == Some(action)
+                        && line.get("mark").map(String::as_bytes) == Some(&position()[..])
+                });
+                named.count()
+            };
+            // One that does not decode is GC's to name, as at any other position.
+            let named_left = action("unreadable-vacated-mark");
+            let names = left && damage == Damage::Refused && !held;
+            assert_eq!(named_left, usize::from(names), "named if left ({at})");
+            assert_eq!(action("unsettled-vacated-mark"), 0, "settled ({at})");
+            // By the move itself, whatever pass comes next.
+            if !left && !named {
+                as_young(store.get(&position()).await.unwrap());
             }
         }
+
+        // Whoever settles it, the position ends under a mark as young as the move, which costs the
+        // fragment nothing inside its grace, and nothing keeps the fragment after; or under none,
+        // where a placement names it, and the fragment stays. The first pass comes at once.
+        for (now, held) in [
+            (NOW, true),
+            (NOW + GRACE - 1, true),
+            (NOW + GRACE + 1, named),
+        ] {
+            let kept = d[usize::from(VACATED)].get_fragment(frag(VACATED)).await;
+            assert!(kept.unwrap().is_some(), "gone before GC at {now} ({at})");
+            let swept = reconcile_step(&zone, &custodian, Some(&gc), None, None, None, None, now);
+            swept.await.expect("the GC pass never fails");
+            let kept = d[usize::from(VACATED)].get_fragment(frag(VACATED)).await;
+            assert_eq!(kept.unwrap().is_some(), held, "GC at {now} ({at})");
+            let mark = store.get(&position()).await.unwrap();
+            if !named && held {
+                as_young(mark);
+            } else if adopted.is_some() {
+                assert_eq!(mark, None, "a named or reclaimed position is marked ({at})");
+            }
+        }
+        let recorded = store.get(&record()).await.unwrap();
+        assert_eq!(recorded, None, "what the move recorded is left ({at})");
+
+        let landed = last(Did::Marked { landed: true });
+        let (stopped, gc) = (last(Did::Stopped), last(Did::GcBegan));
+        let (settled, swap) = (last(Did::GcMarked), last(Did::GcSwapped { landed: false }));
         Reached {
-            under_the_move: first_read < Some(changed) && changed < adopted,
-            after_the_move: adopted < changed && changed < read,
+            under_the_move: first_read < Some(changed) && Some(changed) < adopted,
+            after_the_move: adopted < Some(changed) && Some(changed) < read,
             left,
             beaten: log.contains(&Did::Marked { landed: false }),
             met_premark: log.contains(&Did::MetPremark),
             named_again: last(Did::NamedAgain) > Some(changed),
+            stopped_between: adopted.is_some()
+                && stopped > adopted
+                && stopped > Some(changed)
+                && landed.is_none(),
+            lost: ended.is_some() && adopted.is_none() && !held,
+            held,
+            gc_early: gc.is_some() && gc < adopted,
+            gc_settled: adopted.is_some() && settled > adopted && settled < read,
+            gc_swapped: adopted.is_some() && swap > adopted && swap < read,
         }
     }
 
-    /// The campaign leg: the seed draws what becomes of the refused mark, when, and whether a second
-    /// mover takes the fragment back, with how long the first waits to hear it landed.
-    pub(super) async fn prop_a_refused_vacated_mark_never_costs_the_grace(rng: &mut ChaCha8Rng) {
-        let change = if rng.next_u32().is_multiple_of(2) {
+    /// The campaign leg: the seed draws why the mark cannot be read, what becomes of it, when, and
+    /// what is around the move, each drawn on its own: how long the move waits to hear it landed; a
+    /// second mover that takes the fragment back; an instant the move's pass stops; one a GC pass
+    /// begins; and a record nobody can read, from an older custodian, at the position.
+    pub(super) async fn prop_an_unreadable_vacated_mark_never_costs_the_grace(
+        rng: &mut ChaCha8Rng,
+    ) {
+        let mut either = || rng.next_u32().is_multiple_of(2);
+        let damage = if either() {
+            Damage::Refused
+        } else {
+            Damage::Undecodable
+        };
+        let change = if either() {
             Change::Replaced
         } else {
             Change::Cleared
         };
+        let rival = either();
         let changed_at = rng.next_u32() % SPAN;
-        let rival = rng.next_u32() % (2 * RIVAL_SPAN);
-        race(change, changed_at, (rival < RIVAL_SPAN).then_some(rival)).await;
+        // Half of the time, an instant within `span`.
+        let mut within = |span: u32| {
+            let drawn = rng.next_u32() % (2 * span);
+            (drawn < span).then_some(drawn)
+        };
+        let around = Around {
+            answer: within(ANSWER).unwrap_or_default(),
+            rival,
+            stops: within(SPAN),
+            gc: within(SPAN),
+            stray: rng.next_u32().is_multiple_of(4),
+        };
+        race(damage, change, changed_at, around).await;
     }
 
     /// **Every schedule the property is about is genuinely REACHED**: the mark changes under the
-    /// move, between the move and its second read, and after that read; and the second mover lands,
-    /// beats the move's own mark, and has its pre-mark read by the move. Walks the change over the
-    /// whole pass, then, wherever it fell under the move, a second mover and the first one's wait
-    /// beside it, asserting the property at every point.
-    pub(super) async fn prop_a_refused_vacated_mark_race_reaches_every_schedule() {
+    /// move, between the move and its second read, and after that read; the second mover lands, beats
+    /// the move's own mark, and has its pre-mark read by the move; the pass stops between the move's
+    /// two commits; the move loses to the change of a mark it could require; the move is held over a
+    /// record nobody can read, whose clearing lets it go on in another run; and between the two
+    /// commits a GC pass settles the position itself, and one sends its swap of an old mark there as
+    /// well, whether that pass began before the move landed or after. Asserts the property at every
+    /// point it walks:
+    ///
+    /// - the change, over the whole pass; and wherever it fell under the move, a second mover and the
+    ///   first one's wait beside it;
+    /// - for the first change under the move, one of a mark that does not decode, and the instant the
+    ///   pass stops;
+    /// - the instant a GC pass begins, while the move waits to hear that it landed. For the first
+    ///   change under the move, the pass finds the changed mark wherever it begins; for one early or
+    ///   late in that wait, the pass can find the mark unreadable where it reads the ledger and
+    ///   changed where it settles the position.
+    pub(super) async fn prop_an_unreadable_vacated_mark_race_reaches_every_schedule() {
+        /// The step of the walks over a stop and over a GC pass: finer than any stretch they are to
+        /// land in. The campaign leg draws every instant.
+        const EVERY: usize = 3;
+        /// The longest a second mover's whole move makes the first one wait.
+        const RIVAL: u32 = 16;
         let mut reached = Vec::new();
         for change in [Change::Replaced, Change::Cleared] {
+            let (mut under_the_move, mut after_the_move) = (None, None);
             for changed_at in 0..SPAN {
-                let alone = race(change, changed_at, None).await;
+                let alone = race(Damage::Refused, change, changed_at, Around::default()).await;
                 reached.push(alone);
+                if alone.after_the_move {
+                    after_the_move.get_or_insert(changed_at);
+                }
                 if alone.under_the_move {
-                    for answer in 0..RIVAL_SPAN {
-                        reached.push(race(change, changed_at, Some(answer)).await);
+                    under_the_move.get_or_insert(changed_at);
+                    for answer in 0..RIVAL {
+                        let rival = Around {
+                            answer,
+                            rival: true,
+                            ..Around::default()
+                        };
+                        reached.push(race(Damage::Refused, change, changed_at, rival).await);
                     }
+                }
+            }
+            let under_the_move = under_the_move.expect("the mark changed under the move");
+            let after_the_move = after_the_move.expect("the mark changed after the move");
+            let alone = Around::default();
+            reached.push(race(Damage::Undecodable, change, under_the_move, alone).await);
+            for changed_at in [0, under_the_move, after_the_move] {
+                let stray = Around {
+                    stray: true,
+                    ..Around::default()
+                };
+                reached.push(race(Damage::Refused, change, changed_at, stray).await);
+            }
+            for instant in (0..SPAN).step_by(EVERY) {
+                let stops = Around {
+                    stops: Some(instant),
+                    ..Around::default()
+                };
+                let gc = Around {
+                    answer: ANSWER,
+                    gc: Some(instant),
+                    ..Around::default()
+                };
+                let (early, late) = (ANSWER / 3, 2 * ANSWER / 3);
+                for (damage, changed_at, around) in [
+                    (Damage::Refused, under_the_move, stops),
+                    (Damage::Refused, under_the_move, gc),
+                    (Damage::Refused, after_the_move + early, gc),
+                    (Damage::Undecodable, after_the_move + late, gc),
+                ] {
+                    reached.push(race(damage, change, changed_at, around).await);
                 }
             }
         }
@@ -9777,6 +10058,17 @@ mod vacated_rows {
         assert!(any(|run| run.beaten), "{reached:?}");
         assert!(any(|run| run.met_premark), "{reached:?}");
         assert!(any(|run| run.named_again), "{reached:?}");
+        assert!(any(|run| run.stopped_between), "{reached:?}");
+        assert!(any(|run| run.lost), "{reached:?}");
+        assert!(any(|run| run.held), "{reached:?}");
+        for began_before in [true, false] {
+            let gc = |of: fn(&Reached) -> bool| {
+                let mut began = reached.iter().filter(|run| run.gc_early == began_before);
+                began.any(of)
+            };
+            assert!(gc(|run| run.gc_settled), "{began_before}: {reached:?}");
+            assert!(gc(|run| run.gc_swapped), "{began_before}: {reached:?}");
+        }
     }
 }
 
@@ -14014,14 +14306,14 @@ dst_campaign_test! {
 }
 
 dst_campaign_test! {
-    async fn a_refused_vacated_mark_never_costs_the_grace() {
-        vacated_rows::prop_a_refused_vacated_mark_never_costs_the_grace(&mut rand_seed()).await;
+    async fn an_unreadable_vacated_mark_never_costs_the_grace() {
+        vacated_rows::prop_an_unreadable_vacated_mark_never_costs_the_grace(&mut rand_seed()).await;
     }
 }
 
 dst_campaign_test! {
-    async fn a_refused_vacated_mark_race_reaches_every_schedule() {
-        vacated_rows::prop_a_refused_vacated_mark_race_reaches_every_schedule().await;
+    async fn an_unreadable_vacated_mark_race_reaches_every_schedule() {
+        vacated_rows::prop_an_unreadable_vacated_mark_race_reaches_every_schedule().await;
     }
 }
 
@@ -14296,7 +14588,7 @@ dst_replay_test! {
             prop_gc_expired_lease_reclaim_never_outruns_a_pinned_batch(&mut rng).await;
             prop_expiry_sweep_never_deletes_a_revoked_lease(&mut rng).await;
             lap_rows::prop_two_laps_race_over_a_refused_record(&mut rng).await;
-            vacated_rows::prop_a_refused_vacated_mark_never_costs_the_grace(&mut rng).await;
+            vacated_rows::prop_an_unreadable_vacated_mark_never_costs_the_grace(&mut rng).await;
         }
     }
 }

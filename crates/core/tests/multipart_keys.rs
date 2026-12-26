@@ -32,6 +32,7 @@ use wyrd_core::multipart::{
     PSUM_PREFIX, RETIRE_BYTES_PREFIX, RETIRE_RECORDS_PREFIX, SIDX_PREFIX, SLOT_INDEX_WIDTH,
     SLOT_PREFIX, TOKEN_HEX_LEN,
 };
+use wyrd_traits::FragmentId;
 
 // ===========================================================================
 // Literals and small helpers
@@ -591,7 +592,7 @@ fn fixed_width_key_byte_order_matches_numeric_order() {
 
 #[test]
 fn no_key_prefix_is_a_prefix_of_another() {
-    let prefixes: [&[u8]; 18] = [
+    let prefixes: [&[u8]; 19] = [
         MPU_PREFIX,
         SLOT_PREFIX,
         PART_PREFIX,
@@ -607,6 +608,7 @@ fn no_key_prefix_is_a_prefix_of_another() {
         b"bucket-deleting:",    // metadata.rs (bucket_fence_key, #1224)
         b"bucket-fence-epoch:", // metadata.rs (bucket_fence_epoch_key, #1224)
         metadata::ORPHAN_PREFIX,
+        metadata::VACATED_PREFIX,
         metadata::SEG_PREFIX,
         metadata::SEGGRP_PREFIX,
         b"desired:dserver:", // custodian/src/desired_state.rs:33
@@ -910,4 +912,38 @@ fn pinned_format_constants_hold() {
     );
     assert_eq!(parse_slot_key(&slot_key_bytes).unwrap(), (uid, max_slot));
     assert!(SlotIndex::new(MAX_SLOT_INDEX + 1).is_err());
+}
+
+/// A settlement record's key names the position its `orphan:` key names, spelled the same way, and
+/// each parses back under its own prefix only.
+#[test]
+fn a_vacated_key_names_the_position_its_orphan_key_names() {
+    for (dserver, chunk, index) in [
+        (0, 0, 0),
+        (7, 0xC0FF_EE00, 3),
+        (u64::MAX, u128::MAX, u16::MAX),
+    ] {
+        let frag = FragmentId { chunk, index };
+        let (vacated, orphan) = (
+            metadata::vacated_key(dserver, frag),
+            metadata::orphan_key(dserver, frag),
+        );
+        let position = |key: &[u8], prefix: &[u8]| key.strip_prefix(prefix).map(<[u8]>::to_vec);
+        assert_eq!(
+            position(&vacated, metadata::VACATED_PREFIX),
+            position(&orphan, metadata::ORPHAN_PREFIX)
+        );
+        assert_eq!(metadata::parse_vacated_key(&vacated), Some((dserver, frag)));
+        assert_eq!(metadata::parse_orphan_key(&orphan), Some((dserver, frag)));
+        assert_eq!(metadata::parse_vacated_key(&orphan), None);
+        assert_eq!(metadata::parse_orphan_key(&vacated), None);
+    }
+    for damaged in [
+        &b"vacated:"[..],
+        b"vacated:1:2",
+        b"vacated:1:2:65536",
+        b"vacated:1:2:\xff",
+    ] {
+        assert_eq!(metadata::parse_vacated_key(damaged), None);
+    }
 }

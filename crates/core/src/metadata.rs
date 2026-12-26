@@ -451,12 +451,45 @@ impl fmt::Display for OrphanKey {
 /// Parse an [`orphan_key`] back into its `(dserver, fragment)`, or `None` if `key` is
 /// not a well-formed orphan-ledger key. The inverse GC uses to read the ledger.
 pub fn parse_orphan_key(key: &[u8]) -> Option<(DServerId, FragmentId)> {
-    let rest = std::str::from_utf8(key).ok()?.strip_prefix("orphan:")?;
-    let mut parts = rest.splitn(3, ':');
+    parse_position(std::str::from_utf8(key).ok()?.strip_prefix("orphan:")?)
+}
+
+/// `<dserver>:<chunk>:<index>`, the position an [`orphan_key`] and a [`vacated_key`] name.
+fn parse_position(position: &str) -> Option<(DServerId, FragmentId)> {
+    let mut parts = position.splitn(3, ':');
     let dserver = parts.next()?.parse().ok()?;
     let chunk = parts.next()?.parse().ok()?;
     let index = parts.next()?.parse().ok()?;
     Some((dserver, FragmentId { chunk, index }))
+}
+
+/// Key prefix for the **settlement records** of vacated positions (#1311): one record per position
+/// a committed repair or evacuation moved a fragment away from while nobody could read the `orphan:`
+/// mark already there, because it does not decode or the store refused to return it, so that the
+/// move could not mark the position. The commit that moves the fragment writes the record, and until
+/// it is gone the garbage collector deletes nothing at the position.
+///
+/// Its value is the [`OrphanMark`] that commit would have written there, in the one codec of every
+/// mark ([`encode_orphan_mark`]). Settling the record leaves a mark at least as young at the
+/// position and deletes the record, in one commit. A record's **presence** is what holds the
+/// fragment, whatever its value: one that does not decode holds it too, and is left for a human.
+///
+/// Defined here, beside [`ORPHAN_PREFIX`], as part of the same key protocol; the custodian's movers
+/// write it and its garbage collector reads it (`crates/custodian/src/vacated.rs`). No other prefix
+/// is a prefix of it, nor it of another, so no scan of a neighbour returns one.
+pub const VACATED_PREFIX: &[u8] = b"vacated:";
+
+/// Key for the settlement record of one vacated position: `vacated:<dserver>:<chunk>:<index>`, the
+/// position spelled as [`orphan_key`] spells it.
+pub fn vacated_key(dserver: DServerId, frag: FragmentId) -> Vec<u8> {
+    format!("vacated:{dserver}:{}:{}", frag.chunk, frag.index).into_bytes()
+}
+
+/// Parse a [`vacated_key`] back into its `(dserver, fragment)`, or `None` if `key` is not one.
+/// Lenient about each number's spelling, as [`parse_orphan_key`] is: a reader that acts on the
+/// record checks that [`vacated_key`] spells the position as the very key it read.
+pub fn parse_vacated_key(key: &[u8]) -> Option<(DServerId, FragmentId)> {
+    parse_position(std::str::from_utf8(key).ok()?.strip_prefix("vacated:")?)
 }
 
 /// Key prefix for the **desired-state** ledger: one record per D server an operator has asked

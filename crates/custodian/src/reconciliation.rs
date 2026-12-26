@@ -53,6 +53,8 @@ pub enum Reconciled {
     /// the pass read it and nothing was reclaimed: the mark's new value is one the pass never
     /// read (#804). Likewise when its sweep of a mark with no fragment beneath it lost to a mark a
     /// fresh read then found still at the key, and nothing was reclaimed or swept (#800).
+    /// Likewise when it left to a later pass the mark a move still owes a position it vacated, or
+    /// kept a fragment for one (`crate::vacated`, #1311).
     ///
     /// Distinct from [`Reconciled::Satisfied`] because that outcome is a **certification** —
     /// "reality already matched the desired state" — and a caller that drives reconciliation

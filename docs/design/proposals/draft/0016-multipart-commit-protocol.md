@@ -1333,6 +1333,27 @@ each is one JSON value:
    and commits that batch *before* calling `delete_fragment`**; the key itself is deleted after, as
    today.
 
+   *(As landed, the swap also carries `require_absent(vacated:<pos>)` (#1311): a **settlement
+   record** stands at a position a committed move vacated while nobody could read the mark there,
+   because it does not decode or the store refused to return it, so that the move could not mark
+   it. The record is written in the adoption CAS, carries the mark that CAS would have put, and
+   is deleted in the one commit that leaves a mark at least as young at the position, by the
+   mover itself or by a GC pass, or in the pre-mark of a move that takes the position again.
+   Until then no arm of GC deletes the fragment: the resume arm of the next paragraph and the
+   expired-lease arm, which commit nothing before they delete, read the record by its key first,
+   and then the mark. An intent is therefore three operations, not two (`Intent::record`,
+   `INTENT_BATCH`, `crates/custodian/src/gc.rs`), and the committed movers' CAS batch in decision
+   2's table carries, for such a position only, 1 put `vacated:<P_old>` under `require_absent` in
+   place of the put on `orphan:<P_old>`, whose precondition stays where there are bytes to
+   require; a staged part's re-place is withheld over such a mark instead. GC settles the records
+   after it has read its window of the ledger, so it reclaims nothing under a mark it has just
+   written. A custodian older than the record leaves one at a position a placement names, and no
+   such custodian may run on a store that may hold one (ADR-0050 decision 7). As extra care over
+   one left there all the same, the CAS requires that record's exact bytes in place of its
+   absence, and is not sent at all while the store refuses to return it; and GC settles no record
+   while any `retire:bytes:` obligation is present, since the position may be one its drain has
+   yet to mark. `crates/custodian/src/vacated.rs` has the rule.)*
+
    **`reclaiming` is a third value variant with defined decoding and restart (iteration-11
    finding 5).** A crash *between* that CAS and the `delete_fragment` is not exotic — it is the
    ordinary crash this ordering deliberately opens a window for — and it leaves a durable

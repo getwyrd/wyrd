@@ -148,7 +148,7 @@ section 13; "DST" is Tier 0, the correctness authority.
 | Malformed-fragment parse | `chunk-format` reader unit + conformance vectors (fuzzing planned, §14.9) | 0 | M0 → continuous |
 | Bit rot / corruption detection | checksum-verify + scrub property tests | 0–1 | M1 / M3 |
 | Torn write / atomicity | commit-protocol property tests under fault injection (`wyrd-dst`) | 0 | M0 |
-| Premature GC | custodian GC property test: referenced fragment never reclaimed | 0 | M3 |
+| Premature GC | custodian GC property test: referenced fragment never reclaimed; a fragment a move left under a mark nobody can read (undecodable, or refused by the store) keeps its whole reader grace, and goes after it, though another writer changes that mark, the move's pass stops between its commits or a GC pass overlaps them; a move that could leave no such evidence is not made, and no pass deletes a fragment that a move back has placed again under the default lease policy (`vacated_mark_settlement`; seeded in `wyrd-dst` `custodian`) | 0 | M3 |
 | Clock skew / lease expiry | manual-clock skew injection (DST); `libfaketime` / NTP manipulation (Tier 1) | 0–1 | M3 |
 | Split-brain custodian | fencing-token property test | 0 | M3 |
 | Cross-tenant isolation | namespace + crypto + quota + rate isolation tests | 0–1 | M2 → M4 |

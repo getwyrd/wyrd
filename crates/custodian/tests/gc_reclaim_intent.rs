@@ -37,15 +37,17 @@
 //!   once, then the key. (v) A store fault after deletes leaves no consumed key behind, and the
 //!   error still propagates. `main`: (i)/(iii) delete first, (ii) reclaims on a changed mark,
 //!   (iv) does not decode, (v) drops the queued deletes.
-//! * **C** — intents are batched: [`W`] + 1 reclaimable marks are recorded in exactly two
-//!   commits, neither carrying more than [`W`]. `main`: no commit records anything.
+//! * **C** — intents are batched: [`W`] + 1 reclaimable marks are recorded in exactly
+//!   ⌈([`W`] + 1) / [`IW`]⌉ commits, none carrying more than [`IW`]. `main`: no commit records
+//!   anything.
 //! * **D** — a draining retirement protects by keyed lookup: a structured mark past grace whose
 //!   event is a retirement token keeps its fragment while `retire:bytes:<event>` exists, and the
 //!   next pass after it is deleted reclaims it; no pass reads `retire:` by range. `main`: the
 //!   second half.
 //!
-//! [`W`] is the production batch (`gc::CLEANUP_BATCH`), written as a number as
-//! `gc_ledger_walk.rs` writes it, so a change to it fails here instead of moving the bound.
+//! [`W`] and [`IW`] are the production batches (`gc::CLEANUP_BATCH`, `gc::INTENT_BATCH`), written
+//! as numbers as `gc_ledger_walk.rs` writes its own, so a change to either fails here instead of
+//! moving the bound.
 
 #![forbid(unsafe_code)]
 
@@ -72,14 +74,15 @@ use wyrd_traits::{
     FragmentId, Health, MetadataStore, PageStart, Result, ScanCapExceeded, ScanPage, WriteBatch,
 };
 
-/// **W**, the production batch (`gc::CLEANUP_BATCH`): the most marks one commit of a pass moves
-/// to `reclaiming`, and the most key deletes one cleanup commit carries.
+/// **W**, the production batch (`gc::CLEANUP_BATCH`): the most key deletes one cleanup commit
+/// carries, and the byte bound every commit of a pass keeps.
 const W: usize = 1_000;
-/// **CW**, the production conditional batch (`gc::CONDITIONAL_BATCH`, half of
-/// `multipart::MAX_BATCH_OPS`): the most intents one recording commit carries — each a
-/// precondition plus a put, two sequential operations on the networked backends, so the bound is
-/// the transaction's operation budget, not its byte budget (PR #821 review). Pinned by literal.
-const CW: usize = 250;
+/// **IW**, the production intent batch (`gc::INTENT_BATCH`, a third of
+/// `multipart::MAX_BATCH_OPS`): the most intents one recording commit carries — each two
+/// preconditions, on the mark and on the absence of the position's settlement record (#1311), plus a
+/// put, three sequential operations on the networked backends, so the bound is the transaction's
+/// operation budget, not its byte budget (PR #821 review). Pinned by literal.
+const IW: usize = 166;
 
 /// The double's cap on one `scan` answer and one `scan_page` page, as `gc_ledger_walk.rs` lowers
 /// it. Every ledger here fits one page.
@@ -1086,11 +1089,11 @@ async fn b5_a_store_fault_after_deletes_still_commits_their_key_deletes() {
 
 /// [`W`] + 1 marks past grace, spread over four D servers, all reclaimed in one pass. The commits
 /// that carry a precondition or a put on an `orphan:` key — the reclaim intents — number exactly
-/// ⌈([`W`] + 1) / [`CW`]⌉, none moving more than [`CW`] marks, together every mark once. Negation:
+/// ⌈([`W`] + 1) / [`IW`]⌉, none moving more than [`IW`] marks, together every mark once. Negation:
 /// record each intent alone (v1's surviving mutant: 1,001 commits), all in one commit, or per D
 /// server; or record none (`main`).
 #[tokio::test]
-async fn c_intents_are_recorded_in_batches_of_at_most_cw() {
+async fn c_intents_are_recorded_in_batches_of_at_most_iw() {
     install_global_default();
     let log = Log::default();
     let meta = Meta::new(&log);
@@ -1116,16 +1119,16 @@ async fn c_intents_are_recorded_in_batches_of_at_most_cw() {
         .collect();
     assert_eq!(
         recording.len(),
-        population.div_ceil(CW),
-        "leg C: {population} reclaim intents must be recorded in exactly ⌈{population} / {CW}⌉ = \
+        population.div_ceil(IW),
+        "leg C: {population} reclaim intents must be recorded in exactly ⌈{population} / {IW}⌉ = \
          {} commits; {} commits carried a precondition or a put on an `orphan:` key",
-        population.div_ceil(CW),
+        population.div_ceil(IW),
         recording.len()
     );
     for commit in &recording {
         assert!(
-            commit.marks_moved() <= CW,
-            "leg C: one commit recorded {} intents, over the conditional batch of {CW}",
+            commit.marks_moved() <= IW,
+            "leg C: one commit recorded {} intents, over the intent batch of {IW}",
             commit.marks_moved()
         );
     }

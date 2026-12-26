@@ -32,7 +32,7 @@
 //! beside its key ([`metadata::decode_orphan_mark`]); a value that is none of them is kept,
 //! with its fragment, and named. A mark past its grace window is first moved to its terminal
 //! `reclaiming` shape — an exact-value compare-and-swap from the bytes the pass read, up to
-//! [`CLEANUP_BATCH`] of them per commit — and only a mark whose swap committed has its fragment
+//! [`INTENT_BATCH`] of them per commit — and only a mark whose swap committed has its fragment
 //! deleted, and then its key. So any commit still preconditioned on the mark's earlier bytes (a
 //! mover adopting a pre-marked position) fails from the instant reclamation begins, instead of
 //! landing between the fragment's deletion and the key's and publishing a placement over bytes
@@ -42,6 +42,16 @@
 //! draining (`retire:bytes:<event>`, one keyed read) is not reclaimed until that drain is done
 //! (`0016:1226-1247`). The bytes behind an expired `pending:` lease carry no mark: what is
 //! recorded before they go is the end of the lease itself (next).
+//!
+//! **Nothing at a position whose mark a move still owes is reclaimed** (#1311). A repair or an
+//! evacuation of a committed chunk that could not mark the position it vacated, because nobody can
+//! read the mark there, leaves a settlement record beside it in the commit that repoints
+//! (`crate::vacated`). While one stands, the fragment's grace may have no mark to run from, or an
+//! older one than it is owed. So a mark's swap to `reclaiming` requires the record absent, and the
+//! two deletes no commit of this pass licenses, a resumed reclaim's and an expired lease's, read the
+//! record by its key first and then the mark. A pass settles every record it can after it has read
+//! the reference classes and then its window, so it never reclaims under a mark it has just written:
+//! a later pass does, on a fresh reading of the classes.
 //!
 //! **An expired lease is revoked before its chunk is judged** (#557). A write publishes its object
 //! and extends its leases only in a batch that requires each `pending:` entry to hold the exact
@@ -131,8 +141,9 @@ use bytes::Bytes;
 pub(crate) use wyrd_core::metadata::orphan_key;
 use wyrd_core::metadata::{
     self, decode_orphan_mark, encode_orphan_mark, page_under, parse_orphan_key, rows_under,
-    value_at, ChunkMapError, ChunkRef, EcScheme, InodeRecord, InodeState, MalformedPlacement,
-    OrphanMark, PendingEntry, StoredRows, StoredValue, ORPHAN_PREFIX, REVOKED_EXPIRY_MILLIS,
+    vacated_key, value_at, ChunkMapError, ChunkRef, EcScheme, InodeRecord, InodeState,
+    MalformedPlacement, OrphanMark, PendingEntry, StoredRows, StoredValue, ORPHAN_PREFIX,
+    REVOKED_EXPIRY_MILLIS,
 };
 use wyrd_core::multipart::{
     decode_owned_entry, decode_part_record, parse_mpu_key, parse_part_key, parse_sidx_key,
@@ -171,16 +182,10 @@ pub(crate) const ORPHAN_WINDOW: usize = SCAN_CAP / 16;
 /// were already deleted, leaving their marks behind. `W` is restore's `MARK_BATCH` precedent
 /// (`restore.rs`), the existing bounded commit against the same envelope.
 ///
-/// The same bound caps each commit that records reclaim intents ([`Intent`]): at most `W` marks
-/// moved to `reclaiming` per commit — one precondition and one put each — so the commit count a
-/// pass spends on them is `⌈n / W⌉`, not one per mark.
-///
 /// **Bytes: bounded.** Every key a cleanup commit deletes is an
 /// `orphan:<dserver>:<chunk>:<index>` key (at most 73 bytes) or a `pending:<chunk>` key (at most
 /// 47), so `W` of them come to under 73 KB — far inside the 10 MB per transaction of the
-/// inherited envelope (`MetadataStore`, "Operational envelope"). An intent commit carries each
-/// mark's key twice and its value twice (the bytes read, then `reclaiming`); a decodable mark is
-/// at most 328 bytes ([`metadata::MAX_ORPHAN_EVENT_LEN`]), so `W` intents come to under 800 KB.
+/// inherited envelope (`MetadataStore`, "Operational envelope").
 ///
 /// **Operations: NOT calibrated.** The envelope's other half is 5 s per transaction, and a
 /// backend applies a batch's mutations one after another inside it — TiKV takes a lock round
@@ -190,16 +195,14 @@ pub(crate) const ORPHAN_WINDOW: usize = SCAN_CAP / 16;
 /// supported backend (`0016:640-643`); `W` is not that calibration. What it does guarantee is
 /// that a cleanup commit's size is a constant, independent of the ledger and of the pass.
 ///
-/// The same bound caps each commit of the fragment-less sweep ([`Sweepable`]): at most `W` marks
-/// deleted per commit, each conditioned on the value the pass read — one precondition and one
-/// delete, so a commit carries each key twice and each value once: at most 73 + 328 + 73 bytes a
-/// mark, under 480 KB for `W` of them.
+/// A pass's conditional commits carry fewer records, by their operations: [`CONDITIONAL_BATCH`] and
+/// [`INTENT_BATCH`].
 pub(crate) const CLEANUP_BATCH: usize = 1_000;
 
-/// The most records one **conditional** commit of a pass carries — a reclaim intent's swap
-/// ([`Intent::record`]), a fragment-less sweep's delete ([`Sweepable::delete`]) or an expired
-/// lease's revocation ([`ExpiredLease::revoke`]), each a precondition plus a mutation, two
-/// sequential operations on the networked backends.
+/// The most records one **conditional** commit of a pass carries — a fragment-less sweep's delete
+/// ([`Sweepable::delete`]) or an expired lease's revocation ([`ExpiredLease::revoke`]), each a
+/// precondition plus a mutation, two sequential operations on the networked backends. A reclaim
+/// intent's swap costs one more ([`INTENT_BATCH`]).
 ///
 /// [`CLEANUP_BATCH`] bounds bytes; it does not bound the transaction's **time**. Both networked
 /// backends run a batch's preconditions and mutations one after another inside the transaction,
@@ -211,8 +214,22 @@ pub(crate) const CLEANUP_BATCH: usize = 1_000;
 /// supported backend (`0016:640-648`), spent two operations a record. The blind cleanup batch and
 /// the restore pass's `MARK_BATCH` are one operation a key and keep the byte bound until
 /// `B_ops` is calibrated against a measured backend (the obligation on `MAX_BATCH_OPS`).
+///
+/// A swept mark's key is sent twice and its value once: at most 73 + 328 + 73 bytes
+/// ([`metadata::MAX_ORPHAN_EVENT_LEN`]), under 120 KB a commit.
 pub(crate) const CONDITIONAL_BATCH: usize = (MAX_BATCH_OPS / 2) as usize;
 const _: () = assert!(CONDITIONAL_BATCH >= 1 && CONDITIONAL_BATCH <= CLEANUP_BATCH);
+
+/// The most reclaim intents one commit records ([`Intent::record`]): [`CONDITIONAL_BATCH`]'s
+/// operation budget, spent three operations an intent — the mark's exact bytes and the absence of
+/// the position's settlement record required, and the `reclaiming` mark written. The commits a pass
+/// spends on them are `⌈n / INTENT_BATCH⌉`, not one a mark.
+///
+/// An intent sends the mark's key twice (at most 73 bytes), its value twice (the bytes read, then
+/// `reclaiming`: at most 328 bytes, [`metadata::MAX_ORPHAN_EVENT_LEN`]) and the record's key once
+/// (at most 74), so a commit comes to under 150 KB.
+pub(crate) const INTENT_BATCH: usize = (MAX_BATCH_OPS / 3) as usize;
+const _: () = assert!(INTENT_BATCH >= 1 && INTENT_BATCH <= CONDITIONAL_BATCH);
 
 /// **`W_write`** — the fragment-write deadline (proposal 0016 decision 5, `0016:1551-1576`): a
 /// fragment write lands within `W_write` of the instant its writer authorized it, or not at all.
@@ -288,7 +305,8 @@ pub const DELTA_CLOCK_MILLIS: u64 = 1_000;
 /// checks its pre-mark's age once, then authorizes all of a move's writes together and sends each
 /// with the deadline `pre-mark stamp + W_WRITE_MILLIS`, earlier than any later authorization
 /// would fix. Each pre-mark is a structured mark naming its move, which the sweep leaves in place
-/// (below), and each move marks the position it vacates in the commit that repoints.
+/// (below), and each move marks the position it vacates in the commit that repoints, or leaves a
+/// settlement record there when it cannot (`crate::vacated`), never ahead of a write.
 /// Every other writer on `main` writes before it marks — unlink marks the placed positions of a
 /// committed map, and a map commits only after every fragment it names is acknowledged. So the
 /// sweep is sound against today's tree, with one exception, deferred: #1100. A committed repair
@@ -486,7 +504,8 @@ pub async fn mark_orphaned(
 /// committed object's chunk map could not be read ([`ReferenceSet::unresolvable`]), so
 /// [`ReferenceSet::protects`] withheld every fragment in the fleet and this pass may not
 /// report the store converged — [`Reconciled::Changed`] if any fragment bytes were
-/// reclaimed or any fragment-less mark swept, and [`Reconciled::Satisfied`] otherwise. Scrub
+/// reclaimed, any fragment-less mark swept or any vacated position's mark settled
+/// (`crate::vacated`), and [`Reconciled::Satisfied`] otherwise. Scrub
 /// answers the identical condition the identical way ([`crate::scrub::reconcile`]): one
 /// incomplete set, one rule, read twice. A staged multipart record this pass could not read
 /// ([`StagedSet::unresolvable`]) is answered the same way, by GC, by reconstruction and by the
@@ -502,9 +521,12 @@ pub async fn mark_orphaned(
 /// `reclaiming` swap committed — and reclaimed nothing answers `Partial` for the same reason:
 /// the mark's new value is one this pass never read. So does a pass that lost a lease's
 /// revocation ([`revoke_expired_leases`]), and one whose sweep of a fragment-less mark lost its
-/// precondition to a mark a fresh read then found still present. `Satisfied` is therefore "this
-/// pass read the ledger to its end, lost no intent, no revocation and no sweep to a mark still
-/// there, and reclaimed and swept nothing".
+/// precondition to a mark a fresh read then found still present. So does one that left a vacated
+/// position's mark to a later pass, or held a fragment for one. A mark nobody can read is not such
+/// a wait, with or without a settlement record beside it: it is named, and the answer is what it
+/// would be without it. `Satisfied` is therefore "this pass read the ledger to its end, lost no
+/// intent, no revocation and no sweep to a mark still there, left no vacated position's mark it or
+/// a later pass can settle, and reclaimed, swept and settled nothing".
 ///
 /// A store fault ends the pass with its error, after the key deletes it had queued for
 /// fragments already deleted are committed, best effort ([`Cleanup::finish_after_fault`]).
@@ -598,6 +620,15 @@ pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Re
     // later in the pass cannot pin the walk here for good: the window's marks are all still in
     // the ledger, and the walk reads them again on its next lap.
     window.record_resume_point(ctx.meta).await?;
+    // The marks that moves still owe the positions they vacated, settled after the window is read,
+    // so that this pass reclaims nothing under a mark it writes here: its window does not hold one,
+    // and a delete licensed by what the window does hold loses to it ([`Intent::record`],
+    // [`Sweep::judge`]). Such a mark is stamped at its move, so it may be past its grace as it is
+    // written; the next pass that reads it has read the placements afresh. A move landing from here
+    // on leaves a record this walk may miss, and one still running may settle its own at any time;
+    // each delete below allows for both. None is settled while a retirement is owed: that is read
+    // inside, after both classes, and only if there is a record to settle.
+    let settled = crate::vacated::settle_all(ctx.meta, &referenced, &staged).await?;
 
     let mut cleanup = Cleanup::new(ctx.meta);
     let mut sweep = Sweep {
@@ -609,6 +640,7 @@ pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Re
         expired_leases: &expired_leases,
         retirement_owed,
         retirement_held: false,
+        settlement_held: false,
         intents: Vec::new(),
         changed: false,
         lost_intent: false,
@@ -652,7 +684,7 @@ pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Re
             // unreadable staged record is the same hole in the other class: `StagedSet::protects`
             // withheld everything, and the answer says so.
             Reconciled::Blocked
-        } else if sweep.changed || sweep.marks_swept {
+        } else if sweep.changed || sweep.marks_swept || settled.any {
             Reconciled::Changed
         } else if window.is_partial()
             || sweep.lost_intent
@@ -660,13 +692,16 @@ pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Re
             || !expired_leases.lost.is_empty()
             || sweep.gate_held
             || sweep.retirement_held
+            || sweep.settlement_held
+            || settled.waiting
         {
-            // Nothing reclaimed or swept, and something this pass did not read: more of the ledger
-            // beyond its window, or a mark or a lease that changed after the pass read it. Not a
-            // certification; the next pass reads both. So is a mark held only by the closed
+            // Nothing reclaimed, swept or settled, and something this pass did not read: more of
+            // the ledger beyond its window, or a mark or a lease that changed after the pass read
+            // it. Not a certification; the next pass reads both. So is a mark held only by the closed
             // orphan-identity gate: its reclamation is due, and waits on the cleanup, not on time.
             // And so is expired-lease garbage held while a retirement is owed: it waits on the
-            // drain.
+            // drain. A vacated position whose mark could not be settled yet, for a class or an owed
+            // retirement may still name it, or a fragment held for one, waits on a later pass.
             Reconciled::Partial
         } else {
             Reconciled::Satisfied
@@ -690,12 +725,16 @@ struct Sweep<'p, 'a> {
     retirement_owed: bool,
     /// Whether that hold kept an expired-lease fragment input (1) would otherwise have reclaimed.
     retirement_held: bool,
+    /// Whether a fragment this pass would otherwise have deleted was kept for the mark a move owes
+    /// its position, or has just been given ([`Self::settlement_hold`]).
+    settlement_held: bool,
     /// Marks judged past their grace window whose `reclaiming` swap has not been committed yet —
-    /// never more than [`CONDITIONAL_BATCH`]. Nothing is deleted for them until it has.
+    /// never more than [`INTENT_BATCH`]. Nothing is deleted for them until it has.
     intents: Vec<Intent<'a>>,
     /// Whether this pass deleted any fragment bytes.
     changed: bool,
-    /// Whether an intent lost its precondition to a mark that changed after the window read it.
+    /// Whether an intent lost a precondition: its mark changed after the window read it, or a
+    /// settlement record stands at its position.
     lost_intent: bool,
     /// For the expired-lease input, per chunk: did this pass reclaim any of its bytes, and does
     /// any unprotected fragment of it survive the pass? Its `pending:` entry is the one record
@@ -735,9 +774,15 @@ impl Intent<'_> {
     /// read, and becomes `reclaiming` with its stamp and event unchanged. Re-encoding the decoded
     /// mark reproduces those bytes exactly — the codec decodes only what it would itself encode —
     /// so the precondition is the value read, not a paraphrase of it.
+    ///
+    /// And no settlement record may stand at the position (`crate::vacated`): the mark is then
+    /// older than the grace the fragment is owed, or may be. Settling deletes the record in the
+    /// commit that leaves a mark as young as the move, so this swap, against an older mark, loses
+    /// before that commit to the record and after it to the mark.
     fn record(&self, batch: WriteBatch) -> WriteBatch {
         let key = orphan_key(self.dserver, self.frag);
         batch
+            .require_absent(vacated_key(self.dserver, self.frag))
             .require(key.clone(), encode_orphan_mark(&self.mark))
             .put(
                 key,
@@ -820,13 +865,29 @@ impl<'p, 'a> Sweep<'p, 'a> {
             // inside its grace is held by its grace first, as before; an unmarked or unreadable
             // position is not the gate's business.
             Some(ReadMark::Reclaiming(_)) if !self.gate_open => self.gate_hold(dserver, frag),
-            Some(ReadMark::Reclaiming(_)) => {
+            Some(ReadMark::Reclaiming(mark)) => {
                 // Reclamation already decided and recorded by an earlier pass that did not finish
                 // it: resume, with no second grace test — the window elapsed once, and the swap
                 // did not move the stamp it was measured from (`0016:1321-1333`). Deleting the
                 // fragment again is idempotent if the earlier attempt landed.
-                self.destroy(dserver, store, frag, "resumed", cleanup)
-                    .await?;
+                //
+                // Unless a settlement record stands, or the mark is no longer the one this window
+                // read: no commit of this pass licenses the delete, so it looks for each by its key.
+                // The record first and the mark after it: were the mark cleared since the window was
+                // read, whoever settles the record, this pass included, deletes it in the commit that
+                // leaves a fresh mark, and one of the two is there to be found.
+                let key = orphan_key(dserver, frag);
+                if crate::vacated::owed_at(self.ctx.meta, dserver, frag).await? {
+                    self.settlement_hold(dserver, frag, "settlement-owed");
+                } else if value_at(self.ctx.meta, &key)
+                    .await?
+                    .is_some_and(|now| now.is(&encode_orphan_mark(mark)))
+                {
+                    self.destroy(dserver, store, frag, "resumed", cleanup)
+                        .await?;
+                } else {
+                    self.settlement_hold(dserver, frag, "mark-changed");
+                }
             }
             Some(ReadMark::Stamped(mark)) => {
                 // Orphan input: reclaim ONLY after the reader-safe grace window.
@@ -849,7 +910,7 @@ impl<'p, 'a> Sweep<'p, 'a> {
                         frag,
                         mark: mark.clone(),
                     });
-                    if self.intents.len() >= CONDITIONAL_BATCH {
+                    if self.intents.len() >= INTENT_BATCH {
                         self.record_intents(cleanup).await?;
                     }
                 }
@@ -882,20 +943,36 @@ impl<'p, 'a> Sweep<'p, 'a> {
                 // decode is a mark all the same (`ReadMark::Unreadable`). Both fall to the
                 // conservative arm below and wait for a pass that can see them.
                 //
-                // "Covered and absent" is sound although the page that covered the position may
-                // have been read a moment ago. Every in-tree writer that dereferences a fragment
-                // either marks it in that SAME commit (an inline unlink or supersede, a repoint,
-                // an evacuation) or, the exception, leaves it unmarked and names it in a
-                // `retire:bytes:` obligation the drain marks later (a routed unlink or
-                // supersede, a Complete supersede). The reference set this pass gates on was
-                // read before this window was, so a fragment dereferenced after that read is
-                // still protected this pass. One dereferenced before it carries its mark, unless
-                // it is the exception, and the exception is what the arm above holds while any
-                // obligation is present. An obligation found absent there was drained before
-                // this window was read, after its marks were written (the drain marks a position
-                // before it deletes the obligation), so this window sees those marks. The one
-                // writer that marks without dereferencing, the post-restore pass, never marks a
-                // fragment whose chunk holds a `pending:` entry.
+                // "Covered and absent" may be out of date by now, for the page that covered the
+                // position may have been read a moment ago. Every in-tree writer that dereferences
+                // a fragment leaves a trace of it: a mark in that SAME commit (an inline unlink or
+                // supersede, a repoint, an evacuation), a settlement record in that commit where a
+                // committed repair or evacuation met a mark nobody can read and so could not mark it
+                // (`crate::vacated`), or a `retire:bytes:` obligation the drain marks later (a
+                // routed unlink or supersede, a Complete supersede). The reference set this pass
+                // gates on was read before this window was, so a fragment dereferenced after that
+                // read is still protected this pass, and one dereferenced before it carries one of
+                // the three:
+                //
+                // - its mark, which this window saw;
+                // - an obligation, which the arm above holds while any is present. One found absent
+                //   there was drained before this window was read, after its marks were written (the
+                //   drain marks a position before it deletes the obligation), so this window sees
+                //   those marks;
+                // - a settlement record, or the mark that replaced it. Whoever settles one deletes
+                //   it in the commit that leaves the mark, and may do so between this window's read
+                //   and this delete. So the record is read first and the mark after it, each by its
+                //   key: whichever side of that commit each read falls on, one of them is there to
+                //   be found.
+                //
+                // The one writer that marks without dereferencing, the post-restore pass, never
+                // marks a fragment whose chunk holds a `pending:` entry.
+                //
+                // All of that is about a fragment that STOPS being named after the reference set was
+                // read. It says nothing of one that starts to be: a move that has just returned a
+                // fragment to this position, whose pre-mark this window had not seen and whose
+                // adoption has deleted it again, meets the same two absences.
+                // deferred: #1314 — that fragment is named, and is deleted here all the same.
                 //
                 // No mark, and nothing left to record: this pass revoked the chunk's lease before
                 // it read the classes the gate above judged the fragment by (module doc), so no
@@ -909,6 +986,15 @@ impl<'p, 'a> Sweep<'p, 'a> {
                 // Complete supersede's, and one whose mark the orphan-identity cleanup dropped
                 // (`crate::orphan_identity`) — are all named by a `retire:bytes:` obligation until
                 // then, and the arm above holds them while any is present.
+                if crate::vacated::owed_at(self.ctx.meta, dserver, frag).await? {
+                    self.settlement_hold(dserver, frag, "settlement-owed");
+                    return Ok(());
+                }
+                let mark = value_at(self.ctx.meta, &orphan_key(dserver, frag)).await?;
+                if mark.is_some() {
+                    self.settlement_hold(dserver, frag, "mark-changed");
+                    return Ok(());
+                }
                 store.delete_fragment(frag).await?;
                 emit_reclaim(dserver, frag, "expired-lease");
                 self.reclaimed(frag.chunk);
@@ -931,6 +1017,15 @@ impl<'p, 'a> Sweep<'p, 'a> {
     fn gate_hold(&mut self, dserver: DServerId, frag: FragmentId) {
         emit_skip(dserver, frag, "orphan-identity-unproven");
         self.gate_held = true;
+        self.held(frag.chunk);
+    }
+
+    /// Keep a fragment this pass would otherwise have deleted, because a move owes its position a
+    /// mark (`settlement-owed`) or the mark there is no longer what the window read
+    /// (`mark-changed`): named under that reason, and counted so the pass answers `Partial`.
+    fn settlement_hold(&mut self, dserver: DServerId, frag: FragmentId, reason: &str) {
+        emit_skip(dserver, frag, reason);
+        self.settlement_held = true;
         self.held(frag.chunk);
     }
 
@@ -959,9 +1054,10 @@ impl<'p, 'a> Sweep<'p, 'a> {
     /// Record the pending intents — each mark's exact-value swap to `reclaiming`, all of them in
     /// one commit — and only then delete the fragments whose swap committed, and queue their keys.
     ///
-    /// A `Conflict` says at least one mark changed after the window read it. A lost precondition
-    /// costs only its own intent: each intent is then recorded alone, and one that loses keeps
-    /// its fragment and its mark's new value, both untouched by this pass. An `Err` is propagated
+    /// A `Conflict` says at least one mark changed after the window read it, or a settlement record
+    /// stands at its position. A lost precondition costs only its own intent: each intent is then
+    /// recorded alone, and one that loses keeps its fragment and its mark's new value, both
+    /// untouched by this pass. An `Err` is propagated
     /// before anything of this batch is deleted: whether its swaps landed is unknown, and a mark
     /// left `reclaiming` over a present fragment is simply resumed by the next pass.
     async fn record_intents(&mut self, cleanup: &mut Cleanup<'_>) -> Result<()> {
@@ -987,7 +1083,12 @@ impl<'p, 'a> Sweep<'p, 'a> {
                         .await?;
                 }
                 CommitOutcome::Conflict => {
-                    emit_skip(intent.dserver, intent.frag, "mark-changed");
+                    let (meta, dserver, frag) = (self.ctx.meta, intent.dserver, intent.frag);
+                    let reason = match crate::vacated::owed_at(meta, dserver, frag).await? {
+                        true => "settlement-owed",
+                        false => "mark-changed",
+                    };
+                    emit_skip(dserver, frag, reason);
                     self.lost_intent = true;
                     self.held(intent.frag.chunk);
                 }
@@ -2139,10 +2240,11 @@ async fn revoke_expired_leases(meta: &dyn MetadataStore, now_millis: u64) -> Res
 /// Whether any `retire:bytes:` obligation is present: one page of at most one row, so a pass's
 /// memory never grows with the retirement ledger (`0016:1236-1242`). Its value is not decoded —
 /// presence is the whole answer, so a record that will not decode, or that the store refuses to
-/// return, holds input (1) all the same. The read's await is bounded as every other custodian read
-/// is, by the `MetadataStore` implementation's own network bound, and a fault fails the pass before
-/// it reclaims anything.
-async fn retirement_owed(meta: &dyn MetadataStore) -> Result<bool> {
+/// return, holds input (1) all the same, and the settling of vacated positions with it
+/// (`crate::vacated::settle_all`). The read's await is bounded as every other custodian read is, by
+/// the `MetadataStore` implementation's own network bound, and a fault fails the pass before it
+/// reclaims anything.
+pub(crate) async fn retirement_owed(meta: &dyn MetadataStore) -> Result<bool> {
     let (page, _) = page_under(meta, RETIRE_BYTES_PREFIX, None, 1).await?;
     Ok(!page.is_empty())
 }
@@ -2742,9 +2844,9 @@ fn emit_malformed_orphan_key(key: &str) {
 }
 
 /// Emit a skip on the same seam — the observable record that GC *considered* and *declined* a
-/// fragment: still protected, within its grace window, named by a retirement still draining, or
-/// its mark or its lease changed before the pass could record its reclaim (`mark-changed`,
-/// `lease-changed`).
+/// fragment: still protected, within its grace window, named by a retirement still draining, at a
+/// position a move still owes a mark (`settlement-owed`), or its mark or its lease changed before
+/// the pass could reclaim it (`mark-changed`, `lease-changed`).
 fn emit_skip(dserver: DServerId, frag: FragmentId, reason: &str) {
     tracing::info!(monotonic_counter.gc_fragments_skipped = 1_u64, reason);
     tracing::info!(
