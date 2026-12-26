@@ -309,6 +309,10 @@ impl MetadataStore for Store {
         self.inner.get(key).await
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> StoreResult<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> StoreResult<Vec<(Vec<u8>, Bytes)>> {
         if prefix == wyrd_core::repair::REPAIR_PREFIX {
             let install = self.install.lock().unwrap().take();

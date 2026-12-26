@@ -71,6 +71,10 @@ impl MetadataStore for Mem {
         Ok(self.0.lock().unwrap().get(key).cloned())
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         let kv = self.0.lock().unwrap();
         let under = kv.iter().filter(|(key, _)| key.starts_with(prefix));
@@ -188,6 +192,10 @@ fn distinct(reported: Vec<ChunkId>) -> BTreeSet<ChunkId> {
 impl MetadataStore for Tap<'_> {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         self.rig.meta.get(key).await
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {

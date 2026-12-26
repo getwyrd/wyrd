@@ -546,6 +546,10 @@ impl MetadataStore for Barrier {
         self.inner.get(key).await
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> StoreResult<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> StoreResult<Vec<(Vec<u8>, Bytes)>> {
         self.inner.scan(prefix).await
     }
@@ -1004,6 +1008,10 @@ impl MetadataStore for Scripted {
         self.inner.get(key).await
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> StoreResult<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> StoreResult<Vec<(Vec<u8>, Bytes)>> {
         self.inner.scan(prefix).await
     }
@@ -1435,6 +1443,10 @@ impl MetadataStore for Ceiling {
     async fn get(&self, key: &[u8]) -> StoreResult<Option<Bytes>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.get(key).await
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> StoreResult<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> StoreResult<Vec<(Vec<u8>, Bytes)>> {

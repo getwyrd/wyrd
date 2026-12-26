@@ -434,6 +434,10 @@ mod tests {
             self.store.get(key).await
         }
 
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
+        }
+
         async fn scan(&self, prefix: &[u8]) -> Result<Rows> {
             (self.scanned)(self.store.scan(prefix).await)
         }

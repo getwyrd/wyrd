@@ -103,6 +103,10 @@ impl MetadataStore for Shared {
         self.inner.get(key).await
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         let mut pairs = self.inner.scan(prefix).await?;
         pairs.sort_by(|(a, _), (b, _)| b.cmp(a));

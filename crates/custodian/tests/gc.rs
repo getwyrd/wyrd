@@ -87,6 +87,10 @@ impl MetadataStore for MemMeta {
         Ok(self.kv.lock().unwrap().get(key).cloned())
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         Ok(self
             .kv
@@ -1028,6 +1032,10 @@ impl MetadataStore for ScanInOrder {
         self.meta.get(key).await
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         let rank = |key: &Vec<u8>| self.order.iter().position(|k| k == key);
         let mut hits = self.meta.scan(prefix).await?;
@@ -1679,6 +1687,10 @@ struct RepairQueueUnreadable(MemMeta);
 impl MetadataStore for RepairQueueUnreadable {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         self.0.get(key).await
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
