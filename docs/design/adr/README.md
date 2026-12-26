@@ -96,6 +96,7 @@ frontmatter, and both sides of every supersession agree. Run
 | [0048](0048-issue-priority-and-automated-triage.md) | Issue priority and automated triage: severity × reach set P0–P3 with security and durability overrides; a GitHub Action applies it with one Claude API call per issue, authenticated by Workload Identity Federation | Proposed |
 | [0049](0049-pinned-advisory-database.md) | Pinned advisory database: the PR gate audits a RustSec database commit recorded as the `.github/advisory-db` submodule, Dependabot moves it daily, and release and a daily run on `main` audit the newest one (#986) | Proposed |
 | [0050](0050-upgrade-and-metadata-migration-policy.md) | Upgrade and metadata-migration policy: a store-wide format epoch (`meta:format`), expand → switch → contract across releases with a preflighted, reversible operator switch and a custodian backfill, metadata writers (gateways, custodian) fenced by an etcd keep-alive instead of a per-commit check, and engine upgrades (FoundationDB, redb) kept separate from format changes (#1134) | Proposed |
+| [0051](0051-multi-key-read-on-the-metadata-seam.md) | A multi-key read at one read version on the `MetadataStore` seam (`get_many`): positional, one cut, capped at 1,000 keys, required with no default body; no range precondition, because TiKV cannot implement one and #1249 is its only caller | Proposed |
 
 ## Why not ... ?
 
