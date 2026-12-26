@@ -58,6 +58,34 @@ pub async fn read_inode(
     }
 }
 
+/// Read the inode record at each of `ids`, in the order of `ids`: `None` where the id holds no
+/// record. One multi-key read for each 1,000 ids ([`metadata::values_at`], ADR-0051), where a
+/// caller reading many records made one [`read_inode`] per id.
+///
+/// Every record asked for is returned decoded, each with its whole chunk map, so the answer is
+/// as large as the records are. A caller walking more ids than it wants to hold at once asks a
+/// window at a time and drops each answer before the next (the object listing does).
+///
+/// The records of one such read are from one read version, and those of two reads from two. The
+/// ids come from somewhere else again (a scan of names), so, like [`read_inode`], this says what
+/// each id held when read and not that any name still binds it.
+///
+/// # Errors
+///
+/// The store's error; a record that does not decode, which fails the whole read as it fails
+/// [`read_inode`]; or an answer that cannot be paired with the ids ([`metadata::values_at`]).
+pub async fn read_inodes(
+    meta: &impl MetadataStore,
+    ids: &[InodeId],
+) -> Result<Vec<Option<InodeRecord>>> {
+    let keys: Vec<Vec<u8>> = ids.iter().map(|&id| metadata::inode_key(id)).collect();
+    metadata::values_at(meta, &keys, "inode keys")
+        .await?
+        .iter()
+        .map(|found| found.as_deref().map(metadata::decode).transpose())
+        .collect()
+}
+
 /// Reassemble an object's bytes from a specific inode snapshot. Reading from an
 /// explicit snapshot is what makes a read see one whole version. Each fragment's
 /// checksum is verified by the chunk store; a mismatch or a missing fragment is
