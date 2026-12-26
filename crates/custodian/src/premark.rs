@@ -20,12 +20,18 @@
 //! adopt:    the repoint ∧ require(orphan:<P_new> == pre-mark)   (none for a P_new in place)
 //!           ∧ orphan:<P_old> as read just before (absent, or its exact bytes)
 //!           ──► placement P_old → P_new, delete orphan:<P_new>,
-//!               orphan:<P_old> = t' — unless it is `reclaiming` or unreadable: left as it is
-//! settle:   for each orphan:<P_old> the store refused to return, once adopted: that mark as read
-//!           now ∧ require(the placement record == as adopted) ──► orphan:<P_old> = t''
-//!           — unless it is stamped at t' or later, `reclaiming`, unreadable or still refused:
-//!           left as it is
+//!               orphan:<P_old> = t' — unless it is `reclaiming`: left as it is — or nobody can
+//!               read it, because it does not decode or the store refuses to return it: left as it
+//!               is too, and vacated:<P_old> = t' instead, under what is there (nothing, as a rule).
+//!           Held, and nothing written, when the store refuses to return that record too
+//! settle:   for each vacated:<P_old> written, once adopted: require(vacated:<P_old> == as written)
+//!           ∧ orphan:<P_old> as read now ∧ require(the placement record == as adopted)
+//!           ──► delete vacated:<P_old>, orphan:<P_old> = t''
+//!               — unless it is stamped at t' or later, or `reclaiming`: left as it is.
+//!           One nobody can read still: nothing is committed
 //! ```
+//!
+//! and every pre-mark deletes `vacated:<P_new>` (the settlement record, below).
 //!
 //! **No mark outlives its event on a position the new placement names.** The pre-mark replaces
 //! whatever mark the destination position held — a vacated position's mark from an earlier move
@@ -91,36 +97,53 @@
 //! structured mark of another event, re-stamped under its exact bytes; a mark GC has already
 //! decided to reclaim (`reclaiming`), or one that is none of the three shapes, left byte for byte
 //! and pinned (`wyrd_core::metadata::OrphanMark`, ADR-0045 decision 3) — the first already
-//! evidences the vacated bytes and GC finishes the reclaim, the second is a human's.
+//! evidences the vacated bytes and GC finishes the reclaim; the second is a human's, and evidences
+//! nothing.
 //!
-//! **A vacated mark the store refuses to return is settled after the adoption, not under it.** It
-//! gives no bytes to pin it by, and waiting for a human to repair it would leave a damaged chunk
-//! unrepaired, or a drain unfinished. So the move goes on without that pin and never overwrites
-//! the mark. But another writer may replace or clear it before the adoption lands, and the
-//! position would then stop being named under a mark older than that, or under none: GC would
-//! reclaim the vacated fragment inside its grace, or never. So once the adoption has landed the
-//! move reads the mark again ([`settle`]): one older than the adoption's own stamp is re-stamped
-//! under its exact bytes, an absent one written under `require_absent`, a `reclaiming` or
-//! undecodable one left, and one still refused left and named. That write also requires the record
-//! the move repointed to be as the move left it, or as read since and still not naming the position,
-//! so it never marks a position another move has filled again. A record whose placement of the chunk
-//! is malformed says neither (ADR-0040 decision 4), so under one nothing is written, and the mark is
-//! named.
+//! **A vacated mark nobody can read is settled after the adoption, not under it.** It does not
+//! decode, or the store refuses to return it, and then there are no bytes to pin it by either. No
+//! writer replaces such a mark, and waiting for a human to repair it would leave a damaged chunk
+//! unrepaired, or a drain unfinished. So the move goes on, and leaves the mark. But a human repairs
+//! or clears it at any time after the move, and one that could not be pinned may change just before
+//! the adoption lands too. The position would then stand unnamed under a mark older than the move,
+//! or under none. So the adoption itself records that the mark is still owed: in the same commit it
+//! writes the position's **settlement record** ([`crate::vacated`]), which carries the mark it would
+//! have written. While that record stands GC deletes nothing at the position. The vacated fragment
+//! therefore keeps its whole grace, counted from the move, and is reclaimed after it, whoever
+//! changes the mark and whenever, and however this pass ends.
+//!
+//! **It lands only over a record it can pin.** A placement names the position until then, so no
+//! record should stand there, and the adoption requires that none does. Only a custodian older than
+//! the record leaves one, and none may run on such a store ([`crate::vacated`]). Should one stand
+//! there all the same, it is replaced under its exact bytes if it can be read, and left, under its
+//! exact bytes too, if it does not decode, since its presence holds the fragment as well. One the
+//! store refuses to return has no bytes to require: were it gone, and the mark replaced, by the time
+//! the move lands, nothing would say that the fragment is owed its grace. So over a mark nobody can
+//! read and a record the store refuses, the move is **held**, as the staged
+//! re-place is over the mark alone (`crate::reconstruction`'s `staged` module): the placement, the
+//! mark and the record stay as they are, the record is named for a human, and the pass does not
+//! certify. Once the record is cleared a later pass makes the move. Each mover asks before it writes
+//! anything ([`Held::at`]), and the adoption judges its own readings again ([`Adoption::Held`]).
+//!
+//! Once the adoption has landed the move settles the record at once ([`settle`]), in one commit
+//! under the record's exact bytes: the mark it then reads is re-stamped under its exact bytes if it
+//! is older than the adoption's own stamp, written under `require_absent` if it is absent, and left
+//! if it is `reclaiming`, and the record is deleted. A mark nobody can read still is left with the
+//! record standing. Whatever the move leaves, a GC pass finishes ([`crate::vacated::settle_all`]).
+//!
+//! That commit also requires the record the move repointed to be as the move left it, or as read
+//! since and still not naming the position, so it never marks a position the placement names again.
+//! A mover that takes the fragment back deletes the settlement record in its pre-mark, which alone
+//! makes the commit lose; the second precondition holds it against any other writer of the
+//! placement. A record whose placement of the chunk is malformed says neither (ADR-0040 decision 4),
+//! so under one nothing is written, the settlement record stands, and the mark is named.
 //!
 //! A mark stamped at the adoption's instant or later is left to its writer. It gives the vacated
 //! fragment all the grace the adoption's own mark would have, and it may be the pre-mark of a move
 //! now taking the fragment back, whose adoption needs its exact bytes. Two moves on one clock never
 //! disagree here: that pre-mark pins the record this move wrote, so it is stamped after it. One
-//! stamped by a clock behind this one can look older, and is then replaced: that move loses its
-//! commit and publishes nothing, as over any mark that changed under it.
-//!
-//! The two commits are not one. Until the second lands, the position stands as the other writer left
-//! it. So a pass that ends between them — it crashes, the store faults, or it cannot say whether
-//! the adoption landed — leaves the older mark or none, and nothing later corrects it; and a GC pass
-//! that reads the placement and then that older mark between them can reclaim the fragment inside its
-//! grace. Both need the mark to be refused, then replaced or cleared while one move is in flight. No
-//! precondition closes this: none can name a value no read returns.
-//! deferred: #1311 — closing it needs a durable record of the mark still to be settled.
+//! stamped by a clock behind this one can look older, but this move's settlement record went with
+//! it, so nothing here replaces it.
 //!
 //! **No fragment is written after its evidence may have been reclaimed** (`0016:1341-1360`). The
 //! writes are authorized together, once, and only while the pre-mark is younger than
@@ -155,8 +178,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use wyrd_core::metadata::{
-    self, decode_orphan_mark, encode_orphan_mark, orphan_key, value_at, ChunkRef, InodeRecord,
-    OrphanMark, SegmentRecord, StoredValue, SEG_PREFIX,
+    self, decode_orphan_mark, encode_orphan_mark, orphan_key, vacated_key, value_at, ChunkRef,
+    InodeRecord, OrphanMark, SegmentRecord, StoredValue, SEG_PREFIX,
 };
 use wyrd_core::placement::{select_distinct_domains_excluding, FailureDomain, Topology};
 use wyrd_traits::{
@@ -165,6 +188,8 @@ use wyrd_traits::{
 };
 
 use crate::gc::W_REPOINT_MILLIS;
+pub(crate) use crate::vacated::Held;
+use crate::vacated::{Debt, Unreadable, Vacated};
 
 /// The `orphan:` mark at a destination position, as the choice read it.
 #[derive(Clone)]
@@ -468,6 +493,31 @@ impl Destination {
     }
 }
 
+/// What became of a move's adoption ([`PreMarked::adopt`]).
+pub(crate) enum Adoption {
+    /// It landed: the placement names every destination, and no vacated position.
+    Landed,
+    /// It lost a precondition, and nothing changed.
+    Lost,
+    /// It was not sent: a position it would vacate holds a mark nobody can read and a settlement
+    /// record the store refuses to return (the module doc). Nothing changed.
+    Held(Held),
+}
+
+/// The first of the positions a move would vacate, `vacated`, that holds it ([`Held::at`]), asked
+/// before the move writes anything: `None` when none does.
+pub(crate) async fn held(
+    meta: &dyn MetadataStore,
+    vacated: &[(DServerId, FragmentId)],
+) -> Result<Option<Held>> {
+    for &(dserver, frag) in vacated {
+        if let Some(held) = Held::at(meta, dserver, frag).await? {
+            return Ok(Some(held));
+        }
+    }
+    Ok(None)
+}
+
 /// A move's pre-mark, durable at every destination: what authorizes the move's writes
 /// ([`Self::authorize`]) and what its adoption consumes ([`Self::adopt`]).
 pub(crate) struct PreMarked {
@@ -487,7 +537,9 @@ pub(crate) struct PreMarked {
 /// event — a nonce minted here, once per move ([`move_event`]) — FRESH whatever mark was there
 /// before (each destination's mark as the choice read it is the batch's precondition). A
 /// destination the placement already names gets no pre-mark: the batch deletes whatever mark it
-/// holds and writes none (the module doc says why). `repoint`'s
+/// holds and writes none (the module doc says why). It also deletes each destination's settlement
+/// record, whatever it holds ([`crate::vacated`]): the pre-mark is the evidence that record stood
+/// for, and one left standing would hold, and later mark, a position the placement names. `repoint`'s
 /// own preconditions — the root generation and, for a segmented map, the `seg:` record
 /// ([`wyrd_core::metadata::repoint_chunk`]) — pin it too, so a move whose record has already moved
 /// writes nothing at all, and the stamp is one at which every position the placement names was
@@ -514,6 +566,7 @@ pub(crate) async fn premark(
             DestinationMark::Absent => batch.require_absent(key.clone()),
             DestinationMark::Stamped(current) => batch.require(key.clone(), current.clone()),
         };
+        let batch = batch.delete(vacated_key(dest.dserver, dest.frag));
         match (&dest.mark, dest.in_place()) {
             (_, false) => batch.put(key, value.clone()),
             // Rebuilt in place: the position stays named, so a mark there is stale — deleted,
@@ -550,18 +603,20 @@ impl PreMarked {
     }
 
     /// ADOPT, in ONE commit: `repoint` — the placement move with whatever evidence of its own the
-    /// caller added — each pre-mark consumed, and each vacated position marked. `true` when it
-    /// landed; `false` when it lost, and every fragment the move wrote to a new position stays
-    /// under its pre-mark, which GC reclaims after grace — or, rebuilt in place, on a position the
-    /// placement still names.
+    /// caller added — each pre-mark consumed, and each vacated position marked. When it does not
+    /// land ([`Adoption`]) every fragment the move wrote to a new position stays under its pre-mark,
+    /// which GC reclaims after grace — or, rebuilt in place, on a position the placement still names.
     ///
     /// It lands only while every destination still holds this pre-mark's exact bytes — GC swaps a
     /// mark to `reclaiming` before it deletes anything, so no placement is published over bytes
     /// GC is deleting, whatever the adoption's latency (`0016:1314-1339`) — and only while every
     /// vacated position still holds the mark this adoption read there just before ([`Vacated`]) —
-    /// save one the store refused to return, which has no bytes to require: that one is settled in a
-    /// commit of its own once the move has landed ([`settle`]), and `mark_left` names it if it is
-    /// left unsettled. A position rebuilt in place carries no pre-mark, so it has none to consume.
+    /// save one the store refused to return, which has no bytes to require. For a mark nobody can
+    /// read, refused or undecodable, the same commit writes a settlement record
+    /// ([`crate::vacated`]) in place of the mark; it is settled in a commit of its own once the move
+    /// has landed ([`settle`]), and `mark_left` says why if it is not. Where the store refuses the
+    /// record already there, nothing is committed ([`Adoption::Held`]). A position rebuilt in place
+    /// carries no pre-mark, so it has none to consume.
     /// The vacated position's mark is the legacy shape both movers have always left there, stamped
     /// from `clock` when the position stops being named; it is written AFTER its fragment, the shape
     /// GC's sweep of marks with no fragment beneath them retires (`crate::gc`). Each read is bounded
@@ -574,49 +629,81 @@ impl PreMarked {
         repoint: WriteBatch,
         destinations: &[Destination],
         mark_left: impl Fn(DServerId, FragmentId, &MarkLeft),
-    ) -> Result<bool> {
+    ) -> Result<Adoption> {
         // Rebuilt in place: the position stays named, so nothing is vacated, and it carries no
         // pre-mark to consume.
         let moved: Vec<&Destination> = destinations.iter().filter(|d| !d.in_place()).collect();
         let mut vacated = Vec::with_capacity(moved.len());
         for dest in &moved {
             let key = orphan_key(dest.vacated, dest.frag);
-            let read = Vacated::read(value_at(meta, &key).await?);
-            vacated.push((key, read));
+            let mark = Vacated::read(value_at(meta, &key).await?);
+            // Only a mark nobody can read leaves a settlement record, and only over one whose bytes
+            // the commit can require.
+            let standing = if mark.is_unreadable() {
+                value_at(meta, &vacated_key(dest.vacated, dest.frag)).await?
+            } else {
+                None
+            };
+            let standing = match standing {
+                None => None,
+                Some(StoredValue::Read(current)) => Some(current),
+                Some(StoredValue::Refused(refused)) => {
+                    return Ok(Adoption::Held(Held {
+                        dserver: dest.vacated,
+                        frag: dest.frag,
+                        fault: refused.to_string(),
+                    }))
+                }
+            };
+            vacated.push((key, mark, standing));
         }
         // Stamped once every read has answered, as the position stops being named.
-        let adopted_at = clock.now_millis();
-        let vacated_mark = encode_orphan_mark(&OrphanMark::legacy(adopted_at));
+        let adopted = OrphanMark::legacy(clock.now_millis());
+        let vacated_mark = encode_orphan_mark(&adopted);
         let repointed = repoint.puts.clone();
         let mut adopt = repoint;
         for dest in &moved {
             let key = orphan_key(dest.dserver, dest.frag);
             adopt = adopt.require(key.clone(), self.value.clone()).delete(key);
         }
-        let mut unpinned = Vec::new();
-        for (dest, (key, read)) in moved.iter().zip(vacated) {
-            adopt = match read {
+        let mut owed = Vec::new();
+        for (dest, (key, mark, standing)) in moved.iter().zip(vacated) {
+            let unreadable = mark.is_unreadable();
+            adopt = match mark {
                 Vacated::Absent => adopt
                     .require_absent(key.clone())
                     .put(key, vacated_mark.clone()),
                 Vacated::Stamped { current, .. } => adopt
                     .require(key.clone(), current)
                     .put(key, vacated_mark.clone()),
-                Vacated::Kept(current) => adopt.require(key, current),
-                // deferred: #1311 — until `settle` runs, nothing holds this position's grace.
-                Vacated::Refused(_) => {
-                    unpinned.push((dest.vacated, dest.frag));
-                    adopt
+                // No writer replaces either: the first already evidences the vacated bytes and GC
+                // finishes the reclaim, the second waits for a human, as GC leaves it.
+                Vacated::Reclaiming(current) | Vacated::Undecodable { current, .. } => {
+                    adopt.require(key, current)
                 }
+                // Nor this one, and there are no bytes to require.
+                Vacated::Refused(_) => adopt,
             };
+            // A mark that waits for a human evidences nothing until then, nor says what it will hold
+            // after: the debt is recorded beside it.
+            if unreadable {
+                let debt = Debt::new(dest.vacated, dest.frag, adopted.clone());
+                let recorded;
+                (adopt, recorded) = debt.owe(adopt, standing);
+                owed.push((debt, recorded));
+            }
         }
         if meta.commit(adopt).await? == CommitOutcome::Conflict {
-            return Ok(false);
+            return Ok(Adoption::Lost);
         }
         // Every mark is tried, and named if it is left, before a fault under one fails the pass.
         let mut faulted = None;
-        for (dserver, frag) in unpinned {
-            let left = match settle(meta, clock, adopted_at, &repointed, dserver, frag).await {
+        for (debt, recorded) in owed {
+            let left = match recorded {
+                Ok(()) => settle(meta, clock, &debt, &repointed).await,
+                Err(fault) => Ok(Some(MarkLeft::Unrecorded(fault))),
+            };
+            let left = match left {
                 Ok(None) => continue,
                 Ok(Some(left)) => left,
                 Err(fault) => {
@@ -625,82 +712,91 @@ impl PreMarked {
                     left
                 }
             };
-            mark_left(dserver, frag, &left);
+            mark_left(debt.dserver, debt.frag, &left);
         }
-        faulted.map_or(Ok(true), Err)
+        faulted.map_or(Ok(Adoption::Landed), Err)
     }
 }
 
-/// Why the mark at a position an adoption vacated, which the store refused to return just before
-/// it, was left as it is ([`settle`]).
+/// Why the mark at a position an adoption vacated, which nobody could read just before it, was left
+/// as it is ([`settle`]). A settlement record stands there, so GC keeps the vacated bytes until the
+/// mark is settled, and for no less than their grace, counted from the move.
 pub(crate) enum MarkLeft {
     /// The store still refuses it, by its refusal: no writer overwrites it (ADR-0045), so it waits
-    /// for a human, and GC keeps the vacated bytes until then.
+    /// for a human.
     Unreadable(String),
     /// Another writer may have replaced or cleared it, and no mark as young as the move could be
-    /// written: GC may reclaim the vacated bytes early, or never.
+    /// written yet: a later GC pass does.
     Unsettled(String),
+    /// The settlement record that stands is an older one that does not decode, by why it does not
+    /// ([`Debt::owe`]), so the move left it, and required its exact bytes. No pass settles such a
+    /// record, so it waits for a human, and the vacated bytes with it. Over one the store refuses to
+    /// return the move does not land at all ([`Adoption::Held`]).
+    Unrecorded(String),
 }
 
 /// How many times [`settle`] tries one mark. Each try it loses is another writer's commit to that
-/// one mark, or to the one record the move repointed, since it read them.
+/// one mark, to its settlement record, or to the one record the move repointed, since it read them.
 const SETTLE_TRIES: usize = 8;
 
-/// SETTLE the mark of `frag` on `dserver`, a position the adoption just landed has vacated and could
-/// not pin (the module doc): give the position the mark the adoption would have, stamped from
-/// `clock` now that nothing names it, or leave the one there — one stamped at `adopted_at`, the
-/// adoption's own instant, or later among them. `None` when nothing is left to do, or why the mark
-/// was left. `repointed` is the one placement record the adoption wrote. A store fault is the
-/// caller's.
+/// SETTLE `debt`, the record the adoption just landed wrote for a position it vacated and could not
+/// mark (the module doc): give the position the mark the adoption would have, stamped from `clock`
+/// now that nothing names it, or leave the one there, and delete the record ([`Debt::settling`]).
+/// `None` when this move has nothing left to do there, or why the mark was left; a mark that does
+/// not decode is GC's to name, as at any other position, and GC does so on every pass for as long as
+/// the record stands. `repointed` is the one placement record the adoption wrote. A store fault is
+/// the caller's.
 async fn settle(
     meta: &dyn MetadataStore,
     clock: &(dyn wyrd_testkit::Clock + Sync),
-    adopted_at: u64,
+    debt: &Debt,
     repointed: &[(Vec<u8>, Bytes)],
-    dserver: DServerId,
-    frag: FragmentId,
 ) -> Result<Option<MarkLeft>> {
-    let key = orphan_key(dserver, frag);
+    let key = orphan_key(debt.dserver, debt.frag);
     // Each record as last seen not to name the position: first as the adoption wrote it.
     let mut unnamed: Vec<(&[u8], Option<Bytes>)> = repointed
         .iter()
         .map(|(record, wrote)| (record.as_slice(), Some(wrote.clone())))
         .collect();
     for _ in 0..SETTLE_TRIES {
-        let batch = match Vacated::read(value_at(meta, &key).await?) {
-            Vacated::Absent => WriteBatch::new().require_absent(key.clone()),
-            // As young as the adoption's own mark: another move's pre-mark may stand on it.
-            Vacated::Stamped { at_millis, .. } if at_millis >= adopted_at => return Ok(None),
-            Vacated::Stamped { current, .. } => WriteBatch::new().require(key.clone(), current),
-            Vacated::Kept(_) => return Ok(None),
-            Vacated::Refused(refused) => return Ok(Some(MarkLeft::Unreadable(refused))),
+        let mark = Vacated::read(value_at(meta, &key).await?);
+        let batch = match debt.settling(mark, &OrphanMark::legacy(clock.now_millis())) {
+            Ok(batch) => batch,
+            Err(Unreadable::Refused(refused)) => return Ok(Some(MarkLeft::Unreadable(refused))),
+            Err(Unreadable::Undecodable(_)) => return Ok(None),
         };
-        let mark = encode_orphan_mark(&OrphanMark::legacy(clock.now_millis()));
         let batch = unnamed
             .iter()
             .fold(batch, |batch, (record, seen)| match seen {
                 Some(seen) => batch.require(*record, seen.clone()),
                 None => batch.require_absent(*record),
             });
-        if meta.commit(batch.put(key.clone(), mark)).await? == CommitOutcome::Committed {
+        if meta.commit(batch).await? == CommitOutcome::Committed {
+            return Ok(None);
+        }
+        // GC has settled it, or a mover has taken the position again: nothing is owed there now, or
+        // what is belongs to another move.
+        if !debt.stands(meta).await? {
             return Ok(None);
         }
         for (record, seen) in &mut unnamed {
             *seen = match value_at(meta, record).await? {
                 None => None,
-                Some(stored) => match stored
-                    .decoded_with_bytes(|value| names(&chunks_of(record, value)?, dserver, frag))
-                {
-                    // Another move has filled the position again: it is no longer vacated, and a
-                    // mark on it would outlive its event (the module doc).
-                    Ok((_, true)) => return Ok(None),
-                    Ok((value, false)) => Some(value.clone()),
-                    Err(fault) => {
-                        let record = crate::gc::object_name(record);
-                        let fault = format!("`{record}` may name the position again: {fault}");
-                        return Ok(Some(MarkLeft::Unsettled(fault)));
+                Some(stored) => {
+                    let names =
+                        |value: &[u8]| names(&chunks_of(record, value)?, debt.dserver, debt.frag);
+                    match stored.decoded_with_bytes(names) {
+                        // The position is no longer vacated, and a mark on it would outlive its
+                        // event (the module doc).
+                        Ok((_, true)) => return Ok(None),
+                        Ok((value, false)) => Some(value.clone()),
+                        Err(fault) => {
+                            let record = crate::gc::object_name(record);
+                            let fault = format!("`{record}` may name the position again: {fault}");
+                            return Ok(Some(MarkLeft::Unsettled(fault)));
+                        }
                     }
-                },
+                }
             };
         }
     }
@@ -737,40 +833,6 @@ fn names(chunks: &[ChunkRef], dserver: DServerId, frag: FragmentId) -> Result<bo
         }
     }
     Ok(false)
-}
-
-/// The `orphan:` mark at a position a move vacates, as its adoption read it just before it
-/// commits — what that commit pins, and what it writes there (`0016:670`, `:1224-1226`).
-enum Vacated {
-    /// No mark: one is written under `require_absent`.
-    Absent,
-    /// A legacy or structured mark of another event, stamped `at_millis`: re-stamped with the
-    /// adoption's own instant, under a precondition on these exact bytes.
-    Stamped { current: Vec<u8>, at_millis: u64 },
-    /// A mark GC has already decided to reclaim (`reclaiming`), or one that is none of the three
-    /// shapes: no writer replaces either (`wyrd_core::metadata::OrphanMark`, ADR-0045 decision 3),
-    /// so it is left byte for byte, and pinned. The first already evidences the vacated bytes and
-    /// GC finishes the reclaim; the second waits for a human, as GC leaves it.
-    Kept(Vec<u8>),
-    /// A mark the store refuses to return, by its refusal: no writer replaces it either, but with no
-    /// bytes read the adoption cannot pin it, and [`settle`] reads it again after.
-    Refused(String),
-}
-
-impl Vacated {
-    fn read(stored: Option<StoredValue>) -> Self {
-        match stored {
-            None => Self::Absent,
-            Some(StoredValue::Refused(refused)) => Self::Refused(refused.to_string()),
-            Some(StoredValue::Read(current)) => match decode_orphan_mark(&current) {
-                Ok(mark) if !mark.is_reclaiming() => Self::Stamped {
-                    current: current.to_vec(),
-                    at_millis: mark.orphaned_at_millis(),
-                },
-                Ok(_) | Err(_) => Self::Kept(current.to_vec()),
-            },
-        }
-    }
 }
 
 /// What the answers to a move's writes leave it: `None` when every write landed, `Some(reason)`

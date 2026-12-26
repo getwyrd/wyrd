@@ -70,8 +70,8 @@ use tracing_subscriber::layer::Context;
 use tracing_subscriber::prelude::*;
 use wyrd_coordination_mem::MemCoordination;
 use wyrd_core::metadata::{
-    self, decode_orphan_mark, encode_orphan_mark, orphan_key, ChunkRef, DirentRecord, EcScheme,
-    InodeId, InodeRecord, InodeState, OrphanMark,
+    self, decode_orphan_mark, encode_orphan_mark, orphan_key, vacated_key, ChunkRef, DirentRecord,
+    EcScheme, InodeId, InodeRecord, InodeState, OrphanMark,
 };
 use wyrd_core::multipart::{
     decode_part_record, decode_session_record, mpu_key, part_key, sidx_key, OwnedEntry, PartNumber,
@@ -949,6 +949,33 @@ async fn an_open_uploads_committed_part_is_rebuilt_and_adopted() {
         vec![(2, frag(fx.chunk, 2), Some(NOW + W_WRITE_MILLIS))],
         "exactly one write, to server 2, with the deadline its pre-mark's stamp fixes"
     );
+}
+
+/// The destination still has the settlement record of a committed move that vacated it once
+/// (#1311): the pre-mark, fresher evidence, takes its place. So does the batch that marks nothing,
+/// where the fragment is rebuilt on the server the part record already names. One left standing would
+/// hold a position the part record names, and later have GC mark it.
+#[tokio::test]
+async fn the_premark_ends_what_an_earlier_move_owed_the_destination() {
+    let in_place = Spec {
+        placement: vec![0, 1, 2],
+        ..Spec::standard()
+    };
+    for (id, spec) in [("a2", Spec::standard()), ("a3", in_place)] {
+        let fx = Fixture::new(id, 0x8142, spec).await;
+        let record = vacated_key(2, frag(fx.chunk, 2));
+        fx.meta.seed(record.clone(), Bytes::from("1000"));
+
+        assert_eq!(fx.run().await, Reconciled::Changed, "{id}");
+
+        assert_eq!(fx.placement(), vec![0, 1, 2], "{id}: the move is made");
+        assert!(fx.holds_intact(2, 2), "{id}: the fragment is there");
+        assert_eq!(
+            fx.meta.value(&record),
+            None,
+            "{id}: the record outlived the move"
+        );
+    }
 }
 
 // ---- (B) losing branches strand nothing ---------------------------------------------------------

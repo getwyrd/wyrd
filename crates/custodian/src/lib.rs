@@ -33,6 +33,7 @@ pub mod reconstruction;
 pub mod restore;
 pub mod retirement;
 pub mod scrub;
+mod vacated;
 
 pub use backfill::BackfillContext;
 pub use desired_state::{

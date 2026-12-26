@@ -149,18 +149,24 @@
 //!   (`crate::retirement::sessions`);
 //! - a committed move pre-marks only a destination the placement does not name, and deletes the
 //!   mark at one it does — a fragment rebuilt in place (`crate::premark`,
-//!   `crates/custodian/src/premark.rs:29-52`, `:500-514`); the staged re-place keeps the same rule
-//!   against its part record (`crates/custodian/src/reconstruction/staged.rs:568-593`, #1175);
+//!   `crates/custodian/src/premark.rs:36-59`, `:563-578`); the staged re-place keeps the same rule
+//!   against its part record (`crates/custodian/src/reconstruction/staged.rs:574-595`, #1175);
 //! - a vacated position is marked in the adoption that stops naming it
-//!   (`crates/custodian/src/premark.rs:577-600`,
-//!   `crates/custodian/src/reconstruction/staged.rs:658-687`) — or, when the store refused to
-//!   return the mark there, in a commit after it that requires the placement record not to name the
-//!   position again (`crates/custodian/src/premark.rs:641-690`);
+//!   (`crates/custodian/src/premark.rs:635-695`,
+//!   `crates/custodian/src/reconstruction/staged.rs:665-695`) — or, when nobody could read the mark
+//!   there, in a commit after it that requires the settlement record that adoption wrote, which
+//!   every pre-mark of the position deletes before a placement can name it again
+//!   (`crate::vacated`): the mover's own, which also requires the placement record not to name the
+//!   position (`crates/custodian/src/premark.rs:749-805`), or a GC pass's, over a position its own
+//!   reading of the placements and the staged records found unnamed
+//!   (`crates/custodian/src/vacated.rs:340-408`). A custodian older than that record does not delete
+//!   it, so beside one a GC pass could mark a position a placement names: none may run on a store
+//!   that may hold such a record (`crate::vacated`);
 //! - GC moves a mark to `reclaiming` only on a position its own reading found unnamed
-//!   (`crate::gc`, `record_intents`, `crates/custodian/src/gc.rs:828` onward).
+//!   (`crate::gc`, `record_intents`, `crates/custodian/src/gc.rs:1063` onward).
 //!
 //! One exception is an inconsistent record, already flagged for a human: a chunk two staged parts
-//! name (`aliased-staged-record`, `crates/custodian/src/reconstruction/staged.rs:152-159`) is
+//! name (`aliased-staged-record`, `crates/custodian/src/reconstruction/staged.rs:154-160`) is
 //! re-placed at its first site only, so a position that move vacates can stay named by the other.
 //! The marks the lap exists for — a restored image's, an older custodian's — are one-time
 //! populations, which its own walk handles. A writer added later that leaves a mark on a named

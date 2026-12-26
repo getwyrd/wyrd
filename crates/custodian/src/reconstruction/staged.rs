@@ -16,6 +16,7 @@
 //! pre-mark: require(mpu == Open@E) ∧ require(part == prior) ∧ each P_new's mark as read
 //!           ∧ require_absent(desired:dserver:<S_new>)
 //!           ──► orphan:<P_new> = { t, event }        t: the context clock, read now; FRESH
+//!               delete vacated:<P_new>, what an earlier committed move owed it (`crate::vacated`)
 //!               — except a P_new the part record already names (a fragment rebuilt in place):
 //!               delete orphan:<P_new>, and mark nothing there
 //! gate:     the move's writes are authorized together, once, only while the clock reads
@@ -575,7 +576,13 @@ pub(super) async fn repair(
         batch = match &dest.mark {
             DestinationMark::Absent => batch.require_absent(key.clone()),
             DestinationMark::Stamped(current) => batch.require(key.clone(), current.clone()),
-        };
+        }
+        // Whatever an earlier committed move still owed the position ends here, as in a committed
+        // move's pre-mark (`crate::premark`): the pre-mark is the fresher evidence.
+        .delete(metadata::vacated_key(
+            dest.dserver,
+            fragment(chunk, dest.index),
+        ));
         batch = match (&dest.mark, dest.in_place(&plan.placement)) {
             (_, false) => batch.put(key, premark.clone()),
             // Rebuilt in place: the position stays named, so a mark there is stale — deleted,

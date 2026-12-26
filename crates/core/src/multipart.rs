@@ -73,7 +73,8 @@
 //!
 //! Every prefix here is disjoint from every other and from the pre-existing `inode:` /
 //! `dirent:` / `pending:` / `bucket:` / `orphan:` (`metadata.rs:30-70`), `seg:` / `seggrp:`
-//! (`metadata.rs:293-300`) and `desired:dserver:` ([`crate::metadata::DESIRED_DSERVER_PREFIX`]),
+//! (`metadata.rs:293-300`), `vacated:` ([`crate::metadata::VACATED_PREFIX`]) and
+//! `desired:dserver:` ([`crate::metadata::DESIRED_DSERVER_PREFIX`]),
 //! and none is a prefix of another, so no `scan` returns a neighbour's records
 //! (`0016:333-356`; ADR-0046 decision 1, disjoint first-class records under a disjoint
 //! prefix — never an encoding smuggled into an existing namespace).
