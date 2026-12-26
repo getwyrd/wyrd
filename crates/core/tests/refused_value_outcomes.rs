@@ -187,6 +187,10 @@ impl MetadataStore for Store {
         Ok(answer?.0.pop().map(|(_, value)| value))
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         let found = self.redb.scan(prefix).await;
         let answer = self.answer(found.map(|rows| (rows, None)));

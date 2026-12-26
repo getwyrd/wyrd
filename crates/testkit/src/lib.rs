@@ -898,6 +898,46 @@ where
     Ok((items, next))
 }
 
+/// A [`MetadataStore::get_many`](wyrd_traits::MetadataStore::get_many) body **for test
+/// doubles only**. It is not a backend implementation and must never become one.
+///
+/// `get_many` is a required trait method so that no production backend inherits a body
+/// that loops over `get`: such a body reads each key at its own instant, which breaks the
+/// method's one-cut clause (ADR-0051). The test doubles in the workspace still need *a*
+/// body, so they delegate here.
+///
+/// It **is** that loop, on purpose. It calls the double's own
+/// [`get`](wyrd_traits::MetadataStore::get) once per key, in the order asked, so a double
+/// that counts reads, fails one, or runs a race at `get` keeps doing so when the code under
+/// test moves from `get` to `get_many`. What it keeps of the contract is the positional
+/// answer and the cap ([`get_many_admits`](wyrd_traits::get_many_admits), the check the
+/// real backends make). What it does not keep is the cut: a double whose `get` awaits can
+/// be interleaved between two keys. A test that needs one cut from a double writes that
+/// body itself.
+///
+/// It lives here for the reason [`test_double_scan_page`] does, with the same reach: the
+/// three production metadata backends take this crate as a dev-dependency only, so a
+/// `MetadataStore` body there cannot name it.
+///
+/// # Errors
+///
+/// [`GetManyCapExceeded`](wyrd_traits::GetManyCapExceeded) for a request over the cap, read
+/// before any key is, and the first error the double's own `get` raises.
+pub async fn test_double_get_many<S>(
+    store: &S,
+    keys: &[&[u8]],
+) -> wyrd_traits::Result<wyrd_traits::ManyValues>
+where
+    S: wyrd_traits::MetadataStore + ?Sized,
+{
+    wyrd_traits::get_many_admits(keys.len())?;
+    let mut values = Vec::with_capacity(keys.len());
+    for key in keys {
+        values.push(store.get(key).await?);
+    }
+    Ok(values)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1460,6 +1500,10 @@ mod test_double_scan_page_tests {
             Ok(self.kv.lock().unwrap().get(key).cloned())
         }
 
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            crate::test_double_get_many(self, keys).await
+        }
+
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
             let kv = self.kv.lock().unwrap();
             // Deliberately handed back in DESCENDING order: `scan`'s order is
@@ -1495,6 +1539,34 @@ mod test_double_scan_page_tests {
             }
             Ok(CommitOutcome::Committed)
         }
+    }
+
+    /// The `get_many` helper answers by position from the double's own `get`: an absent key
+    /// is `None` in its place and a key asked twice is answered twice. A request over the
+    /// seam's cap is refused with the seam's own error, as a backend refuses it.
+    #[test]
+    fn the_get_many_helper_is_positional_and_keeps_the_cap() {
+        let store = Double::seeded(&[b"p:a", b"p:c"], wyrd_traits::SCAN_CAP);
+        let present = Some(Bytes::from_static(b"v"));
+
+        let asked: [&[u8]; 4] = [b"p:c", b"p:b", b"p:a", b"p:c"];
+        assert_eq!(
+            pollster::block_on(crate::test_double_get_many(&store, &asked)).unwrap(),
+            vec![present.clone(), None, present.clone(), present]
+        );
+        assert!(pollster::block_on(crate::test_double_get_many(&store, &[]))
+            .unwrap()
+            .is_empty());
+
+        let over: Vec<&[u8]> = vec![b"p:a"; wyrd_traits::GET_MANY_CAP + 1];
+        let refused = pollster::block_on(crate::test_double_get_many(&store, &over)).unwrap_err();
+        assert_eq!(
+            refused.downcast_ref::<wyrd_traits::GetManyCapExceeded>(),
+            Some(&wyrd_traits::GetManyCapExceeded {
+                asked: wyrd_traits::GET_MANY_CAP + 1,
+                cap: wyrd_traits::GET_MANY_CAP,
+            })
+        );
     }
 
     fn double() -> Double {

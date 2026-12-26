@@ -355,6 +355,10 @@ impl MetadataStore for FakeStore {
         Ok(value)
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     /// Recorded, then **refused**. No resolve may take an unpaged `scan`: it is
     /// complete-or-fail-loud at `SCAN_CAP` (`crates/traits/src/lib.rs:286`), so a damaged
     /// range would cost the caller the whole namespace or the whole call — neither of which

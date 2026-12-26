@@ -186,6 +186,10 @@ impl MetadataStore for Meta {
         Ok(self.value(key))
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         let hits = self.entries_under(prefix);
         if hits.len() > SCAN_CAP {

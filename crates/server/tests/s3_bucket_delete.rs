@@ -417,6 +417,10 @@ impl MetadataStore for Gated {
         value
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         if let Some(fault) = self.scan_fault(prefix) {
             return Err(fault);

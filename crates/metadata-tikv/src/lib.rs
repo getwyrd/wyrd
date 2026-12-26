@@ -768,8 +768,8 @@ mod store {
     use bytes::Bytes;
     use tikv_client::{BoundRange, CheckLevel, Transaction, TransactionClient, TransactionOptions};
     use wyrd_traits::{
-        page_cursor, page_limit, page_start, BoxError, CommitOutcome, CommitUnknownResult,
-        MetadataStore, PageStart, Result, ScanPage, WriteBatch,
+        get_many_admits, page_cursor, page_limit, page_start, BoxError, CommitOutcome,
+        CommitUnknownResult, ManyValues, MetadataStore, PageStart, Result, ScanPage, WriteBatch,
     };
 
     use crate::deadline::{self, OperationTimedOut};
@@ -1161,6 +1161,34 @@ mod store {
                 };
                 txn.rollback().await?;
                 Ok(value.map(Bytes::from))
+            })
+            .await
+        }
+
+        /// Every key read by **one** `batch_get` inside one `begin_pessimistic` transaction,
+        /// which reads at a single PD-assigned timestamp: the answer is one cut (ADR-0051).
+        ///
+        /// `batch_get` returns the pairs it found in no stated order and leaves absent keys
+        /// out, so the answer is rebuilt by position from a map of what came back. Each
+        /// distinct key is sent once; a key asked twice is answered twice from the same pair.
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<ManyValues> {
+            get_many_admits(keys.len())?;
+            if keys.is_empty() {
+                return Ok(Vec::new());
+            }
+            let physical: Vec<Vec<u8>> = keys.iter().map(|key| self.physical(key)).collect();
+            let distinct: std::collections::BTreeSet<Vec<u8>> = physical.iter().cloned().collect();
+            under_deadline("get_many", self.deadline, async {
+                let mut txn = self.begin().await?;
+                let found: std::collections::BTreeMap<Vec<u8>, Bytes> =
+                    match txn.batch_get(distinct).await {
+                        Ok(pairs) => pairs
+                            .map(|pair| (Vec::<u8>::from(pair.0), Bytes::from(pair.1)))
+                            .collect(),
+                        Err(e) => return Err(rollback_then(&mut txn, e).await),
+                    };
+                txn.rollback().await?;
+                Ok(physical.iter().map(|key| found.get(key).cloned()).collect())
             })
             .await
         }

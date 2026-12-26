@@ -367,6 +367,21 @@ impl MetadataStore for SimTikvMetadataStore {
         Ok(self.inner.lock().unwrap().truth.get(key).cloned())
     }
 
+    /// One `batch_get` at one timestamp: the round-trip a `get` makes, once, then every key
+    /// read under the model's one lock, so the answer is one cut (ADR-0051), as the production
+    /// adapter's is.
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_traits::get_many_admits(keys.len())?;
+        if self.fidelity == Fidelity::AwaitInsideCommit {
+            network_hop().await;
+        }
+        let inner = self.inner.lock().unwrap();
+        Ok(keys
+            .iter()
+            .map(|key| inner.truth.get(*key).cloned())
+            .collect())
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         if self.fidelity == Fidelity::AwaitInsideCommit {
             network_hop().await;
@@ -892,6 +907,20 @@ impl MetadataStore for SimFdbMetadataStore {
         let mut inner = self.inner.lock().unwrap();
         inner.settle_in_flight(false);
         Ok(inner.truth.get(key).cloned())
+    }
+
+    /// One transaction, so one read version: the round-trip a `get` makes, once, then every
+    /// key read under the model's one lock after the same in-flight settling, so the answer is
+    /// one cut (ADR-0051), as the production adapter's is.
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_traits::get_many_admits(keys.len())?;
+        network_hop().await;
+        let mut inner = self.inner.lock().unwrap();
+        inner.settle_in_flight(false);
+        Ok(keys
+            .iter()
+            .map(|key| inner.truth.get(*key).cloned())
+            .collect())
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {

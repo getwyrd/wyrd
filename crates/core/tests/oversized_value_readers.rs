@@ -162,6 +162,10 @@ impl MetadataStore for Refusing {
         Ok(row.pop().map(|(_, value)| value))
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         refuse_oversized(self.0.scan(prefix).await?, None).map(|(rows, _)| rows)
     }
@@ -313,6 +317,10 @@ impl<S: Leg> MetadataStore for Changing<'_, S> {
         let answer = self.leg.get(key).await;
         land(self.leg, change);
         answer
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {

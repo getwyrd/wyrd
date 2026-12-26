@@ -108,6 +108,10 @@ impl MetadataStore for Mem {
         Ok(self.value(key))
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         Ok(self.under(prefix).into_iter().collect())
     }
@@ -147,6 +151,10 @@ struct InFlight {
 impl MetadataStore for InFlight {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         self.read.get(key).await
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -343,6 +351,10 @@ fn writes_lease(batch: &WriteBatch) -> bool {
 impl MetadataStore for PassMeta {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         self.live.get(key).await
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {

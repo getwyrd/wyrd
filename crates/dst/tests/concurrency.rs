@@ -428,6 +428,10 @@ impl<M: MetadataStore> MetadataStore for Jittered<M> {
         self.inner.get(key).await
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         self.jitter().await;
         self.inner.scan(prefix).await
@@ -1151,6 +1155,10 @@ impl MetadataStore for AllocView {
         }
         self.recorded(Call::Read, start);
         read
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {

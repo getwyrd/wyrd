@@ -59,6 +59,10 @@ impl MetadataStore for StaleCacheStore {
         Ok(self.truth.lock().unwrap().get(key).cloned())
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         let truth = self.truth.lock().unwrap();
         Ok(truth
@@ -147,6 +151,10 @@ impl MetadataStore for IgnoresRequireOnDeleteStore {
         Ok(self.truth.lock().unwrap().get(key).cloned())
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         let truth = self.truth.lock().unwrap();
         Ok(truth
@@ -229,6 +237,10 @@ struct LeakyScanIndexStore {
 impl MetadataStore for LeakyScanIndexStore {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         Ok(self.truth.lock().unwrap().get(key).cloned())
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -354,6 +366,10 @@ impl MetadataStore for RaceConflatingStore {
         Ok(self.truth.lock().unwrap().get(key).cloned())
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         let truth = self.truth.lock().unwrap();
         Ok(truth
@@ -463,6 +479,10 @@ struct LyingCommitStore {
 impl MetadataStore for LyingCommitStore {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         Ok(self.truth.lock().unwrap().get(key).cloned())
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
