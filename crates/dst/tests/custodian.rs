@@ -116,6 +116,10 @@ impl MetadataStore for MemMeta {
         Ok(self.kv.lock().unwrap().get(key).cloned())
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         Ok(self
             .kv
@@ -205,6 +209,10 @@ impl CrashMeta {
 impl MetadataStore for CrashMeta {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         self.inner.get(key).await
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -1713,6 +1721,10 @@ impl MetadataStore for RetireMidResolve {
         self.inner.get(key).await
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         self.inner.scan(prefix).await
     }
@@ -2180,6 +2192,10 @@ impl MetadataStore for RecordingMeta {
         self.inner.get(key).await
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         let answer = self.inner.scan(prefix).await?;
         if prefix == b"inode:" {
@@ -2590,6 +2606,10 @@ impl WalkMeta {
 impl MetadataStore for WalkMeta {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         self.inner.get(key).await
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -3051,6 +3071,10 @@ impl MetadataStore for HandoffMeta {
         let value = self.inner.get(key).await?;
         self.answered(key).await;
         Ok(value)
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -3612,6 +3636,10 @@ impl MetadataStore for AdoptMeta {
         self.inner.get(key).await
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         self.inner.scan(prefix).await
     }
@@ -4043,6 +4071,10 @@ impl MetadataStore for SweepMeta {
         self.inner.get(key).await
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         self.inner.scan(prefix).await
     }
@@ -4360,6 +4392,10 @@ impl MetadataStore for AmbiguousSweepMeta {
             }
         }
         Ok(value)
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -4916,6 +4952,10 @@ struct ReplaceMeta {
 impl MetadataStore for ReplaceMeta {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         self.inner.get(key).await
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -5523,6 +5563,10 @@ mod in_place_rows {
     impl MetadataStore for Tap {
         async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
             self.inner.get(key).await
+        }
+
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
         }
 
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -6329,6 +6373,10 @@ impl MetadataStore for FenceMeta {
             self.log(FenceEvent::SessionGot(value.clone()));
         }
         Ok(value)
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -7248,6 +7296,10 @@ impl MetadataStore for RaceAtDrainMove<'_> {
         self.inner.get(key).await
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         self.inner.scan(prefix).await
     }
@@ -7596,6 +7648,10 @@ impl MetadataStore for RaceAfterMoveRead {
         Ok(read)
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         self.inner.scan(prefix).await
     }
@@ -7807,6 +7863,10 @@ struct PremarkTap {
 impl MetadataStore for PremarkTap {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         self.inner.get(key).await
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -8108,6 +8168,10 @@ impl MetadataStore for RaceMeta {
             self.log.lock().unwrap().push(RaceEvent::ReadReclaiming);
         }
         Ok(value)
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -8521,6 +8585,10 @@ impl MetadataStore for LeaseTap {
         self.inner.get(key).await
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         let items = self.inner.scan(prefix).await?;
         if prefix == b"pending:" {
@@ -8818,6 +8886,10 @@ struct SweptTap {
 impl MetadataStore for SweptTap {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         self.inner.get(key).await
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -9135,6 +9207,10 @@ mod lap_rows {
             let row = found.map(|value| (key.to_vec(), value));
             let (rows, _) = refuse_oversized(row.into_iter().collect(), None)?;
             Ok(rows.into_iter().next().map(|(_, value)| value))
+        }
+
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
         }
 
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -9548,6 +9624,10 @@ mod vacated_rows {
             let row = found.map(|value| (key.to_vec(), value));
             let (rows, _) = refuse_oversized(row.into_iter().collect(), None)?;
             Ok(rows.into_iter().next().map(|(_, value)| value))
+        }
+
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
         }
 
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -10392,6 +10472,10 @@ mod reaper_rows {
     impl MetadataStore for Hooked {
         async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
             self.inner.get(key).await
+        }
+
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
         }
 
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -11303,6 +11387,10 @@ mod reaper_rows {
             self.inner.get(key).await
         }
 
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
+        }
+
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
             self.inner.scan(prefix).await
         }
@@ -11345,6 +11433,10 @@ mod reaper_rows {
     impl MetadataStore for ReaperFirst {
         async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
             self.inner.get(key).await
+        }
+
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
         }
 
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -11589,6 +11681,10 @@ mod reaper_rows {
             self.inner.get(key).await
         }
 
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
+        }
+
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
             self.inner.scan(prefix).await
         }
@@ -11828,6 +11924,10 @@ mod reaper_rows {
                 return std::future::pending().await;
             }
             self.inner.get(key).await
+        }
+
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
         }
 
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -12295,6 +12395,10 @@ mod operator_abort_rows {
             self.inner.get(key).await
         }
 
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
+        }
+
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
             self.inner.scan(prefix).await
         }
@@ -12443,6 +12547,10 @@ mod operator_abort_rows {
     impl MetadataStore for Unknown {
         async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
             self.inner.get(key).await
+        }
+
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
         }
 
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -12685,6 +12793,10 @@ mod operator_abort_rows {
     impl MetadataStore for Writer {
         async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
             self.inner.get(key).await
+        }
+
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
         }
 
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -13785,6 +13897,10 @@ mod completing_reaper_rows {
             self.inner.get(key).await
         }
 
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
+        }
+
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
             self.inner.scan(prefix).await
         }
@@ -13837,6 +13953,10 @@ mod completing_reaper_rows {
     impl MetadataStore for ReaperSide<'_> {
         async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
             self.0.inner.get(key).await
+        }
+
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
         }
 
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {

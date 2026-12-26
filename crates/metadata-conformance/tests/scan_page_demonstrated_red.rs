@@ -246,6 +246,10 @@ impl MetadataStore for FaithfulPagedStore {
         Ok(self.truth.get(key))
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         self.truth.scan(prefix)
     }
@@ -338,6 +342,10 @@ impl MetadataStore for ShortPagedStore {
         Ok(self.truth.get(key))
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         self.truth.scan(prefix)
     }
@@ -423,6 +431,10 @@ struct StringOrderedStore {
 impl MetadataStore for StringOrderedStore {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         Ok(self.truth.get(key))
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -512,6 +524,10 @@ impl MetadataStore for KeysOnlyStore {
         Ok(self.truth.get(key))
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         self.truth.scan(prefix)
     }
@@ -599,6 +615,10 @@ struct InclusiveCursorStore {
 impl MetadataStore for InclusiveCursorStore {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         Ok(self.truth.get(key))
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -697,6 +717,10 @@ fn bad_successor(cursor: &[u8]) -> Vec<u8> {
 impl MetadataStore for BadSuccessorStore {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         Ok(self.truth.get(key))
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -818,6 +842,10 @@ impl MetadataStore for NaiveLowerBoundStore {
         Ok(self.truth.get(key))
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         self.truth.scan(prefix)
     }
@@ -914,6 +942,10 @@ impl MetadataStore for InvertedRangeStore {
         Ok(self.truth.get(key))
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         self.truth.scan(prefix)
     }
@@ -1005,6 +1037,10 @@ impl MetadataStore for EarlyNoneStore {
         Ok(self.truth.get(key))
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         self.truth.scan(prefix)
     }
@@ -1074,6 +1110,10 @@ struct OffsetPagingStore {
 impl MetadataStore for OffsetPagingStore {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         Ok(self.truth.get(key))
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -1164,6 +1204,10 @@ impl ZeroCapUnboundedStore {
 impl MetadataStore for ZeroCapUnboundedStore {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         Ok(self.truth.get(key))
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -1289,6 +1333,10 @@ impl ScanBackedStore {
 impl MetadataStore for ScanBackedStore {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         Ok(self.kv.lock().unwrap().get(key).cloned())
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -1422,6 +1470,10 @@ impl MetadataStore for StoppedFillStore {
         Ok(self.truth.get(key))
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         self.truth.scan(prefix)
     }
@@ -1546,6 +1598,10 @@ struct RecentWriteLeakStore {
 impl MetadataStore for RecentWriteLeakStore {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         Ok(self.truth.get(key))
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {

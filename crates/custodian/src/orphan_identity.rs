@@ -1955,6 +1955,17 @@ impl MetadataStore for Observed<'_> {
         Ok(value)
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        let values = self.inner.get_many(keys).await;
+        let values = values.inspect_err(|fault| self.remember_carried(fault))?;
+        for (key, value) in keys.iter().zip(&values) {
+            if let Some(value) = value {
+                self.remember(key, value);
+            }
+        }
+        Ok(values)
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         let rows = self.inner.scan(prefix).await;
         let rows = rows.inspect_err(|fault| self.remember_carried(fault))?;

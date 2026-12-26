@@ -1773,6 +1773,10 @@ mod tests {
             self.inner.get(key).await
         }
 
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
+        }
+
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
             self.inner.scan(prefix).await
         }
@@ -1979,6 +1983,10 @@ mod tests {
             self.inner.get(key).await
         }
 
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
+        }
+
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
             self.inner.scan(prefix).await
         }
@@ -2145,6 +2153,10 @@ mod tests {
             Ok(row.pop().map(|(_, value)| value))
         }
 
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
+        }
+
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
             Self::judge((self.redb.scan(prefix).await?, None)).map(|(rows, _)| rows)
         }
@@ -2187,6 +2199,10 @@ mod tests {
     impl MetadataStore for Failing {
         async fn get(&self, _: &[u8]) -> Result<Option<Bytes>> {
             Err((self.read)())
+        }
+
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
         }
 
         async fn scan(&self, _: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {

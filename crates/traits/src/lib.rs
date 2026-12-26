@@ -473,6 +473,66 @@ impl fmt::Display for ZeroPageLimit {
 
 impl std::error::Error for ZeroPageLimit {}
 
+/// What a [`MetadataStore::get_many`] answers: one entry for each key asked, in the order
+/// asked, `None` where the key holds nothing.
+pub type ManyValues = Vec<Option<Bytes>>;
+
+/// The most keys one [`MetadataStore::get_many`] answers: 1,000, one S3 listing page
+/// (ADR-0051, Proposed).
+///
+/// It lives here for the reason [`SCAN_CAP`] does: every store refuses the same request, so
+/// a caller sizes its batches the same way whichever store it holds. It bounds what one call
+/// can make a store buffer (at [`MAX_VALUE_BYTES`] a value, a full request is 100 MB) and
+/// keeps the read inside the tightest backend's transaction lifetime.
+pub const GET_MANY_CAP: usize = 1_000;
+
+/// A [`MetadataStore::get_many`] asked for more than [`GET_MANY_CAP`] keys. The call is
+/// **refused** and reads nothing.
+///
+/// It is not clamped. A clamped answer has fewer entries than keys were asked, and a caller
+/// that pairs answers with keys by position would read the missing ones as absent: a silent
+/// skip. A caller with more keys sends several requests, and gets one cut for each of them,
+/// not one across them.
+///
+/// Like [`ScanCapExceeded`] and [`ZeroPageLimit`] it lives in the seam crate, so every store
+/// raises the same type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GetManyCapExceeded {
+    /// How many keys the caller asked for.
+    pub asked: usize,
+    /// The cap they passed.
+    pub cap: usize,
+}
+
+impl fmt::Display for GetManyCapExceeded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "metadata get_many was asked for {} keys, over the cap of {}: refused rather \
+             than clamped, because an answer shorter than the request would report the \
+             keys left out as absent (ADR-0051)",
+            self.asked, self.cap,
+        )
+    }
+}
+
+impl std::error::Error for GetManyCapExceeded {}
+
+/// Whether a [`MetadataStore::get_many`] of `asked` keys is within [`GET_MANY_CAP`]:
+/// `Ok` at or under it, [`GetManyCapExceeded`] over it.
+///
+/// The one place that decision is made. Every store calls it before it reads anything, as
+/// every store calls [`page_limit`], so no implementation spells the comparison again.
+pub fn get_many_admits(asked: usize) -> Result<()> {
+    if asked > GET_MANY_CAP {
+        return Err(BoxError::from(GetManyCapExceeded {
+            asked,
+            cap: GET_MANY_CAP,
+        }));
+    }
+    Ok(())
+}
+
 /// The effective page size of one [`MetadataStore::scan_page`] call: the caller's
 /// `limit` clamped to the store's own effective `cap`, or [`ZeroPageLimit`] when
 /// that clamp resolves to **zero**.
@@ -858,10 +918,12 @@ impl fmt::Display for ErrorClass {
 /// | [`BlockReadFault`] / a raw `EIO` ([`is_block_read_fault`]) | [`Terminal`](ErrorClass::Terminal) |
 /// | [`ScanCapExceeded`]      | [`Terminal`](ErrorClass::Terminal)           |
 /// | [`ZeroPageLimit`]        | [`Terminal`](ErrorClass::Terminal)           |
+/// | [`GetManyCapExceeded`]   | [`Terminal`](ErrorClass::Terminal)           |
 /// | [`WriteDeadlineExpired`] | [`WriteDeadlineExpired::error_class`] — [`Terminal`](ErrorClass::Terminal) for a refusal, [`Indeterminate`](ErrorClass::Indeterminate) when the store could not establish the publication's timing |
 /// | anything else            | [`Terminal`](ErrorClass::Terminal)           |
 ///
-/// The [`BlockReadFault`] / [`ScanCapExceeded`] / [`ZeroPageLimit`] / "anything else" rows
+/// The [`BlockReadFault`] / [`ScanCapExceeded`] / [`ZeroPageLimit`] /
+/// [`GetManyCapExceeded`] / "anything else" rows
 /// are one arm — the **fail-safe default** — rather than explicit checks that would return
 /// what the default already returns. That default is the whole safety argument: retry logic
 /// must act only on a *known-transient* signal, because defaulting the unknown to transient
@@ -1324,7 +1386,8 @@ pub trait PlacementChunkStore: ChunkStore {
 /// The authoritative metadata store: inodes, dirents, chunk maps, the
 /// pending-chunk GC ledger, and version counters.
 ///
-/// Deliberately a **narrow key/value primitive** (ADR-0008): get, prefix scan,
+/// Deliberately a **narrow key/value primitive** (ADR-0008): get, a multi-key get at
+/// one read version (ADR-0051), prefix scan,
 /// and a single atomic [`commit`](MetadataStore::commit) of a [`WriteBatch`]
 /// guarded by multi-key preconditions. Filesystem semantics — inode/dirent
 /// records, version compare-and-set, the pending-chunk ledger — are expressed
@@ -1437,6 +1500,54 @@ pub trait MetadataStore: Send + Sync {
     /// Read the raw value stored under `key`, if any — the latest committed
     /// value, never a stale or cached one (contract clause 4).
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>>;
+
+    /// Read **several keys at one read version**: the value stored under each of `keys`, or
+    /// `None` where there is none (ADR-0051, Proposed).
+    ///
+    /// Two [`get`](MetadataStore::get)s read at two instants, so they never show that two
+    /// keys held together. This does. Five clauses bind every backend, and the shared
+    /// `wyrd-metadata-conformance` suite asserts each of them on every implementation:
+    ///
+    /// 1. **Positional.** The answer has one entry for each key asked, in the order asked.
+    ///    A key asked twice is answered twice, identically. An empty request answers an
+    ///    empty `Vec`.
+    /// 2. **One cut.** Every entry reflects the same instant of committed state. A batch
+    ///    that writes several of the keys is seen whole or not at all: a binding a single
+    ///    commit moves from one key to another is found at exactly one of them, never both
+    ///    and never neither.
+    /// 3. **Current.** That instant is no earlier than the call's start, so nothing
+    ///    committed before the call is missed (contract clause 4, as for `get`).
+    /// 4. **Bounded, never truncated.** More than [`GET_MANY_CAP`] keys is refused with
+    ///    [`GetManyCapExceeded`] before anything is read ([`get_many_admits`], which every
+    ///    backend calls). It is never clamped.
+    /// 5. **Whole or `Err`.** A backend that retries a failed read restarts the **whole**
+    ///    read at a fresh version. It never returns entries from two versions, and never a
+    ///    partial answer.
+    ///
+    /// **A read, not a guard.** Nothing here joins a commit's conflict detection. A caller
+    /// that acts on what it read still guards its batch with preconditions: correctness
+    /// rests on the in-commit re-check (contract clause 2), exactly as after a `get`.
+    ///
+    /// A value past [`MAX_VALUE_BYTES`] is refused as a [`scan`](MetadataStore::scan)
+    /// refuses it, once stores enforce that ceiling on reads (getwyrd/wyrd#674): the call
+    /// fails with [`ValueCeilingExceeded`], whose `oversized` names each such key and whose
+    /// `admissible` carries the rows of the other keys that are present, with `next: None`.
+    ///
+    /// # Errors
+    ///
+    /// [`GetManyCapExceeded`] for a request over the cap, and whatever the backend raises
+    /// for a fault of its own.
+    ///
+    /// # Why there is no default body
+    ///
+    /// A default that loops over `get` compiles on every store and breaks clause 2, and a
+    /// test without real concurrency cannot be relied on to catch it. So this method is
+    /// **required**, as [`scan_page`](MetadataStore::scan_page) is. Test doubles that only
+    /// need *a* body delegate to `wyrd_testkit::test_double_get_many`, which loops over the
+    /// double's own `get` (so a double that injects a fault or a race at `get` still does)
+    /// and is not one cut. The three production backends take `wyrd-testkit` as a
+    /// dev-dependency only, so a `MetadataStore` body there cannot name it.
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<ManyValues>;
 
     /// Return every `(key, value)` whose key begins with `prefix`, e.g. every
     /// dirent under a parent, as one consistent cut (contract clause 4). Order is
@@ -1825,6 +1936,35 @@ mod error_class_tests {
         };
         assert_eq!(classify(&zero), ErrorClass::Terminal);
         assert!(!classify(&zero).is_transient());
+
+        // The multi-key read's refusal (ADR-0051). The request is too large and stays too
+        // large: the next attempt is refused the same way, so it must never read as
+        // `Transient`. Reached through the fail-safe default, as the two above are.
+        let over = GetManyCapExceeded {
+            asked: GET_MANY_CAP + 1,
+            cap: GET_MANY_CAP,
+        };
+        assert_eq!(classify(&over), ErrorClass::Terminal);
+        assert!(!classify(&over).is_transient());
+    }
+
+    /// The cap is inclusive: a request of exactly [`GET_MANY_CAP`] keys is admitted, one more
+    /// is refused with the typed error naming both numbers, and an empty request is admitted.
+    #[test]
+    fn get_many_admits_up_to_the_cap_and_refuses_one_more() {
+        assert!(get_many_admits(0).is_ok());
+        assert!(get_many_admits(GET_MANY_CAP).is_ok());
+
+        let refused = get_many_admits(GET_MANY_CAP + 1).unwrap_err();
+        assert_eq!(
+            refused.downcast_ref::<GetManyCapExceeded>(),
+            Some(&GetManyCapExceeded {
+                asked: GET_MANY_CAP + 1,
+                cap: GET_MANY_CAP,
+            })
+        );
+        let said = refused.to_string();
+        assert!(said.contains("1001") && said.contains("1000"), "{said}");
     }
 
     /// The safety property: an error the seam does not recognise defaults to **terminal**,

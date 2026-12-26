@@ -959,8 +959,8 @@ mod store {
         Database, FdbError, KeySelector, RangeOption, Transaction, TransactionCommitError,
     };
     use wyrd_traits::{
-        page_cursor, page_is_full, page_limit, page_start, BoxError, CommitOutcome, MetadataStore,
-        PageStart, Result, ScanPage, WriteBatch,
+        get_many_admits, page_cursor, page_is_full, page_limit, page_start, BoxError,
+        CommitOutcome, ManyValues, MetadataStore, PageStart, Result, ScanPage, WriteBatch,
     };
 
     use crate::classify::{self, CommitClass};
@@ -1539,6 +1539,120 @@ mod store {
         }
     }
 
+    /// One attempt at reading every key of a [`MetadataStore::get_many`], plus the reset that
+    /// follows a retryable failure: the seam [`get_many_loop`] drives.
+    ///
+    /// Production is [`TrxManyRead`], a real `Transaction`. The seam exists for the same
+    /// reason [`BlindCommit`] does: the rule the loop must keep, that a retry starts the whole
+    /// read again and keeps nothing of the attempt that failed, only shows when a read fails
+    /// **after** an earlier key of the same attempt was answered, and a healthy cluster does
+    /// not fail one read of a transaction on demand.
+    #[async_trait]
+    trait ManyRead {
+        /// Start an attempt: issue the read of every key, at the attempt's one read version.
+        fn begin(&mut self);
+        /// The value of the next key, in the order asked. Called once per key after `begin`.
+        async fn next(&mut self) -> std::result::Result<Option<Bytes>, FdbError>;
+        /// Recover from the attempt `failed` ended, ready for another `begin`: a fresh read
+        /// version.
+        async fn reset(&mut self, failed: FdbError) -> std::result::Result<(), FdbError>;
+    }
+
+    /// The bounded retry loop of [`MetadataStore::get_many`]: read `asked` keys through
+    /// `target`, whole or `Err` (ADR-0051, clause 5).
+    ///
+    /// The values of an attempt live in a `Vec` local to that attempt. A read that fails
+    /// ends the attempt and drops the `Vec` with it, so a retry cannot hand back a value read
+    /// at the earlier version beside ones read at the later: the answer is always the values
+    /// of **one** attempt, which read at one version.
+    ///
+    /// The budget, the exhaustion error and the missing backoff after the last attempt are
+    /// `get`'s, for `get`'s reasons.
+    async fn get_many_loop(target: &mut impl ManyRead, asked: usize) -> Result<ManyValues> {
+        let mut last: Option<FdbError> = None;
+        for attempt in 1..=MAX_ATTEMPTS {
+            target.begin();
+            let mut values = Vec::with_capacity(asked);
+            let failed = loop {
+                if values.len() == asked {
+                    return Ok(values);
+                }
+                match target.next().await {
+                    Ok(value) => values.push(value),
+                    Err(err) => break err,
+                }
+            };
+            if !failed.is_retryable() {
+                return Err(BoxError::from(failed));
+            }
+            last = Some(failed);
+            if attempt == MAX_ATTEMPTS {
+                break;
+            }
+            target.reset(failed).await?;
+        }
+        let last = last.expect("the retry arm records the error before exhausting the budget");
+        Err(BoxError::from(RetryBudgetExhausted::new("get_many", last)))
+    }
+
+    /// One issued read of a [`TrxManyRead`]: `Transaction::get`'s own future, boxed because
+    /// its type cannot be named.
+    type IssuedRead = std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<Option<foundationdb::future::FdbSlice>, FdbError>,
+                > + Send,
+        >,
+    >;
+
+    /// The production [`ManyRead`]: reads the keys on a real `Transaction`, and resets it
+    /// through FDB's `on_error` (which owns the backoff and hands back a transaction with a
+    /// fresh read version).
+    struct TrxManyRead<'a> {
+        /// The physical keys, in the order asked.
+        physical: &'a [Vec<u8>],
+        /// The transaction the next attempt reads in. `None` only inside `reset`.
+        trx: Option<Transaction>,
+        /// The reads of the current attempt not yet awaited, in the order asked.
+        issued: std::collections::VecDeque<IssuedRead>,
+    }
+
+    #[async_trait]
+    impl ManyRead for TrxManyRead<'_> {
+        fn begin(&mut self) {
+            let trx = self
+                .trx
+                .as_ref()
+                .expect("a transaction is present outside `reset`");
+            // Issued together: `Transaction::get` sends the request when it is called, so
+            // every read is in flight before the first is awaited.
+            self.issued = self
+                .physical
+                .iter()
+                .map(|key| Box::pin(trx.get(key, false)) as IssuedRead)
+                .collect();
+        }
+
+        async fn next(&mut self) -> std::result::Result<Option<Bytes>, FdbError> {
+            let read = self
+                .issued
+                .pop_front()
+                .expect("`next` is called once per key issued by `begin`");
+            Ok(read.await?.map(|value| Bytes::copy_from_slice(&value)))
+        }
+
+        async fn reset(&mut self, failed: FdbError) -> std::result::Result<(), FdbError> {
+            // The failed attempt's other reads go with it, before the transaction is reset.
+            self.issued.clear();
+            let trx = self
+                .trx
+                .take()
+                .expect("a transaction is present outside `reset`");
+            self.trx = Some(trx.on_error(failed).await?);
+            Ok(())
+        }
+    }
+
     /// Why one `scan_once` attempt did not produce a complete result set.
     ///
     /// The two are handled differently by [`MetadataStore::scan`]'s retry loop, which is the
@@ -1812,6 +1926,31 @@ mod store {
             Err(BoxError::from(RetryBudgetExhausted::new("get", last)))
         }
 
+        /// Every key read inside **one** transaction, so at one cluster-assigned read version:
+        /// the answer is one cut (ADR-0051).
+        ///
+        /// The reads are all issued before the first is awaited. `Transaction::get` hands the
+        /// request to `libfdb_c` when it is called, not when its future is polled, so the
+        /// client sends them together and the call costs one round of requests, not one per
+        /// key.
+        ///
+        /// A retryable error restarts the **whole** read on the transaction `on_error` hands
+        /// back, which is reset and takes a fresh read version. The retry, its budget and the
+        /// rule that an attempt's values never outlive it are [`get_many_loop`]'s.
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<ManyValues> {
+            get_many_admits(keys.len())?;
+            if keys.is_empty() {
+                return Ok(Vec::new());
+            }
+            let physical: Vec<Vec<u8>> = keys.iter().map(|key| self.physical(key)).collect();
+            let mut target = TrxManyRead {
+                physical: &physical,
+                trx: Some(self.trx()?),
+                issued: std::collections::VecDeque::new(),
+            };
+            get_many_loop(&mut target, physical.len()).await
+        }
+
         /// Native prefix scan over the bounded range `[prefix, upper)`, read inside **one**
         /// transaction — a single read version across every internal page, so the whole
         /// materialized set is one consistent cut (the property
@@ -2028,6 +2167,162 @@ mod store {
                 self.resets += 1;
                 Ok(())
             }
+        }
+
+        /// A [`ManyRead`] over a tiny in-memory "cluster": each attempt reads `keys` from
+        /// `truth` in order, a scripted read of a scripted attempt fails, and every `reset`
+        /// applies the next scripted change to `truth`, as a commit that lands between the
+        /// failed attempt and its retry would.
+        struct ScriptedReads {
+            keys: Vec<&'static str>,
+            truth: std::collections::BTreeMap<&'static str, &'static str>,
+            /// `failures[n]`: the read of attempt `n` (0-based) that fails, and its code.
+            failures: Vec<(usize, i32)>,
+            /// `changes[n]`: what the `n`-th reset writes before the next attempt.
+            changes: Vec<Vec<(&'static str, &'static str)>>,
+            attempts: usize,
+            resets: usize,
+            reads_this_attempt: usize,
+            reads: usize,
+        }
+
+        impl ScriptedReads {
+            fn over(keys: &[&'static str], truth: &[(&'static str, &'static str)]) -> Self {
+                Self {
+                    keys: keys.to_vec(),
+                    truth: truth.iter().copied().collect(),
+                    failures: Vec::new(),
+                    changes: Vec::new(),
+                    attempts: 0,
+                    resets: 0,
+                    reads_this_attempt: 0,
+                    reads: 0,
+                }
+            }
+        }
+
+        #[async_trait]
+        impl ManyRead for ScriptedReads {
+            fn begin(&mut self) {
+                self.attempts += 1;
+                self.reads_this_attempt = 0;
+            }
+
+            async fn next(&mut self) -> std::result::Result<Option<Bytes>, FdbError> {
+                let index = self.reads_this_attempt;
+                self.reads_this_attempt += 1;
+                self.reads += 1;
+                if let Some(&(at, code)) = self.failures.get(self.attempts - 1) {
+                    if at == index {
+                        return Err(FdbError::from_code(code));
+                    }
+                }
+                Ok(self
+                    .truth
+                    .get(self.keys[index])
+                    .map(|value| Bytes::from_static(value.as_bytes())))
+            }
+
+            async fn reset(&mut self, _failed: FdbError) -> std::result::Result<(), FdbError> {
+                if let Some(change) = self.changes.get(self.resets) {
+                    for (key, value) in change {
+                        self.truth.insert(key, value);
+                    }
+                }
+                self.resets += 1;
+                Ok(())
+            }
+        }
+
+        fn values(of: &[Option<&'static str>]) -> ManyValues {
+            of.iter()
+                .map(|value| value.map(|v| Bytes::from_static(v.as_bytes())))
+                .collect()
+        }
+
+        /// **Whole or `Err` (ADR-0051, clause 5).** The first attempt answers key `a`, then
+        /// fails on `b` with a retryable error, and a commit changes both keys before the
+        /// retry. The answer is the retry's own, both keys at the later state. Keeping `a`'s
+        /// value from the failed attempt would pair `a` at the old version with `b` at the
+        /// new: two instants in one answer.
+        ///
+        /// Hoist `values` out of the attempt loop in [`get_many_loop`] and this fails: the
+        /// answer comes back as the stale `a` followed by the new `a`.
+        #[tokio::test]
+        async fn a_retried_get_many_keeps_nothing_of_the_attempt_that_failed() {
+            let mut target = ScriptedReads::over(&["a", "b"], &[("a", "a-old"), ("b", "b-old")]);
+            target.failures = vec![(1, TRANSACTION_TOO_OLD)];
+            target.changes = vec![vec![("a", "a-new"), ("b", "b-new")]];
+
+            let answer = get_many_loop(&mut target, 2).await.unwrap();
+
+            assert_eq!(
+                answer,
+                values(&[Some("a-new"), Some("b-new")]),
+                "the answer is one attempt's values: nothing read before the retry survives",
+            );
+            assert_eq!(
+                target.attempts, 2,
+                "one failed attempt, then the one that answers"
+            );
+            assert_eq!(target.resets, 1, "the retry goes through `on_error`");
+            assert_eq!(
+                target.reads, 4,
+                "a's read and b's failed read, then both keys again: the retry re-reads the \
+                 key the failed attempt had already answered",
+            );
+        }
+
+        /// A read that fails on its **first** key retries too, and absent keys stay `None`
+        /// at their positions across the retry.
+        #[tokio::test]
+        async fn a_retried_get_many_answers_absent_keys_by_position() {
+            let mut target = ScriptedReads::over(&["a", "gone", "c"], &[("a", "va"), ("c", "vc")]);
+            target.failures = vec![(0, TRANSACTION_TOO_OLD)];
+
+            let answer = get_many_loop(&mut target, 3).await.unwrap();
+
+            assert_eq!(answer, values(&[Some("va"), None, Some("vc")]));
+            assert_eq!(target.attempts, 2);
+        }
+
+        /// A non-retryable error ends the read at once: no reset, no second attempt, no
+        /// partial answer. The error is FDB's own, so a caller can still tell why.
+        #[tokio::test]
+        async fn a_get_many_surfaces_a_non_retryable_fault_at_once() {
+            let mut target = ScriptedReads::over(&["a", "b"], &[("a", "va"), ("b", "vb")]);
+            target.failures = vec![(1, VALUE_TOO_LARGE)];
+
+            let err = get_many_loop(&mut target, 2)
+                .await
+                .expect_err("a failed read is Err, never the keys read so far");
+
+            assert_eq!(target.attempts, 1, "a permanent fault is not retried");
+            assert_eq!(target.resets, 0);
+            assert_eq!(
+                err.downcast_ref::<FdbError>().map(|fault| fault.code()),
+                Some(VALUE_TOO_LARGE),
+            );
+        }
+
+        /// The retry is bounded: a read that fails retryably every time ends in
+        /// [`RetryBudgetExhausted`] carrying the last error, after `MAX_ATTEMPTS` attempts
+        /// and one reset fewer (the last failure is not followed by a backoff nobody spends).
+        #[tokio::test]
+        async fn a_get_many_gives_up_after_max_attempts() {
+            let mut target = ScriptedReads::over(&["a", "b"], &[("a", "va"), ("b", "vb")]);
+            target.failures = vec![(1, TRANSACTION_TOO_OLD); MAX_ATTEMPTS as usize];
+
+            let err = get_many_loop(&mut target, 2)
+                .await
+                .expect_err("an exhausted budget is Err, never a partial answer");
+
+            assert_eq!(target.attempts, MAX_ATTEMPTS as usize);
+            assert_eq!(target.resets, MAX_ATTEMPTS as usize - 1);
+            let exhausted = err
+                .downcast_ref::<RetryBudgetExhausted>()
+                .expect("the exhaustion is the typed error `get` raises");
+            assert_eq!(exhausted.attempts, MAX_ATTEMPTS);
         }
 
         /// **The headline constraint.** A blind commit that returns `1021
