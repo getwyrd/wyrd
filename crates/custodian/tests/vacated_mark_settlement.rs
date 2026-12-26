@@ -20,7 +20,10 @@
 //! * **(h)** what an earlier move recorded as owed there is itself damaged: one that does not decode
 //!   is left, and one the store refuses to return holds the move;
 //! * **(i)** the position is named again, by a record an older custodian, a removal or an upload
-//!   left, and not by the placement.
+//!   left, and not by the placement;
+//! * **(j)** a `reclaiming` mark takes the damaged one's place, just before the move lands among
+//!   other times: a move cannot require what the store refuses to return
+//!   (`restored_reclaiming_mark.rs` has the rest of #1326).
 //!
 //! No custodian older than that record may run on a store that may hold one. The legs that find what
 //! one left there all the same pin extra care, not support for mixed versions.
@@ -374,6 +377,11 @@ struct World {
 
 fn legacy(millis: u64) -> Bytes {
     encode_orphan_mark(&OrphanMark::legacy(millis))
+}
+
+/// GC's own decision to reclaim, taken long ago: finished with no look at its age.
+fn reclaiming() -> Bytes {
+    encode_orphan_mark(&OrphanMark::legacy(1_000).into_reclaiming())
 }
 
 /// The key of the mark at the position the first move vacates.
@@ -1106,20 +1114,28 @@ async fn f_a_gc_pass_overlaps_the_moves_second_commit() {
 #[tokio::test]
 async fn f_the_mark_changes_during_a_gc_pass() {
     let [(_, replace), (_, clear)] = changes();
+    let reclaim = WriteBatch::new().put(vacated(), reclaiming());
     let nothing = WriteBatch::new();
     let mut cases = Vec::new();
     // Each writer changes the mark it saw, and no other.
     for damage in DAMAGES {
-        for (how, change) in changes() {
+        for (how, change) in changes()
+            .into_iter()
+            .chain([("reclaiming", reclaim.clone())])
+        {
             let then = change.require(vacated(), damage.mark());
             cases.push((damage, format!("then {how}"), nothing.clone(), then));
         }
     }
     let replaced_then = clear.clone().require(vacated(), legacy(1_000));
     let cleared_then = replace.clone().require_absent(vacated());
+    let replaced_reclaimed = reclaim.clone().require(vacated(), legacy(1_000));
+    let cleared_reclaimed = reclaim.require_absent(vacated());
     for (how, first, then) in [
-        ("replaced, then cleared", replace, replaced_then),
-        ("cleared, then replaced", clear, cleared_then),
+        ("replaced, then cleared", replace.clone(), replaced_then),
+        ("cleared, then replaced", clear.clone(), cleared_then),
+        ("replaced, then reclaiming", replace, replaced_reclaimed),
+        ("cleared, then reclaiming", clear, cleared_reclaimed),
     ] {
         cases.push((Damage::Refused, how.to_owned(), first, then));
     }
@@ -1162,16 +1178,17 @@ async fn f_the_mark_changes_during_a_gc_pass() {
     }
 }
 
-/// (f): the mark that whoever settles the position finds there needs no replacing, being as young as
-/// the move, or younger, or GC's own `reclaiming`; and another writer clears it before the position is
-/// settled: just before the move's own second commit, or before each store call of a GC pass for as
-/// long as what is owed still stands. That does not go with the mark: the fragment still gets one,
-/// keeps its grace and is reclaimed, though the pass had read the mark it could finish a reclaim by.
+/// (f): the mark there needs no replacing, being as young as the move, or younger, or `reclaiming`;
+/// and another writer clears it before the position is settled: just before the move's own second
+/// commit, or before each store call of a GC pass for as long as what is owed still stands. That does
+/// not go with the mark: the fragment still gets one, keeps its grace and is reclaimed, though the
+/// pass had read the mark it could finish a reclaim by. Beside a `reclaiming` mark what is owed stands
+/// to the end of the move's pass and of GC's, which have no such commit inside the grace.
 #[tokio::test]
 async fn f_a_mark_is_cleared_as_the_position_is_settled() {
-    let reclaiming = encode_orphan_mark(&OrphanMark::legacy(1_000).into_reclaiming());
     for (mover, policy) in MOVERS.into_iter().flat_map(|a| POLICIES.map(|b| (a, b))) {
-        for left in [legacy(T0), legacy(T0 + 1), reclaiming.clone()] {
+        for left in [legacy(T0), legacy(T0 + 1), reclaiming()] {
+            let held = left == reclaiming();
             let mut calls = 0;
             // The move's own commit first, and then a GC pass where the move's pass has stopped.
             for before in std::iter::once(None).chain((0..).map(Some)) {
@@ -1189,10 +1206,15 @@ async fn f_a_mark_is_cleared_as_the_position_is_settled() {
                     for _ in 0..=call {
                         pass.step().await;
                     }
-                    if world.value(&recorded()).await.is_none() {
+                    let stands = world.value(&recorded()).await.is_some();
+                    assert!(stands || !held, "{at}: settled inside the grace");
+                    if !stands || pass.answered.is_some() {
                         break;
                     }
                     calls += 1;
+                } else if held {
+                    let stands = world.value(&recorded()).await.is_some();
+                    assert!(stands && pass.answered.is_some(), "{at}: left to GC");
                 } else {
                     assert!(pass.commits(settles), "{at}: it settles the position");
                 }
@@ -1209,37 +1231,82 @@ async fn f_a_mark_is_cleared_as_the_position_is_settled() {
     }
 }
 
-/// (f): the pass cannot settle the position, for another writer changes the mark there just before the
-/// commit that would, and puts it back just after. So the record still stands where the pass would
-/// delete by what it read in the ledger: no mark there, over an expired lease, or a `reclaiming` one.
-/// The move's own second commit, which ends the record and leaves a fresh mark, lands just before each
-/// of the pass's later calls in turn, a `reclaiming` mark having been cleared for it. Whichever of the
+/// (f), once the grace is over: a GC pass settles the position beside a `reclaiming` mark, and
+/// another writer clears that mark just before each of the pass's store calls, for as long as what is
+/// owed still stands. The commit that ends it requires the mark, so it never leaves the fragment with
+/// neither, which nothing would ever reclaim: a later pass finds what is owed, and the fragment goes.
+#[tokio::test]
+async fn f_a_reclaiming_mark_is_cleared_as_gc_settles_past_the_grace() {
+    for (mover, policy) in MOVERS.into_iter().flat_map(|a| POLICIES.map(|b| (a, b))) {
+        let mut settling = false;
+        for call in 0.. {
+            let at = format!("{mover:?} {policy:?} before GC's call {call}");
+            let world = World::over(Damage::Refused.mark(), policy).await;
+            let put = WriteBatch::new().put(vacated(), reclaiming());
+            let put = (Changes::Before, put);
+            let mut pass = world.first_move(mover, put, After::Healthy).await;
+            pass.finish().await;
+            world.clock.advance(GRACE);
+            pass = world.pass(Call::Gc(policy), Pauses::BeforeCalls, After::Healthy);
+            for _ in 0..=call {
+                pass.step().await;
+            }
+            if world.value(&recorded()).await.is_none() {
+                break;
+            }
+            assert!(pass.answered.is_none(), "{at}: it settles the position");
+            settling |= pass.commits(settles);
+            let clear = WriteBatch::new().delete(vacated());
+            world.land(clear.require(vacated(), reclaiming())).await;
+            pass.finish().await;
+
+            world.collect_at(GRACE, policy).await;
+            assert!(!world.left_behind(), "{at}: never reclaimed");
+            assert_eq!(world.value(&vacated()).await, None, "{at}: its mark stays");
+            assert_eq!(world.value(&recorded()).await, None, "{at}: the record");
+            world
+                .is_as_over_a_readable_mark(&[(mover, 1)], policy, &at)
+                .await;
+        }
+        assert!(settling, "{mover:?} {policy:?}: just before that commit");
+    }
+}
+
+/// (f): what is owed still stands where a GC pass would delete by what it read in the ledger: no mark
+/// there, over an expired lease, or a `reclaiming` one. Over no mark that is because the pass cannot
+/// settle the position, for another writer changes the mark there just before the commit that would,
+/// and puts it back just after; beside a `reclaiming` one the pass does not try inside the grace. The
+/// move's own second commit, which ends the record and leaves a fresh mark, lands just before each of
+/// the pass's later calls in turn, the `reclaiming` mark having been cleared for it. Whichever of the
 /// pass's reads fall before it, one of them finds what keeps the fragment.
 #[tokio::test]
 async fn f_the_move_settles_the_position_as_a_gc_pass_would_delete() {
-    let reclaiming = encode_orphan_mark(&OrphanMark::legacy(1_000).into_reclaiming());
     let to = |mark: &Option<Bytes>| match mark {
         Some(mark) => WriteBatch::new().put(vacated(), mark.clone()),
         None => WriteBatch::new().delete(vacated()),
     };
     for (mover, policy) in MOVERS.into_iter().flat_map(|a| POLICIES.map(|b| (a, b))) {
-        for read in [None, Some(reclaiming.clone())] {
+        for read in [None, Some(reclaiming())] {
             let mut calls = 0;
             loop {
                 let at = format!("{mover:?} {policy:?} {read:?} before later call {calls}");
                 let world = World::over(Damage::Refused.mark(), policy).await;
-                let first = (Changes::Before, to(&read));
+                let first = (Changes::Before, to(&None));
                 let mut moving = world.first_move(mover, first, After::Healthy).await;
                 assert!(moving.commits(settles), "{at}: it has yet to settle");
 
                 let mut gc = world.pass(Call::Gc(policy), Pauses::BeforeCalls, After::Healthy);
-                while gc.step().await && !gc.commits(settles) {}
-                assert!(gc.commits(settles), "{at}: the pass would settle it");
-                world.land(to(&Some(legacy(1_000)))).await;
-                let mut under_way = gc.step().await;
+                if read.is_none() {
+                    while gc.step().await && !gc.commits(settles) {}
+                    assert!(gc.commits(settles), "{at}: the pass would settle it");
+                    world.land(to(&Some(legacy(1_000)))).await;
+                    gc.step().await;
+                }
                 world.land(to(&read)).await;
+                let mut under_way = gc.answered.is_none();
                 for _ in 0..calls {
                     under_way = gc.step().await;
+                    assert!(!gc.commits(settles), "{at}: it leaves the position");
                 }
                 assert!(world.value(&recorded()).await.is_some(), "{at}: it lost");
                 world.land(to(&None)).await;
@@ -1705,5 +1772,41 @@ async fn i_a_staged_part_still_names_the_vacated_position() {
         world.land(gone.delete(part.clone())).await;
         world.collect_at(0, policy).await;
         world.keeps_its_grace(mover, policy, &at).await;
+    }
+}
+
+// ─────────────────────────────── (j) ───────────────────────────────
+
+/// (j): another writer puts a `reclaiming` mark in the damaged one's place, just before the move lands
+/// over a mark the store refused, or just after. However the move's pass ends, what it recorded and
+/// that mark stand, byte for byte, until the grace is over; every GC pass says why it leaves them, and
+/// that the store has not converged. After the grace nothing is left.
+#[tokio::test]
+async fn j_a_reclaiming_mark_ends_no_grace() {
+    for (mover, damage, policy) in cases() {
+        for (_, when) in CHANGED.into_iter().filter(|(of, _)| *of == damage) {
+            for after in [After::Healthy, After::Stops, After::CannotTell] {
+                let at = format!("{mover:?} {damage:?} {policy:?} {when:?} {after:?}");
+                let world = World::over(damage.mark(), policy).await;
+                let put = WriteBatch::new().put(vacated(), reclaiming());
+                let mut pass = world.first_move(mover, (when, put), after).await;
+                pass.finish().await;
+                for millis in [0, GRACE / 2, GRACE - 1] {
+                    world.clock.advance(T0 + millis - world.clock.now_millis());
+                    for _ in 0..2 {
+                        let (answer, events) = world.audited(Call::Gc(policy)).await;
+                        assert_eq!(answer, Some(Reconciled::Partial), "{at} {millis}");
+                        let waits = named(&events, "skip-vacated-mark", "reason");
+                        assert_eq!(waits, ["within-grace"], "{at} {millis}");
+                    }
+                    assert!(world.left_behind(), "{at} {millis}: reclaimed");
+                    let mark = world.value(&vacated()).await;
+                    assert_eq!(mark, Some(reclaiming()), "{at} {millis}");
+                    let record = world.value(&recorded()).await;
+                    assert_eq!(record, Some(legacy(T0)), "{at} {millis}");
+                }
+                world.keeps_its_grace(mover, policy, &at).await;
+            }
+        }
     }
 }

@@ -515,8 +515,10 @@ fn parse_position(position: &str) -> Option<(DServerId, FragmentId)> {
 ///
 /// Its value is the [`OrphanMark`] that commit would have written there, in the one codec of every
 /// mark ([`encode_orphan_mark`]). Settling the record leaves a mark at least as young at the
-/// position and deletes the record, in one commit. A record's **presence** is what holds the
-/// fragment, whatever its value: one that does not decode holds it too, and is left for a human.
+/// position and deletes the record, in one commit; beside a `reclaiming` mark another writer put
+/// there, that waits until the fragment's grace is over, and leaves that mark. A record's
+/// **presence** is what holds the fragment, whatever its value: one that does not decode holds it
+/// too, and is left for a human.
 ///
 /// Defined here, beside [`ORPHAN_PREFIX`], as part of the same key protocol; the custodian's movers
 /// write it and its garbage collector reads it (`crates/custodian/src/vacated.rs`). No other prefix

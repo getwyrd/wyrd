@@ -14,7 +14,8 @@
 //!          ──► delete vacated:<P>, and by what orphan:<P> holds:
 //!              absent, or older than the move   write the owed mark
 //!              as young as the move, or younger leave it
-//!              reclaiming                       leave it: GC finishes what it decided
+//!              reclaiming, the grace over       leave it: GC finishes the reclaim
+//!              reclaiming, inside the grace     no commit: the record stands
 //!              refused, or no mark at all       no commit: the record stands, the mark is named
 //! ```
 //!
@@ -23,7 +24,15 @@
 //! two deletes that make no commit of their own first look for it by its key
 //! (`crate::gc`, `Sweep::judge`). So whoever replaces or clears the mark, and whenever, the fragment
 //! is kept until the record is settled, and from then on a mark at least as young as the move
-//! evidences it.
+//! evidences it, or its grace is over.
+//!
+//! **A `reclaiming` mark ends no grace that a record still says is owed** (#1326). GC did not write
+//! one it finds there, since its swap requires the record absent: another writer did, an operator
+//! putting an old value back over a damaged one, say. GC finishes such a mark with no look at its
+//! age, and no writer replaces it, so only the record keeps the fragment. It stands until the grace
+//! is over, counted from the record's own stamp whatever the mark is stamped ([`Debt::grace_over`]);
+//! then GC settles it, and finishes the reclaim. The move that wrote the record leaves it to GC,
+//! whose window alone says when that is.
 //!
 //! **A record names a position no placement names.** Only the commit that stops naming the position
 //! writes one, and every mover's pre-mark of the position deletes it, whatever it holds
@@ -120,12 +129,15 @@ impl Vacated {
     }
 }
 
-/// Why no commit can settle a [`Debt`] now: the mark at its position is one nobody can read.
-pub(crate) enum Unreadable {
-    /// The store refuses to return it, by its refusal.
+/// Why no commit may settle a [`Debt`] now, by the mark at its position.
+pub(crate) enum Unsettled {
+    /// The store refuses to return it, by its refusal: a human's.
     Refused(String),
-    /// It is none of the three shapes, by the decoder's words.
+    /// It is none of the three shapes, by the decoder's words: a human's too.
     Undecodable(String),
+    /// It is `reclaiming`, and the grace the debt states is not known to be over: with the record
+    /// gone GC would delete the fragment at once.
+    WithinGrace,
 }
 
 /// One settlement record: the position it names, and the mark owed there.
@@ -192,14 +204,25 @@ impl Debt {
         }
     }
 
+    /// Whether the grace this debt states is over at `now_millis`, counted from the record's own
+    /// stamp. The test GC puts to a stamped mark, on the same reading of the same clock (ADR-0009)
+    /// and with the same `grace_window_millis` (`crate::gc`, `Sweep::judge`), so a position keeps its
+    /// fragment as long under its record as it would have under the mark the record carries.
+    fn grace_over(&self, now_millis: u64, grace_window_millis: u64) -> bool {
+        let owed_from = self.owed.orphaned_at_millis();
+        now_millis >= owed_from.saturating_add(grace_window_millis)
+    }
+
     /// The one commit that settles this debt over `mark`, as just read: it requires the record and
     /// the mark as read, writes `fresh` where a mark is owed, and deletes the record. `fresh` is
-    /// stamped at the move or later.
+    /// stamped at the move or later. Over a `reclaiming` mark there is such a commit only if the
+    /// grace is over, which `grace_over` says: false where the caller cannot tell.
     pub(crate) fn settling(
         &self,
         mark: Vacated,
         fresh: &OrphanMark,
-    ) -> std::result::Result<WriteBatch, Unreadable> {
+        grace_over: bool,
+    ) -> std::result::Result<WriteBatch, Unsettled> {
         let key = orphan_key(self.dserver, self.frag);
         let batch = WriteBatch::new();
         let batch = match mark {
@@ -216,9 +239,10 @@ impl Debt {
             Vacated::Stamped { current, .. } => batch
                 .require(key.clone(), current)
                 .put(key, encode_orphan_mark(fresh)),
-            Vacated::Reclaiming(current) => batch.require(key, current),
-            Vacated::Undecodable { fault, .. } => return Err(Unreadable::Undecodable(fault)),
-            Vacated::Refused(refused) => return Err(Unreadable::Refused(refused)),
+            Vacated::Reclaiming(current) if grace_over => batch.require(key, current),
+            Vacated::Reclaiming(_) => return Err(Unsettled::WithinGrace),
+            Vacated::Undecodable { fault, .. } => return Err(Unsettled::Undecodable(fault)),
+            Vacated::Refused(refused) => return Err(Unsettled::Refused(refused)),
         };
         let record = vacated_key(self.dserver, self.frag);
         Ok(batch
@@ -301,9 +325,10 @@ pub(crate) struct Settled {
     /// Whether it settled any.
     pub(crate) any: bool,
     /// Whether it left one that a later pass may settle: its position is protected by this pass's
-    /// reading of the reference classes, or may be named by a retirement still owed, or the record
-    /// or the mark changed under it. One under a mark nobody can read waits for a human instead, as
-    /// that mark does, and is not counted.
+    /// reading of the reference classes, or may be named by a retirement still owed, or holds a
+    /// `reclaiming` mark inside the fragment's grace, or the record or the mark changed under it.
+    /// One under a mark nobody can read waits for a human instead, as that mark does, and is not
+    /// counted.
     pub(crate) waiting: bool,
 }
 
@@ -329,8 +354,14 @@ pub(crate) struct Settled {
 /// commit requires the mark as read, and one read since shows the drain's. The retirement leg
 /// drains obligations in bounded steps, and names each one it cannot drain without a human, so the
 /// wait ends with the last of them (`crate::retirement`). A record under a `reclaiming` mark does
-/// not wait: the drain of a position so marked waits for GC to finish that reclaim, which GC does
-/// not do while the record stands, and settling writes no mark there.
+/// not wait for that: the drain of a position so marked waits for GC to finish that reclaim, which
+/// GC does not do while the record stands, so the two would wait for each other for good, and
+/// settling writes no mark there.
+///
+/// **What that one waits for is the fragment's grace**, which another writer's `reclaiming` mark does
+/// not end (the module doc). It is judged at `now_millis`, the pass's own time, with the window the
+/// pass gives every orphan, so the wait ends by itself; then the record is settled under the mark's
+/// exact bytes, and the pass finishes the reclaim if its window held that mark.
 ///
 /// Every record is reached on every pass, whatever became of those before it: one that cannot be
 /// settled yet is passed over, never waited for. A commit that loses is not retried here; the next
@@ -341,6 +372,8 @@ pub(crate) async fn settle_all(
     meta: &dyn MetadataStore,
     referenced: &ReferenceSet,
     staged: &StagedSet,
+    now_millis: u64,
+    grace_window_millis: u64,
 ) -> Result<Settled> {
     let mut settled = Settled::default();
     let mut retirement_owed: Option<bool> = None;
@@ -364,29 +397,37 @@ pub(crate) async fn settle_all(
             let mark = orphan_key(dserver, frag);
             let read = Vacated::read(value_at(meta, &mark).await?);
             let reclaiming = matches!(read, Vacated::Reclaiming(_));
-            let batch = match debt.settling(read, &debt.owed) {
-                Ok(batch) => batch,
-                Err(Unreadable::Refused(fault) | Unreadable::Undecodable(fault)) => {
+            let grace_over = debt.grace_over(now_millis, grace_window_millis);
+            let settling = match debt.settling(read, &debt.owed, grace_over) {
+                Ok(batch) => Some(batch),
+                Err(Unsettled::WithinGrace) => None,
+                Err(Unsettled::Refused(fault) | Unsettled::Undecodable(fault)) => {
                     emit_unreadable_mark(&object_name(&mark), frag, &fault);
                     continue;
                 }
             };
-            let left = if let Some(reason) = referenced
+            let protection = referenced
                 .protection(dserver, frag)
-                .or_else(|| staged.protection(dserver, frag))
-            {
-                Some(reason)
-            } else if !reclaiming
-                && match retirement_owed {
-                    Some(owed) => owed,
-                    None => *retirement_owed.insert(crate::gc::retirement_owed(meta).await?),
-                }
-            {
-                Some("retirement-owed")
-            } else {
-                match meta.commit(batch).await? {
-                    CommitOutcome::Committed => None,
-                    CommitOutcome::Conflict => Some("mark-changed"),
+                .or_else(|| staged.protection(dserver, frag));
+            let left = match (protection, settling) {
+                (Some(reason), _) => Some(reason),
+                (None, None) => Some("within-grace"),
+                (None, Some(batch)) => {
+                    let retiring = !reclaiming
+                        && match retirement_owed {
+                            Some(owed) => owed,
+                            None => {
+                                *retirement_owed.insert(crate::gc::retirement_owed(meta).await?)
+                            }
+                        };
+                    if retiring {
+                        Some("retirement-owed")
+                    } else {
+                        match meta.commit(batch).await? {
+                            CommitOutcome::Committed => None,
+                            CommitOutcome::Conflict => Some("mark-changed"),
+                        }
+                    }
                 }
             };
             match left {
@@ -408,7 +449,8 @@ pub(crate) async fn settle_all(
 }
 
 /// Emit a record GC settled on the durability-plane seam (ADR-0011 / ADR-0012), once its commit has
-/// landed: the vacated position holds a mark at least as young as the move.
+/// landed: the vacated position holds a mark at least as young as the move, or a `reclaiming` one and
+/// the fragment's grace is over.
 fn emit_settled(dserver: DServerId, frag: FragmentId) {
     tracing::info!(monotonic_counter.gc_vacated_marks_settled = 1_u64);
     tracing::info!(
@@ -422,7 +464,8 @@ fn emit_settled(dserver: DServerId, frag: FragmentId) {
 }
 
 /// Emit a record GC left for a later pass on the same seam: a class protects its position (the
-/// class's own reason), a removal that may name it has not finished marking what it left
+/// class's own reason), another writer put a `reclaiming` mark there inside the fragment's grace
+/// (`within-grace`), a removal that may name it has not finished marking what it left
 /// (`retirement-owed`), or the record or the mark changed after the pass read it (`mark-changed`).
 fn emit_waiting(dserver: DServerId, frag: FragmentId, reason: &str) {
     tracing::info!(
@@ -527,10 +570,12 @@ mod tests {
             self.0.get(key).await.unwrap()
         }
 
-        async fn settle(&self) -> Settled {
+        async fn settle_at(&self, now: u64) -> Settled {
             let referenced = referenced_fragments(self).await.unwrap();
             let staged = staged_fragments(self).await.unwrap();
-            settle_all(self, &referenced, &staged).await.unwrap()
+            settle_all(self, &referenced, &staged, now, GRACE)
+                .await
+                .unwrap()
         }
     }
 
@@ -728,7 +773,7 @@ mod tests {
             .land(WriteBatch::new().put(record(last), stamped(NOW)))
             .await;
 
-        let settled = store.settle().await;
+        let settled = store.settle_at(NOW).await;
 
         assert!(settled.any && !settled.waiting);
         assert_eq!(store.value(&record(last)).await, None);
@@ -756,7 +801,7 @@ mod tests {
             let owed = (record(CHUNK), stamped(NOW));
             let store = Store::holding([owed, named]).await;
 
-            let settled = store.settle().await;
+            let settled = store.settle_at(NOW).await;
 
             assert!(settled.waiting && !settled.any);
             assert_eq!(store.value(&mark(CHUNK)).await, None);
@@ -764,7 +809,7 @@ mod tests {
 
             let (key, moved) = root(CHUNK, vec![DISK + 1]);
             store.land(WriteBatch::new().put(key, moved)).await;
-            let settled = store.settle().await;
+            let settled = store.settle_at(NOW).await;
             assert!(settled.any && !settled.waiting);
             assert_eq!(store.value(&mark(CHUNK)).await, Some(stamped(NOW)));
             assert_eq!(store.value(&record(CHUNK)).await, None);
@@ -772,37 +817,57 @@ mod tests {
     }
 
     /// While any removal is owed, a record waits, whatever stands at its position, and settling goes
-    /// on once it has drained. Only one under a mark GC is already reclaiming does not wait: the
-    /// drain would wait for that reclaim, which GC does not finish while the record stands.
+    /// on once it has drained. Only one under a `reclaiming` mark does not wait for that: the drain
+    /// would wait for the reclaim, which GC does not finish while the record stands. It waits for the
+    /// fragment's grace instead, to its last millisecond, whether a removal is owed or not, and
+    /// whatever the mark is stamped.
     #[tokio::test]
     async fn a_record_waits_for_a_removal_except_over_a_reclaim() {
         const CHUNK: ChunkId = 0x51;
         let obligation = b"retire:bytes:g:7:1".to_vec();
-        let reclaiming = encode_orphan_mark(&OrphanMark::legacy(1_000).into_reclaiming());
-        for (left, waits) in [
-            (None, true),
-            (Some(stamped(1_000)), true),
-            (Some(stamped(NOW + 1)), true),
-            (Some(reclaiming), false),
-        ] {
-            let owed = (obligation.clone(), Bytes::from("whatever it owes"));
-            let rows = [(record(CHUNK), stamped(NOW)), owed];
-            let marked = left.clone().map(|left| (mark(CHUNK), left));
-            let store = Store::holding(rows.into_iter().chain(marked)).await;
+        let reclaiming = |at| encode_orphan_mark(&OrphanMark::legacy(at).into_reclaiming());
+        // What stands there, and whether it is one GC is to finish.
+        let marks = [
+            (None, false),
+            (Some(stamped(1_000)), false),
+            (Some(stamped(NOW + 1)), false),
+            (Some(reclaiming(1_000)), true),
+            (Some(reclaiming(NOW)), true),
+            (Some(reclaiming(NOW + 10 * GRACE)), true),
+        ];
+        for (left, reclaims) in marks {
+            for (now, over) in [
+                (NOW, false),
+                (NOW + GRACE - 1, false),
+                (NOW + GRACE, true),
+                (NOW + GRACE + 1, true),
+            ] {
+                let at = format!("{left:?} at {now}");
+                let owed = (obligation.clone(), Bytes::from("whatever it owes"));
+                let rows = [(record(CHUNK), stamped(NOW)), owed];
+                let marked = left.clone().map(|left| (mark(CHUNK), left));
+                let store = Store::holding(rows.into_iter().chain(marked)).await;
+                for drained in [false, true] {
+                    if drained {
+                        let drain = WriteBatch::new().delete(obligation.clone());
+                        store.land(drain).await;
+                    }
+                    let waits = if reclaims { !over } else { !drained };
+                    // The pass after the drain has nothing left to settle where this one did.
+                    let settles = !waits && (drained != reclaims);
 
-            let settled = store.settle().await;
+                    let settled = store.settle_at(now).await;
 
-            assert_eq!((settled.waiting, settled.any), (waits, !waits), "{left:?}");
-            assert_eq!(store.value(&mark(CHUNK)).await, left, "it is left as it is");
-            let stands = store.value(&record(CHUNK)).await.is_some();
-            assert_eq!(stands, waits, "{left:?}");
-
-            store
-                .land(WriteBatch::new().delete(obligation.clone()))
-                .await;
-            let settled = store.settle().await;
-            assert_eq!((settled.waiting, settled.any), (false, waits), "{left:?}");
-            assert_eq!(store.value(&record(CHUNK)).await, None, "{left:?}");
+                    let did = (settled.waiting, settled.any);
+                    assert_eq!(did, (waits, settles), "{at}, {drained}");
+                    let stands = store.value(&record(CHUNK)).await.is_some();
+                    assert_eq!(stands, waits, "{at}, {drained}: the record");
+                    if waits || reclaims {
+                        let mark = store.value(&mark(CHUNK)).await;
+                        assert_eq!(mark, left, "{at}, {drained}: it is left as it is");
+                    }
+                }
+            }
         }
     }
 
