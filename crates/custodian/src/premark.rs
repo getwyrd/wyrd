@@ -27,8 +27,8 @@
 //! settle:   for each vacated:<P_old> written, once adopted: require(vacated:<P_old> == as written)
 //!           ∧ orphan:<P_old> as read now ∧ require(the placement record == as adopted)
 //!           ──► delete vacated:<P_old>, orphan:<P_old> = t''
-//!               — unless it is stamped at t' or later, or `reclaiming`: left as it is.
-//!           One nobody can read still: nothing is committed
+//!               — unless it is stamped at t' or later: left as it is.
+//!           One nobody can read still, or a `reclaiming` one: nothing is committed
 //! ```
 //!
 //! and every pre-mark deletes `vacated:<P_new>` (the settlement record, below).
@@ -127,9 +127,12 @@
 //!
 //! Once the adoption has landed the move settles the record at once ([`settle`]), in one commit
 //! under the record's exact bytes: the mark it then reads is re-stamped under its exact bytes if it
-//! is older than the adoption's own stamp, written under `require_absent` if it is absent, and left
-//! if it is `reclaiming`, and the record is deleted. A mark nobody can read still is left with the
-//! record standing. Whatever the move leaves, a GC pass finishes ([`crate::vacated::settle_all`]).
+//! is older than the adoption's own stamp, or written under `require_absent` if it is absent, and
+//! the record is deleted. A mark nobody can read still is left with the record standing. So is a
+//! `reclaiming` one: another writer put it there, GC finishes such a mark with no look at its age,
+//! and only the record says that the fragment is owed its grace (#1326). Whatever the move leaves, a
+//! GC pass finishes ([`crate::vacated::settle_all`]), beside a `reclaiming` mark once that grace is
+//! over.
 //!
 //! That commit also requires the record the move repointed to be as the move left it, or as read
 //! since and still not naming the position, so it never marks a position the placement names again.
@@ -189,7 +192,7 @@ use wyrd_traits::{
 
 use crate::gc::W_REPOINT_MILLIS;
 pub(crate) use crate::vacated::Held;
-use crate::vacated::{Debt, Unreadable, Vacated};
+use crate::vacated::{Debt, Unsettled, Vacated};
 
 /// The `orphan:` mark at a destination position, as the choice read it.
 #[derive(Clone)]
@@ -744,8 +747,9 @@ const SETTLE_TRIES: usize = 8;
 /// now that nothing names it, or leave the one there, and delete the record ([`Debt::settling`]).
 /// `None` when this move has nothing left to do there, or why the mark was left; a mark that does
 /// not decode is GC's to name, as at any other position, and GC does so on every pass for as long as
-/// the record stands. `repointed` is the one placement record the adoption wrote. A store fault is
-/// the caller's.
+/// the record stands. So it does for a `reclaiming` one, over which the record stands until the
+/// fragment's grace is over: GC's window says when, and this move does not know it. `repointed` is
+/// the one placement record the adoption wrote. A store fault is the caller's.
 async fn settle(
     meta: &dyn MetadataStore,
     clock: &(dyn wyrd_testkit::Clock + Sync),
@@ -760,10 +764,12 @@ async fn settle(
         .collect();
     for _ in 0..SETTLE_TRIES {
         let mark = Vacated::read(value_at(meta, &key).await?);
-        let batch = match debt.settling(mark, &OrphanMark::legacy(clock.now_millis())) {
+        let fresh = OrphanMark::legacy(clock.now_millis());
+        let grace_over = false;
+        let batch = match debt.settling(mark, &fresh, grace_over) {
             Ok(batch) => batch,
-            Err(Unreadable::Refused(refused)) => return Ok(Some(MarkLeft::Unreadable(refused))),
-            Err(Unreadable::Undecodable(_)) => return Ok(None),
+            Err(Unsettled::Refused(refused)) => return Ok(Some(MarkLeft::Unreadable(refused))),
+            Err(Unsettled::Undecodable(_) | Unsettled::WithinGrace) => return Ok(None),
         };
         let batch = unnamed
             .iter()

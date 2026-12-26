@@ -9391,7 +9391,7 @@ mod lap_rows {
 }
 
 // ---- property 25: a committed move races the writer that replaces or clears the mark it vacates,
-//      which nobody could read when the move did (#1281, #1311) ----
+//      which nobody could read when the move did (#1281, #1311, #1326) ----
 //
 // A move marks the position it vacates under a precondition on the mark it read there. No writer
 // replaces a mark nobody can read, so over one that the store refuses to return, or that does not
@@ -9407,6 +9407,11 @@ mod lap_rows {
 // - and while a GC pass overlaps it, from before the move lands to after the mark is settled. The
 //   two commits are a read apart, too close for a pass to judge the position in between, so the
 //   store's answer that the move landed may come LATE, as a slow network's does.
+//
+// The writer may also put a `reclaiming` mark there, GC's own decision, which GC finishes with no
+// look at its age. Then neither the move nor GC settles the position inside the grace: that mark,
+// what the move recorded and the fragment all stand until it is over. Only a move that already met
+// that mark as it landed recorded nothing, and GC finishes the reclaim at once.
 //
 // What the move records is the evidence only if it can pin the record already there. A custodian
 // older than the record may have left one at the position, though none may run on such a store, and
@@ -9480,6 +9485,13 @@ mod vacated_rows {
         /// A mark whose grace ran out long ago stands in its place.
         Replaced,
         Cleared,
+        /// A `reclaiming` mark does, stamped long ago too: an old value put back.
+        Restored,
+    }
+
+    /// The mark of [`Change::Restored`].
+    fn restored_mark() -> Bytes {
+        encode_orphan_mark(&OrphanMark::legacy(1).into_reclaiming())
     }
 
     /// What a run did to the vacated position, in the order the store answered.
@@ -9489,6 +9501,8 @@ mod vacated_rows {
         ReadMark,
         /// …and that mark was the second mover's pre-mark.
         MetPremark,
+        /// …or the restored one.
+        MetRestored,
         /// The move landed.
         Adopted,
         /// The other writer's change of the mark landed.
@@ -9501,9 +9515,10 @@ mod vacated_rows {
         NamedAgain,
         /// The move's pass stopped before its end.
         Stopped,
-        /// The overlapping GC pass began, settled the position under a mark of its own, sent its
-        /// swap of the mark there to `reclaiming`, and ended.
+        /// The overlapping GC pass began, read the restored mark at the position, settled the position
+        /// under a mark of its own, sent its swap of the mark there to `reclaiming`, and ended.
         GcBegan,
+        GcMetRestored,
         GcMarked,
         GcSwapped {
             landed: bool,
@@ -9544,6 +9559,12 @@ mod vacated_rows {
                 if found == Some(rival_premark()) {
                     log.push(Did::MetPremark);
                 }
+                if found == Some(restored_mark()) {
+                    log.push(Did::MetRestored);
+                }
+            }
+            if key == position() && self.by == By::Gc && found == Some(restored_mark()) {
+                self.log.lock().unwrap().push(Did::GcMetRestored);
             }
             let row = found.map(|value| (key.to_vec(), value));
             let (rows, _) = refuse_oversized(row.into_iter().collect(), None)?;
@@ -9622,6 +9643,7 @@ mod vacated_rows {
         let batch = match change {
             Change::Replaced => batch.put(position(), encode_orphan_mark(&OrphanMark::legacy(1))),
             Change::Cleared => batch.delete(position()),
+            Change::Restored => batch.put(position(), restored_mark()),
         };
         let batch = if stray { batch.delete(record()) } else { batch };
         // No writer replaces the mark, but the move's commit may hold its key while it lands.
@@ -9737,6 +9759,8 @@ mod vacated_rows {
         /// …and, having read the ledger once the mark was old and past its grace, went on to send its
         /// swap of that old mark, which lost.
         gc_swapped: bool,
+        /// A GC pass that came to settle what the move recorded found the restored mark there.
+        gc_met_restored: bool,
     }
 
     /// One move off server 1, whose mark is damaged, against `change` landing about `changed_at` half
@@ -9848,7 +9872,16 @@ mod vacated_rows {
             .placement
             .clone();
         let named = placement[usize::from(VACATED)] == DServerId::from(VACATED);
+        // Under a restored mark what the move recorded says that a grace is owed. A move that met that
+        // mark already as it landed recorded nothing: the reclaim was decided, and GC finishes it.
+        let restored = matches!(change, Change::Restored) && adopted.is_some();
+        let decided = log.iter().position(|did| *did == Did::MetRestored);
+        let decided = decided.is_some() && decided < adopted;
         let as_young = |mark: Option<Bytes>| {
+            if restored {
+                assert_eq!(mark, Some(restored_mark()), "it was replaced ({at})");
+                return;
+            }
             let mark = mark.unwrap_or_else(|| panic!("a vacated position has no mark ({at})"));
             let mark = decode_orphan_mark(&mark).expect("one of the three shapes");
             assert_eq!(mark.orphaned_at_millis(), NOW, "an older mark ({at})");
@@ -9889,23 +9922,29 @@ mod vacated_rows {
             assert_eq!(named_left, usize::from(names), "named if left ({at})");
             assert_eq!(action("unsettled-vacated-mark"), 0, "settled ({at})");
             // By the move itself, whatever pass comes next.
-            if !left && !named {
+            if !left && !named && !decided {
                 as_young(store.get(&position()).await.unwrap());
             }
         }
 
         // Whoever settles it, the position ends under a mark as young as the move, which costs the
         // fragment nothing inside its grace, and nothing keeps the fragment after; or under none,
-        // where a placement names it, and the fragment stays. The first pass comes at once.
+        // where a placement names it, and the fragment stays. Beside a restored mark nobody settles it
+        // inside the grace: that mark and what the move recorded stand, and no pass certifies. The
+        // first pass comes at once.
         for (now, held) in [
-            (NOW, true),
-            (NOW + GRACE - 1, true),
+            (NOW, !decided),
+            (NOW + GRACE - 1, !decided),
             (NOW + GRACE + 1, named),
         ] {
             let kept = d[usize::from(VACATED)].get_fragment(frag(VACATED)).await;
-            assert!(kept.unwrap().is_some(), "gone before GC at {now} ({at})");
+            let kept = kept.unwrap().is_some();
+            assert!(kept || decided, "gone before GC at {now} ({at})");
             let swept = reconcile_step(&zone, &custodian, Some(&gc), None, None, None, None, now);
-            swept.await.expect("the GC pass never fails");
+            let answer = swept.await.expect("the GC pass never fails");
+            let waits = restored && held;
+            let certified = answer == Reconciled::Satisfied;
+            assert!(!waits || !certified, "certified at {now} ({at})");
             let kept = d[usize::from(VACATED)].get_fragment(frag(VACATED)).await;
             assert_eq!(kept.unwrap().is_some(), held, "GC at {now} ({at})");
             let mark = store.get(&position()).await.unwrap();
@@ -9914,9 +9953,10 @@ mod vacated_rows {
             } else if adopted.is_some() {
                 assert_eq!(mark, None, "a named or reclaimed position is marked ({at})");
             }
+            let recorded = store.get(&record()).await.unwrap();
+            let stands = waits.then(fresh_mark);
+            assert_eq!(recorded, stands, "what the move recorded, at {now} ({at})");
         }
-        let recorded = store.get(&record()).await.unwrap();
-        assert_eq!(recorded, None, "what the move recorded is left ({at})");
 
         let landed = last(Did::Marked { landed: true });
         let (stopped, gc) = (last(Did::Stopped), last(Did::GcBegan));
@@ -9937,6 +9977,7 @@ mod vacated_rows {
             gc_early: gc.is_some() && gc < adopted,
             gc_settled: adopted.is_some() && settled > adopted && settled < read,
             gc_swapped: adopted.is_some() && swap > adopted && swap < read,
+            gc_met_restored: !decided && adopted.is_some() && last(Did::GcMetRestored) > adopted,
         }
     }
 
@@ -9953,12 +9994,12 @@ mod vacated_rows {
         } else {
             Damage::Undecodable
         };
-        let change = if either() {
-            Change::Replaced
-        } else {
-            Change::Cleared
-        };
         let rival = either();
+        let change = match rng.next_u32() % 3 {
+            0 => Change::Replaced,
+            1 => Change::Cleared,
+            _ => Change::Restored,
+        };
         let changed_at = rng.next_u32() % SPAN;
         // Half of the time, an instant within `span`.
         let mut within = |span: u32| {
@@ -9981,8 +10022,8 @@ mod vacated_rows {
     /// two commits; the move loses to the change of a mark it could require; the move is held over a
     /// record nobody can read, whose clearing lets it go on in another run; and between the two
     /// commits a GC pass settles the position itself, and one sends its swap of an old mark there as
-    /// well, whether that pass began before the move landed or after. Asserts the property at every
-    /// point it walks:
+    /// well, whether that pass began before the move landed or after; and a GC pass that reads what the
+    /// move recorded finds the restored mark still there. Asserts the property at every point it walks:
     ///
     /// - the change, over the whole pass; and wherever it fell under the move, a second mover and the
     ///   first one's wait beside it;
@@ -9999,7 +10040,12 @@ mod vacated_rows {
         /// The longest a second mover's whole move makes the first one wait.
         const RIVAL: u32 = 16;
         let mut reached = Vec::new();
-        for change in [Change::Replaced, Change::Cleared] {
+        for change in [Change::Replaced, Change::Cleared, Change::Restored] {
+            // No mover takes a position back over a restored mark, however long the first one waits.
+            let rival_waits = match change {
+                Change::Replaced | Change::Cleared => RIVAL,
+                Change::Restored => 1,
+            };
             let (mut under_the_move, mut after_the_move) = (None, None);
             for changed_at in 0..SPAN {
                 let alone = race(Damage::Refused, change, changed_at, Around::default()).await;
@@ -10009,7 +10055,7 @@ mod vacated_rows {
                 }
                 if alone.under_the_move {
                     under_the_move.get_or_insert(changed_at);
-                    for answer in 0..RIVAL {
+                    for answer in 0..rival_waits {
                         let rival = Around {
                             answer,
                             rival: true,
@@ -10061,6 +10107,7 @@ mod vacated_rows {
         assert!(any(|run| run.stopped_between), "{reached:?}");
         assert!(any(|run| run.lost), "{reached:?}");
         assert!(any(|run| run.held), "{reached:?}");
+        assert!(any(|run| run.gc_met_restored), "{reached:?}");
         for began_before in [true, false] {
             let gc = |of: fn(&Reached) -> bool| {
                 let mut began = reached.iter().filter(|run| run.gc_early == began_before);
