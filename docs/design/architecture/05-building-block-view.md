@@ -274,7 +274,7 @@ The store's **listing surface is two operations**, and the split is a durability
 - a request over the cap is refused with a typed error, never clamped;
 - it is a read and not a guard: a caller that acts on what it read still pins its batch with preconditions.
 
-Each backend reads the keys natively at one version (one FoundationDB transaction, one TiKV `batch_get`, one redb read transaction), and the shared conformance suite asserts the four clauses on all of them. No caller uses `get_many` yet; moving the name resolver, the lease guards and the listing onto it is separate work.
+Each backend reads the keys natively at one version (one FoundationDB transaction, one TiKV `batch_get`, one redb read transaction), and the shared conformance suite asserts the four clauses on all of them. The lease-conditional commits and the lease renewal read their `pending:` entries through it, one call for each 1,000 chunks where they made one `get` per chunk (#1345); each lease is still pinned by a precondition on the bytes read. Moving the name resolver and the listing onto it is separate work.
 
 #### The write protocol (the commit point)
 

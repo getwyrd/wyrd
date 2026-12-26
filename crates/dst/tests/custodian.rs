@@ -9099,6 +9099,359 @@ async fn prop_expiry_sweep_reaches_every_order_with_a_revocation() {
     );
 }
 
+// ---- property 26: a batch that pins several leases races core's expiry sweep (#1345) ----
+//
+// A leased commit and a renewal read every chunk's `pending:` entry, then commit a batch that
+// requires each entry at the bytes read. Since #1345 the entries are read with one `get_many`
+// (ADR-0051), which is a read and not a guard: the sweep can delete a lease after the read was
+// taken. The preconditions are what must refuse the batch then, and for several leases they must
+// refuse it whole: a renewal that extended three leases and lost the fourth would have revived
+// nothing the sweep took, and still left a write that believes all four are held.
+//
+// Properties 22 and 23 race one lease against GC. Here the writer pins four, over the
+// simulated-TiKV model, and its read is slow to come back (`PINNED_REPLY_SPAN`), so the sweep can
+// run before the read, inside the window between the read and the commit, or after the commit.
+// Only one of the four has expired by the sweep's clock, and the seed picks which: a batch that
+// left that one lease out of its preconditions would land over it, whichever position it is in.
+
+/// The four chunks one write leased.
+const PINNED_CHUNKS: [ChunkId; 4] = [0x13450, 0x13451, 0x13452, 0x13453];
+const PINNED_INODE: InodeId = 13;
+const PINNED_OBJECT: &str = "pinned";
+/// The lapsing lease's expiry and the sweep's clock, to which that one lease is expired.
+const PINNED_EXPIRY: u64 = 1_000;
+/// The writer's clock, to which it is live: the two disagree at the boundary, as in property 22.
+const PINNED_WRITER_NOW: u64 = PINNED_EXPIRY - 1;
+/// The other three leases' expiry, live by both clocks.
+const PINNED_HELD: u64 = 5_000;
+/// The expiry a renewal moves the leases to.
+const PINNED_RENEWED: u64 = 9_000;
+/// When the writer starts, in simulated milliseconds: late enough that a sweep started at zero is
+/// done before the writer reads.
+const PINNED_WRITER_START: u64 = 6;
+/// How far into the run the sweep starts, and how long the writer's read of its leases takes to be
+/// carried back to it, in simulated milliseconds. The writer's read is taken a hop after it
+/// starts. A sweep takes about 4: a hop for its page of leases, two for its commit, and as many
+/// again when that commit is refused and it deletes one lease at a time. So these span a sweep
+/// that is done before the writer reads, one that lands whole inside the writer's window, and one
+/// that only reads after the writer committed; the coverage leg proves all three are reached.
+const PINNED_DELAY_SPAN: u32 = 12;
+const PINNED_REPLY_SPAN: u32 = 8;
+
+/// One observation of a run, in the order the simulation produced them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PinnedEvent {
+    /// The store answered the writer's read of its leases (the answer is still on its way back).
+    ReadTaken,
+    /// The writer sent its batch.
+    CommitSent,
+    /// The sweep returned, having deleted this many of the writer's leases (one at most: one lapses).
+    SweepDone(usize),
+}
+
+/// The writer's handle on the store: every call forwarded, the read of the leases held back for
+/// `reply_millis` after the store answered it. Instance state only (ADR-0035).
+struct PinnedTap {
+    inner: Arc<SimTikvMetadataStore>,
+    reply_millis: u64,
+    log: Arc<Mutex<Vec<PinnedEvent>>>,
+}
+
+impl PinnedTap {
+    async fn carried_back<T>(&self, answer: T) -> T {
+        self.log.lock().unwrap().push(PinnedEvent::ReadTaken);
+        if self.reply_millis > 0 {
+            madsim::time::sleep(Duration::from_millis(self.reply_millis)).await;
+        }
+        answer
+    }
+}
+
+#[async_trait]
+impl MetadataStore for PinnedTap {
+    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        let answer = self.inner.get(key).await?;
+        Ok(self.carried_back(answer).await)
+    }
+
+    /// The model's own `get_many`, one cut, and never the testkit's loop over `get`: the read under
+    /// test is the one the production stores make.
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        let answer = self.inner.get_many(keys).await?;
+        Ok(self.carried_back(answer).await)
+    }
+
+    async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+        self.inner.scan(prefix).await
+    }
+
+    async fn scan_page(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<wyrd_traits::ScanPage> {
+        self.inner.scan_page(prefix, after, limit).await
+    }
+
+    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+        self.log.lock().unwrap().push(PinnedEvent::CommitSent);
+        self.inner.commit(batch).await
+    }
+}
+
+/// How one run went.
+#[derive(Clone, Debug)]
+struct PinnedRace {
+    outcome: CommitOutcome,
+    events: Vec<PinnedEvent>,
+}
+
+impl PinnedRace {
+    fn at(&self, wanted: fn(&PinnedEvent) -> bool) -> Option<usize> {
+        self.events.iter().position(wanted)
+    }
+
+    /// The sweep returned, having taken at least one lease, before the writer sent its batch.
+    fn swept_before_the_commit(&self) -> bool {
+        let swept = self.at(|event| matches!(event, PinnedEvent::SweepDone(1..)));
+        let sent = self.at(|event| *event == PinnedEvent::CommitSent);
+        swept.is_some() && (sent.is_none() || swept < sent)
+    }
+
+    /// The sweep took a lease between the writer's read being answered and its batch being sent:
+    /// the window only the preconditions close.
+    fn swept_inside_the_window(&self) -> bool {
+        let read = self.at(|event| *event == PinnedEvent::ReadTaken);
+        let swept = self.at(|event| matches!(event, PinnedEvent::SweepDone(1..)));
+        let sent = self.at(|event| *event == PinnedEvent::CommitSent);
+        read.is_some() && read < swept && sent.is_some() && swept < sent
+    }
+}
+
+/// One run: the writer pins its four leases with `pin` while the sweep, `delay_millis` in, deletes
+/// the one its clock reads as expired, the lease at position `lapsing`. Asserts that the batch is
+/// all or nothing, that it is refused whenever the sweep had taken the lease before it was sent,
+/// and that the sweep reports exactly the leases it deleted; returns how the race went.
+async fn pinned_leases_race_the_sweep(
+    pin: LeasePin,
+    lapsing: usize,
+    delay_millis: u64,
+    reply_millis: u64,
+) -> PinnedRace {
+    let run = format!(
+        "{pin:?}, lease {lapsing} lapsing, the sweep {delay_millis} ms in, the read \
+         {reply_millis} ms back"
+    );
+    let store = Arc::new(SimTikvMetadataStore::new());
+    let lease = |expiry| PendingEntry {
+        lease_expiry_millis: expiry,
+        owner: None,
+        staged: None,
+    };
+    let renewed = lease(PINNED_RENEWED);
+    for (position, chunk) in PINNED_CHUNKS.into_iter().enumerate() {
+        let expiry = if position == lapsing {
+            PINNED_EXPIRY
+        } else {
+            PINNED_HELD
+        };
+        metadata::put_pending(&*store, chunk, &lease(expiry))
+            .await
+            .unwrap();
+    }
+
+    let log: Arc<Mutex<Vec<PinnedEvent>>> = Arc::default();
+    let sweep = madsim::task::spawn({
+        let (store, log) = (Arc::clone(&store), Arc::clone(&log));
+        async move {
+            // Zero means now: see `RESTORE_NEMESIS_SPAN`.
+            if delay_millis > 0 {
+                madsim::time::sleep(Duration::from_millis(delay_millis)).await;
+            }
+            let reclaimed = write::sweep_expired_leases(&*store, PINNED_EXPIRY)
+                .await
+                .expect("the sweep reads every entry here as an ordinary lease");
+            let taken = reclaimed
+                .iter()
+                .filter(|chunk| PINNED_CHUNKS.contains(chunk))
+                .count();
+            log.lock().unwrap().push(PinnedEvent::SweepDone(taken));
+            reclaimed
+        }
+    });
+
+    let tap = PinnedTap {
+        inner: Arc::clone(&store),
+        reply_millis,
+        log: Arc::clone(&log),
+    };
+    madsim::time::sleep(Duration::from_millis(PINNED_WRITER_START)).await;
+    let outcome = match pin {
+        LeasePin::Commit => {
+            let record = InodeRecord {
+                size: 2 * PINNED_CHUNKS.len() as u64,
+                chunk_map: PINNED_CHUNKS
+                    .iter()
+                    .map(|&id| ChunkRef {
+                        id,
+                        scheme: EcScheme::ReedSolomon {
+                            k: K as u8,
+                            m: M as u8,
+                        },
+                        len: 2,
+                        placement: vec![0, 1, 2],
+                    })
+                    .collect::<Vec<_>>()
+                    .into(),
+                state: InodeState::Committed,
+                version: 1,
+                ..Default::default()
+            };
+            metadata::create_leased(
+                &tap,
+                None,
+                ROOT,
+                PINNED_OBJECT,
+                PINNED_INODE,
+                &record,
+                &PINNED_CHUNKS,
+                PINNED_WRITER_NOW,
+            )
+            .await
+        }
+        LeasePin::Renewal => {
+            metadata::renew_pending(&tap, &PINNED_CHUNKS, PINNED_WRITER_NOW, &renewed).await
+        }
+    }
+    .unwrap();
+    let reclaimed = sweep.await.expect("the sweep ran to completion");
+    let race = PinnedRace {
+        outcome,
+        events: log.lock().unwrap().clone(),
+    };
+
+    // Only the lapsing lease is ever the sweep's to take, and the sweep reports exactly the leases
+    // it deleted: an entry is gone if and only if it is named.
+    assert!(
+        reclaimed
+            .iter()
+            .all(|&chunk| chunk == PINNED_CHUNKS[lapsing]),
+        "the sweep took a lease that had not expired ({run}): {reclaimed:?}"
+    );
+    let mut entries = Vec::new();
+    for chunk in PINNED_CHUNKS {
+        let entry = store.get(&metadata::pending_key(chunk)).await.unwrap();
+        assert_eq!(
+            entry.is_none(),
+            reclaimed.contains(&chunk),
+            "lease {chunk:#x} and the sweep's report disagree ({run}): {race:?}"
+        );
+        entries.push(
+            entry.map(|bytes| metadata::decode_pending_entry(&bytes).expect("an ordinary lease")),
+        );
+    }
+    let extended = entries
+        .iter()
+        .filter(|entry| entry.as_ref() == Some(&renewed))
+        .count();
+    let object = store.get(&metadata::inode_key(PINNED_INODE)).await.unwrap();
+
+    // Refused whenever the sweep had taken a lease before the batch was sent, however the read
+    // that preceded it fell: the preconditions, not the read, are the guard.
+    if race.swept_before_the_commit() {
+        assert_eq!(
+            race.outcome,
+            CommitOutcome::Conflict,
+            "the batch landed over a lease the sweep had already taken ({run}): {race:?}"
+        );
+    }
+    match (pin, race.outcome) {
+        (LeasePin::Commit, CommitOutcome::Committed) => {
+            assert!(
+                object.is_some(),
+                "a committed create published nothing ({run})"
+            );
+        }
+        (LeasePin::Renewal, CommitOutcome::Committed) => {
+            assert_eq!(
+                (extended, reclaimed.len()),
+                (PINNED_CHUNKS.len(), 0),
+                "a committed renewal extends every lease, and the sweep takes none of them \
+                 ({run}): {race:?}"
+            );
+        }
+        (_, CommitOutcome::Conflict) => {
+            assert_eq!(object, None, "a refused create published an object ({run})");
+            assert_eq!(
+                extended, 0,
+                "a refused renewal extended {extended} of its leases ({run}): {race:?}"
+            );
+            assert!(
+                !reclaimed.is_empty(),
+                "the batch was refused with every lease still in place ({run}): {race:?}"
+            );
+        }
+    }
+    race
+}
+
+/// The campaign leg: the seed picks which batch pins the leases, which lease lapses, when the sweep
+/// starts and how long the writer's read is in flight.
+async fn prop_a_batch_pinning_several_leases_is_all_or_nothing_under_the_sweep(
+    rng: &mut ChaCha8Rng,
+) {
+    let pin = if rng.next_u32().is_multiple_of(2) {
+        LeasePin::Commit
+    } else {
+        LeasePin::Renewal
+    };
+    let lapsing = rng.next_u32() as usize % PINNED_CHUNKS.len();
+    let delay = u64::from(rng.next_u32() % (PINNED_DELAY_SPAN + 1));
+    let reply = u64::from(rng.next_u32() % (PINNED_REPLY_SPAN + 1));
+    pinned_leases_race_the_sweep(pin, lapsing, delay, reply).await;
+}
+
+/// **Every order is genuinely REACHED**, for the commit and for the renewal, with the lapsing lease
+/// at each of the four positions. Walks both spans
+/// whole, asserting the property at every point, then asserts that in some run the writer won
+/// with the sweep still to return, in some run it was refused by the read alone (it never sent a
+/// batch), and in some run the sweep took a lease inside the window between the read and the
+/// batch, which only the preconditions can refuse.
+async fn prop_a_batch_pinning_several_leases_reaches_every_order_with_the_sweep() {
+    let legs = [LeasePin::Commit, LeasePin::Renewal]
+        .into_iter()
+        .flat_map(|pin| (0..PINNED_CHUNKS.len()).map(move |lapsing| (pin, lapsing)));
+    for (pin, lapsing) in legs {
+        let (mut won, mut refused_by_the_read, mut refused_by_the_guards) = (0, 0, 0);
+        for delay in 0..=u64::from(PINNED_DELAY_SPAN) {
+            for reply in 0..=u64::from(PINNED_REPLY_SPAN) {
+                let race = pinned_leases_race_the_sweep(pin, lapsing, delay, reply).await;
+                let sent = race.events.contains(&PinnedEvent::CommitSent);
+                let sent_at = race.at(|event| *event == PinnedEvent::CommitSent);
+                let swept_at = race.at(|event| matches!(event, PinnedEvent::SweepDone(_)));
+                won += usize::from(race.outcome == CommitOutcome::Committed && sent_at < swept_at);
+                refused_by_the_read += usize::from(!sent);
+                refused_by_the_guards += usize::from(
+                    race.swept_inside_the_window() && race.outcome == CommitOutcome::Conflict,
+                );
+            }
+        }
+        assert!(
+            won > 0,
+            "{pin:?}, lease {lapsing}: the writer never won ahead of the sweep"
+        );
+        assert!(
+            refused_by_the_read > 0,
+            "{pin:?}, lease {lapsing}: no writer read a lease the sweep had taken"
+        );
+        assert!(
+            refused_by_the_guards > 0,
+            "{pin:?}, lease {lapsing}: the sweep never landed between the writer's read and its batch"
+        );
+    }
+}
+
 // ---- property 24: two orphan-identity laps race over a lap record the store refuses to return,
 //      with a restore landing among them (#1281) ----
 //
@@ -14503,6 +14856,19 @@ dst_campaign_test! {
 }
 
 dst_campaign_test! {
+    async fn a_batch_pinning_several_leases_is_all_or_nothing_under_the_sweep() {
+        prop_a_batch_pinning_several_leases_is_all_or_nothing_under_the_sweep(&mut rand_seed())
+            .await;
+    }
+}
+
+dst_campaign_test! {
+    async fn a_batch_pinning_several_leases_reaches_every_order_with_the_sweep() {
+        prop_a_batch_pinning_several_leases_reaches_every_order_with_the_sweep().await;
+    }
+}
+
+dst_campaign_test! {
     async fn reaper_x60_progress_reads_source_first() {
         reaper_rows::prop_x60_progress_reads_source_first(&mut rand_seed()).await;
     }
@@ -14756,6 +15122,7 @@ dst_replay_test! {
             prop_expiry_sweep_never_deletes_a_revoked_lease(&mut rng).await;
             lap_rows::prop_two_laps_race_over_a_refused_record(&mut rng).await;
             vacated_rows::prop_an_unreadable_vacated_mark_never_costs_the_grace(&mut rng).await;
+            prop_a_batch_pinning_several_leases_is_all_or_nothing_under_the_sweep(&mut rng).await;
         }
     }
 }
