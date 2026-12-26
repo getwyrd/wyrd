@@ -16,8 +16,8 @@
 //! ([`Leg::refuses`]), so nothing here changes when redb starts to refuse.
 //!
 //! Where a reader stops on both, the first may report the store's own error and the second the
-//! damaged record. Three cases meet that: a read **by name** whose root is oversized, a create whose
-//! admission ledger is, and a part commit in doubt whose session stays oversized.
+//! damaged record. Two cases meet that: a read **by name** whose root is oversized, and a part
+//! commit in doubt whose session stays oversized.
 //!
 //! A multipart verb whose commit is **in doubt**, or lost, reads its records again to settle what
 //! became of it. A damaged record settles that as far as one can, so a refused one has to as well:
@@ -1351,10 +1351,7 @@ mod cases {
         });
         let stopped = create(&store).expect_err("the ledger cannot be read");
         store.assert_spent();
-        assert!(
-            matches!(stopped, CreateError::Store(_) | CreateError::Ledger(_)),
-            "{stopped:?}"
-        );
+        assert!(matches!(stopped, CreateError::Ledger(_)), "{stopped:?}");
     }
 
     /// A fence that lost to an obligation already at its key is told so by the key's presence.

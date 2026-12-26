@@ -273,6 +273,35 @@ impl BucketPin {
         }))
     }
 
+    /// Read the bucket again, for a caller that holds this pin and asks only what became of the
+    /// bucket: after a commit under the pin lost, say. The reads are those of
+    /// [`read_name`](Self::read_name), in the same order.
+    ///
+    /// The answer is a judgement, never bytes to require. So a record or a creation identity the
+    /// store refuses to return as too large has one, the same as one that does not decode: the
+    /// value is there, and it is not the one pinned, which a read returned. A read that takes a pin
+    /// has no bytes to require in that case, and stops with the store's error.
+    pub async fn read_again(&self, store: &impl MetadataStore) -> Result<BucketNow> {
+        let marker = value_at(store, &bucket_key(&self.name)).await?;
+        let creation = value_at(store, &bucket_creation_key(&self.name)).await?;
+        if value_at(store, &bucket_fence_key(&self.name))
+            .await?
+            .is_some()
+        {
+            return Ok(BucketNow::Held);
+        }
+        let pinned = |bytes: &Option<Bytes>| bytes.clone().map(StoredValue::Read);
+        Ok(
+            if marker == pinned(&self.marker) && creation == pinned(&self.creation) {
+                BucketNow::Unchanged
+            } else if self.marker.is_some() && marker.is_none() {
+                BucketNow::Removed
+            } else {
+                BucketNow::Changed
+            },
+        )
+    }
+
     /// The bucket's name.
     pub fn name(&self) -> &str {
         &self.name
@@ -287,6 +316,21 @@ impl BucketPin {
     pub fn require(&self, batch: WriteBatch) -> WriteBatch {
         require_bucket(batch, self)
     }
+}
+
+/// What became of a pinned bucket, as a later read finds it ([`BucketPin::read_again`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BucketNow {
+    /// The record and the creation identity are the ones pinned, each absent where the pin holds
+    /// none, and no delete holds the bucket: a commit under the pin can still land.
+    Unchanged,
+    /// The pin holds a record, and the bucket has none now.
+    Removed,
+    /// A delete holds the bucket's fence.
+    Held,
+    /// Anything else: the bucket was created again, or was created where the pin holds no record,
+    /// or its record or creation identity is damaged.
+    Changed,
 }
 
 /// The bucket deletion fence's commits (ADR-0046 decision 5, #1224), each built here so the keys

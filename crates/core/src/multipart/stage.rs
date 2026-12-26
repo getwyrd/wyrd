@@ -162,7 +162,10 @@
 //! [`StageError::InDoubt`] carrying the doubt, as `abort::abort_session` does. A read that finds
 //! the slot no longer this attempt's clears it: every batch requires the slot. So does a read that
 //! finds the session moved, since every batch requires the session bytes and an epoch only rises —
-//! but only after one more read of the doubtful batch's own record.
+//! but only after one more read of the doubtful batch's own record. A **damaged** slot settles as
+//! much, whether its bytes do not decode or the store refuses the value as too large to read: it
+//! is not the bytes this attempt last put, so no batch that requires those bytes can land. Nor is
+//! an owned entry found damaged at that one more read the entry a batch of this attempt put.
 //!
 //! That is because a doubtful batch can land between two of the reads, so neither is judged
 //! alone. A batch that lands after its own record was read and before the session moved has
@@ -223,7 +226,7 @@ use super::{
     UploadId, UploadPartAnswer, MAX_BATCH_OPS, MAX_SLOT_INDEX,
 };
 use crate::erasure::ErasureError;
-use crate::metadata::{self, ChunkRef, EcScheme};
+use crate::metadata::{self, value_at, ChunkRef, EcScheme, StoredValue};
 use crate::placement::{select_distinct_domains, SelectorError, Topology};
 use crate::write::encode_chunk;
 
@@ -1148,6 +1151,13 @@ fn lossy(key: &[u8]) -> String {
     String::from_utf8_lossy(key).into_owned()
 }
 
+/// Whether a read of one of the attempt's own records found exactly `bytes`. A damaged value is
+/// not them, whether the store returned it or refused it (the module doc's *A commit that did not
+/// say `Committed`*).
+fn holds(found: Option<&StoredValue>, bytes: &Bytes) -> bool {
+    found.is_some_and(|found| found.is(bytes))
+}
+
 /// What [`Stager::renewing`] makes of an answer it sees once the clock has reached the deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Late {
@@ -1703,19 +1713,20 @@ impl Footprint {
                 None => {
                     // Settle from the slot: a renewal puts a slot value no batch that landed
                     // before it put, and two rounds that put the same value put the same bytes
-                    // everywhere.
-                    let found = store
-                        .get(&self.slot_key)
+                    // everywhere. A slot the store refuses to return holds none of them, so it
+                    // settles the round as a damaged one does.
+                    let found = value_at(store, &self.slot_key)
                         .await
                         .map_err(|fault| doubt.end(&self.upload_id, Stop::Store(fault)))?;
                     if let Some(at) = sent
                         .iter()
-                        .position(|sent| found.as_ref() == Some(&sent.slot))
+                        .position(|sent| holds(found.as_ref(), &sent.slot))
                     {
                         (sent.swap_remove(at), None)
                     } else {
                         doubt.settle();
-                        let Some(moved) = self.reconcile(store, found, doubt).await? else {
+                        let Some(moved) = self.reconcile(store, found.as_ref(), doubt).await?
+                        else {
                             continue;
                         };
                         // A round whose outcome was unknown may have landed after the slot read
@@ -1724,13 +1735,13 @@ impl Footprint {
                         let again = if sent.is_empty() {
                             None
                         } else {
-                            store
-                                .get(&self.slot_key)
+                            value_at(store, &self.slot_key)
                                 .await
                                 .map_err(|fault| doubt.end(&self.upload_id, Stop::Store(fault)))?
                         };
-                        let adopted =
-                            again.and_then(|again| sent.iter().position(|sent| sent.slot == again));
+                        let adopted = sent
+                            .iter()
+                            .position(|sent| holds(again.as_ref(), &sent.slot));
                         match adopted {
                             Some(at) => (sent.swap_remove(at), Some(moved)),
                             None => {
@@ -1791,7 +1802,7 @@ impl Footprint {
     async fn reconcile(
         &mut self,
         store: &impl MetadataStore,
-        found: Option<Bytes>,
+        found: Option<&StoredValue>,
         doubt: &mut Doubt,
     ) -> Result<Option<Session>, Halt> {
         let now = store
@@ -1803,8 +1814,10 @@ impl Footprint {
                 .map(Some)
                 .map_err(|err| doubt.end(&self.upload_id, Stop::Record(err)).into());
         }
-        if found.as_ref() != Some(&self.slot) {
-            // Nothing is in doubt: every doubtful batch required the slot bytes that are gone.
+        if !holds(found, &self.slot) {
+            // Nothing is in doubt: every doubtful batch required the slot bytes that are gone. A
+            // slot the store refuses to return shows that too, since those bytes would have come
+            // back.
             return Err(self
                 .stop(Stop::SlotLost {
                     key: lossy(&self.slot_key),
@@ -2362,45 +2375,44 @@ impl<'r> Stager<'r> {
                 return Err(doubt.end(upload_id, taken).into());
             }
             doubt.settle();
-            let slot = store
-                .get(&self.footprint.slot_key)
+            // A slot the store refuses to return holds no value a batch of this attempt put, so it
+            // settles the round as a damaged one does.
+            let slot = value_at(store, &self.footprint.slot_key)
                 .await
                 .map_err(|fault| doubt.end(upload_id, Stop::Store(fault)))?;
-            if sent
-                .iter()
-                .any(|intent| slot.as_ref() == Some(&intent.slot))
-            {
+            if sent.iter().any(|intent| holds(slot.as_ref(), &intent.slot)) {
                 // Only a batch of this attempt puts that slot value: one landed after the entry
                 // read above. Settle it from the entry, read again; two rounds can put the same
                 // slot value with different placements, and only the entry tells them apart.
-                let again = store
-                    .get(&key)
+                let again = value_at(store, &key)
                     .await
                     .map_err(|fault| doubt.end(upload_id, Stop::Store(fault)))?;
                 if let Some(at) = sent
                     .iter()
-                    .position(|intent| again.as_ref() == Some(&intent.owned.bytes))
+                    .position(|intent| holds(again.as_ref(), &intent.owned.bytes))
                 {
                     return Ok(self.adopt(sent.swap_remove(at)));
                 }
                 // Nothing is in doubt: every other batch of this loop required the slot value
-                // the landed one replaced, so none can land now.
+                // the landed one replaced, so none can land now. That holds whatever the entry has
+                // become: gone, rewritten, or a value the store refuses to return.
                 let lost = Stop::EntryLost { key: lossy(&key) };
                 return Err(self.footprint.stop(lost).into());
             }
+            let slot = slot.as_ref();
             let Some(moved) = self.footprint.reconcile(store, slot, &mut doubt).await? else {
                 continue;
             };
             if !sent.is_empty() {
                 // A round whose outcome was unknown may have landed after the entry read and
-                // before the session moved: read the entry again before letting the doubt go.
-                let again = store
-                    .get(&key)
+                // before the session moved: read the entry again before letting the doubt go. An
+                // entry the store refuses to return is not one of theirs, as a damaged one is not.
+                let again = value_at(store, &key)
                     .await
                     .map_err(|fault| doubt.end(upload_id, Stop::Store(fault)))?;
                 if let Some(at) = sent
                     .iter()
-                    .position(|intent| again.as_ref() == Some(&intent.owned.bytes))
+                    .position(|intent| holds(again.as_ref(), &intent.owned.bytes))
                 {
                     // Under a session no longer `Open` this is the refusal, and no fragment of
                     // the chunk is written.

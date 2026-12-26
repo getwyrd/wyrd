@@ -1564,9 +1564,7 @@ pub async fn complete_upload(
 ) -> Result<CompleteOutcome, CompleteError> {
     match fence_complete(store, upload_id, request).await? {
         FenceOutcome::Answered(outcome) => Ok(outcome),
-        FenceOutcome::Held(fence) => {
-            publish_held(store, &fence, request.bucket, publish, &mut clock).await
-        }
+        FenceOutcome::Held(fence) => publish_held(store, &fence, publish, &mut clock).await,
     }
 }
 
@@ -1574,7 +1572,6 @@ pub async fn complete_upload(
 async fn publish_held(
     store: &impl MetadataStore,
     fence: &HeldFence,
-    bucket: &str,
     publish: &PublishRequest,
     clock: &mut (dyn FnMut() -> u64 + Send),
 ) -> Result<CompleteOutcome, CompleteError> {
@@ -1761,16 +1758,16 @@ async fn publish_held(
                 .map_err(|stop| doubt.end(&fence.upload_id, stop));
         }
         doubt.settle(&own.bytes);
-        // The bucket as a write pins it: gone, of another creation, or held by a delete
+        // The bucket the flip pins: gone, of another creation, damaged, or held by a delete
         // (ADR-0046 §5) is a flip that lost its bucket for good.
-        let current = match metadata::BucketPin::read(store, bucket).await {
-            Ok(current) => current,
+        let bucket = match fence.bucket.read_again(store).await {
+            Ok(bucket) => bucket,
             Err(failure) => {
                 let why = ReleaseFor::Fault(Stop::Store(failure));
                 return end_publication(store, &mut own, &doubt, why, &fingerprint).await;
             }
         };
-        if current.as_ref() != Some(&fence.bucket) {
+        if bucket != metadata::BucketNow::Unchanged {
             let why = lost(Refusal::NoSuchBucket);
             return end_publication(store, &mut own, &doubt, why, &fingerprint).await;
         }

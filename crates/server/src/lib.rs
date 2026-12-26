@@ -37,7 +37,7 @@ use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::Instrument;
-use wyrd_core::metadata::{self, EcScheme, InodeId};
+use wyrd_core::metadata::{self, BucketNow, EcScheme, InodeId};
 use wyrd_core::multipart::{
     max_part_bytes, max_single_put_bytes, MAX_MAP_CHUNKS, MAX_STAGED_CHUNKS,
 };
@@ -553,16 +553,15 @@ where
 
     /// Whether a commit made under `pin` that lost names its container missing: a delete holds
     /// the container now, or `pin` held a record and the container has none now. A container that
-    /// still has a record (the same creation, or one created again), or that `pin` read with no
-    /// record and that has one now, is not lost: the write answers
-    /// [`GatewayError::Conflict`], and a retry writes into the container as it is.
+    /// still has a record (the same creation, one created again, or one that is damaged, which
+    /// the store may refuse to return as too large), or that `pin` read with no record and that
+    /// has one now, is not lost: the write answers [`GatewayError::Conflict`], and a retry finds
+    /// the container as it is.
     async fn container_lost(&self, pin: &metadata::BucketPin) -> Result<bool> {
-        Ok(
-            match metadata::BucketPin::read_name(&*self.meta, pin.name()).await? {
-                None => true,
-                Some(now) => pin.marker().is_some() && now.marker().is_none(),
-            },
-        )
+        Ok(match pin.read_again(&*self.meta).await? {
+            BucketNow::Removed | BucketNow::Held => true,
+            BucketNow::Unchanged | BucketNow::Changed => false,
+        })
     }
 
     /// S3 GET: read the object stored under `key`, or `None` if there is none.
@@ -1137,9 +1136,10 @@ where
         for _ in 0..MAX_DELETE_RETRIES {
             match metadata::unlink(&*self.meta, Some(bucket), ROOT, key, now_millis()).await? {
                 // An absent key commits nothing, so the pin's precondition never ran: the
-                // container is read again, and a creation gone, replaced or held by a delete since
-                // the pin was read is no more — the key was not absent in it, it is out of reach.
-                None if self.container(key).await?.as_ref() != Some(bucket) => {
+                // container is read again, and a creation gone, replaced, damaged or held by a
+                // delete since the pin was read is no more — the key was not absent in it, it is
+                // out of reach.
+                None if bucket.read_again(&*self.meta).await? != BucketNow::Unchanged => {
                     return Err(GatewayError::NoSuchContainer.into());
                 }
                 None => return Ok(false),
@@ -1157,10 +1157,10 @@ where
                     outcome: CommitOutcome::Conflict,
                     ..
                 }) => {
-                    // The container first: the creation this DELETE pinned gone, replaced or
-                    // held by a delete is a container that is no more, whatever became of the
-                    // key.
-                    if self.container(key).await?.as_ref() != Some(bucket) {
+                    // The container first: the creation this DELETE pinned gone, replaced,
+                    // damaged or held by a delete is a container that is no more, whatever became
+                    // of the key.
+                    if bucket.read_again(&*self.meta).await? != BucketNow::Unchanged {
                         return Err(GatewayError::NoSuchContainer.into());
                     }
                     if read::resolve(&*self.meta, ROOT, key).await?.is_none() {
@@ -2266,5 +2266,168 @@ mod tests {
             let fault = exists(read).expect_err("not that row's refusal");
             assert_eq!(fault.to_string(), read().to_string());
         }
+    }
+
+    /// A gateway over `store` holding the container `b` and the object `b/k`.
+    async fn holding_an_object<M: MetadataStore + 'static>(
+        store: M,
+    ) -> Gateway<M, Slow, wyrd_coordination_mem::MemCoordination> {
+        let gateway = slow_gateway_over(store, Duration::ZERO, Duration::ZERO, 30_000);
+        gateway.create_container("b").await.unwrap();
+        gateway.put_object("b/k", b"stored").await.unwrap();
+        gateway
+    }
+
+    /// `store` with an oversized value under `key`.
+    async fn damage(store: &impl MetadataStore, key: Vec<u8>) -> Result<()> {
+        let damaged = WriteBatch::new().put(key, oversized());
+        assert_eq!(store.commit(damaged).await?, CommitOutcome::Committed);
+        Ok(())
+    }
+
+    /// The two values of the container `b` that a write or a removal in it pins.
+    fn pinned_values() -> [Vec<u8>; 2] {
+        [
+            metadata::bucket_key("b"),
+            metadata::bucket_creation_key("b"),
+        ]
+    }
+
+    /// How a call that must fail failed, as the gateway answers it.
+    fn answered<T: std::fmt::Debug>(outcome: Result<T>) -> GatewayError {
+        match outcome.expect_err("the call fails").downcast() {
+            Ok(answer) => *answer,
+            Err(fault) => panic!("expected an answer of the gateway, got {fault}"),
+        }
+    }
+
+    /// How a PUT of `key` over `store` ends when the value under `damaged` is damaged while its
+    /// body streams.
+    async fn put_under_damage(
+        store: impl MetadataStore + 'static,
+        key: &str,
+        damaged: Vec<u8>,
+    ) -> GatewayError {
+        let gateway = holding_an_object(store).await;
+        let meta = Arc::clone(&gateway.meta);
+        let body = futures_util::stream::once(Box::pin(async move {
+            damage(&*meta, damaged).await?;
+            Ok(Bytes::from_static(b"body"))
+        }));
+        let put = gateway.put_object_streaming(key, body, 4, ContentHash::Unverified, None);
+        answered(put.await)
+    }
+
+    /// #1312: a PUT whose container is damaged while its body streams loses its commit and answers
+    /// `Conflict`, whether the store returns the damaged value or refuses it as too large: a record
+    /// is still there, so the container is not missing.
+    #[test]
+    fn a_put_whose_container_is_damaged_under_it_is_a_conflict() {
+        pollster::block_on(async {
+            for damaged in pinned_values() {
+                for key in ["b/k", "b/new"] {
+                    let refusing = Refusing::holding([]);
+                    let plain = Refusing::holding([]).redb;
+                    for (store, answer) in [
+                        (
+                            "refusing",
+                            put_under_damage(refusing, key, damaged.clone()).await,
+                        ),
+                        ("plain", put_under_damage(plain, key, damaged.clone()).await),
+                    ] {
+                        let under = String::from_utf8_lossy(&damaged);
+                        assert_eq!(answer, GatewayError::Conflict, "{store}: {key}, {under}");
+                    }
+                }
+            }
+        });
+    }
+
+    /// How a removal of `key` over `store` ends when the value under `damaged` is damaged once the
+    /// container has been read for it.
+    async fn delete_under_damage(
+        store: impl MetadataStore + 'static,
+        key: &str,
+        damaged: Vec<u8>,
+    ) -> GatewayError {
+        let gateway = holding_an_object(store).await;
+        let pin = gateway.container_pin(key).await.unwrap();
+        damage(&*gateway.meta, damaged).await.unwrap();
+        answered(gateway.delete_pinned(&pin, key).await)
+    }
+
+    /// #1312: a DELETE whose container is damaged under it is no longer in the container it read,
+    /// whether the store returns the damaged value or refuses it: `NoSuchContainer`, for a key it
+    /// would have removed and for one that is absent.
+    #[test]
+    fn a_delete_whose_container_is_damaged_under_it_has_no_container() {
+        pollster::block_on(async {
+            for damaged in pinned_values() {
+                for key in ["b/k", "b/absent"] {
+                    let refusing = Refusing::holding([]);
+                    let plain = Refusing::holding([]).redb;
+                    for (store, answer) in [
+                        (
+                            "refusing",
+                            delete_under_damage(refusing, key, damaged.clone()).await,
+                        ),
+                        (
+                            "plain",
+                            delete_under_damage(plain, key, damaged.clone()).await,
+                        ),
+                    ] {
+                        let under = String::from_utf8_lossy(&damaged);
+                        let lost = GatewayError::NoSuchContainer;
+                        assert_eq!(answer, lost, "{store}: {key}, {under}");
+                    }
+                }
+            }
+        });
+    }
+
+    /// A write or a removal that has not read its container yet has no bytes of it to require. So
+    /// a record or a creation identity the store refuses stops it with the store's error, and the
+    /// object stays as it was.
+    #[test]
+    fn a_first_read_of_a_refused_container_is_the_stores_error() {
+        pollster::block_on(async {
+            for damaged in pinned_values() {
+                let gateway = holding_an_object(Refusing::holding([])).await;
+                damage(&*gateway.meta, damaged.clone()).await.unwrap();
+                let body = futures_util::stream::iter([Ok(Bytes::from_static(b"body"))]);
+                let streamed =
+                    gateway.put_object_streaming("b/k", body, 4, ContentHash::Unverified, None);
+                let refused = refusal([damaged], (Vec::new(), None)).to_string();
+                for ended in [
+                    streamed.await.map(drop),
+                    gateway.put_object("b/k", b"body").await,
+                    gateway.delete_object("b/k").await.map(drop),
+                ] {
+                    assert_eq!(ended.unwrap_err().to_string(), refused);
+                }
+                let object = gateway.get_object("b/k").await.unwrap();
+                assert_eq!(object.as_deref(), Some(&b"stored"[..]));
+            }
+        });
+    }
+
+    /// A write that lost its commit asks what became of its container. A read of it that fails any
+    /// other way does not say, and is the store's own error.
+    #[test]
+    fn a_lost_put_answers_a_failed_read_of_its_container_with_the_stores_error() {
+        pollster::block_on(async {
+            let holding = holding_an_object(Refusing::holding([])).await;
+            let pin = holding.container_pin("b/k").await.unwrap();
+            for read in [
+                (|| refusal([metadata::bucket_key("c")], (Vec::new(), None)))
+                    as fn() -> wyrd_traits::BoxError,
+                || "the store is down".into(),
+            ] {
+                let failing = Failing::with(read);
+                let gateway = slow_gateway_over(failing, Duration::ZERO, Duration::ZERO, 30_000);
+                let lost: Result<()> = gateway.lost_write(Some(&pin)).await;
+                assert_eq!(lost.unwrap_err().to_string(), read().to_string());
+            }
+        });
     }
 }

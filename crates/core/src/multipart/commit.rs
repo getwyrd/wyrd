@@ -1511,8 +1511,11 @@ async fn lost_commit(
         .await
         .map_err(fault)?;
     // With nothing in doubt only the last session read decides, so what this first session read
-    // found is passed over. After an unknown outcome `settle` makes the same four reads.
-    store.get(&session_key).await.map_err(fault)?;
+    // found is passed over, a value the store refuses as too large to read included. After an
+    // unknown outcome `settle` makes the same four reads.
+    metadata::value_at(store, &session_key)
+        .await
+        .map_err(fault)?;
     let slot = store.get(attempt.slot_key()).await.map_err(fault)?;
     let last = store.get(&session_key).await.map_err(fault)?;
     // A changed part key is another writer's record only if it decodes (ADR-0045).
