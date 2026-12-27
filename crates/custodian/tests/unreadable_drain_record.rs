@@ -111,6 +111,10 @@ impl MetadataStore for Store {
         Ok(rows.into_iter().next().map(|(_, value)| value))
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> StoreResult<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> StoreResult<Vec<(Vec<u8>, Bytes)>> {
         refuse_oversized(self.0.scan(prefix).await?, None).map(|(rows, _)| rows)
     }

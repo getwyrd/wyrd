@@ -463,6 +463,10 @@ impl MetadataStore for Interleaved {
         self.inner.get(key).await
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         self.inner.scan(prefix).await
     }
@@ -1360,6 +1364,10 @@ impl MetadataStore for StoppedBeforeTheWindow<'_> {
         self.0.get(key).await
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         self.0.scan(prefix).await
     }
@@ -1395,6 +1403,10 @@ struct RestoredTwice {
 impl MetadataStore for RestoredTwice {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         self.inner.get(key).await
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -2282,6 +2294,10 @@ impl MetadataStore for MarkerMoved {
         self.inner.get(key).await
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         self.inner.scan(prefix).await
     }
@@ -3113,6 +3129,10 @@ impl MetadataStore for Measured {
         self.inner.get(key).await
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         self.inner.scan(prefix).await
     }
@@ -3351,6 +3371,10 @@ impl Refusing {
 impl MetadataStore for Refusing {
     async fn get(&self, _: &[u8]) -> Result<Option<Bytes>> {
         self.refusal()
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, _: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {

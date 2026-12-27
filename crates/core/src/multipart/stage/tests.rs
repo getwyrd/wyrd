@@ -59,6 +59,10 @@ impl MetadataStore for Store<'_> {
         unreachable!("a renewal that lands reads nothing")
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> wyrd_traits::Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, _prefix: &[u8]) -> wyrd_traits::Result<Vec<(Vec<u8>, Bytes)>> {
         unreachable!("a renewal scans nothing")
     }

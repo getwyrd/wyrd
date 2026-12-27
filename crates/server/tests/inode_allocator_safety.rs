@@ -603,6 +603,10 @@ impl MetadataStore for Faulty {
         Ok(read)
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         self.inner.scan(prefix).await
     }
@@ -1252,6 +1256,10 @@ impl MetadataStore for Slow {
             None => panic!("the allocator read an unexpected key"),
         };
         self.timed(op, self.read_delay, self.inner.get(key)).await
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
