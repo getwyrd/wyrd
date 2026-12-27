@@ -10,7 +10,7 @@
 //! Public because the custodian's readers follow the same rule over the same namespaces
 //! (`wyrd-custodian`): one merge of a refused page and one wording of a refusal, not two.
 
-use wyrd_traits::{BoxError, OversizedValue, ValueCeilingExceeded};
+use wyrd_traits::{BoxError, OversizedValue, ValueCeilingExceeded, GET_MANY_CAP};
 
 use super::*;
 use crate::multipart::RecordError;
@@ -133,6 +133,44 @@ pub async fn value_at(
             None => Err(fault),
         },
     }
+}
+
+/// The value under each of `keys` (`None` for an absent key), in the order of `keys`: one
+/// [`MetadataStore::get_many`] for each [`GET_MANY_CAP`] keys (ADR-0051), so a caller may ask for
+/// any number.
+///
+/// Each call reads its own keys at one read version; two calls read at two. A caller that needs
+/// every key at one instant asks for at most the cap. A caller that only needs each value as some
+/// read found it, and pins what it acts on in its own commit, may ask for more.
+///
+/// # Errors
+///
+/// The store's own error, unchanged: a value the store refuses as too large fails the read it is
+/// in ([`refusal_of`] tells which key). Also an error, naming `what` was being read, if the store
+/// answers a different number of entries than it was asked for. `get_many` is positional (one
+/// entry per key, in the order asked), and an answer of another length cannot be paired with its
+/// keys: pairing what did come back would hand some key another key's value, or none, without a
+/// word, so the read is refused.
+pub async fn values_at(
+    store: &(impl MetadataStore + ?Sized),
+    keys: &[Vec<u8>],
+    what: &str,
+) -> Result<Vec<Option<Bytes>>> {
+    let mut values = Vec::with_capacity(keys.len());
+    for window in keys.chunks(GET_MANY_CAP) {
+        let asked: Vec<&[u8]> = window.iter().map(Vec::as_slice).collect();
+        let answered = store.get_many(&asked).await?;
+        if answered.len() != asked.len() {
+            return Err(BoxError::from(format!(
+                "get_many answered {} entries for {} {what} — refused rather than paired with \
+                 the wrong keys",
+                answered.len(),
+                asked.len(),
+            )));
+        }
+        values.extend(answered);
+    }
+    Ok(values)
 }
 
 /// What `fault`, raised by a `get` of `key`, says of the value there, if it is that value's

@@ -45,7 +45,8 @@ pub use resolve::*;
 pub use retirement::{Unretirable, UnretirableGeneration};
 pub use segmented::*;
 pub use stored_value::{
-    page_under, refused_rows, rows_under, value_at, RefusedValue, StoredRows, StoredValue,
+    page_under, refused_rows, rows_under, value_at, values_at, RefusedValue, StoredRows,
+    StoredValue,
 };
 
 pub(crate) use retirement::prove_retirable;

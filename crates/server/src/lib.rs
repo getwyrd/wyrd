@@ -44,6 +44,7 @@ use wyrd_core::multipart::{
 use wyrd_core::{read, write};
 use wyrd_traits::{
     ChunkId, CommitOutcome, Coordination, MetadataStore, PlacementChunkStore, Result, WriteBatch,
+    GET_MANY_CAP,
 };
 
 // The client-facing gateway seam this crate composes concretes behind (ADR-0010). The S3
@@ -1274,8 +1275,9 @@ where
         Ok(listed)
     }
 
-    /// LIST a container's objects (issue #507, ADR-0046): the bucket-existence read plus the
-    /// per-bucket dirent scan, returned as the container's **complete**, lexicographically
+    /// LIST a container's objects (issue #507, ADR-0046): the bucket-existence read, the
+    /// per-bucket dirent scan, and one multi-key read of the objects' records for each 1,000
+    /// names (#1328, ADR-0051), returned as the container's **complete**, lexicographically
     /// sorted key set. The wire layer computes `prefix`/`delimiter`/`max-keys`/pagination over
     /// this one sorted view (the seam names no S3 vocabulary — ADR-0010, ADR-0046 decision 6).
     async fn list_container(&self, container: &str) -> Result<Option<Vec<ListedObject>>> {
@@ -1293,32 +1295,50 @@ where
         // bucket `foo` off from `foobar` — a prefix without it would spill across buckets.
         let scan_prefix = metadata::dirent_key(ROOT, &format!("{container}/"));
         let dirents = self.meta.scan(&scan_prefix).await?;
-        let mut listed = Vec::with_capacity(dirents.len());
+        let mut names = Vec::with_capacity(dirents.len());
         for (raw_key, value) in &dirents {
             // The object key relative to the container = the dirent key with the
             // `dirent:{ROOT}/{bucket}/` prefix stripped.
             let Some(rel) = raw_key.strip_prefix(scan_prefix.as_slice()) else {
                 continue;
             };
-            let key = String::from_utf8_lossy(rel).into_owned();
             let dirent: metadata::DirentRecord = metadata::decode(value)?;
-            // Resolve the inode for size/etag/modified. A dirent whose inode is missing (a
-            // torn write) or still `Pending` (an in-flight streaming write not yet committed)
-            // is not a listable object — skip it, matching the GET path's "only committed
-            // content is readable" semantics. This read is by id with the name not held over
-            // it, unlike the GET path's (#1246) — deferred: #1244.
-            let Some(inode) = read::read_inode(&*self.meta, dirent.inode).await? else {
-                continue;
-            };
-            if inode.state != metadata::InodeState::Committed {
-                continue;
+            names.push((String::from_utf8_lossy(rel).into_owned(), dirent.inode));
+        }
+        // Resolve the inodes for size/etag/modified: one multi-key read for each
+        // `GET_MANY_CAP` objects (`read::read_inodes`, ADR-0051), where this made one read per
+        // object (#1328). The answer is positional, so `inodes[i]` is what `ids[i]` held, a
+        // missing record included. Each window's records are turned into listing entries and
+        // dropped before the next window is read: a record carries its object's whole chunk
+        // map, and a listing must not hold a bucket's worth of them at once. These reads are by
+        // id with the name not held over them, unlike the GET path's (#1246) — deferred: #1244.
+        let mut listed = Vec::with_capacity(names.len());
+        let mut names = names.into_iter();
+        loop {
+            let window: Vec<(String, metadata::InodeId)> =
+                names.by_ref().take(GET_MANY_CAP).collect();
+            if window.is_empty() {
+                break;
             }
-            listed.push(ListedObject {
-                key,
-                size: inode.size,
-                etag: inode.etag,
-                modified: inode.modified,
-            });
+            let ids: Vec<metadata::InodeId> = window.iter().map(|(_, id)| *id).collect();
+            let inodes = read::read_inodes(&*self.meta, &ids).await?;
+            for ((key, _), inode) in window.into_iter().zip(inodes) {
+                // A dirent whose inode is missing (a torn write) or still `Pending` (an
+                // in-flight streaming write not yet committed) is not a listable object — skip
+                // it, matching the GET path's "only committed content is readable" semantics.
+                let Some(inode) = inode else {
+                    continue;
+                };
+                if inode.state != metadata::InodeState::Committed {
+                    continue;
+                }
+                listed.push(ListedObject {
+                    key,
+                    size: inode.size,
+                    etag: inode.etag,
+                    modified: inode.modified,
+                });
+            }
         }
         // `scan` order is unspecified (trait contract); the wire layer's grouping and
         // pagination require one deterministic order, so sort lexicographically by key here.
