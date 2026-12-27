@@ -1742,17 +1742,42 @@ async fn assert_refused_get_many(
     key: &[u8],
     healthy: &[(Vec<u8>, Bytes)],
 ) {
-    let mut asked: Vec<&[u8]> = healthy.iter().map(|(key, _)| key.as_slice()).collect();
+    // Healthy keys asked last-first, so a refusal that keeps the order asked shows.
+    let mut asked: Vec<&[u8]> = healthy
+        .iter()
+        .rev()
+        .map(|(key, _)| key.as_slice())
+        .collect();
     asked.insert(1, key);
     asked.extend([key, healthy[0].0.as_slice(), b"ceiling:absent".as_slice()]);
     let refusal = refusal_of(store.get_many(&asked).await, key, "get_many");
     assert_eq!(refusal.next, None, "a get_many has no cursor");
-    let mut rows = refusal.admissible;
-    rows.sort();
     assert_pairs_eq(
-        &rows,
+        &refusal.admissible,
         healthy,
-        "a get_many carries the rows beside a refused one",
+        "a get_many carries the rows beside a refused one, in key order",
+    );
+
+    // Two oversized keys, asked for against key order, are named in key order.
+    let later = b"ceiling:e-oversized".to_vec();
+    let put = WriteBatch::new().put(later.clone(), patterned(MAX_VALUE_BYTES + 1));
+    assert_eq!(store.commit(put).await.unwrap(), CommitOutcome::Committed);
+    let Err(fault) = store.get_many(&[&later, key]).await else {
+        panic!("a get_many of two oversized values answered Ok");
+    };
+    let refusal = fault
+        .downcast::<ValueCeilingExceeded>()
+        .unwrap_or_else(|fault| panic!("get_many must refuse with the seam's error; got: {fault}"));
+    let named: Vec<&[u8]> = refusal.oversized.iter().map(|v| v.key.as_slice()).collect();
+    assert_eq!(
+        named,
+        [key, later.as_slice()],
+        "a refusal names its oversized rows in key order"
+    );
+    let delete = WriteBatch::new().delete(later);
+    assert_eq!(
+        store.commit(delete).await.unwrap(),
+        CommitOutcome::Committed
     );
 }
 

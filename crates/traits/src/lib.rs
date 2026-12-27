@@ -735,35 +735,37 @@ fn within_ceiling<V: AsRef<[u8]>>(
     Ok(keep(value))
 }
 
-/// What a [`MetadataStore::get_many`] of `keys` answers from what the store found under each,
-/// `found` being positional and one entry per key, held to clause 6 of the contract.
-///
-/// `keep` makes the copy the caller is given. It runs only for admissible values.
-///
-/// # Errors
-///
-/// [`ValueCeilingExceeded`] when any value is past [`MAX_VALUE_BYTES`]: `oversized` names each
-/// such key once and `admissible` carries each other present key once, with no cursor.
-pub fn admit_many<V: AsRef<[u8]>>(
-    keys: &[&[u8]],
-    found: impl IntoIterator<Item = Option<V>>,
-    keep: impl Fn(V) -> Bytes,
-) -> Result<ManyValues> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut rows = ReadRows::default();
-    let mut values = Vec::with_capacity(keys.len());
-    for (key, value) in keys.iter().zip(found) {
-        let kept = match value.map(|value| within_ceiling(value, &keep)) {
+/// The answer to one [`MetadataStore::get_many`], built a key at a time in the order asked, each
+/// value held to clause 6 of the contract as it arrives. A store whose values borrow from it
+/// pushes one and releases it before reading the next, so it never holds the oversized ones.
+#[derive(Default)]
+pub struct ManyRows {
+    seen: std::collections::BTreeSet<Vec<u8>>,
+    rows: ReadRows,
+    values: ManyValues,
+}
+
+impl ManyRows {
+    /// What the store found under the next key asked. `keep` makes the copy the caller is
+    /// given, and runs only for an admissible value.
+    pub fn push<V: AsRef<[u8]>>(
+        &mut self,
+        key: &[u8],
+        value: Option<V>,
+        keep: impl FnOnce(V) -> Bytes,
+    ) {
+        let first = value.is_some() && self.seen.insert(key.to_vec());
+        let kept = match value.map(|value| within_ceiling(value, keep)) {
             None => None,
             Some(Ok(value)) => {
-                if seen.insert(*key) {
-                    rows.admissible.push((key.to_vec(), value.clone()));
+                if first {
+                    self.rows.admissible.push((key.to_vec(), value.clone()));
                 }
                 Some(value)
             }
             Some(Err(bytes)) => {
-                if seen.insert(*key) {
-                    rows.oversized.push(OversizedValue {
+                if first {
+                    self.rows.oversized.push(OversizedValue {
                         key: key.to_vec(),
                         bytes,
                     });
@@ -771,10 +773,40 @@ pub fn admit_many<V: AsRef<[u8]>>(
                 None
             }
         };
-        values.push(kept);
+        self.values.push(kept);
     }
-    rows.into_rows()?;
-    Ok(values)
+
+    /// The positional answer.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueCeilingExceeded`] when any value was past [`MAX_VALUE_BYTES`]: `oversized` names
+    /// each such key once and `admissible` carries each other present key once, both in key
+    /// order, with no cursor.
+    pub fn finish(mut self) -> Result<ManyValues> {
+        self.rows.admissible.sort_by(|(a, _), (b, _)| a.cmp(b));
+        self.rows.oversized.sort_by(|a, b| a.key.cmp(&b.key));
+        self.rows.into_rows()?;
+        Ok(self.values)
+    }
+}
+
+/// [`ManyRows`] for a store that already holds what it found under each of `keys`: `found` is
+/// positional, one entry per key.
+///
+/// # Errors
+///
+/// As [`ManyRows::finish`].
+pub fn admit_many<V: AsRef<[u8]>>(
+    keys: &[&[u8]],
+    found: impl IntoIterator<Item = Option<V>>,
+    keep: impl Fn(V) -> Bytes,
+) -> Result<ManyValues> {
+    let mut rows = ManyRows::default();
+    for (key, value) in keys.iter().zip(found) {
+        rows.push(key, value, &keep);
+    }
+    rows.finish()
 }
 
 /// The value a [`MetadataStore::get`] found under `key`, held to clause 6 of the contract.
