@@ -375,3 +375,49 @@ async fn a_second_put_of_new_content_stamps_a_fresh_etag_and_content_type() {
         "the overwrite stamps a valid RFC-7231 Last-Modified, got {last_modified:?}"
     );
 }
+
+/// The declared `Content-Type` is stored on the object's record, and no store returns a record past
+/// its value ceiling (#1282). So a type that would take the record past it is refused: redb would
+/// commit the record, and every later request that reads it, the bucket's listing included, would
+/// fail.
+#[tokio::test]
+async fn a_content_type_too_long_to_read_back_is_refused_and_the_bucket_keeps_working() {
+    let (addr, _dir) = start_gateway().await;
+    let host = addr.to_string();
+    let put = |path: &'static str, content_type: String| {
+        let mut headers = signed_headers("PUT", path, &host, b"8 bytes!");
+        headers.push(("content-type".to_string(), content_type));
+        async move { send(addr, "PUT", path, &headers, b"8 bytes!").await.0 }
+    };
+    let bodiless = |method: &'static str, path: &'static str| {
+        let headers = signed_headers(method, path, &host, b"");
+        async move { send(addr, method, path, &headers, b"").await }
+    };
+    let healthy = "/wyrd-bucket/healthy";
+    let oversized = "/wyrd-bucket/oversized";
+    let too_long = || format!("text/{}", "x".repeat(100_100));
+    assert_eq!(put(healthy, "text/plain".into()).await, 200);
+
+    // As a new object, and as an overwrite of one that reads.
+    assert_eq!(put(oversized, too_long()).await, 500, "a create");
+    assert_eq!(put(healthy, too_long()).await, 500, "an overwrite");
+
+    assert_eq!(
+        bodiless("GET", oversized).await.0,
+        404,
+        "nothing was published"
+    );
+    let (status, head, body) = bodiless("GET", healthy).await;
+    assert_eq!((status, &body[..]), (200, &b"8 bytes!"[..]));
+    assert_eq!(
+        header_value(&head, "content-type").as_deref(),
+        Some("text/plain"),
+        "the refused overwrite replaced nothing"
+    );
+    let (status, _, listing) = bodiless("GET", "/wyrd-bucket").await;
+    let listing = String::from_utf8(listing).expect("XML");
+    assert_eq!(status, 200, "the bucket still lists: {listing}");
+    assert!(listing.contains("<Key>healthy</Key>"), "{listing}");
+    assert!(!listing.contains("oversized"), "{listing}");
+    assert_eq!(bodiless("DELETE", healthy).await.0, 204);
+}

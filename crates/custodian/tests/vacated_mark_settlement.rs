@@ -28,8 +28,8 @@
 //! No custodian older than that record may run on a store that may hold one. The legs that find what
 //! one left there all the same pin extra care, not support for mixed versions.
 //!
-//! The store is in-memory redb behind a wrapper that refuses a value past the ceiling; no shipped
-//! store does yet. Every pass is a real [`reconcile_step`], polled by hand: its store pauses it just
+//! The store is in-memory redb behind a wrapper that refuses a value past the ceiling, whatever redb
+//! itself answers. Every pass is a real [`reconcile_step`], polled by hand: its store pauses it just
 //! before a commit, or before every call, so a leg places one pass's commits at every point of
 //! another pass, with no timing in it.
 
@@ -657,8 +657,20 @@ impl World {
         self.disks.lock().unwrap()[&1].contains_key(&FRAG)
     }
 
+    /// The value at `key` as redb holds it. It returns none past the ceiling, but it compares them:
+    /// a commit that requires the one [`Damage::Refused`] plants, and writes nothing, lands only
+    /// over exactly those bytes.
     async fn value(&self, key: &[u8]) -> Option<Bytes> {
-        self.redb.get(key).await.unwrap()
+        let fault = match self.redb.get(key).await {
+            Ok(found) => return found,
+            Err(fault) => fault,
+        };
+        assert!(fault.is::<ValueCeilingExceeded>(), "{fault}");
+        let planted = Damage::Refused.mark();
+        let required = WriteBatch::new().require(key.to_vec(), planted.clone());
+        let compared = self.redb.commit(required).await.unwrap();
+        assert_eq!(compared, CommitOutcome::Committed, "other bytes: {fault}");
+        Some(planted)
     }
 
     /// Where the object's one chunk is placed.

@@ -626,11 +626,9 @@ fn segmented_root_at_max_root_segments_stays_inside_the_value_ceiling() {
     // `content_type`, a field order that did not match, or a decoder that balked at a
     // ~90 KB value would fail here while leg 1 still passed. What it establishes: every
     // inode whose object metadata fits the reserve is inside the ceiling by construction.
-    // One whose metadata exceeds the reserve is refused by the tightest backend when it
-    // is published — a clean create failure, the same one an equally large flat record
-    // already meets today, not a durability hazard (a root that was published fits, and
-    // every repair re-encodes the same fields); bounding a caller-supplied header belongs
-    // to the protocol gateway, not to the record shape.
+    // One whose metadata takes it past the ceiling is refused when it is published, before
+    // anything is written, as an equally large flat record is. Bounding a caller-supplied
+    // header belongs to the protocol gateway, not to the record shape.
     let reserve = max_value_bytes - max_root_value_bytes;
     // `etag` is a lowercase-hex SHA-256 (ADR-0047) — 64 characters, worst case by
     // construction; `modified` is epoch millis at full `u64` width; `content_type` takes

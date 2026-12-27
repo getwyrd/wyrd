@@ -216,6 +216,26 @@ impl InodeRecord {
         Ok(())
     }
 
+    /// This record's stored bytes, for a commit that puts them under `inode:<id>`: refused with
+    /// [`InodeOverCeiling`] past [`MAX_VALUE_BYTES`], a value no read returns (clause 6 of the
+    /// [`MetadataStore`] contract).
+    ///
+    /// redb and TiKV take such a value on commit, so without this a publication would answer
+    /// `Committed` for an object that no GET, overwrite or DELETE could reach again. Every commit
+    /// that puts a whole inode record encodes it here or weighs it by
+    /// [`flat_value_ceiling_crossed`] itself ([`repoint_chunk`], `crate::staged_publication`).
+    pub fn encoded_for_commit(&self, id: InodeId) -> std::result::Result<Bytes, InodeOverCeiling> {
+        let encoded = encode(self);
+        match flat_value_ceiling_crossed(&encoded) {
+            None => Ok(encoded),
+            Some(ceiling) => Err(InodeOverCeiling {
+                inode: id,
+                bytes: encoded.len(),
+                ceiling,
+            }),
+        }
+    }
+
     /// A freshly-created, empty inode at version 1, awaiting content.
     pub fn new_empty() -> Self {
         Self {
@@ -249,6 +269,35 @@ impl Default for InodeRecord {
         Self::new_empty()
     }
 }
+
+/// An inode record too long for any store to read back, refused by
+/// [`InodeRecord::encoded_for_commit`] before anything is committed.
+///
+/// A typed error rather than [`CommitOutcome::Conflict`], which is the *retry* answer: the same
+/// chunk map and object metadata measure the same on every attempt. What makes a record this long is
+/// a chunk list of many chunks, or a content type of many bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InodeOverCeiling {
+    /// The inode the refused record was for.
+    pub inode: InodeId,
+    /// The record's length, encoded.
+    pub bytes: usize,
+    /// The ceiling it crossed ([`MAX_VALUE_BYTES`]).
+    pub ceiling: usize,
+}
+
+impl fmt::Display for InodeOverCeiling {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "refused to commit the record of inode {}: it encodes to {} bytes, past the \
+             {}-byte value ceiling, so no read could return it; nothing was committed",
+            self.inode, self.bytes, self.ceiling
+        )
+    }
+}
+
+impl std::error::Error for InodeOverCeiling {}
 
 /// A directory entry: the inode a name binds to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -9471,7 +9471,7 @@ mod lap_rows {
     use wyrd_core::metadata::{encode_orphan_mark, orphan_key, OrphanMark};
     use wyrd_custodian::orphan_identity::LAP_KEY;
     use wyrd_testkit::ManualClock;
-    use wyrd_traits::{OversizedValue, ScanPage, ValueCeilingExceeded, MAX_VALUE_BYTES};
+    use wyrd_traits::{ScanPage, MAX_VALUE_BYTES};
 
     const LIVE: ChunkId = 0x1281;
     const LIVE_INODE: InodeId = 11;
@@ -9518,48 +9518,23 @@ mod lap_rows {
         }
     }
 
-    /// Pass `pass`'s handle on the service: it returns no value past the ceiling, and logs what the
-    /// pass does to the cleanup's records.
+    /// Pass `pass`'s handle on the service: it logs what the pass does to the cleanup's records,
+    /// a read of the lap record that the store refused included.
     struct Handle {
         service: Arc<Service>,
         pass: usize,
-    }
-
-    /// `rows` and their cursor, or the refusal of the read that met them.
-    pub(super) fn refuse_oversized(
-        rows: Vec<(Vec<u8>, Bytes)>,
-        next: Option<Vec<u8>>,
-    ) -> Result<ScanPage> {
-        let (oversized, admissible): (Vec<_>, Vec<_>) = rows
-            .into_iter()
-            .partition(|(_, value)| value.len() > MAX_VALUE_BYTES);
-        if oversized.is_empty() {
-            return Ok((admissible, next));
-        }
-        let named = |(key, value): (Vec<u8>, Bytes)| OversizedValue {
-            key,
-            bytes: value.len(),
-        };
-        Err(Box::new(ValueCeilingExceeded {
-            ceiling: MAX_VALUE_BYTES,
-            oversized: oversized.into_iter().map(named).collect(),
-            admissible,
-            next,
-        }))
     }
 
     #[async_trait]
     impl MetadataStore for Handle {
         async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
             let (store, epoch) = self.service.now();
-            let found = store.get(key).await?;
+            let found = store.get(key).await;
             if key == LAP_KEY {
                 let event = (self.pass, epoch, Did::ReadLap);
                 self.service.log.lock().unwrap().push(event);
             }
-            let row = found.map(|value| (key.to_vec(), value));
-            let (rows, _) = refuse_oversized(row.into_iter().collect(), None)?;
-            Ok(rows.into_iter().next().map(|(_, value)| value))
+            found
         }
 
         async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
@@ -9568,7 +9543,7 @@ mod lap_rows {
 
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
             let (store, _) = self.service.now();
-            refuse_oversized(store.scan(prefix).await?, None).map(|(rows, _)| rows)
+            store.scan(prefix).await
         }
 
         async fn scan_page(
@@ -9578,8 +9553,7 @@ mod lap_rows {
             limit: usize,
         ) -> Result<ScanPage> {
             let (store, _) = self.service.now();
-            let (rows, next) = store.scan_page(prefix, after, limit).await?;
-            refuse_oversized(rows, next)
+            store.scan_page(prefix, after, limit).await
         }
 
         async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
@@ -9854,14 +9828,13 @@ mod lap_rows {
 //
 // Every GC pass here runs under the deployed `ExpiredPendingPolicy::Defer`.
 mod vacated_rows {
-    use super::lap_rows::refuse_oversized;
     use super::*;
     use tracing::Dispatch;
     use wyrd_core::metadata::{
         decode_orphan_mark, encode_orphan_mark, inode_key, orphan_key, OrphanMark,
     };
     use wyrd_testkit::ManualClock;
-    use wyrd_traits::{ScanPage, MAX_VALUE_BYTES};
+    use wyrd_traits::{ScanPage, ValueCeilingExceeded, MAX_VALUE_BYTES};
 
     /// The clock every pass and every server reads, and the grace GC honours.
     const NOW: u64 = 1_000_000;
@@ -9964,9 +9937,9 @@ mod vacated_rows {
         Gc,
     }
 
-    /// A pass's handle on the store: it returns no value past the ceiling, and logs what the pass
-    /// does to the vacated position. A commit is a task of its own, so one already sent lands though
-    /// its pass has stopped. Instance state only (ADR-0035).
+    /// A pass's handle on the store: it logs what the pass does to the vacated position, a read of
+    /// the mark that the store refused included. A commit is a task of its own, so one already sent
+    /// lands though its pass has stopped. Instance state only (ADR-0035).
     struct Handle {
         store: Arc<SimTikvMetadataStore>,
         log: Log,
@@ -9981,23 +9954,22 @@ mod vacated_rows {
     #[async_trait]
     impl MetadataStore for Handle {
         async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
-            let found = self.store.get(key).await?;
+            let answer = self.store.get(key).await;
+            let found = answer.as_ref().ok().and_then(Option::as_ref);
             if key == position() && self.by == By::Move {
                 let mut log = self.log.lock().unwrap();
                 log.push(Did::ReadMark);
-                if found == Some(rival_premark()) {
+                if found == Some(&rival_premark()) {
                     log.push(Did::MetPremark);
                 }
-                if found == Some(restored_mark()) {
+                if found == Some(&restored_mark()) {
                     log.push(Did::MetRestored);
                 }
             }
-            if key == position() && self.by == By::Gc && found == Some(restored_mark()) {
+            if key == position() && self.by == By::Gc && found == Some(&restored_mark()) {
                 self.log.lock().unwrap().push(Did::GcMetRestored);
             }
-            let row = found.map(|value| (key.to_vec(), value));
-            let (rows, _) = refuse_oversized(row.into_iter().collect(), None)?;
-            Ok(rows.into_iter().next().map(|(_, value)| value))
+            answer
         }
 
         async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
@@ -10005,7 +9977,7 @@ mod vacated_rows {
         }
 
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
-            refuse_oversized(self.store.scan(prefix).await?, None).map(|(rows, _)| rows)
+            self.store.scan(prefix).await
         }
 
         async fn scan_page(
@@ -10014,8 +9986,7 @@ mod vacated_rows {
             after: Option<&[u8]>,
             limit: usize,
         ) -> Result<ScanPage> {
-            let (rows, next) = self.store.scan_page(prefix, after, limit).await?;
-            refuse_oversized(rows, next)
+            self.store.scan_page(prefix, after, limit).await
         }
 
         async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
@@ -10105,7 +10076,13 @@ mod vacated_rows {
             return;
         }
         let pins = WriteBatch::new().require(root.clone(), moved.clone());
-        let pins = match store.get(&position()).await.unwrap() {
+        let mark = match store.get(&position()).await {
+            Ok(mark) => mark,
+            // One the store refuses to return is no more a mover's to replace.
+            Err(fault) if fault.is::<ValueCeilingExceeded>() => return,
+            Err(fault) => panic!("the simulated store never fails: {fault}"),
+        };
+        let pins = match mark {
             None => pins.require_absent(position()),
             Some(mark) if decode_orphan_mark(&mark).is_ok_and(|mark| !mark.is_reclaiming()) => {
                 pins.require(position(), mark)

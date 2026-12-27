@@ -325,7 +325,8 @@ impl std::error::Error for ScanCapExceeded {}
 
 /// The largest value a [`MetadataStore`] read answers whole: 100 000 bytes, FoundationDB's hard
 /// limit on a value and the tightest of the backends in play. **Decimal**, not `100 * 1024`. A
-/// value of exactly this length is admissible; one byte more is not ([`ValueCeilingExceeded`]).
+/// value of exactly this length is admissible; one byte more is not ([`ValueCeilingExceeded`],
+/// clause 6 of the [`MetadataStore`] contract).
 ///
 /// It lives here for the reason [`SCAN_CAP`] does: a store that refuses a value and a reader or
 /// writer that weighs one must not disagree about the length.
@@ -347,8 +348,8 @@ pub struct OversizedValue {
 /// `err.downcast_ref::<ValueCeilingExceeded>()` tells "these rows are too large to read" from
 /// "the store is failing" whichever store the caller holds. It carries what the read learned
 /// about every row it met, so a caller can attribute each oversized one and handle the others as
-/// if it had not been there. No store raises it yet; the contract clause that makes each of them
-/// do so is getwyrd/wyrd#674.
+/// if it had not been there. Clause 6 of the [`MetadataStore`] contract says which read raises it
+/// with what; [`admit_value`] and [`ReadRows`] build it for every store.
 ///
 /// Neither `Display` nor `Debug` prints a stored value: the admissible rows can be a whole page,
 /// and an error ends up in logs.
@@ -359,7 +360,9 @@ pub struct ValueCeilingExceeded {
     /// Every oversized value the read met, in key order. For a `get`, the one asked for.
     pub oversized: Vec<OversizedValue>,
     /// For a `scan` or a `scan_page`, every admissible row of the same read, in key order: the
-    /// rows it would have returned had the oversized keys been absent. Empty for a `get`.
+    /// rows it would have returned had the oversized keys been absent. A `scan` that *returns* its
+    /// rows may do so in any order; here they are sorted, so a caller can merge them by key with
+    /// `oversized`. Empty for a `get`.
     pub admissible: Vec<(Vec<u8>, Bytes)>,
     /// For a `scan_page`, the page's cursor. An oversized row counts as a row of the page: it
     /// uses a slot of `limit`, and this is the cursor the page would have carried had the value
@@ -707,12 +710,198 @@ pub fn page_is_full(got: usize, limit: usize) -> bool {
 ///
 /// "Full" is [`page_is_full`], the same predicate every backend's fill loop stops
 /// on — see there for why sharing it is load-bearing.
+///
+/// A page that may have met an oversized value takes its cursor from
+/// [`ReadRows::into_page`], which applies this same rule to the oversized rows too.
 #[must_use]
 pub fn page_cursor(items: &[(Vec<u8>, Bytes)], limit: usize) -> Option<Vec<u8>> {
-    if page_is_full(items.len(), limit) {
-        items.last().map(|(key, _)| key.clone())
-    } else {
-        None
+    cursor_after(items.last().map(|(key, _)| key), items.len(), limit)
+}
+
+/// The cursor of a page of `got` rows whose last key is `last`.
+fn cursor_after(last: Option<&Vec<u8>>, got: usize, limit: usize) -> Option<Vec<u8>> {
+    last.filter(|_| page_is_full(got, limit)).cloned()
+}
+
+/// `value` as `keep` copies it, or its length when it is longer than [`MAX_VALUE_BYTES`].
+fn within_ceiling<V: AsRef<[u8]>>(
+    value: V,
+    keep: impl FnOnce(V) -> Bytes,
+) -> std::result::Result<Bytes, usize> {
+    let bytes = value.as_ref().len();
+    if bytes > MAX_VALUE_BYTES {
+        return Err(bytes);
+    }
+    Ok(keep(value))
+}
+
+/// The answer to one [`MetadataStore::get_many`], built a key at a time in the order asked, each
+/// value held to clause 6 of the contract as it arrives. A store whose values borrow from it
+/// pushes one and releases it before reading the next, so it never holds the oversized ones.
+#[derive(Default)]
+pub struct ManyRows {
+    seen: std::collections::BTreeSet<Vec<u8>>,
+    rows: ReadRows,
+    values: ManyValues,
+}
+
+impl ManyRows {
+    /// What the store found under the next key asked. `keep` makes the copy the caller is
+    /// given, and runs only for an admissible value.
+    pub fn push<V: AsRef<[u8]>>(
+        &mut self,
+        key: &[u8],
+        value: Option<V>,
+        keep: impl FnOnce(V) -> Bytes,
+    ) {
+        let first = value.is_some() && self.seen.insert(key.to_vec());
+        let kept = match value.map(|value| within_ceiling(value, keep)) {
+            None => None,
+            Some(Ok(value)) => {
+                if first {
+                    self.rows.admissible.push((key.to_vec(), value.clone()));
+                }
+                Some(value)
+            }
+            Some(Err(bytes)) => {
+                if first {
+                    self.rows.oversized.push(OversizedValue {
+                        key: key.to_vec(),
+                        bytes,
+                    });
+                }
+                None
+            }
+        };
+        self.values.push(kept);
+    }
+
+    /// The positional answer.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueCeilingExceeded`] when any value was past [`MAX_VALUE_BYTES`]: `oversized` names
+    /// each such key once and `admissible` carries each other present key once, both in key
+    /// order, with no cursor.
+    pub fn finish(mut self) -> Result<ManyValues> {
+        self.rows.admissible.sort_by(|(a, _), (b, _)| a.cmp(b));
+        self.rows.oversized.sort_by(|a, b| a.key.cmp(&b.key));
+        self.rows.into_rows()?;
+        Ok(self.values)
+    }
+}
+
+/// [`ManyRows`] for a store that already holds what it found under each of `keys`: `found` is
+/// positional, one entry per key.
+///
+/// # Errors
+///
+/// As [`ManyRows::finish`].
+pub fn admit_many<V: AsRef<[u8]>>(
+    keys: &[&[u8]],
+    found: impl IntoIterator<Item = Option<V>>,
+    keep: impl Fn(V) -> Bytes,
+) -> Result<ManyValues> {
+    let mut rows = ManyRows::default();
+    for (key, value) in keys.iter().zip(found) {
+        rows.push(key, value, &keep);
+    }
+    rows.finish()
+}
+
+/// The value a [`MetadataStore::get`] found under `key`, held to clause 6 of the contract.
+///
+/// `keep` makes the copy the caller is given. It runs only for an admissible value, so a store
+/// that sees a value's length before it copies the bytes never copies an oversized one.
+///
+/// # Errors
+///
+/// [`ValueCeilingExceeded`], naming `key`, when the value is longer than [`MAX_VALUE_BYTES`].
+pub fn admit_value<V: AsRef<[u8]>>(
+    key: &[u8],
+    value: V,
+    keep: impl FnOnce(V) -> Bytes,
+) -> Result<Bytes> {
+    within_ceiling(value, keep).map_err(|bytes| {
+        BoxError::from(ValueCeilingExceeded {
+            ceiling: MAX_VALUE_BYTES,
+            oversized: vec![OversizedValue {
+                key: key.to_vec(),
+                bytes,
+            }],
+            admissible: Vec::new(),
+            next: None,
+        })
+    })
+}
+
+/// The rows one [`MetadataStore::scan`] or [`MetadataStore::scan_page`] has read, split at
+/// [`MAX_VALUE_BYTES`] as each one arrives: clause 6 of the contract, decided once for every store
+/// as [`page_limit`] and [`page_start`] decide the paging clauses.
+///
+/// An oversized value is dropped on arrival and only its key and length stay. It is still a row:
+/// [`count`](Self::count) includes it, and that is the number a store holds against its scan cap
+/// and against a page's `limit`.
+#[derive(Default)]
+pub struct ReadRows {
+    admissible: Vec<(Vec<u8>, Bytes)>,
+    oversized: Vec<OversizedValue>,
+}
+
+impl ReadRows {
+    /// Add the next row read, in key order: a page and a refusal both need it. `keep` is
+    /// [`admit_value`]'s.
+    pub fn push<V: AsRef<[u8]>>(&mut self, key: Vec<u8>, value: V, keep: impl FnOnce(V) -> Bytes) {
+        match within_ceiling(value, keep) {
+            Ok(value) => self.admissible.push((key, value)),
+            Err(bytes) => self.oversized.push(OversizedValue { key, bytes }),
+        }
+    }
+
+    /// How many rows were read, the oversized ones included.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.admissible.len() + self.oversized.len()
+    }
+
+    /// What a `scan` that read these rows answers.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueCeilingExceeded`] when any of them was oversized. The caller checks its scan cap
+    /// first: past it the answer is [`ScanCapExceeded`], whatever the rows held.
+    pub fn into_rows(self) -> Result<Vec<(Vec<u8>, Bytes)>> {
+        self.answer(None).map(|(rows, _)| rows)
+    }
+
+    /// What a `scan_page` that read these rows under a page bound of `limit` answers. The cursor
+    /// is [`page_cursor`]'s rule over every row read, so it may name an oversized one.
+    ///
+    /// # Errors
+    ///
+    /// [`ValueCeilingExceeded`] when any of them was oversized, carrying that cursor.
+    pub fn into_page(self, limit: usize) -> Result<ScanPage> {
+        let admissible = self.admissible.last().map(|(key, _)| key);
+        let oversized = self.oversized.last().map(|value| &value.key);
+        // Both halves are in key order, so the last row read is the later of their last ones.
+        let next = cursor_after(admissible.max(oversized), self.count(), limit);
+        self.answer(next)
+    }
+
+    fn answer(self, next: Option<Vec<u8>>) -> Result<ScanPage> {
+        let Self {
+            admissible,
+            oversized,
+        } = self;
+        if oversized.is_empty() {
+            return Ok((admissible, next));
+        }
+        Err(BoxError::from(ValueCeilingExceeded {
+            ceiling: MAX_VALUE_BYTES,
+            oversized,
+            admissible,
+            next,
+        }))
     }
 }
 
@@ -918,13 +1107,14 @@ impl fmt::Display for ErrorClass {
 /// | [`BlockReadFault`] / a raw `EIO` ([`is_block_read_fault`]) | [`Terminal`](ErrorClass::Terminal) |
 /// | [`ScanCapExceeded`]      | [`Terminal`](ErrorClass::Terminal)           |
 /// | [`ZeroPageLimit`]        | [`Terminal`](ErrorClass::Terminal)           |
+/// | [`ValueCeilingExceeded`] | [`Terminal`](ErrorClass::Terminal)           |
 /// | [`GetManyCapExceeded`]   | [`Terminal`](ErrorClass::Terminal)           |
 /// | [`WriteDeadlineExpired`] | [`WriteDeadlineExpired::error_class`] — [`Terminal`](ErrorClass::Terminal) for a refusal, [`Indeterminate`](ErrorClass::Indeterminate) when the store could not establish the publication's timing |
 /// | anything else            | [`Terminal`](ErrorClass::Terminal)           |
 ///
 /// The [`BlockReadFault`] / [`ScanCapExceeded`] / [`ZeroPageLimit`] /
-/// [`GetManyCapExceeded`] / "anything else" rows
-/// are one arm — the **fail-safe default** — rather than explicit checks that would return
+/// [`ValueCeilingExceeded`] / [`GetManyCapExceeded`] / "anything else" rows are one arm — the
+/// **fail-safe default** — rather than explicit checks that would return
 /// what the default already returns. That default is the whole safety argument: retry logic
 /// must act only on a *known-transient* signal, because defaulting the unknown to transient
 /// turns every unrecognised fault into a retry storm against a backend that will never
@@ -1445,6 +1635,37 @@ pub trait PlacementChunkStore: ChunkStore {
 /// [`scan_page`](MetadataStore::scan_page) instead — pagination is the way past
 /// the bound, never a truncated `scan` (#634).
 ///
+/// **6. No read returns a value longer than [`MAX_VALUE_BYTES`].** A read that
+/// meets one raises [`ValueCeilingExceeded`], which names every oversized row it
+/// met and carries every other row it read, so one corrupt or hostile row neither
+/// lands in a caller's heap nor hides its neighbours (#674):
+///
+/// - `get` of an oversized value names that key.
+/// - `scan` carries every oversized key and every admissible row, all from the
+///   one consistent cut of clause 4. So it still is complete or fails loudly
+///   (clause 5). Both lists are in key order, though the order of the rows a
+///   `scan` *returns* is unspecified: a caller merges the two by key. The `scan`
+///   cap counts an oversized row as a row, and [`ScanCapExceeded`] takes
+///   precedence: past the cap, that is the error.
+/// - `scan_page` carries the page's oversized keys, its admissible rows and its
+///   `next`. Every page rule holds over the two **merged**: at most `limit` keys,
+///   in order, strictly after `after`, and `next` is the last of them, or `None`
+///   once the prefix is exhausted. So a page that meets an oversized row may stop
+///   short of `limit` as any page may, and a walk resumed from the carried `next`
+///   returns every healthy row, and names each oversized one, exactly once.
+///
+/// A backend may refuse such a value on **write** instead, and the clause then
+/// holds with nothing to read. That refusal must be definite, never a
+/// [`CommitUnknownResult`], and [terminal](ErrorClass::Terminal): the batch was not
+/// applied, and no retry makes the value smaller.
+///
+/// What this bounds is what a read returns and accumulates. It does not bound
+/// what a backend spends on finding out: redb reads a row's pages before the
+/// length is visible, and the TiKV client receives the value first. One bad row
+/// costs one transient read, not a copy retained by every reader. Pinned by
+/// `contract_reads_refuse_an_oversized_value` and
+/// `contract_scan_cap_counts_an_oversized_row`.
+///
 /// # Errors and the caller's obligations
 ///
 /// The error channel is [`BoxError`], so backends distinguish failures by the
@@ -1477,14 +1698,19 @@ pub trait PlacementChunkStore: ChunkStore {
 ///
 /// # Operational envelope
 ///
-/// The trait sets no key/value/batch size limits of its own; a backend's native
-/// limits are **inherited and surface as `Err`** (FoundationDB's are the tightest
-/// in play and are therefore the de-facto ceiling: 10 KB key, 100 KB value, 10 MB
-/// and 5 s per transaction). The metadata model in `core` writes small records
-/// and stays far inside them. Two envelope properties *are* contractual, because
-/// they are correctness rather than tuning: the `scan` cap of clause 5, and that
-/// **every operation terminates** — a backend must bound its own waiting rather
-/// than block a caller forever on an unreachable cluster.
+/// The trait sets no key or batch size limit of its own, and none on what a commit
+/// may write; a backend's native limits are **inherited and surface as `Err`**
+/// (FoundationDB's are the tightest in play and are therefore the de-facto
+/// ceiling: 10 KB key, 100 KB value, 10 MB and 5 s per transaction). The metadata
+/// model in `core` writes small records, except that a chunk map grows with its
+/// object. A backend may take a value past the ceiling and will then never return
+/// it, so keeping a record under it is its **writer's** part: `core` weighs every
+/// inode record before it commits one.
+///
+/// Three envelope properties *are* contractual, because they are correctness
+/// rather than tuning: the `scan` cap of clause 5, the ceiling on a value **read**
+/// of clause 6, and that **every operation terminates** — a backend must bound its
+/// own waiting rather than block a caller forever on an unreachable cluster.
 ///
 /// Termination is the backend's own responsibility, and a *networked* backend
 /// cannot assume its client library provides it: FoundationDB's client retries an
@@ -1498,7 +1724,8 @@ pub trait PlacementChunkStore: ChunkStore {
 #[async_trait]
 pub trait MetadataStore: Send + Sync {
     /// Read the raw value stored under `key`, if any — the latest committed
-    /// value, never a stale or cached one (contract clause 4).
+    /// value, never a stale or cached one (contract clause 4). A value past
+    /// [`MAX_VALUE_BYTES`] is [`ValueCeilingExceeded`], never returned (clause 6).
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>>;
 
     /// Read **several keys at one read version**: the value stored under each of `keys`, or
@@ -1529,7 +1756,7 @@ pub trait MetadataStore: Send + Sync {
     /// rests on the in-commit re-check (contract clause 2), exactly as after a `get`.
     ///
     /// A value past [`MAX_VALUE_BYTES`] is refused as a [`scan`](MetadataStore::scan)
-    /// refuses it, once stores enforce that ceiling on reads (getwyrd/wyrd#674): the call
+    /// refuses it: the call
     /// fails with [`ValueCeilingExceeded`], whose `oversized` names each such key and whose
     /// `admissible` carries the rows of the other keys that are present, with `next: None`.
     ///
@@ -1552,7 +1779,8 @@ pub trait MetadataStore: Send + Sync {
     /// Return every `(key, value)` whose key begins with `prefix`, e.g. every
     /// dirent under a parent, as one consistent cut (contract clause 4). Order is
     /// unspecified. The result is complete or this returns `Err`; it is never
-    /// silently truncated (clause 5).
+    /// silently truncated (clause 5). Meeting a value past [`MAX_VALUE_BYTES`] is
+    /// [`ValueCeilingExceeded`], which carries the other rows, in key order (clause 6).
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>>;
 
     /// Read **one bounded page** of the keys beginning with `prefix`: at most
@@ -1601,10 +1829,12 @@ pub trait MetadataStore: Send + Sync {
     ///
     /// `items.len() <= min(limit, the store's effective cap)` always — no page
     /// may exceed [`SCAN_CAP`], which is what keeps a page inside the heap bound
-    /// `scan` protects (`0016:2647-2650`). A `limit` above the cap is **clamped**,
-    /// never an `Err`; a page bound that resolves to `0` — from `limit == 0` or
-    /// from a store cap of `0` — is rejected with [`ZeroPageLimit`] rather than
-    /// answered with a page that makes no progress (or, worse, an unbounded one).
+    /// `scan` protects (`0016:2647-2650`). A row with an oversized value counts
+    /// towards that bound though its value is not returned (contract clause 6). A
+    /// `limit` above the cap is **clamped**, never an `Err`; a page bound that
+    /// resolves to `0` — from `limit == 0` or from a store cap of `0` — is rejected
+    /// with [`ZeroPageLimit`] rather than answered with a page that makes no
+    /// progress (or, worse, an unbounded one).
     /// [`page_limit`] resolves all of that in one place, and every backend calls
     /// it; [`page_cursor`] and [`page_start`] do the same for clauses 3 and 2, so
     /// the five implementations share one decision each instead of five
@@ -1615,8 +1845,10 @@ pub trait MetadataStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`ZeroPageLimit`] when the page bound resolves to zero, and whatever the
-    /// backend raises for a fault of its own. A page **never** fails with
+    /// [`ZeroPageLimit`] when the page bound resolves to zero,
+    /// [`ValueCeilingExceeded`] when the page met a value past [`MAX_VALUE_BYTES`]
+    /// (it carries the rest of the page and the cursor to resume from), and whatever
+    /// the backend raises for a fault of its own. A page **never** fails with
     /// [`ScanCapExceeded`]: escaping that failure is the method's whole purpose.
     ///
     /// # Why there is no default body
@@ -2486,6 +2718,92 @@ mod value_ceiling_tests {
         let (one, other) = (refusal(&[b"inode:\xfe"]), refusal(&[b"inode:\xff"]));
         assert!(one.to_string().contains(r"inode:\xfe"), "{one}");
         assert_ne!(one.to_string(), other.to_string());
+    }
+
+    /// `rows` as a store reads them, each value `bytes` long.
+    fn read(rows: &[(&str, usize)]) -> ReadRows {
+        let mut read = ReadRows::default();
+        for (key, bytes) in rows {
+            read.push(
+                key.as_bytes().to_vec(),
+                vec![b'v'; *bytes].as_slice(),
+                Bytes::copy_from_slice,
+            );
+        }
+        read
+    }
+
+    fn keys<T>(rows: &[T], key: impl Fn(&T) -> &Vec<u8>) -> Vec<String> {
+        rows.iter()
+            .map(|row| String::from_utf8(key(row).clone()).unwrap())
+            .collect()
+    }
+
+    const OVER: usize = MAX_VALUE_BYTES + 1;
+
+    /// The ceiling is inclusive, and the copy is made only below it: an oversized value reaches no
+    /// `keep`, whichever read it came from.
+    #[test]
+    fn an_oversized_value_is_refused_before_it_is_copied() {
+        let never = |_: &[u8]| -> Bytes { panic!("an oversized value was copied") };
+        let (exact, over) = (vec![b'v'; MAX_VALUE_BYTES], vec![b'v'; OVER]);
+
+        let kept = admit_value(b"k", exact.as_slice(), Bytes::copy_from_slice).unwrap();
+        assert!(kept == exact, "a value of exactly the ceiling comes back");
+        let fault = admit_value(b"k", over.as_slice(), never).unwrap_err();
+        assert_eq!(
+            fault.downcast_ref::<ValueCeilingExceeded>(),
+            Some(&ValueCeilingExceeded {
+                admissible: Vec::new(),
+                ..refusal(&[b"k"])
+            })
+        );
+
+        let mut rows = ReadRows::default();
+        rows.push(b"a".to_vec(), exact.as_slice(), Bytes::copy_from_slice);
+        rows.push(b"b".to_vec(), over.as_slice(), never);
+        assert_eq!(rows.count(), 2, "both are rows of the read");
+        let refused = rows.into_rows().unwrap_err();
+        let refused = refused.downcast_ref::<ValueCeilingExceeded>().unwrap();
+        assert_eq!(keys(&refused.oversized, |value| &value.key), ["b"]);
+        assert_eq!(keys(&refused.admissible, |(key, _)| key), ["a"]);
+    }
+
+    /// A page's cursor is the last row read, whichever half it fell in, and there is one exactly
+    /// when the oversized and the admissible rows together fill the page.
+    #[test]
+    fn a_pages_cursor_covers_the_oversized_rows() {
+        for (rows, limit, cursor) in [
+            (&[("a", 1), ("b", OVER)][..], 2, Some("b")),
+            (&[("a", OVER), ("b", 1)], 2, Some("b")),
+            (&[("a", OVER)], 1, Some("a")),
+            (&[("a", 1), ("b", OVER)], 3, None),
+        ] {
+            let refused = read(rows).into_page(limit).unwrap_err();
+            let refused = refused.downcast_ref::<ValueCeilingExceeded>().unwrap();
+            assert_eq!(refused.next.as_deref(), cursor.map(str::as_bytes));
+        }
+    }
+
+    /// With nothing oversized the answer is the rows, and the cursor is [`page_cursor`]'s.
+    #[test]
+    fn a_page_of_admissible_rows_is_the_plain_page() {
+        for limit in 1..=3 {
+            let (items, next) = read(&[("a", 1), ("b", MAX_VALUE_BYTES)])
+                .into_page(limit)
+                .unwrap();
+            assert_eq!(keys(&items, |(key, _)| key), ["a", "b"]);
+            assert_eq!(next, page_cursor(&items, limit));
+        }
+        assert_eq!(ReadRows::default().into_page(1).unwrap(), (vec![], None));
+        assert!(ReadRows::default().into_rows().unwrap().is_empty());
+    }
+
+    /// Reading the row again meets the same value, so no caller may take the refusal for a fault
+    /// a retry could clear.
+    #[test]
+    fn it_classifies_terminal() {
+        assert_eq!(classify(&refusal(&[b"inode:9"])), ErrorClass::Terminal);
     }
 
     /// Raised through the boxed trait error, it is told from a store failure by one downcast.

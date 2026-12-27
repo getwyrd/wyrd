@@ -7,13 +7,13 @@
 //! case runs on two stores holding the same rows, among them a value of 100,001 bytes that does
 //! not decode either, and states one outcome for both:
 //!
-//! * [`Refusing`], redb behind a wrapper that raises the typed error for such a value. No shipped
-//!   store raises it yet;
-//! * plain in-memory redb. While it hands the value over, the reader meets bytes it cannot decode.
-//!   Once redb raises the error itself, this is the shipped path to it.
+//! * [`Refusing`], redb behind a wrapper that raises the typed error for such a value, whatever
+//!   redb itself answers;
+//! * plain in-memory redb, which raises it itself (#1282): the shipped path to it. Of a store that
+//!   hands the value over, the same outcome holds: the reader meets bytes it cannot decode.
 //!
 //! Where the two outcomes differ, a case asks the store it runs on which it is
-//! ([`Leg::refuses`]), so nothing here changes when redb starts to refuse.
+//! ([`Leg::refuses`]), so nothing here depends on which redb does.
 //!
 //! Where a reader stops on both, the first may report the store's own error and the second the
 //! damaged record. Two cases meet that: a read **by name** whose root is oversized, and a part
@@ -1063,9 +1063,23 @@ mod cases {
             .unwrap();
         let prior = block_on(pin.prior(&leg)).expect_err("the record cannot be read");
         if S::refuses() {
-            assert_the_stores_own_refusal(&record.unwrap_err(), &key);
-            assert_the_stores_own_refusal(&map.expect_err("the read must fail"), &key);
-            assert_the_stores_own_refusal(&prior, &key);
+            // All three failed on the one read of the name's entry and its root together, so the
+            // store's own error is the one it gives that pair: it names the root, and a store that
+            // reads the pair natively carries the entry beside it.
+            let entry = dirent_key(PARENT, NAME);
+            let own = block_on(leg.get_many(&[&entry, &key])).expect_err("the root is refused");
+            let own = own
+                .downcast_ref::<ValueCeilingExceeded>()
+                .expect("the store's typed refusal");
+            assert_eq!(own.oversized.len(), 1);
+            assert_eq!(own.oversized[0].key, key);
+            for fault in [
+                record.unwrap_err(),
+                map.expect_err("the read must fail"),
+                prior,
+            ] {
+                assert_eq!(fault.downcast_ref(), Some(own), "{fault}");
+            }
         } else {
             for fault in [chunk_map_fault(record), chunk_map_fault(map.map(|_| ()))] {
                 assert!(matches!(fault, ChunkMapError::RootRecordUndecodable { .. }));

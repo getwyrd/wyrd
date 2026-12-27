@@ -20,6 +20,12 @@
 //! seam-crate error at the **same** cap, so the local/dev backend behaves like
 //! production at the boundary.
 //!
+//! **No read returns an oversized value (#674).** redb stores a value of any size, so
+//! this backend holds the contract's value ceiling on **read**: the length is checked
+//! on the bytes redb lends out, before anything is copied. What that cannot save is
+//! redb's own transient read of the row's pages, which happens before the length is
+//! visible.
+//!
 //! **Every operation terminates (#517)** — the contract's liveness clause — is
 //! satisfied here *vacuously*, and that is a finding, not an omission. The other
 //! two backends need an explicit deadline because they can wait on a network that
@@ -44,8 +50,8 @@ use redb::{
     StorageError, TableDefinition, TableError,
 };
 use wyrd_traits::{
-    get_many_admits, page_cursor, page_is_full, page_limit, page_start, BoxError, CommitOutcome,
-    ManyValues, MetadataStore, PageStart, Result, ScanPage, WriteBatch,
+    admit_value, get_many_admits, page_is_full, page_limit, page_start, BoxError, CommitOutcome,
+    ManyRows, ManyValues, MetadataStore, PageStart, ReadRows, Result, ScanPage, WriteBatch,
 };
 
 /// The shared per-`scan` ceiling and its fail-loud error, re-exported from the
@@ -202,7 +208,10 @@ impl MetadataStore for RedbMetadataStore {
         let table = txn.open_table(TABLE)?;
         // Bound to a local so the guard redb 5 returns, which borrows `table`, is
         // dropped before `table` is (redb 5 ties `AccessGuard` to its table).
-        let value = table.get(key)?.map(|v| Bytes::copy_from_slice(v.value()));
+        let value = table
+            .get(key)?
+            .map(|v| admit_value(key, v.value(), Bytes::copy_from_slice))
+            .transpose()?;
         Ok(value)
     }
 
@@ -213,28 +222,36 @@ impl MetadataStore for RedbMetadataStore {
         get_many_admits(keys.len())?;
         let txn = self.db.begin_read()?;
         let table = txn.open_table(TABLE)?;
-        let mut values = Vec::with_capacity(keys.len());
+        let mut rows = ManyRows::default();
         for key in keys {
-            values.push(table.get(*key)?.map(|v| Bytes::copy_from_slice(v.value())));
+            // One guard at a time: redb's page is released before the next key is read, and an
+            // oversized value is never copied.
+            let found = table.get(*key)?;
+            rows.push(
+                key,
+                found.as_ref().map(|v| v.value()),
+                Bytes::copy_from_slice,
+            );
         }
-        Ok(values)
+        rows.finish()
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(TABLE)?;
-        let mut out = Vec::new();
+        let mut rows = ReadRows::default();
         for entry in table.iter()? {
             let (k, v) = entry?;
             let key = k.value();
             if key.starts_with(prefix) {
-                out.push((key.to_vec(), Bytes::copy_from_slice(v.value())));
+                rows.push(key.to_vec(), v.value(), Bytes::copy_from_slice);
                 // Fail loud the moment the accumulated set passes the cap, and drop
-                // the partial `Vec` — never return a truncated result (#262,
+                // the partial set — never return a truncated result (#262,
                 // ADR-0011). `>` not `>=`, so a scan returning exactly `cap` keys is
                 // a legal complete result, matching the boundary the other two
-                // backends already agreed on (`metadata-tikv`'s `after_page`).
-                if out.len() > self.scan_cap {
+                // backends already agreed on (`metadata-tikv`'s `after_page`). An
+                // oversized row counts, and the cap outranks its refusal.
+                if rows.count() > self.scan_cap {
                     return Err(BoxError::from(ScanCapExceeded {
                         cap: self.scan_cap,
                         prefix: prefix.to_vec(),
@@ -242,7 +259,7 @@ impl MetadataStore for RedbMetadataStore {
                 }
             }
         }
-        Ok(out)
+        rows.into_rows()
     }
 
     /// One page of the `prefix` range, read natively from redb's own ordered
@@ -254,7 +271,7 @@ impl MetadataStore for RedbMetadataStore {
     /// `Bound::Excluded(after)` starts the page strictly past the cursor, and the
     /// first key that does not carry `prefix` ends it. The three page-bound
     /// decisions are the seam's, not this backend's ([`page_limit`],
-    /// [`page_start`], [`page_cursor`]), so every backend answers them
+    /// [`page_start`], [`ReadRows::into_page`]), so every backend answers them
     /// identically; the cap is involved only as the clamp on `limit`, and `scan`'s
     /// fail-loud behaviour is untouched.
     ///
@@ -262,7 +279,8 @@ impl MetadataStore for RedbMetadataStore {
     ///
     /// [`ZeroPageLimit`] when the page bound resolves to zero (`limit == 0`, or a
     /// store configured `with_scan_cap(0)` — a bound of zero is refused, never
-    /// answered with a page), plus redb's own transaction/table errors.
+    /// answered with a page), [`wyrd_traits::ValueCeilingExceeded`] when the page met
+    /// an oversized value, plus redb's own transaction/table errors.
     async fn scan_page(
         &self,
         prefix: &[u8],
@@ -285,7 +303,7 @@ impl MetadataStore for RedbMetadataStore {
         };
         let txn = self.db.begin_read()?;
         let table = txn.open_table(TABLE)?;
-        let mut items: Vec<(Vec<u8>, Bytes)> = Vec::new();
+        let mut rows = ReadRows::default();
         for entry in table.range((lower, Bound::Unbounded))? {
             let (k, v) = entry?;
             let key = k.value();
@@ -293,11 +311,11 @@ impl MetadataStore for RedbMetadataStore {
             if !key.starts_with(prefix) {
                 break;
             }
-            items.push((key.to_vec(), Bytes::copy_from_slice(v.value())));
+            rows.push(key.to_vec(), v.value(), Bytes::copy_from_slice);
             // The seam's fullness rule, not a local comparison: the condition this
-            // loop stops on IS the condition `page_cursor` emits a cursor from, so a
+            // loop stops on IS the condition `into_page` emits a cursor from, so a
             // page that stops filling can never be labelled "prefix exhausted".
-            if page_is_full(items.len(), limit) {
+            if page_is_full(rows.count(), limit) {
                 break;
             }
         }
@@ -305,8 +323,7 @@ impl MetadataStore for RedbMetadataStore {
         // may have more behind it, so it carries the last key as the cursor. An
         // empty page therefore never carries one — a non-terminal answer that
         // made no progress is what makes a drain loop forever.
-        let next = page_cursor(&items, limit);
-        Ok((items, next))
+        rows.into_page(limit)
     }
 
     async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {

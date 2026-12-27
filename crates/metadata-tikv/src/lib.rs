@@ -510,8 +510,8 @@ pub mod paging {
     /// What the paged `scan_page` fill loop does after reading one internal chunk.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum PageFill {
-        /// The page has reached the caller's bound — stop. `page_cursor` turns this
-        /// into the resume cursor.
+        /// The page has reached the caller's bound — stop. `ReadRows::into_page`
+        /// turns this into the resume cursor.
         Full,
         /// The chunk came back **short**, so the bounded range is exhausted at this
         /// instant: the page is terminal.
@@ -672,8 +672,8 @@ pub mod paging {
 
         #[test]
         fn a_full_page_stops_the_fill_loop_and_a_short_chunk_means_exhausted() {
-            // Full: the page reached the caller's bound — stop, and `page_cursor`
-            // hands back the resume key.
+            // Full: the page reached the caller's bound — stop, and the seam's cursor
+            // rule hands back the resume key.
             assert_eq!(
                 after_chunk(4, 4, 4, Some(b"p:last"), 4),
                 PageFill::Full,
@@ -753,6 +753,10 @@ mod store {
     //! - **Completeness or fail-loud, never truncation.** A `scan` returns the
     //!   complete matching set or `Err` (see [`crate::paging`]); it never returns a
     //!   silently truncated `Vec` (#262, ADR-0011).
+    //! - **No oversized value is returned (#674).** TiKV stores values past the
+    //!   contract's ceiling, and the client has received the bytes before this store
+    //!   sees them, so the check runs on receipt: it bounds what a read returns and
+    //!   accumulates, not what one response costs.
     //! - **`rename`'s read-then-commit is safe by re-check, not by read freshness.**
     //!   `rename` reads *outside* the commit txn; its correctness rests on the
     //!   commit's precondition re-check under the **locking rule** — every
@@ -768,8 +772,9 @@ mod store {
     use bytes::Bytes;
     use tikv_client::{BoundRange, CheckLevel, Transaction, TransactionClient, TransactionOptions};
     use wyrd_traits::{
-        get_many_admits, page_cursor, page_limit, page_start, BoxError, CommitOutcome,
-        CommitUnknownResult, ManyValues, MetadataStore, PageStart, Result, ScanPage, WriteBatch,
+        admit_many, admit_value, get_many_admits, page_limit, page_start, BoxError, CommitOutcome,
+        CommitUnknownResult, ManyValues, MetadataStore, PageStart, ReadRows, Result, ScanPage,
+        WriteBatch,
     };
 
     use crate::deadline::{self, OperationTimedOut};
@@ -1160,7 +1165,9 @@ mod store {
                     Err(e) => return Err(rollback_then(&mut txn, e).await),
                 };
                 txn.rollback().await?;
-                Ok(value.map(Bytes::from))
+                value
+                    .map(|value| admit_value(key, value, Bytes::from))
+                    .transpose()
             })
             .await
         }
@@ -1188,7 +1195,12 @@ mod store {
                         Err(e) => return Err(rollback_then(&mut txn, e).await),
                     };
                 txn.rollback().await?;
-                Ok(physical.iter().map(|key| found.get(key).cloned()).collect())
+                // Weighed on receipt, under the caller's keys rather than the physical ones.
+                admit_many(
+                    keys,
+                    physical.iter().map(|key| found.get(key).cloned()),
+                    |value| value,
+                )
             })
             .await
         }
@@ -1216,7 +1228,7 @@ mod store {
                 // #261 consistent cut. `begin_pessimistic` reads at a single TSO, so
                 // keeping this one txn across all pages IS the snapshot guarantee.
                 let mut txn = self.begin().await?;
-                let mut out: Vec<(Vec<u8>, Bytes)> = Vec::new();
+                let mut rows = ReadRows::default();
                 let mut cursor = start;
                 loop {
                     let range: BoundRange = match &upper {
@@ -1232,12 +1244,14 @@ mod store {
                     for pair in page {
                         let physical: Vec<u8> = pair.0.into();
                         if let Some(logical) = keyspace::logical(&self.namespace, &physical) {
-                            out.push((logical, Bytes::from(pair.1)));
+                            rows.push(logical, pair.1, Bytes::from);
                         }
                         last_physical = Some(physical);
                     }
+                    // An oversized row counts towards the cap, whose breach outranks
+                    // its refusal.
                     match paging::after_page(
-                        out.len(),
+                        rows.count(),
                         page_len,
                         last_physical.as_deref(),
                         paging::PAGE_SIZE,
@@ -1259,7 +1273,7 @@ mod store {
                     }
                 }
                 txn.rollback().await?;
-                Ok(out)
+                rows.into_rows()
             })
             .await
         }
@@ -1298,8 +1312,9 @@ mod store {
         /// # Errors
         ///
         /// [`wyrd_traits::ZeroPageLimit`] when the page bound resolves to zero
-        /// (`limit == 0`, or a store configured `with_scan_cap(0)`), the deadline's
-        /// `OperationTimedOut` (#517), or the driver's own fault.
+        /// (`limit == 0`, or a store configured `with_scan_cap(0)`),
+        /// [`wyrd_traits::ValueCeilingExceeded`] when the page met an oversized value,
+        /// the deadline's `OperationTimedOut` (#517), or the driver's own fault.
         async fn scan_page(
             &self,
             prefix: &[u8],
@@ -1336,11 +1351,12 @@ mod store {
                 // ONE transaction (one start timestamp) across every chunk of this
                 // page — the same #261 consistent cut `scan` holds across its pages.
                 let mut txn = self.begin().await?;
-                let mut items: Vec<(Vec<u8>, Bytes)> = Vec::new();
+                let mut rows = ReadRows::default();
                 let mut cursor = first;
                 loop {
-                    // What the page still needs, bounded by one round trip.
-                    let asked = paging::chunk_size(limit, items.len());
+                    // What the page still needs, bounded by one round trip. An
+                    // oversized row of an earlier chunk has used its slot.
+                    let asked = paging::chunk_size(limit, rows.count());
                     let range: BoundRange = match &upper {
                         Some(end) => (cursor.clone()..end.clone()).into(),
                         None => (cursor.clone()..).into(),
@@ -1354,15 +1370,15 @@ mod store {
                     for pair in chunk {
                         let physical: Vec<u8> = pair.0.into();
                         if let Some(logical) = keyspace::logical(&self.namespace, &physical) {
-                            items.push((logical, Bytes::from(pair.1)));
+                            rows.push(logical, pair.1, Bytes::from);
                         }
                         last_physical = Some(physical);
                     }
-                    // Full => the caller's bound is reached (and `page_cursor` below,
+                    // Full => the caller's bound is reached (and `into_page` below,
                     // which uses the SAME fullness rule, hands back the resume key);
                     // a short chunk => the bounded range is exhausted at this instant.
                     match paging::after_chunk(
-                        items.len(),
+                        rows.count(),
                         chunk_len,
                         asked,
                         last_physical.as_deref(),
@@ -1376,10 +1392,9 @@ mod store {
                 // A page that stopped short of its bound has exhausted the prefix, so
                 // it is terminal; a full one carries its last key. Every key of this
                 // bounded range carries the namespace by construction (the range ends
-                // at the prefix's upper bound), so `items.len()` *is* the number of
+                // at the prefix's upper bound), so `rows.count()` *is* the number of
                 // rows consumed.
-                let next = page_cursor(&items, limit);
-                Ok((items, next))
+                rows.into_page(limit)
             })
             .await
         }

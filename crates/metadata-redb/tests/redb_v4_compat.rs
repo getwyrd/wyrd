@@ -7,7 +7,9 @@
 //! a store with redb 4.6 (the `redb-v4` dev-dependency), then:
 //!
 //! - open it through [`RedbMetadataStore`] on the current redb and read every record back
-//!   through `get`, `scan` and a full `scan_page` walk;
+//!   through `get`, `scan` and a full `scan_page` walk. Some values are past the store's value
+//!   ceiling (#674): it refuses to return those and names each by key and length, so their bytes
+//!   are read back on the current redb itself, with every other record's;
 //! - write to it on the current redb, then open it with redb 4.6 again and read the final
 //!   state. This pins that a rollback to a redb-4 build can still read the store. If a later
 //!   redb release breaks it, this test fails and the bump has to state the one-way step.
@@ -24,15 +26,21 @@ use std::path::Path;
 
 use bytes::Bytes;
 use pollster::block_on;
+use redb::{ReadableDatabase as _, ReadableTable as _};
 use redb_v4::{ReadableDatabase as _, ReadableTable as _};
 use wyrd_metadata_redb::RedbMetadataStore;
-use wyrd_traits::{MetadataStore, WriteBatch};
+use wyrd_traits::{
+    BoxError, MetadataStore, OversizedValue, ValueCeilingExceeded, WriteBatch, MAX_VALUE_BYTES,
+};
 
 /// The table `metadata-redb` keeps everything in. Spelled out here on purpose: if the crate
 /// ever renames it, `open_existing` reports the redb-4 file as uninitialized and the test
 /// fails, instead of both sides silently agreeing on a new name.
 const TABLE_V4: redb_v4::TableDefinition<&[u8], &[u8]> =
     redb_v4::TableDefinition::new("wyrd.metadata.v0");
+
+/// The same table on the current redb.
+const TABLE: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinition::new("wyrd.metadata.v0");
 
 type Dataset = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -54,7 +62,8 @@ impl XorShift {
     }
 }
 
-/// Value sizes from empty to several pages, so redb's overflow-page path is covered.
+/// Value sizes from empty to several pages, so redb's overflow-page path is covered. The largest
+/// is past [`MAX_VALUE_BYTES`].
 const VALUE_SIZES: [usize; 8] = [0, 1, 17, 255, 4_095, 4_097, 65_536, 300_000];
 
 /// The records, split into the batches redb 4 commits one after another.
@@ -137,8 +146,49 @@ fn read_with_redb_v4(path: &Path) -> Dataset {
         .collect()
 }
 
+/// Every record the current redb holds, read with redb itself and not through the store.
+fn read_with_current_redb(path: &Path) -> Dataset {
+    let db = redb::Database::open(path).expect("the current redb opens the file");
+    let txn = db.begin_read().expect("read transaction");
+    let table = txn.open_table(TABLE).expect("table");
+    table
+        .iter()
+        .expect("iter")
+        .map(|entry| {
+            let (k, v) = entry.expect("entry");
+            (k.value().to_vec(), v.value().to_vec())
+        })
+        .collect()
+}
+
 fn as_dataset(rows: Vec<(Vec<u8>, Bytes)>) -> Dataset {
     rows.into_iter().map(|(k, v)| (k, v.to_vec())).collect()
+}
+
+/// What the store refuses to return of `records`: each one past the ceiling, by key and length.
+fn past_the_ceiling(records: &Dataset) -> Vec<OversizedValue> {
+    records
+        .iter()
+        .filter(|(_, value)| value.len() > MAX_VALUE_BYTES)
+        .map(|(key, value)| OversizedValue {
+            key: key.clone(),
+            bytes: value.len(),
+        })
+        .collect()
+}
+
+/// The records the store does return.
+fn within_the_ceiling(records: &Dataset) -> Dataset {
+    let mut records = records.clone();
+    records.retain(|_, value| value.len() <= MAX_VALUE_BYTES);
+    records
+}
+
+/// The store's refusal of the oversized values a read met.
+fn refusal(fault: BoxError) -> ValueCeilingExceeded {
+    *fault
+        .downcast()
+        .unwrap_or_else(|fault| panic!("the store failed: {fault}"))
 }
 
 #[test]
@@ -150,7 +200,14 @@ fn current_redb_reads_every_record_redb_v4_wrote() {
 
     let store = RedbMetadataStore::open_existing(&path).expect("the redb 4 file opens");
 
-    for (key, value) in &expected {
+    let oversized = past_the_ceiling(&expected);
+    assert!(!oversized.is_empty(), "some values are past the ceiling");
+    for value in &oversized {
+        let answer = block_on(store.get(&value.key)).map(drop);
+        let fault = answer.expect_err("get returned it");
+        assert_eq!(refusal(fault).oversized, std::slice::from_ref(value));
+    }
+    for (key, value) in &within_the_ceiling(&expected) {
         let got = block_on(store.get(key)).expect("get");
         assert_eq!(
             got.as_deref(),
@@ -167,19 +224,27 @@ fn current_redb_reads_every_record_redb_v4_wrote() {
         );
     }
 
-    let scanned = as_dataset(block_on(store.scan(b"")).expect("full scan"));
+    let answer = block_on(store.scan(b"")).map(drop);
+    let scanned = refusal(answer.expect_err("a full scan returned them"));
     assert_eq!(
-        scanned, expected,
-        "a full scan returns exactly what redb 4 wrote"
+        as_dataset(scanned.admissible),
+        within_the_ceiling(&expected),
+        "a full scan carries exactly what redb 4 wrote within the ceiling"
     );
+    assert_eq!(scanned.oversized, oversized, "and names the rest");
 
     // Walk one prefix page by page, the way drains read it.
     let prefix: &[u8] = b"inode:";
     let mut walked = Dataset::new();
+    let mut named = Vec::new();
     let mut after: Option<Vec<u8>> = None;
     loop {
-        let (rows, cursor) =
-            block_on(store.scan_page(prefix, after.as_deref(), 64)).expect("scan_page");
+        let page = block_on(store.scan_page(prefix, after.as_deref(), 64));
+        let (rows, cursor) = page.unwrap_or_else(|fault| {
+            let refused = refusal(fault);
+            named.extend(refused.oversized);
+            (refused.admissible, refused.next)
+        });
         walked.extend(as_dataset(rows));
         match cursor {
             Some(next) => after = Some(next),
@@ -192,8 +257,22 @@ fn current_redb_reads_every_record_redb_v4_wrote() {
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     assert_eq!(
-        walked, want,
-        "a paged walk returns exactly the prefix redb 4 wrote"
+        walked,
+        within_the_ceiling(&want),
+        "a paged walk returns exactly the prefix redb 4 wrote within the ceiling"
+    );
+    assert!(
+        !past_the_ceiling(&want).is_empty(),
+        "one of them is past it"
+    );
+    assert_eq!(named, past_the_ceiling(&want), "and names the rest");
+
+    // Closes the file and releases redb's lock.
+    drop(store);
+    assert_eq!(
+        read_with_current_redb(&path),
+        expected,
+        "the current redb reads every record back byte for byte, the oversized ones included"
     );
 }
 

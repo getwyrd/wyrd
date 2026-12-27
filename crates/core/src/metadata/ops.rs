@@ -5,7 +5,7 @@ use super::*;
 /// just-created file is never duplicated or clobbered.
 ///
 /// Errors (before touching the store) on a record this build must not make durable —
-/// see [`InodeRecord::checked_for_publication`].
+/// see [`InodeRecord::checked_for_publication`] and [`InodeRecord::encoded_for_commit`].
 pub async fn create(
     store: &impl MetadataStore,
     parent: InodeId,
@@ -14,10 +14,11 @@ pub async fn create(
     record: &InodeRecord,
 ) -> Result<CommitOutcome> {
     record.checked_for_publication("create")?;
+    let encoded = record.encoded_for_commit(id)?;
     let batch = WriteBatch::new()
         .require_absent(inode_key(id))
         .require_absent(dirent_key(parent, name))
-        .put(inode_key(id), encode(record))
+        .put(inode_key(id), encoded)
         .put(
             dirent_key(parent, name),
             encode(&DirentRecord { inode: id }),
@@ -40,6 +41,9 @@ pub async fn create(
 /// an already-absent or already-lapsed lease refuses up front with the same `Conflict`.
 /// [`create`] is this with no leases to guard.
 ///
+/// The record itself is judged before the leases are read, with [`create`]'s typed refusals: no
+/// retry fixes one, so it must not be reported as the `Conflict` a lapsed lease answers with.
+///
 /// `bucket` is the bucket the object is created in, as read (ADR-0046 §4): its exact record
 /// bytes are required in the same batch ([`BucketPin::require`]), so a create whose bucket record
 /// is gone by the commit answers `Conflict` and writes nothing. `None` for a create made in no
@@ -56,13 +60,14 @@ pub async fn create_leased(
     now_millis: u64,
 ) -> Result<CommitOutcome> {
     record.checked_for_publication("create_leased")?;
+    let encoded = record.encoded_for_commit(id)?;
     let Some(guards) = live_lease_guards(store, pending_chunks, now_millis).await? else {
         return Ok(CommitOutcome::Conflict);
     };
     let mut batch = in_bucket(bucket, WriteBatch::new())
         .require_absent(inode_key(id))
         .require_absent(dirent_key(parent, name))
-        .put(inode_key(id), encode(record))
+        .put(inode_key(id), encoded)
         .put(
             dirent_key(parent, name),
             encode(&DirentRecord { inode: id }),
@@ -225,6 +230,9 @@ pub async fn unlink(
 /// fragments they name — referenced by nothing, which is the unreferenced-live-bytes failure
 /// C-1 forbids. The superseding commits below retire a segmented prior through one obligation
 /// while the orphan-identity marker is valid, and refuse it otherwise.
+///
+/// A record no store could read back is refused with [`InodeOverCeiling`] and nothing is written,
+/// here and in every commit below.
 pub async fn commit_chunk_map(
     store: &impl MetadataStore,
     id: InodeId,
@@ -248,10 +256,11 @@ pub async fn commit_chunk_map(
         // drop the content type. Only the superseding commits below set new metadata.
         ..prior.clone()
     };
+    let encoded = next.encoded_for_commit(id)?;
     let key = inode_key(id);
     let batch = WriteBatch::new()
         .require(key.clone(), encode(prior))
-        .put(key, encode(&next));
+        .put(key, encoded);
     store.commit(batch).await
 }
 
@@ -286,7 +295,7 @@ pub async fn commit_chunk_map(
 /// over a prior that has a time is refused with [`UnstampedOverwrite`] — a typed error, not
 /// [`CommitOutcome::Conflict`], since no retry can stamp it — and nothing is written. That
 /// refusal is judged after the segmented prior is judged (refused, or proven) and before the
-/// batch is built.
+/// batch is built. The new record's length comes next ([`InodeOverCeiling`]).
 pub async fn commit_chunk_map_superseding(
     store: &impl MetadataStore,
     id: InodeId,
@@ -311,10 +320,11 @@ pub async fn commit_chunk_map_superseding(
         content_type: meta.content_type.clone(),
         modified,
     };
+    let encoded = next.encoded_for_commit(id)?;
     let key = inode_key(id);
     let batch = WriteBatch::new()
         .require(key.clone(), encode(prior))
-        .put(key, encode(&next));
+        .put(key, encoded);
     let retired = retirement::retire(
         store,
         OPERATION,
@@ -502,12 +512,13 @@ pub fn ordered_modified(prior: Option<u64>, published: Option<u64>) -> Option<u6
 /// the obligation, so a lapsed lease over a damaged flat prior answers `Conflict` first, and
 /// the typed refusal once its leases are live.
 ///
-/// **The stamp, between the two.** The new record's `modified` is ordered after the prior's
-/// by [`overwrite_modified`] (#768): `max(meta.modified, prior.modified + 1 ms)`. An
+/// **The stamp and the length, between the two.** The new record's `modified` is ordered after
+/// the prior's by [`overwrite_modified`] (#768): `max(meta.modified, prior.modified + 1 ms)`. An
 /// overwrite whose `meta.modified` is `None` over a prior that has a time is refused with
-/// [`UnstampedOverwrite`] and nothing is written. It is judged after the shape and before
-/// the leases, for the same reason as the shape: it is a typed refusal no retry can fix, so
-/// it must not be reported as the `Conflict` a lapsed lease answers with.
+/// [`UnstampedOverwrite`] and nothing is written. So is one whose new record no store could read
+/// back, with [`InodeOverCeiling`]. Both are judged after the shape and before the leases, for
+/// the same reason as the shape: each is a typed refusal no retry can fix, so it must not be
+/// reported as the `Conflict` a lapsed lease answers with.
 ///
 /// **The bucket.** `bucket` is the bucket the object is overwritten in, as read (ADR-0046 §4):
 /// its exact record bytes are required in the same batch ([`BucketPin::require`]), counted with
@@ -555,8 +566,8 @@ pub async fn commit_chunk_map_superseding_leased(
 ///
 /// **A refusal is the name's only while the name binds `prior`.** The typed refusals
 /// [`commit_chunk_map_superseding_leased`] documents ([`UnretirableGeneration`],
-/// [`ChunkMapError::SegmentedMapUnsupported`], [`UnstampedOverwrite`]), and any error met while
-/// the batch is built, are judged on `prior` before anything is committed, and `prior` was read
+/// [`ChunkMapError::SegmentedMapUnsupported`], [`UnstampedOverwrite`], [`InodeOverCeiling`]),
+/// and any error met while the batch is built, are judged on `prior` before anything is committed, and `prior` was read
 /// by id. So such an error is reported only once the name's dirent and `prior` are shown to hold
 /// together, at one instant ([`NamePin::still_binds`]). If either has moved, the error was about an object the name
 /// no longer binds, and the commit could only have lost its pins: it answers that `Conflict`,
@@ -604,8 +615,8 @@ pub async fn commit_named_chunk_map_superseding_leased(
 }
 
 /// Everything a leased overwrite does before its commit, shared by the overwrite by id and by
-/// name: judge `prior`, stamp the new record, read the lease guards and route `prior`'s
-/// evidence, and build the one batch from `pins`, the batch carrying the caller's own
+/// name: judge `prior`, stamp the new record and weigh it, read the lease guards and route
+/// `prior`'s evidence, and build the one batch from `pins`, the batch carrying the caller's own
 /// preconditions (the bucket's, and the name's for a named overwrite). `None` when the commit
 /// is already lost (a lapsed lease, or a prior the retirement found moved), so the caller
 /// answers `Conflict`. Nothing here writes.
@@ -625,9 +636,6 @@ async fn superseding_leased_batch(
     const OPERATION: &str = "commit_chunk_map_superseding_leased";
     let retirement = retirement::judge(store, OPERATION, id, prior).await?;
     let modified = overwrite_modified(id, prior.modified, meta.modified)?;
-    let Some(guards) = live_lease_guards(store, pending_chunks, now_millis).await? else {
-        return Ok(None);
-    };
     let next = InodeRecord {
         size,
         chunk_map: chunk_map.into(),
@@ -640,10 +648,12 @@ async fn superseding_leased_batch(
         content_type: meta.content_type.clone(),
         modified,
     };
+    let encoded = next.encoded_for_commit(id)?;
+    let Some(guards) = live_lease_guards(store, pending_chunks, now_millis).await? else {
+        return Ok(None);
+    };
     let key = inode_key(id);
-    let mut batch = pins
-        .require(key.clone(), encode(prior))
-        .put(key, encode(&next));
+    let mut batch = pins.require(key.clone(), encode(prior)).put(key, encoded);
     for (pk, pv) in guards {
         batch = batch.require(pk, pv);
     }

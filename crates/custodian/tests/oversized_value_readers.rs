@@ -10,9 +10,9 @@
 //! ([`Stands`]):
 //!
 //! * a short value that does not decode: the outcome the case is held to;
-//! * 100,001 bytes that do not decode, on in-memory redb, which returns them today;
-//! * the same bytes on the same redb behind a wrapper that refuses them with the typed error. No
-//!   shipped store raises it yet.
+//! * 100,001 bytes that do not decode, on in-memory redb, which refuses them itself (#1282);
+//! * the same bytes on the same redb behind a wrapper that refuses them with the typed error,
+//!   whatever redb itself answers.
 //!
 //! **Equal** means the whole [`Outcome`] but its message texts: what each entry point answered,
 //! every counter, every event it emitted, every row the store holds afterwards and every fragment on
@@ -96,9 +96,9 @@ type Position = (DServerId, FragmentId);
 enum Stands {
     /// A short value that does not decode: what every other run is held to.
     Short,
-    /// One byte past the ceiling, on a store that returns it.
+    /// One byte past the ceiling, on plain redb, whatever it answers.
     Returned,
-    /// One byte past the ceiling, on a store that refuses to.
+    /// One byte past the ceiling, on a store that refuses it for certain.
     Refused,
 }
 
@@ -112,7 +112,7 @@ impl Stands {
     }
 
     /// How many reads of this value its store refuses out of one: found out by reading it, so
-    /// nothing here changes when redb starts to refuse.
+    /// nothing here depends on which redb does.
     async fn refusals(self) -> usize {
         let store = Store {
             redb: RedbMetadataStore::in_memory().unwrap(),
@@ -772,6 +772,31 @@ impl Run {
         reconcile_step(&zone, &custodian, None, None, Some(&ctx), None, reaper, now).await
     }
 
+    /// Every row redb holds, and the cursor of the page they came in. It returns no value past the
+    /// ceiling, but it compares one: a commit that requires `damage`, and writes nothing, lands only
+    /// over exactly those bytes.
+    async fn rows(&self, damage: &Bytes) -> ScanPage {
+        let redb = &self.store.redb;
+        let fault = match redb.scan_page(b"", None, 60_000).await {
+            Ok(page) => return page,
+            Err(fault) => fault,
+        };
+        let refusal = fault.downcast::<ValueCeilingExceeded>().unwrap();
+        let mut rows = refusal.admissible;
+        for OversizedValue { key, bytes } in refusal.oversized {
+            let required = WriteBatch::new().require(key.clone(), damage.clone());
+            let compared = redb.commit(required).await.unwrap();
+            let name = name(&key);
+            assert_eq!(
+                compared,
+                CommitOutcome::Committed,
+                "{name}: {bytes} other bytes"
+            );
+            rows.push((key, damage.clone()));
+        }
+        (rows, refusal.next)
+    }
+
     async fn outcome(self, answers: Vec<String>, audit: &Audit, damage: &Bytes) -> Outcome {
         let events: Vec<Event> = audit.0.lock().unwrap().drain(..).collect();
         let mut counters: BTreeMap<String, u64> = BTreeMap::new();
@@ -781,7 +806,7 @@ impl Run {
                     value.parse::<u64>().expect("a counter counts");
             }
         }
-        let (rows, more) = self.store.redb.scan_page(b"", None, 60_000).await.unwrap();
+        let (rows, more) = self.rows(damage).await;
         assert!(more.is_none(), "a case's rows fit one page");
         let shown = |value: &Bytes| {
             if value == damage {

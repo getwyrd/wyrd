@@ -1,5 +1,6 @@
 use super::*;
 use wyrd_testkit::Sim;
+use wyrd_traits::{OversizedValue, ValueCeilingExceeded};
 
 const NONCE: &str = "0123456789abcdef0123456789abcdef";
 const INODE: InodeId = 7;
@@ -26,9 +27,24 @@ fn get(store: &dyn MetadataStore, key: &[u8]) -> Option<Bytes> {
     pollster::block_on(store.get(key)).unwrap()
 }
 
-/// Every key and value in the store — "nothing was written" is this, unchanged.
-fn snapshot(store: &dyn MetadataStore) -> Vec<(Vec<u8>, Bytes)> {
-    pollster::block_on(store.scan(b"")).unwrap()
+/// Every key and value in the store — "nothing was written" is this, unchanged. A value past the
+/// ceiling comes as its key and length, which is all the store returns of it; [`holds`] compares
+/// its bytes.
+fn snapshot(store: &dyn MetadataStore) -> (Vec<(Vec<u8>, Bytes)>, Vec<OversizedValue>) {
+    match pollster::block_on(store.scan(b"")) {
+        Ok(rows) => (rows, Vec::new()),
+        Err(fault) => {
+            let refusal = fault.downcast::<ValueCeilingExceeded>().unwrap();
+            (refusal.admissible, refusal.oversized)
+        }
+    }
+}
+
+/// Whether `key` holds exactly `value`, found out by a commit that requires it and writes nothing:
+/// a precondition compares a value the store will not return.
+fn holds(store: &dyn MetadataStore, key: &[u8], value: &Bytes) -> bool {
+    let required = WriteBatch::new().require(key.to_vec(), value.clone());
+    pollster::block_on(store.commit(required)).unwrap() == CommitOutcome::Committed
 }
 
 fn repoint(
@@ -460,11 +476,13 @@ fn a_segment_row_over_the_ceiling_is_never_decoded_nor_rewritten() {
     let lead = chunk(1, 5, vec![u64::MAX]);
     let measure = |c: &[ChunkRef]| encode(&SegmentRecord::new(c.to_vec(), 0).unwrap()).len();
     let store = store();
-    let root = seed_segmented(
-        &store,
-        &[(0, padded(lead.clone(), MAX_VALUE_BYTES + 1, measure))],
-    );
+    let chunks = padded(lead.clone(), MAX_VALUE_BYTES + 1, measure);
+    let row = seg_key(&group(), 0).unwrap();
+    let stored = encode(&SegmentRecord::new(chunks.clone(), 0).unwrap());
+    let root = seed_segmented(&store, &[(0, chunks)]);
+    assert!(holds(&store, &row, &stored));
     let before = snapshot(&store);
+    assert_eq!(before.1.len(), 1, "the store refuses the row");
     assert_eq!(
         chunk_map_error(repoint(&store, &root, 0, &lead, vec![0])),
         ChunkMapError::SegmentValueOverCeiling {
@@ -474,6 +492,7 @@ fn a_segment_row_over_the_ceiling_is_never_decoded_nor_rewritten() {
         }
     );
     assert_eq!(snapshot(&store), before);
+    assert!(holds(&store, &row, &stored), "the row was rewritten");
 
     // The same row in a generation the root has left: a retirement, not corruption.
     put(&store, inode_key(INODE), encode(&flat_root(vec![a()], 4)));
@@ -483,6 +502,7 @@ fn a_segment_row_over_the_ceiling_is_never_decoded_nor_rewritten() {
         Ok(Repoint::Conflict)
     ));
     assert_eq!(snapshot(&store), before);
+    assert!(holds(&store, &row, &stored), "the row was rewritten");
 }
 
 #[test]

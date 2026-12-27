@@ -6,8 +6,9 @@
 //!
 //! Each case plants 100,001 bytes that are no record of any namespace, and runs twice: on in-memory
 //! redb behind a wrapper that refuses values over the ceiling, and on plain in-memory redb, which
-//! hands them over. It states one outcome for both. What lands between two reads of a call is
-//! scripted ([`Store`]), and each case checks that its script ran and that its reads met the value.
+//! refuses them itself (#1282). It states one outcome for both. What lands between two reads of a
+//! call is scripted ([`Store`]), and each case checks that its script ran and that its reads met the
+//! value.
 //!
 //! The bucket delete, and the gateway's own second reads of a bucket, are private to `wyrd-server`;
 //! their cases sit beside them (`container_delete.rs`, `lib.rs`).
@@ -124,7 +125,7 @@ impl Store {
         assert!(self.met.load(Ordering::SeqCst) > 0, "a read met the value");
     }
 
-    /// What redb answered, or the refusal of the read that met an oversized value. Once redb refuses
+    /// What redb answered, or the refusal of the read that met an oversized value. Where redb refuses
     /// one itself, that refusal is the answer on either store.
     fn answer(&self, found: Result<ScanPage>) -> Result<ScanPage> {
         let (rows, next) = found.inspect_err(|fault| {
