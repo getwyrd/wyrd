@@ -1,4 +1,5 @@
 use super::*;
+use wyrd_traits::{BoxError, GET_MANY_CAP};
 
 /// The expiry of a **revoked** lease: the terminal value the custodian GC gives a `pending:` entry
 /// before it may delete any of its chunk's bytes (`custodian::gc`, `revoke_expired_leases`). This is
@@ -204,6 +205,49 @@ pub async fn sweep_pending(
     store.commit(batch).await
 }
 
+/// The `pending:` key of every chunk in `chunks` beside the bytes stored under it (`None` for an
+/// absent entry), in the order of `chunks`: the read both lease-conditional paths
+/// ([`renew_pending`], [`live_lease_guards`]) build their preconditions from.
+///
+/// One [`MetadataStore::get_many`] for each [`GET_MANY_CAP`] chunks (ADR-0051, issue #1345), where
+/// there was one `get` per chunk. A write of more chunks than the cap reads them in several calls,
+/// at several read versions, which costs nothing here: `get_many` is a read and not a guard, and
+/// neither caller relies on the leases having been read together. Each pins every entry to the
+/// exact bytes returned, in the batch it commits, so an entry that changes after its read is a
+/// `Conflict` whichever call read it.
+///
+/// Every entry is read before the first is judged, so a store error on a later chunk is the
+/// answer even when an earlier one is absent or lapsed. The callers still judge the entries in
+/// the order of `chunks`.
+///
+/// # Errors
+///
+/// The store's own error, unchanged; or an error if the store answers a different number of
+/// entries than it was asked for. `get_many` is positional (one entry per key, in the order
+/// asked), and an answer of another length cannot be paired with its keys: pairing what did come
+/// back would leave some chunk's lease out of the guards without a word, so the read is refused.
+async fn read_leases(
+    store: &impl MetadataStore,
+    chunks: &[ChunkId],
+) -> Result<Vec<(Vec<u8>, Option<Bytes>)>> {
+    let keys: Vec<Vec<u8>> = chunks.iter().map(|&chunk| pending_key(chunk)).collect();
+    let mut entries = Vec::with_capacity(keys.len());
+    for window in keys.chunks(GET_MANY_CAP) {
+        let asked: Vec<&[u8]> = window.iter().map(Vec::as_slice).collect();
+        let answered = store.get_many(&asked).await?;
+        if answered.len() != asked.len() {
+            return Err(BoxError::from(format!(
+                "get_many answered {} entries for {} pending-lease keys — refused rather than \
+                 paired with the wrong chunks",
+                answered.len(),
+                asked.len(),
+            )));
+        }
+        entries.extend(answered);
+    }
+    Ok(keys.into_iter().zip(entries).collect())
+}
+
 /// **Renew** the pending-ledger lease on every chunk in `chunks` to `entry` in one atomic,
 /// **conditional** batch. The streaming write path calls this as an upload progresses so an
 /// already-written but not-yet-committed chunk's lease never lapses before the final commit:
@@ -249,12 +293,10 @@ pub async fn renew_pending(
     }
     entry.checked_ordinary_lease()?;
     let mut batch = WriteBatch::new();
-    for &chunk in chunks {
-        let key = pending_key(chunk);
-        let current = match store.get(&key).await? {
+    for (key, current) in read_leases(store, chunks).await? {
+        let Some(current) = current else {
             // Swept out from under the upload — refuse rather than resurrect.
-            None => return Ok(CommitOutcome::Conflict),
-            Some(bytes) => bytes,
+            return Ok(CommitOutcome::Conflict);
         };
         let existing = decode_pending_entry(&current)?;
         if existing.lease_expiry_millis <= now_millis {
@@ -288,9 +330,8 @@ pub(super) async fn live_lease_guards(
     now_millis: u64,
 ) -> Result<Option<Vec<(Vec<u8>, Bytes)>>> {
     let mut guards = Vec::with_capacity(chunks.len());
-    for &chunk in chunks {
-        let key = pending_key(chunk);
-        let Some(current) = store.get(&key).await? else {
+    for (key, current) in read_leases(store, chunks).await? {
+        let Some(current) = current else {
             return Ok(None);
         };
         let entry = decode_pending_entry(&current)?;
