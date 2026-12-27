@@ -30,18 +30,30 @@
 //!   back. **(G′)** is its control: an empty `bkt/a` nothing touches is served;
 //! * **(H)** an error about the other object: a GET whose id now holds a damaged segmented
 //!   `bkt/x`, and a PUT whose id now holds a segmented `bkt/x` it refuses to retire, must answer
-//!   for `bkt/a` (not-found; a `Conflict`), never with that error, including when `bkt/x` is
-//!   removed and `bkt/a` bound to the id again after the error is met and before it is weighed,
-//!   so `bkt/a`'s dirent reads back byte-equal; its controls, a `bkt/a` nothing touches whose
-//!   own fault is met, report it typed: a damaged segmented `bkt/a` (GET), a root that will not
-//!   decode (HEAD, GET), a segmented `bkt/a` the PUT refuses to retire (the refusal, never a
-//!   `Conflict`). **(H′)**: a PUT that finds no record, or one that will
-//!   not decode, at an id `bkt/a` did not bind when it was read loses as a `Conflict`,
-//!   including when `bkt/a` is bound to the id again before the PUT can check, so its dirent
-//!   reads back byte-equal; its control, a finding `bkt/a` does bind, is reported;
-//! * **(I)** a binding check that fails: the GET and the PUT report the failed check, never
-//!   the finding (an error about `bkt/x`, a refusal to retire it, a missing record) it could
-//!   not confirm. The wrapper fails every commit that carries preconditions and nothing else.
+//!   for `bkt/a` (not-found; a `Conflict`), never with that error. Recreated for an error met
+//!   after the binding was read: a damaged segmented `bkt/a` is removed and a new `bkt/a` bound
+//!   to the id after the error is raised and before it is weighed, so `bkt/a`'s dirent reads
+//!   back byte-equal. Its controls, a `bkt/a` nothing touches whose own fault is met, report it
+//!   typed: a damaged segmented `bkt/a` (GET), a root that will not decode (HEAD, GET), a
+//!   segmented `bkt/a` the PUT refuses to retire (the refusal, never a `Conflict`). **(H′)**: a
+//!   PUT that finds no record, or one that will not decode, at an id `bkt/a` did not bind when
+//!   it was read loses as a `Conflict`, including when `bkt/a` is bound to the id again right
+//!   after, so its dirent reads back byte-equal; its control, a finding `bkt/a` does bind, is
+//!   reported;
+//! * **(I)** a binding read that fails: the GET and the PUT report the failed read, never the
+//!   finding (an error about a damaged generation, a refusal to retire one, a missing record) it
+//!   could not confirm; and a PUT whose name moves before its refusal is weighed loses as a
+//!   `Conflict`. The wrapper fails the read of `bkt/a`'s dirent and record together;
+//! * **(J)** the store calls one lookup makes, counted.
+//!
+//! **Since #1346** a lookup shows what the name binds by reading the dirent and the record
+//! together, in one `get_many` (ADR-0051), where it used to read them one after the other and
+//! confirm with more reads or a precondition-only commit. The wrapper answers a `get_many` as
+//! one read: a hook's steps run before and after it, never between two of its keys, because no
+//! store lets a commit land there. So several of the interleavings above are closed by the read
+//! itself, and their legs now show that: the hook fires, and the lookup sees the name unbound in
+//! the same read that finds the other object's record. They still fail a lookup that goes back
+//! to separate reads, since the wrapper hooks a `get` of the record as before.
 //!
 //! Every flat generation carries an ETag of its own (`etag-a`, `etag-x`, `etag-a2`), so an
 //! answer's ETag alone names the generation it came from.
@@ -111,7 +123,10 @@ type Step = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 /// The read a hook is armed on.
 #[derive(Clone)]
 enum Arm {
-    /// A `get` of `record` that follows a `get` of `name`.
+    /// A read of `record` that follows a `get` of `name`: a `get` of `record`, or a `get_many`
+    /// that names it. The lookup's reads of the record are of both kinds: the read of the name
+    /// and its record together (`NamePin::bound_root`, one `get_many`) and the segmented
+    /// resolver's re-read of the root by id (a `get`).
     RecordAfterName { name: Vec<u8>, record: Vec<u8> },
     /// The `scan_page` of exactly this `seg:` range prefix.
     SegRange { prefix: Vec<u8> },
@@ -119,6 +134,10 @@ enum Arm {
 
 /// One firing of a hook: `.0` runs against the inner store before the armed read answers;
 /// `.1`, if any, after the armed read has read the inner store, before its answer is returned.
+///
+/// A `get_many` is **one** read here, as it is on every store (ADR-0051): `.0` runs before it,
+/// the inner store answers all its keys from one read transaction, and `.1` runs after. No step
+/// can run between two keys of one `get_many`, because no store lets a commit land there.
 type Firing = (Step, Option<Step>);
 
 struct Hook {
@@ -142,22 +161,28 @@ struct State {
     name_seen: bool,
     fired: usize,
     log: Vec<Event>,
-    /// Every binding check the store was sent (a commit carrying preconditions and nothing
-    /// else), run or failed.
-    checks: usize,
-    /// Answer every binding check with [`CheckFailed`] instead of running it.
-    fail_checks: bool,
-    checks_failed: usize,
+    /// Every binding read the store was sent, answered or failed: a `get_many` of `bkt/a`'s
+    /// dirent and [`N`]'s record together, which is how a lookup shows what the name binds.
+    binding_reads: usize,
+    /// Answer the binding read of this number (the first is 1) and every later one with
+    /// [`CheckFailed`] instead of reading.
+    fail_binding_reads_from: Option<usize>,
+    binding_reads_failed: usize,
+    /// Every commit the store was sent that carried preconditions and nothing else: the
+    /// binding check of the lookup before `get_many` (#1246). No lookup sends one now.
+    precondition_only_commits: usize,
+    /// Every call the store was sent, by method, in order.
+    calls: Vec<&'static str>,
 }
 
-/// What the wrapper answers a binding check with when told to fail them: a store that could not
-/// run the check (a lost connection, an unknown result). It names no object.
+/// What the wrapper answers a binding read with when told to fail it: a store that could not
+/// read (a lost connection, a timeout). It names no object.
 #[derive(Debug)]
 struct CheckFailed;
 
 impl std::fmt::Display for CheckFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the store could not run the binding check")
+        f.write_str("the store could not read the binding")
     }
 }
 
@@ -178,26 +203,42 @@ impl Hooked {
         state.name_seen = false;
         state.fired = 0;
         state.log.clear();
-        state.checks = 0;
-        state.fail_checks = false;
-        state.checks_failed = 0;
+        state.binding_reads = 0;
+        state.fail_binding_reads_from = None;
+        state.binding_reads_failed = 0;
+        state.precondition_only_commits = 0;
+        state.calls.clear();
     }
 
     fn fired(&self) -> usize {
         self.state.lock().unwrap().fired
     }
 
-    /// From now until the next [`Self::arm`], answer every binding check with [`CheckFailed`].
-    fn fail_checks(&self) {
-        self.state.lock().unwrap().fail_checks = true;
+    /// From now until the next [`Self::arm`], answer the binding read numbered `first` (from 1)
+    /// and every later one with [`CheckFailed`].
+    fn fail_binding_reads_from(&self, first: usize) {
+        self.state.lock().unwrap().fail_binding_reads_from = Some(first);
     }
 
-    fn checks(&self) -> usize {
-        self.state.lock().unwrap().checks
+    fn binding_reads(&self) -> usize {
+        self.state.lock().unwrap().binding_reads
     }
 
-    fn checks_failed(&self) -> usize {
-        self.state.lock().unwrap().checks_failed
+    fn binding_reads_failed(&self) -> usize {
+        self.state.lock().unwrap().binding_reads_failed
+    }
+
+    fn precondition_only_commits(&self) -> usize {
+        self.state.lock().unwrap().precondition_only_commits
+    }
+
+    /// The calls sent since the last [`Self::arm`], by method, in order.
+    fn calls(&self) -> Vec<&'static str> {
+        self.state.lock().unwrap().calls.clone()
+    }
+
+    fn called(&self, method: &'static str) {
+        self.state.lock().unwrap().calls.push(method);
     }
 
     fn log(&self) -> Vec<Event> {
@@ -235,6 +276,7 @@ impl Hooked {
 #[async_trait::async_trait]
 impl MetadataStore for Hooked {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        self.called("get");
         let steps = self.take_steps(|arm, name_seen| match arm {
             Arm::RecordAfterName { name, record } => {
                 if key == name.as_slice() {
@@ -262,11 +304,48 @@ impl MetadataStore for Hooked {
         answer
     }
 
+    /// One read, as on every store: the hook's first step, the inner store's own `get_many`
+    /// (one redb read transaction), the hook's second step. Never the testkit's loop over
+    /// `get`, which would let a step run between two keys of one read.
     async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
-        wyrd_testkit::test_double_get_many(self, keys).await
+        self.called("get_many");
+        let binding = keys == [dirent_key(ROOT, A_KEY), inode_key(N)];
+        let steps = self.take_steps(|arm, name_seen| match arm {
+            Arm::RecordAfterName { record, .. } => keys.contains(&record.as_slice()) && *name_seen,
+            Arm::SegRange { .. } => false,
+        });
+        if let Some((before, _)) = &steps {
+            before().await;
+        }
+        if binding {
+            let mut state = self.state.lock().unwrap();
+            state.binding_reads += 1;
+            if state
+                .fail_binding_reads_from
+                .is_some_and(|first| state.binding_reads >= first)
+            {
+                state.binding_reads_failed += 1;
+                return Err(Box::new(CheckFailed));
+            }
+        }
+        let answer = self.inner.get_many(keys).await;
+        if let Some((_, Some(after))) = &steps {
+            after().await;
+        }
+        if let Ok(values) = &answer {
+            let mut state = self.state.lock().unwrap();
+            for (key, value) in keys.iter().zip(values) {
+                state.log.push(Event::Get {
+                    key: key.to_vec(),
+                    answer: value.clone(),
+                });
+            }
+        }
+        answer
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+        self.called("scan");
         self.inner.scan(prefix).await
     }
 
@@ -276,6 +355,7 @@ impl MetadataStore for Hooked {
         after: Option<&[u8]>,
         limit: usize,
     ) -> Result<ScanPage> {
+        self.called("scan_page");
         let steps = self.take_steps(|arm, _| match arm {
             Arm::SegRange { prefix: armed } => prefix == armed.as_slice(),
             Arm::RecordAfterName { .. } => false,
@@ -291,15 +371,9 @@ impl MetadataStore for Hooked {
     }
 
     async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
-        let check =
-            batch.puts.is_empty() && batch.deletes.is_empty() && !batch.preconditions.is_empty();
-        if check {
-            let mut state = self.state.lock().unwrap();
-            state.checks += 1;
-            if state.fail_checks {
-                state.checks_failed += 1;
-                return Err(Box::new(CheckFailed));
-            }
+        self.called("commit");
+        if batch.puts.is_empty() && batch.deletes.is_empty() && !batch.preconditions.is_empty() {
+            self.state.lock().unwrap().precondition_only_commits += 1;
         }
         self.inner.commit(batch).await
     }
@@ -579,8 +653,8 @@ impl World {
     }
 
     /// (E)/(F): before the record read, re-issue [`N`] to `bkt/x`; after it, re-issue it back
-    /// to a new `bkt/a` ([`A2`]). The read answers `bkt/x`'s record, and the dirent of
-    /// `bkt/a` reads back byte-equal to the first.
+    /// to a new `bkt/a` ([`A2`]). The read finds `bkt/x`'s record at the id, and the dirent of
+    /// `bkt/a` reads back byte-equal to the first on any later read.
     fn arm_reissue_twice(&self, every: bool) {
         self.arm_on_record(
             every,
@@ -1175,8 +1249,9 @@ fn assert_new_a_framing(world: &World, size: u64, etag: Option<&str>) {
     );
 }
 
-/// **(E)** HEAD: the record read answers `bkt/x`'s record, and by the time any re-read of
-/// the dirent runs, `bkt/a` binds `N` again with byte-equal dirent bytes.
+/// **(E)** HEAD: the record read finds `bkt/x`'s record at the id, and by the time any later
+/// read of the dirent runs, `bkt/a` binds `N` again with byte-equal dirent bytes. A lookup that
+/// read the record alone, and the dirent before and after it, would serve `bkt/x`.
 #[tokio::test]
 async fn head_with_the_id_reissued_twice_never_answers_for_the_other_object() {
     let world = World::flat().await;
@@ -1228,11 +1303,11 @@ async fn whole_object_get_with_the_id_reissued_twice_never_serves_the_other_obje
 }
 
 /// (E′): before the first record read, re-issue [`N`] to `bkt/x`; right after the **second**
-/// record read, re-issue it back to a new `bkt/a` ([`A2`]). A non-empty flat root is confirmed
-/// by re-reading the dirent, then the root. In that order the dirent re-read finds `bkt/a`
-/// unbound and the second record read never comes. In the other order, the root re-read sees
-/// `bkt/x`'s root unchanged, the new `bkt/a` is bound right after it, and the dirent re-read
-/// that follows reads back byte-equal: both reads agree, and `bkt/x` is served under `bkt/a`.
+/// record read, re-issue it back to a new `bkt/a` ([`A2`]). A lookup that confirms by reading
+/// the record again and the dirent after it sees `bkt/x`'s root unchanged, then the new
+/// `bkt/a`'s dirent byte-equal: both reads agree, and `bkt/x` is served under `bkt/a`. A lookup
+/// that reads the dirent and the record together never reaches a second record read here: the
+/// first finds `bkt/a` unbound.
 fn arm_reissue_back_after_the_second_record_read(world: &World) {
     world.arm_on_records(
         false,
@@ -1243,8 +1318,8 @@ fn arm_reissue_back_after_the_second_record_read(world: &World) {
     );
 }
 
-/// **(E′)** HEAD: what the confirmation's two re-reads prove depends on their order (the
-/// dirent first), so this leg fails a confirmation that re-reads the root first.
+/// **(E′)** HEAD: fails a confirmation made of separate reads that re-reads the root before
+/// the dirent.
 #[tokio::test]
 async fn head_never_answers_for_the_other_object_when_the_name_comes_back_after_the_root_reread() {
     let world = World::flat().await;
@@ -1446,6 +1521,12 @@ async fn an_empty_object_its_name_still_binds_is_served() {
         .expect("the GET of the empty bkt/a succeeds");
     world.assert_fired();
     assert_eq!(whole.as_deref(), Some(EMPTY));
+    assert_eq!(
+        world.hooked.precondition_only_commits(),
+        0,
+        "an empty object is confirmed by the read of its name and record together, never by a \
+         commit"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1486,52 +1567,69 @@ async fn whole_object_get_never_reports_an_error_about_the_object_a_reissued_id_
     assert_not_found(answer, "the whole-object GET");
 }
 
-/// (H) recreated, the hook's two firings for a GET of `bkt/a`. On `bkt/a`'s record read, before
-/// it answers, `bkt/a` is deleted and [`N`] re-issued to a damaged segmented `bkt/x`
-/// ([`delete_a_and_reissue_to_damaged_segmented_x`]), so the read answers `bkt/x`'s root.
-/// Resolving that root finds `NONCE_X`'s range empty, and the resolver re-reads [`N`]'s root to
-/// judge the anomaly: that read still answers `bkt/x`'s root, so the resolve fails with
-/// `bkt/x`'s own `SegmentAbsent`. Right after that read, `bkt/x` is removed and `bkt/a` written
-/// at [`N`] again ([`A2`]). By the time the GET weighs whose error that is, `bkt/a`'s dirent
-/// reads back byte-equal: a check of the dirent alone takes `bkt/x`'s error for `bkt/a`'s.
-fn arm_error_about_x_then_a_comes_back(world: &World) {
+/// (H) recreated: a segmented `bkt/a` whose own `seg:` rows are gone, and the hook's two firings
+/// for a GET of it. The first record read (the name and its record together) is left alone, so
+/// the GET holds `bkt/a`'s damaged root. Resolving it finds `NONCE_A`'s range empty, and the
+/// resolver re-reads [`N`]'s root to judge the anomaly: that read still answers the damaged
+/// root, so the resolve fails with that generation's own `SegmentAbsent`. Right after that read,
+/// the damaged `bkt/a` is removed and a new `bkt/a` written at [`N`] ([`A2`]). By the time the
+/// GET weighs whose error that is, `bkt/a`'s dirent reads back byte-equal: a check of the dirent
+/// alone takes the removed object's error for the new `bkt/a`'s.
+async fn damaged_a_replaced_before_its_error_is_weighed() -> World {
+    let world = World::segmented().await;
+    remove_a_seg_rows(&world).await;
     world.arm_on_records(
         false,
         [
-            (delete_a_and_reissue_to_damaged_segmented_x(world), None),
-            (noop(), Some(remove_x_and_bind_a_again(world))),
+            (noop(), None),
+            (noop(), Some(remove_a_and_bind_a_again(&world))),
         ],
     );
+    world
+}
+
+/// Remove every `seg:` row of `bkt/a`'s group: its root then names segments that are not there.
+async fn remove_a_seg_rows(world: &World) {
+    let mut batch = WriteBatch::new();
+    for (key, _) in world
+        .meta
+        .scan(&seg_range_prefix(&group(NONCE_A)))
+        .await
+        .expect("fixture: scan bkt/a's seg: rows")
+    {
+        batch = batch.delete(key);
+    }
+    commit_fixture(&world.meta, batch, "remove bkt/a's seg: rows").await;
 }
 
 /// (H) recreated, evidence that the GET ran the path the leg tests: both firings ran; the
-/// resolver judged `NONCE_X`'s range on `bkt/x`'s root, so the resolve raised `bkt/x`'s own
-/// fault (not "superseded"); a binding check was sent to weigh it; and `bkt/a` binds [`N`] with
-/// the dirent bytes it was first read with.
-async fn assert_error_about_x_weighed_with_a_bound_again(world: &World, verb: &str) {
+/// resolver judged `NONCE_A`'s range on the damaged root, so the resolve raised that
+/// generation's own fault (not "superseded"); a second read of the name and its record was sent
+/// to weigh it; and `bkt/a` binds [`N`] with the dirent bytes it was first read with.
+async fn assert_error_weighed_with_a_bound_again(world: &World, verb: &str) {
     assert!(
         world.hooked.fired() >= 2,
-        "{verb}: the hook's second firing never ran, so bkt/a never came back before the check"
+        "{verb}: the hook's second firing never ran, so bkt/a was never replaced before the check"
     );
     assert!(
-        root_read_after_range(world, NONCE_X, NONCE_X),
-        "{verb}: the resolver never judged bkt/x's empty range on bkt/x's root, so no error about \
-         bkt/x was raised and this leg did not reach the path it tests"
+        root_read_after_range(world, NONCE_A, NONCE_A),
+        "{verb}: the resolver never judged the empty range on the damaged root, so no error was \
+         raised and this leg did not reach the path it tests"
     );
     assert!(
-        world.hooked.checks() >= 1,
-        "{verb}: no binding check was sent, so the error about bkt/x was never weighed"
+        world.hooked.binding_reads() >= 2,
+        "{verb}: the name and its record were not read again, so the error was never weighed"
     );
     world.assert_dirent_reads_back_byte_equal().await;
 }
 
-/// **(H)** recreated, the streamed GET ([`arm_error_about_x_then_a_comes_back`]): `bkt/a` never
-/// bound `bkt/x`'s damaged root, and binds a readable object again before the GET checks. The
-/// GET answers for `bkt/a` (the new `bkt/a`, or not-found), never with the error about `bkt/x`.
+/// **(H)** recreated, the streamed GET ([`damaged_a_replaced_before_its_error_is_weighed`]):
+/// the error is about an object `bkt/a` no longer binds, and `bkt/a` binds a readable object by
+/// the time the GET checks. The GET answers for `bkt/a` (the new `bkt/a`, or not-found), never
+/// with the error about the removed one.
 #[tokio::test]
 async fn streamed_get_never_reports_an_error_about_the_other_object_when_the_name_comes_back() {
-    let world = World::flat().await;
-    arm_error_about_x_then_a_comes_back(&world);
+    let world = damaged_a_replaced_before_its_error_is_weighed().await;
 
     let answer = Arc::clone(&world.gateway).get_object_streaming(A_KEY).await;
 
@@ -1539,7 +1637,7 @@ async fn streamed_get_never_reports_an_error_about_the_other_object_when_the_nam
     match answer {
         Err(err) => panic!(
             "the streamed GET of bkt/a must answer for bkt/a, never fail with the error about \
-             bkt/x's damaged root: {err}"
+             the damaged object it no longer binds: {err}"
         ),
         Ok(None) => {}
         Ok(Some(read)) => {
@@ -1551,14 +1649,13 @@ async fn streamed_get_never_reports_an_error_about_the_other_object_when_the_nam
             );
         }
     }
-    assert_error_about_x_weighed_with_a_bound_again(&world, "the streamed GET").await;
+    assert_error_weighed_with_a_bound_again(&world, "the streamed GET").await;
 }
 
 /// **(H)** recreated, the whole-object GET: same interleaving, same answer.
 #[tokio::test]
 async fn whole_object_get_never_reports_an_error_about_the_other_object_when_the_name_comes_back() {
-    let world = World::flat().await;
-    arm_error_about_x_then_a_comes_back(&world);
+    let world = damaged_a_replaced_before_its_error_is_weighed().await;
 
     let answer = world.gateway.get_object(A_KEY).await;
 
@@ -1566,7 +1663,7 @@ async fn whole_object_get_never_reports_an_error_about_the_other_object_when_the
     match answer {
         Err(err) => panic!(
             "the whole-object GET of bkt/a must answer for bkt/a, never fail with the error \
-             about bkt/x's damaged root: {err}"
+             about the damaged object it no longer binds: {err}"
         ),
         Ok(None) => {}
         Ok(Some(bytes)) => assert_eq!(
@@ -1575,7 +1672,7 @@ async fn whole_object_get_never_reports_an_error_about_the_other_object_when_the
             "an answer must be the new bkt/a's bytes"
         ),
     }
-    assert_error_about_x_weighed_with_a_bound_again(&world, "the whole-object GET").await;
+    assert_error_weighed_with_a_bound_again(&world, "the whole-object GET").await;
 }
 
 /// **(H)** The PUT: before its read of `bkt/a`'s record answers, `bkt/a` is deleted and its id
@@ -1653,6 +1750,21 @@ fn remove_x_and_bind_a_again(world: &World) -> Step {
     ])
 }
 
+/// The step that removes `bkt/a` (its dirent and the record at [`N`]) and writes a new `bkt/a`
+/// at [`N`] ([`A2`], [`ETAG_A2`]): its dirent reads back byte-equal to the one the fixture wrote
+/// first, although the object behind it is another.
+fn remove_a_and_bind_a_again(world: &World) -> Step {
+    seq([
+        world.raw(
+            WriteBatch::new()
+                .delete(dirent_key(ROOT, A_KEY))
+                .delete(inode_key(N)),
+            "remove bkt/a",
+        ),
+        world.bind_at_n(A_KEY, A2, ETAG_A2),
+    ])
+}
+
 /// **(H′)** The PUT: before its read of `bkt/a`'s record answers, `bkt/a` is deleted, so the id
 /// it read holds no record. That is not a dangling entry under `bkt/a` (the entry is gone too):
 /// the PUT loses as the `Conflict` its dirent pin makes it, and its retry reads the name again.
@@ -1677,8 +1789,9 @@ async fn a_put_whose_name_is_deleted_under_it_loses_as_a_conflict_not_a_dangling
 /// (H′) recreated: `change` builds the hook's two steps. Before the PUT's read of [`N`]
 /// answers, the first leaves something at [`N`] that `bkt/a` does not bind; after the read,
 /// the second binds `bkt/a` to [`N`] again with a new record ([`A2`]). `bkt/a`'s dirent then
-/// reads back byte-equal to the one the PUT read, so a check of the dirent alone takes what the
-/// PUT found to be `bkt/a`'s.
+/// reads back byte-equal to the one the PUT read, so a check of the dirent alone, made after
+/// the read, takes what the PUT found to be `bkt/a`'s. The PUT reads the dirent and the record
+/// together, so it sees `bkt/a` unbound in the same read that makes the finding.
 async fn put_over_a_finding_the_name_never_bound(
     change: impl FnOnce(&World) -> (Step, Step),
     found: &str,
@@ -1706,9 +1819,14 @@ async fn put_over_a_finding_the_name_never_bound(
         "the lost PUT must leave the new bkt/a's record as written"
     );
     assert!(
-        world.hooked.checks() >= 1,
-        "the PUT sent no binding check: it never weighed whose finding {found} was, so this leg \
-         did not reach the path it tests"
+        world.hooked.binding_reads() >= 1,
+        "the PUT never read bkt/a's name and record together: it never weighed whose finding \
+         {found} was, so this leg did not reach the path it tests"
+    );
+    assert_eq!(
+        world.hooked.precondition_only_commits(),
+        0,
+        "the finding is weighed by the read that made it, never by a commit"
     );
 }
 
@@ -1824,16 +1942,7 @@ async fn a_put_reports_a_missing_or_undecodable_record_its_name_binds() {
 #[tokio::test]
 async fn a_get_reports_an_error_about_the_object_its_name_binds() {
     let world = World::segmented().await;
-    let mut batch = WriteBatch::new();
-    for (key, _) in world
-        .meta
-        .scan(&seg_range_prefix(&group(NONCE_A)))
-        .await
-        .expect("fixture: scan bkt/a's seg: rows")
-    {
-        batch = batch.delete(key);
-    }
-    commit_fixture(&world.meta, batch, "remove bkt/a's seg: rows").await;
+    remove_a_seg_rows(&world).await;
     world.arm_on_record(false, noop(), None);
 
     let answer = Arc::clone(&world.gateway).get_object_streaming(A_KEY).await;
@@ -1867,7 +1976,7 @@ async fn a_bound_root_that_will_not_decode() -> World {
 /// (H) control over a root that will not decode: the read of `bkt/a` reports the fault as the
 /// root's own, typed ([`ChunkMapError::RootRecordUndecodable`]): never not-found, never served,
 /// and never the decoder's raw error, which a maintenance pass would read as a store outage.
-/// The fault was weighed before it was reported: a binding check was sent.
+/// The fault was read together with the name that binds it, and no commit was spent on it.
 fn assert_undecodable_root_reported<T>(world: &World, answer: Result<Option<T>>, verb: &str) {
     world.assert_fired();
     match answer {
@@ -1885,8 +1994,14 @@ fn assert_undecodable_root_reported<T>(world: &World, answer: Result<Option<T>>,
         ),
     }
     assert!(
-        world.hooked.checks() >= 1,
-        "{verb}: no binding check was sent: the fault was reported without being weighed"
+        world.hooked.binding_reads() >= 1,
+        "{verb}: the name and its record were never read together: the fault was reported \
+         without being weighed"
+    );
+    assert_eq!(
+        world.hooked.precondition_only_commits(),
+        0,
+        "{verb}: the fault is weighed by the read that found it, never by a commit"
     );
 }
 
@@ -1964,62 +2079,114 @@ async fn a_put_reports_a_refusal_to_retire_the_object_its_name_binds() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// (I) a binding check that fails
+// (I) a binding read that fails
 // ---------------------------------------------------------------------------------------------
 
-/// (I): the answer must be the failed check itself ([`CheckFailed`]), never the finding the
-/// check was asked to confirm nor anything naming `bkt/x`, and the check must have been reached.
+/// (I): the answer must be the failed read itself ([`CheckFailed`]), never the finding it was
+/// asked to confirm (an error naming a segment group), and the failing read must have been
+/// reached.
 fn assert_check_failure_reported<T>(world: &World, answer: Result<T>, verb: &str) {
     let Err(err) = answer else {
-        panic!("{verb} of bkt/a answered although its binding check failed");
+        panic!("{verb} of bkt/a answered although its binding read failed");
     };
-    assert!(
-        !err.to_string().contains(NONCE_X),
-        "{verb} of bkt/a reported an error about bkt/x: {err}"
-    );
+    for nonce in [NONCE_A, NONCE_X] {
+        assert!(
+            !err.to_string().contains(nonce),
+            "{verb} of bkt/a reported the finding it could not confirm: {err}"
+        );
+    }
     assert!(
         err.downcast_ref::<CheckFailed>().is_some(),
-        "{verb} of bkt/a must report the check that failed, not what it could not confirm: {err}"
+        "{verb} of bkt/a must report the read that failed, not what it could not confirm: {err}"
     );
     assert!(
-        world.hooked.checks_failed() >= 1,
-        "{verb} never ran a binding check: this leg did not reach the path it tests"
+        world.hooked.binding_reads_failed() >= 1,
+        "{verb} never reached the failing binding read: this leg did not reach the path it tests"
     );
 }
 
-/// **(I)** The streamed GET: as in (H), the id now holds a damaged segmented `bkt/x`, whose
-/// resolve fails with an error naming `bkt/x`'s group, and the check that would show whether
-/// `bkt/a` binds it fails. That error is not known to be `bkt/a`'s: the GET reports the failed
-/// check, never the error about `bkt/x`.
+/// **(I)** The streamed GET: `bkt/a` is a segmented generation whose `seg:` rows are gone, so
+/// resolving it fails with an error naming its group, and the read that would show whether
+/// `bkt/a` still binds that generation fails. The error is then not known to be `bkt/a`'s: the
+/// GET reports the failed read, never the error it could not confirm. With the read answered,
+/// the same GET reports the error
+/// ([`a_get_reports_an_error_about_the_object_its_name_binds`]).
 #[tokio::test]
-async fn streamed_get_whose_binding_check_fails_never_reports_the_other_objects_error() {
-    let world = World::flat().await;
-    world.arm_on_record(
-        false,
-        delete_a_and_reissue_to_damaged_segmented_x(&world),
-        None,
-    );
-    world.hooked.fail_checks();
+async fn streamed_get_whose_binding_check_fails_never_reports_the_error_it_could_not_confirm() {
+    let world = World::segmented().await;
+    remove_a_seg_rows(&world).await;
+    world.arm_on_record(false, noop(), None);
+    world.hooked.fail_binding_reads_from(2);
 
     let answer = Arc::clone(&world.gateway).get_object_streaming(A_KEY).await;
 
     world.assert_fired();
+    assert!(
+        root_read_after_range(&world, NONCE_A, NONCE_A),
+        "the resolver never judged the empty range on bkt/a's root, so no error was raised"
+    );
     assert_check_failure_reported(&world, answer, "the streamed GET");
 }
 
-/// **(I)** The PUT: as in (H), the id now holds a segmented `bkt/x` the overwrite refuses to
-/// retire, and the check that would show whether `bkt/a` binds it fails. The refusal is not
-/// known to be `bkt/a`'s: the PUT reports the failed check, and `bkt/x` is untouched.
+/// **(I)** The PUT: `bkt/a` is a segmented generation the overwrite refuses to retire, and the
+/// read that would show whether `bkt/a` still binds it fails. The refusal is then not known to
+/// be `bkt/a`'s: the PUT reports the failed read, and the record is untouched. With the read
+/// answered, the same PUT reports the refusal
+/// ([`a_put_reports_a_refusal_to_retire_the_object_its_name_binds`]).
 #[tokio::test]
-async fn a_put_whose_binding_check_fails_never_reports_a_refusal_about_the_other_object() {
-    let world = World::flat().await;
-    world.arm_on_record(false, delete_a_and_reissue_to_segmented_x(&world), None);
-    world.hooked.fail_checks();
+async fn a_put_whose_binding_check_fails_never_reports_the_refusal_it_could_not_confirm() {
+    let world = World::segmented().await;
+    let before = world
+        .meta
+        .get(&inode_key(N))
+        .await
+        .expect("fixture: read N")
+        .expect("fixture: N holds bkt/a");
+    world.arm_on_record(false, noop(), None);
+    world.hooked.fail_binding_reads_from(2);
 
     let put = world.gateway.put_object(A_KEY, C).await;
 
     world.assert_fired();
     assert_check_failure_reported(&world, put, "the PUT");
+    assert_eq!(
+        world.meta.get(&inode_key(N)).await.expect("read N"),
+        Some(before),
+        "the PUT must leave bkt/a's record as it was"
+    );
+}
+
+/// **(I)** The PUT, moved: `bkt/a` is a segmented generation the overwrite refuses to retire.
+/// After the PUT has read it, and before the PUT weighs the refusal, `bkt/a` is deleted and
+/// [`N`] re-issued to a segmented `bkt/x`. The refusal was about a generation `bkt/a` no longer
+/// binds: the PUT loses as the `Conflict` its pins would have made it, never with that refusal,
+/// and `bkt/x` is untouched.
+#[tokio::test]
+async fn a_put_never_reports_a_refusal_about_a_generation_its_name_stopped_binding() {
+    let world = World::segmented().await;
+    world.arm_on_records(
+        false,
+        [
+            (noop(), None),
+            (delete_a_and_reissue_to_segmented_x(&world), None),
+        ],
+    );
+
+    let put = world.gateway.put_object(A_KEY, C).await;
+
+    assert!(
+        world.hooked.fired() >= 2,
+        "the PUT never read the name and its record a second time: the refusal was not weighed"
+    );
+    match put {
+        Ok(()) => panic!("the PUT of bkt/a committed over the id bkt/x now holds"),
+        Err(err) => assert_eq!(
+            err.downcast_ref::<GatewayError>(),
+            Some(&GatewayError::Conflict),
+            "the refusal was about a generation bkt/a no longer binds: the PUT must lose as a \
+             Conflict, not report it: {err}"
+        ),
+    }
     let root: InodeRecord = decode(
         &world
             .meta
@@ -2036,17 +2203,73 @@ async fn a_put_whose_binding_check_fails_never_reports_a_refusal_about_the_other
     );
 }
 
-/// **(I)** The PUT: as in (H′), `bkt/a` is deleted before the PUT's record read, so the read finds
-/// no record, and the check that would show whether `bkt/a` binds an id holding nothing fails.
-/// The PUT reports the failed check, never a dangling entry.
+/// **(I)** The PUT: `bkt/a` is deleted before the PUT's read of its name and record, and that
+/// read fails. The PUT reports the failed read, never a dangling entry it did not see.
 #[tokio::test]
 async fn a_put_whose_binding_check_fails_never_reports_a_missing_record_as_a_dangling_entry() {
     let world = World::flat().await;
     world.arm_on_record(false, unlink_a(&world), None);
-    world.hooked.fail_checks();
+    world.hooked.fail_binding_reads_from(1);
 
     let put = world.gateway.put_object(A_KEY, C).await;
 
     world.assert_fired();
     assert_check_failure_reported(&world, put, "the PUT");
+}
+
+// ---------------------------------------------------------------------------------------------
+// (J) the store calls one lookup makes
+// ---------------------------------------------------------------------------------------------
+
+/// The calls one lookup of `bkt/a` sends the store, with nothing racing it.
+async fn calls_of_a_lookup(world: &World, record_only: bool) -> Vec<&'static str> {
+    world.arm_on_record(false, noop(), None);
+    if record_only {
+        metadata::resolve_named_record(&world.hooked, ROOT, A_KEY)
+            .await
+            .expect("the lookup succeeds")
+            .expect("bkt/a is bound");
+    } else {
+        metadata::resolve_named_chunk_map(&world.hooked, ROOT, A_KEY)
+            .await
+            .expect("the lookup succeeds")
+            .expect("bkt/a is bound");
+    }
+    world.assert_fired();
+    world.hooked.calls()
+}
+
+/// **(J)** What a lookup by name costs (#1346). The name's entry is read, then the entry and
+/// the record together; that second read is the confirmation for every answer taken from the
+/// record alone, an empty object's included, which used to cost a commit. A segmented map is
+/// read after it (its range, and the resolver's own re-read of the root), so the entry and the
+/// record are read together once more. No lookup commits.
+#[tokio::test]
+async fn a_lookup_by_name_reads_the_name_then_the_name_and_its_record_together() {
+    const TOGETHER: [&str; 2] = ["get", "get_many"];
+    for (world, shape) in [
+        (World::flat().await, "a flat object"),
+        (World::flat_of(EMPTY).await, "an empty object"),
+    ] {
+        for record_only in [true, false] {
+            assert_eq!(
+                calls_of_a_lookup(&world, record_only).await,
+                TOGETHER,
+                "{shape} (record only: {record_only})"
+            );
+        }
+    }
+
+    let world = World::segmented().await;
+    assert_eq!(
+        calls_of_a_lookup(&world, true).await,
+        TOGETHER,
+        "a segmented object's record is its root: HEAD reads nothing past it"
+    );
+    assert_eq!(
+        calls_of_a_lookup(&world, false).await,
+        ["get", "get_many", "scan_page", "get", "get_many"],
+        "a segmented map: the range, the resolver's re-read of the root, then the name and the \
+         record together again"
+    );
 }

@@ -558,7 +558,7 @@ pub async fn commit_chunk_map_superseding_leased(
 /// [`ChunkMapError::SegmentedMapUnsupported`], [`UnstampedOverwrite`]), and any error met while
 /// the batch is built, are judged on `prior` before anything is committed, and `prior` was read
 /// by id. So such an error is reported only once the name's dirent and `prior` are shown to hold
-/// together ([`NamePin::binds`]). If either has moved, the error was about an object the name
+/// together, at one instant ([`NamePin::still_binds`]). If either has moved, the error was about an object the name
 /// no longer binds, and the commit could only have lost its pins: it answers that `Conflict`,
 /// with nothing written, and the caller's retry reads the name again. If that check fails, its
 /// own error is returned, never the refusal it could not confirm. An error from the commit
@@ -594,7 +594,7 @@ pub async fn commit_named_chunk_map_superseding_leased(
         Ok(None) => Ok(CommitOutcome::Conflict),
         // A check that fails reports itself (`?`), never the refusal it could not confirm.
         Err(refusal) => {
-            if name.binds(store, Some(&encode(prior))).await? {
+            if name.still_binds(store, &encode(prior)).await? {
                 Err(refusal)
             } else {
                 Ok(CommitOutcome::Conflict)
