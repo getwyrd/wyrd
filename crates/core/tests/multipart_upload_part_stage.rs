@@ -813,6 +813,10 @@ impl MetadataStore for Scripted {
         found
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> StoreResult<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> StoreResult<Vec<(Vec<u8>, Bytes)>> {
         let found = self.inner.scan(prefix).await;
         if self.on_read(prefix).await {

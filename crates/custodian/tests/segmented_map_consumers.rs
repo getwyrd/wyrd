@@ -92,6 +92,10 @@ impl MetadataStore for MemMeta {
         Ok(self.kv.lock().unwrap().get(key).cloned())
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         Ok(self
             .kv
@@ -200,6 +204,10 @@ impl MetadataStore for PoisonedMeta {
         self.inner.get(key).await
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         self.inner.scan(prefix).await
     }
@@ -266,6 +274,10 @@ impl MetadataStore for RewrittenRoot {
             }
         }
         self.inner.get(key).await
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {

@@ -19,9 +19,9 @@
 
 use bytes::Bytes;
 use wyrd_traits::{
-    classify, BoxError, CommitOutcome, CommitUnknownResult, ErrorClass, MetadataStore,
-    OversizedValue, ScanCapExceeded, ScanPage, ValueCeilingExceeded, WriteBatch, ZeroPageLimit,
-    MAX_VALUE_BYTES,
+    classify, BoxError, CommitOutcome, CommitUnknownResult, ErrorClass, GetManyCapExceeded,
+    MetadataStore, OversizedValue, ScanCapExceeded, ScanPage, ValueCeilingExceeded, WriteBatch,
+    ZeroPageLimit, GET_MANY_CAP, MAX_VALUE_BYTES,
 };
 
 /// `commit` lands every put atomically and `get` reads them back; a missing key
@@ -1734,11 +1734,33 @@ async fn assert_refused_on_write(
     );
 }
 
+/// A [`MetadataStore::get_many`] that asks for the oversized `key` beside the `healthy` ones: the
+/// refusal names it once, carries each healthy row once, and has no cursor. A key asked twice and
+/// an absent key change none of that.
+async fn assert_refused_get_many(
+    store: &impl MetadataStore,
+    key: &[u8],
+    healthy: &[(Vec<u8>, Bytes)],
+) {
+    let mut asked: Vec<&[u8]> = healthy.iter().map(|(key, _)| key.as_slice()).collect();
+    asked.insert(1, key);
+    asked.extend([key, healthy[0].0.as_slice(), b"ceiling:absent".as_slice()]);
+    let refusal = refusal_of(store.get_many(&asked).await, key, "get_many");
+    assert_eq!(refusal.next, None, "a get_many has no cursor");
+    let mut rows = refusal.admissible;
+    rows.sort();
+    assert_pairs_eq(
+        &rows,
+        healthy,
+        "a get_many carries the rows beside a refused one",
+    );
+}
+
 /// **Clause 6 — no read returns a value longer than [`MAX_VALUE_BYTES`]**, and a healthy key
 /// beside one is still delivered exactly once.
 ///
 /// An oversized value is committed between healthy rows. A store that takes it must refuse it on
-/// every read: `get`, `scan` and `scan_page` each answer with the typed error naming that key. The
+/// every read: `get`, `get_many`, `scan` and `scan_page` each answer with the typed error naming that key. The
 /// `scan` carries every healthy row beside it, in key order. A page carries its own, and the page
 /// rules hold over the two merged, so a walk resumed from a refused page's own cursor loses nothing,
 /// whether one page had room for every row or not. A store that refuses the value on write instead
@@ -1780,6 +1802,7 @@ pub async fn contract_reads_refuse_an_oversized_value(store: &impl MetadataStore
             assert_eq!(refusal.next, None, "a get has no cursor");
 
             assert_refused_scan(store, PREFIX, &key, &healthy, "a scan").await;
+            assert_refused_get_many(store, &key, &healthy).await;
 
             // The four rows, the oversized one included, need two pages at the least, may just fill
             // one, and may leave room in it.
@@ -1811,6 +1834,10 @@ pub async fn contract_reads_refuse_an_oversized_value(store: &impl MetadataStore
     // Compared here and not in an `assert_eq!`, whose message would print the value.
     let whole = "a value of exactly the ceiling must come back byte for byte from";
     assert!(read.as_ref() == Some(&exact), "{whole} get");
+    let many = store.get_many(&[&key]).await.unwrap_or_else(|fault| {
+        panic!("get_many must return a value of exactly {MAX_VALUE_BYTES} bytes; got: {fault}")
+    });
+    assert!(many == [Some(exact.clone())], "{whole} get_many");
     let mut rows = healthy;
     rows.insert(1, (key, exact));
     let mut scanned = store.scan(PREFIX).await.unwrap();
@@ -1886,6 +1913,252 @@ pub async fn contract_scan_cap_counts_an_oversized_row(store: &impl MetadataStor
     assert_walk_past(store, PREFIX, usize::MAX, cap, &key, &healthy).await;
 }
 
+// ---- `get_many`: several keys at one read version (ADR-0051) ----
+
+/// Give the executor one turn, whichever executor it is: `Pending` once, with the waker
+/// already called.
+///
+/// [`contract_get_many_is_one_cut`] needs its writer and its reader to take turns, and it
+/// cannot name a runtime to yield to: a driver runs this suite under `pollster`, `tokio` or
+/// the simulator.
+fn yield_once() -> impl core::future::Future<Output = ()> {
+    let mut yielded = false;
+    core::future::poll_fn(move |cx| {
+        if yielded {
+            return core::task::Poll::Ready(());
+        }
+        yielded = true;
+        cx.waker().wake_by_ref();
+        core::task::Poll::Pending
+    })
+}
+
+/// `get_many` clause 1: the answer is **positional**. It has one entry for each key asked,
+/// in the order asked; an absent key is `None` at its own position, never left out; a key
+/// asked twice is answered twice; and an empty request answers an empty `Vec`.
+///
+/// The request is deliberately not in key order and names the same key at two positions
+/// with an absent key between present ones. That is the shape that tells a positional
+/// answer from the two answers a backend's native multi-read tends to give instead: the
+/// pairs it found, in the store's order (what TiKV's `batch_get` returns), or one entry for
+/// each distinct key.
+pub async fn contract_get_many_is_positional(store: &impl MetadataStore) {
+    store
+        .commit(
+            WriteBatch::new()
+                .put(b"many:a".to_vec(), "va")
+                .put(b"many:c".to_vec(), "vc"),
+        )
+        .await
+        .unwrap();
+
+    let asked: [&[u8]; 5] = [b"many:c", b"many:b", b"many:a", b"many:c", b"many:zz"];
+    let answered = store.get_many(&asked).await.unwrap();
+    let expected: Vec<Option<Bytes>> = vec![
+        Some(Bytes::from_static(b"vc")),
+        None,
+        Some(Bytes::from_static(b"va")),
+        Some(Bytes::from_static(b"vc")),
+        None,
+    ];
+    assert_eq!(
+        answered, expected,
+        "get_many must answer one entry per key asked, in the order asked: an absent key \
+         is `None` at its own position and a key asked twice is answered twice. A shorter \
+         or reordered answer makes a caller pair values with the wrong keys"
+    );
+
+    assert_eq!(
+        store.get_many(&[]).await.unwrap(),
+        Vec::<Option<Bytes>>::new(),
+        "an empty request answers an empty Vec, not an error"
+    );
+}
+
+/// `get_many` clause 3: the answer is **current**. Nothing committed before the call is
+/// missed, across a sequence of overwrites and a delete, for every key of the request.
+///
+/// The multi-key form of [`contract_read_after_commit`], and it has to be its own clause: a
+/// backend may serve `get_many` from a different path than `get` (a cached batch read, a
+/// follower snapshot), so `get` being current says nothing about it.
+pub async fn contract_get_many_reads_after_commit(store: &impl MetadataStore) {
+    let left = b"many-current:left".to_vec();
+    let right = b"many-current:right".to_vec();
+    let asked: [&[u8]; 2] = [&left, &right];
+
+    assert_eq!(
+        store.get_many(&asked).await.unwrap(),
+        vec![None, None],
+        "nothing is stored yet"
+    );
+    for i in 1..=4u8 {
+        let (l, r) = (format!("l{i}"), format!("r{i}"));
+        let outcome = store
+            .commit(
+                WriteBatch::new()
+                    .put(left.clone(), l.clone())
+                    .put(right.clone(), r.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, CommitOutcome::Committed, "overwrite {i} commits");
+        assert_eq!(
+            store.get_many(&asked).await.unwrap(),
+            vec![Some(Bytes::from(l)), Some(Bytes::from(r))],
+            "get_many after commit {i} must observe THAT commit's writes on both keys, \
+             not an earlier commit's (current as of the call, contract clause 4)"
+        );
+    }
+    store
+        .commit(WriteBatch::new().delete(left.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_many(&asked).await.unwrap(),
+        vec![None, Some(Bytes::from_static(b"r4"))],
+        "a committed delete is current too: the deleted key reads `None`, its neighbour \
+         its last value"
+    );
+}
+
+/// How many times the token changes key in [`contract_get_many_is_one_cut`], and how many
+/// times the reader looks.
+const ONE_CUT_ROUNDS: usize = 48;
+
+/// `get_many` clause 2: the answer is **one cut**. A binding that a single commit moves
+/// from one key to the other is found at exactly one of them, never both and never
+/// neither, while the moves and the reads overlap.
+///
+/// A writer moves one token back and forth between two keys, each move one atomic batch
+/// (`delete` here, `put` there). A reader asks for both keys in one `get_many`, over and
+/// over. At every committed instant the token is at exactly one key, so one cut shows
+/// exactly one. A `get_many` that reads its keys at two instants can read the first key
+/// before a move and the second after it, and then sees the token twice or not at all.
+///
+/// The two take turns through [`yield_once`], so the interleaving does not depend on the
+/// store's own futures suspending. A store whose `get_many` never suspends (redb: one read
+/// transaction, no `await`) cannot be interleaved inside a read and passes on that ground
+/// alone, as it passes [`contract_scan_is_consistent_cut`]. The clause bites on a store
+/// that suspends between two keys, which is every networked one, and its teeth are shown
+/// against such a store in `tests/get_many_demonstrated_red.rs`.
+pub async fn contract_get_many_is_one_cut(store: &impl MetadataStore) {
+    let here = b"cut-many:here".to_vec();
+    let there = b"cut-many:there".to_vec();
+    let token = Bytes::from_static(b"token");
+    store
+        .commit(WriteBatch::new().put(here.clone(), token.clone()))
+        .await
+        .unwrap();
+
+    let writer = async {
+        for round in 0..ONE_CUT_ROUNDS {
+            let (from, to) = if round % 2 == 0 {
+                (&here, &there)
+            } else {
+                (&there, &here)
+            };
+            // Conditional on the token being where this writer left it, so a move that
+            // did not land is a `Conflict` here and not a silently lost token.
+            let moved = store
+                .commit(
+                    WriteBatch::new()
+                        .require(from.clone(), token.clone())
+                        .delete(from.clone())
+                        .put(to.clone(), token.clone()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                moved,
+                CommitOutcome::Committed,
+                "the only writer moves the token it placed: move {round} must commit"
+            );
+            yield_once().await;
+        }
+    };
+    let reader = async {
+        let asked: [&[u8]; 2] = [&here, &there];
+        for look in 0..ONE_CUT_ROUNDS {
+            let seen = store.get_many(&asked).await.unwrap();
+            let holders = seen.iter().flatten().count();
+            assert_eq!(
+                holders, 1,
+                "one get_many must see the moving token at exactly one key (look {look} \
+                 saw it at {holders}: {seen:?}). Both means the first key was read before \
+                 a move and the second after it; neither means the reverse. Either way the \
+                 two entries are from two instants, not one cut"
+            );
+            assert!(
+                seen.iter().flatten().all(|value| *value == token),
+                "the value seen is the token itself"
+            );
+            yield_once().await;
+        }
+    };
+    futures_util::future::join(writer, reader).await;
+}
+
+/// `get_many` clause 4: a request is **bounded and never truncated**. Exactly
+/// [`GET_MANY_CAP`] keys are answered in full; one more is refused with
+/// [`GetManyCapExceeded`], and is never answered with a shorter `Vec`.
+///
+/// The one present key is asked for **last**, at the position a clamp or an off-by-one
+/// would cut: an answer of the right length with the wrong tail fails here too.
+pub async fn contract_get_many_refuses_past_the_cap(store: &impl MetadataStore) {
+    let present = b"cap-many:present".to_vec();
+    store
+        .commit(WriteBatch::new().put(present.clone(), "v"))
+        .await
+        .unwrap();
+
+    let absent: Vec<Vec<u8>> = (0..GET_MANY_CAP)
+        .map(|i| format!("cap-many:absent:{i:04}").into_bytes())
+        .collect();
+
+    // Exactly the cap: `GET_MANY_CAP - 1` absent keys, then the present one.
+    let mut at_cap: Vec<&[u8]> = absent[..GET_MANY_CAP - 1]
+        .iter()
+        .map(Vec::as_slice)
+        .collect();
+    at_cap.push(&present);
+    let answered = store.get_many(&at_cap).await.unwrap();
+    assert_eq!(
+        answered.len(),
+        GET_MANY_CAP,
+        "a request of exactly the cap is answered in full, one entry per key"
+    );
+    assert_eq!(
+        answered.last().unwrap().as_deref(),
+        Some(b"v".as_slice()),
+        "the last key asked is answered at the last position"
+    );
+    assert!(
+        answered[..GET_MANY_CAP - 1].iter().all(Option::is_none),
+        "every absent key is `None` at its own position"
+    );
+
+    // One past the cap: all the absent keys, then the present one.
+    let mut over: Vec<&[u8]> = absent.iter().map(Vec::as_slice).collect();
+    over.push(&present);
+    match store.get_many(&over).await {
+        Ok(answered) => panic!(
+            "a get_many over the cap must be refused, never clamped: {} keys were asked \
+             and {} entries came back as `Ok`, which reports the keys left out as absent",
+            over.len(),
+            answered.len()
+        ),
+        Err(refused) => assert_eq!(
+            refused.downcast_ref::<GetManyCapExceeded>(),
+            Some(&GetManyCapExceeded {
+                asked: GET_MANY_CAP + 1,
+                cap: GET_MANY_CAP,
+            }),
+            "the refusal is the seam's typed error, naming what was asked and the cap: \
+             got {refused}"
+        ),
+    }
+}
+
 /// Drive **every** contract in this suite against a fresh store per clause.
 ///
 /// A backend runs the whole contract by calling this ONE function, so there is no
@@ -1922,6 +2195,10 @@ where
     contract_scan_page_no_skip_for_stable_keys(&make_store("scan_page_no_skip").await).await;
     contract_scan_page_limit_bounds_the_page(&make_store("scan_page_limit").await).await;
     contract_reads_refuse_an_oversized_value(&make_store("value_ceiling").await).await;
+    contract_get_many_is_positional(&make_store("get_many_positional").await).await;
+    contract_get_many_reads_after_commit(&make_store("get_many_current").await).await;
+    contract_get_many_is_one_cut(&make_store("get_many_one_cut").await).await;
+    contract_get_many_refuses_past_the_cap(&make_store("get_many_cap").await).await;
 }
 
 /// Drive every clause that needs a store whose per-scan **cap** the driver has
@@ -2284,6 +2561,10 @@ mod calibration_tests {
     impl MetadataStore for Recorder {
         async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
             Ok(self.kv.lock().unwrap().get(key).cloned())
+        }
+
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
         }
 
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {

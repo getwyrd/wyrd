@@ -50,8 +50,8 @@ use redb::{
     StorageError, TableDefinition, TableError,
 };
 use wyrd_traits::{
-    admit_value, page_is_full, page_limit, page_start, BoxError, CommitOutcome, MetadataStore,
-    PageStart, ReadRows, Result, ScanPage, WriteBatch,
+    admit_many, admit_value, get_many_admits, page_is_full, page_limit, page_start, BoxError,
+    CommitOutcome, ManyValues, MetadataStore, PageStart, ReadRows, Result, ScanPage, WriteBatch,
 };
 
 /// The shared per-`scan` ceiling and its fail-loud error, re-exported from the
@@ -213,6 +213,25 @@ impl MetadataStore for RedbMetadataStore {
             .map(|v| admit_value(key, v.value(), Bytes::copy_from_slice))
             .transpose()?;
         Ok(value)
+    }
+
+    /// Every key read inside **one** read transaction. A redb read transaction is a snapshot
+    /// of the database as of the instant it began, so the answer is one cut however many
+    /// write transactions commit while it is read (ADR-0051).
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<ManyValues> {
+        get_many_admits(keys.len())?;
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(TABLE)?;
+        let mut found = Vec::with_capacity(keys.len());
+        for key in keys {
+            found.push(table.get(*key)?);
+        }
+        // Weighed while the guards still borrow redb's pages: an oversized value is never copied.
+        admit_many(
+            keys,
+            found.iter().map(|guard| guard.as_ref().map(|v| v.value())),
+            Bytes::copy_from_slice,
+        )
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {

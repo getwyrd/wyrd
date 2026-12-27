@@ -575,6 +575,10 @@ impl MetadataStore for Store {
         Ok(value)
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> StoreResult<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> StoreResult<Vec<(Vec<u8>, Bytes)>> {
         let rows = self.inner.scan(prefix).await?;
         for (key, _) in &rows {
@@ -5480,6 +5484,10 @@ struct StoppedAfterBegin {
 impl MetadataStore for StoppedAfterBegin {
     async fn get(&self, key: &[u8]) -> StoreResult<Option<Bytes>> {
         self.inner.get(key).await
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> StoreResult<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> StoreResult<Vec<(Vec<u8>, Bytes)>> {

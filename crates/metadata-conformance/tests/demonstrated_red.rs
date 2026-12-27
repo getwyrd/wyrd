@@ -63,6 +63,10 @@ impl MetadataStore for StaleCacheStore {
         Ok(self.truth.lock().unwrap().get(key).cloned())
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         let truth = self.truth.lock().unwrap();
         Ok(truth
@@ -151,6 +155,10 @@ impl MetadataStore for IgnoresRequireOnDeleteStore {
         Ok(self.truth.lock().unwrap().get(key).cloned())
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         let truth = self.truth.lock().unwrap();
         Ok(truth
@@ -233,6 +241,10 @@ struct LeakyScanIndexStore {
 impl MetadataStore for LeakyScanIndexStore {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         Ok(self.truth.lock().unwrap().get(key).cloned())
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -358,6 +370,10 @@ impl MetadataStore for RaceConflatingStore {
         Ok(self.truth.lock().unwrap().get(key).cloned())
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         let truth = self.truth.lock().unwrap();
         Ok(truth
@@ -469,6 +485,10 @@ impl MetadataStore for LyingCommitStore {
         Ok(self.truth.lock().unwrap().get(key).cloned())
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         let truth = self.truth.lock().unwrap();
         Ok(truth
@@ -573,6 +593,8 @@ enum Fault {
     ScanReturnsIt,
     /// `get` and scans refuse the value, but a page returns it.
     PageReturnsIt,
+    /// `get` refuses the value, but a `get_many` returns it.
+    ManyReturnsIt,
     /// `get` and scans refuse the value, but a page leaves the row out and says nothing.
     PageLeavesItOut,
     /// An oversized commit is answered with an unknown result, and never seen to land.
@@ -600,11 +622,12 @@ enum Fault {
 }
 
 /// What a store may not do.
-const MISTAKES: [Fault; 16] = [
+const MISTAKES: [Fault; 17] = [
     Fault::Returned,
     Fault::LeftOut,
     Fault::ScanReturnsIt,
     Fault::PageReturnsIt,
+    Fault::ManyReturnsIt,
     Fault::PageLeavesItOut,
     Fault::UnknownOnWrite,
     Fault::TransientOnWrite,
@@ -705,6 +728,22 @@ impl MetadataStore for CeilingStore {
         let row = found.map(|value| (key.to_vec(), value));
         let (rows, _) = self.answer(row.into_iter().collect(), None)?;
         Ok(rows.into_iter().next().map(|(_, value)| value))
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_traits::get_many_admits(keys.len())?;
+        // One lock for every key, so the answer is one cut.
+        let found: BTreeMap<Vec<u8>, Bytes> = {
+            let truth = self.truth.lock().unwrap();
+            keys.iter()
+                .filter_map(|key| truth.get_key_value(*key))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        };
+        if self.fault != Fault::ManyReturnsIt {
+            self.answer(found.clone().into_iter().collect(), None)?;
+        }
+        Ok(keys.iter().map(|key| found.get(*key).cloned()).collect())
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<Row>> {
@@ -911,6 +950,12 @@ fn a_store_that_leaves_an_oversized_row_out_fails_the_ceiling_clause() {
 #[should_panic(expected = "a scan met a value past the ceiling")]
 fn a_store_whose_scan_alone_returns_an_oversized_value_fails_the_ceiling_clause() {
     run_the_ceiling_clause(Fault::ScanReturnsIt);
+}
+
+#[test]
+#[should_panic(expected = "get_many met a value past the ceiling")]
+fn a_store_whose_get_many_alone_returns_an_oversized_value_fails_the_ceiling_clause() {
+    run_the_ceiling_clause(Fault::ManyReturnsIt);
 }
 
 #[test]

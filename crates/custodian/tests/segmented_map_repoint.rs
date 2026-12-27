@@ -142,6 +142,10 @@ impl MetadataStore for MemMeta {
         Ok(self.kv.lock().unwrap().get(key).cloned())
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         let kv = self.kv.lock().unwrap();
         let rows = kv.iter().filter(|(key, _)| key.starts_with(prefix));

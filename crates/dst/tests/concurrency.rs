@@ -33,9 +33,12 @@
 //! name-addressed reads and name-pinned overwrites of one name against a churner that deletes
 //! the name and issues its id to another object (sometimes an empty one), then back. The
 //! property: a read of the name answers only an object the name bound, and an overwrite of
-//! the name never lands on the other object. Its demonstrated-red twin is the composition the
-//! gateway used before #1246 (the name turned into an id once, then read and overwritten by
-//! that id), which the same seeds drive onto the other object.
+//! the name never lands on the other object. It has two demonstrated-red twins, which the same
+//! seeds drive onto the other object. One is the composition the gateway used before #1246 (the
+//! name turned into an id once, then read and overwritten by that id). The other is the named
+//! lookup itself over a store whose `get_many` reads its keys one after the other: the lookup
+//! shows what a name binds by reading the name and its record at one instant (#1346,
+//! ADR-0051), so a multi-key read that is not one cut breaks it.
 //!
 //! **The inode allocator under a damaged counter (#1247).** The third part races writers that
 //! allocate an id with core's allocator and then create an object under it, on the
@@ -348,6 +351,9 @@ enum Reach {
     /// The demonstrated-red twin: the name turned into an id once, then read and overwritten
     /// by that id — the composition the gateway used before #1246.
     ById,
+    /// The second demonstrated-red twin: the named lookups and overwrite of [`Reach::Named`],
+    /// over a store whose `get_many` reads each key at its own instant ([`Jittered::torn`]).
+    NamedOverTornReads,
 }
 
 /// What one run of the race observed.
@@ -362,9 +368,13 @@ struct BindingTally {
     unstable: u64,
     overwrites_committed: u64,
     overwrites_lost: u64,
-    /// Commits carrying preconditions and nothing else: the atomic confirmation a named read
-    /// spends on an empty root ([`NamePin::binds`]).
-    atomic_confirms: u64,
+    /// Commits carrying preconditions and nothing else: the confirmation a named read spent on
+    /// an empty root before `get_many` (#1246). No named read or overwrite sends one now.
+    commit_confirms: u64,
+    /// Reads of `a`'s name and record together that found the name unbound. The lookup had read
+    /// the name bound just before, so the churner's delete landed between its two reads: the
+    /// window the read at one instant closes.
+    unbound_at_the_cut: u64,
 }
 
 impl BindingTally {
@@ -376,7 +386,8 @@ impl BindingTally {
         self.unstable += other.unstable;
         self.overwrites_committed += other.overwrites_committed;
         self.overwrites_lost += other.overwrites_lost;
-        self.atomic_confirms += other.atomic_confirms;
+        self.commit_confirms += other.commit_confirms;
+        self.unbound_at_the_cut += other.unbound_at_the_cut;
     }
 }
 
@@ -396,12 +407,15 @@ struct Jittered<M> {
     inner: Arc<M>,
     rng: Mutex<rand_chacha::ChaCha8Rng>,
     tally: Tally,
+    /// Answer a `get_many` one key at a time, each after its own wait: the loop over `get` that
+    /// the seam forbids a store (ADR-0051, the one-cut clause). The demonstrated-red twin only.
+    torn: bool,
 }
 
 impl<M> Jittered<M> {
     /// Its jitter drawn from the run seed and `salt`, so each task's jitter differs and the
-    /// whole run still replays from the seed (ADR-0009). Its atomic confirmations are counted
-    /// in `tally`.
+    /// whole run still replays from the seed (ADR-0009). What it observes of the lookups is
+    /// counted in `tally`.
     fn new(inner: Arc<M>, salt: u64, tally: Tally) -> Self {
         use rand::SeedableRng;
         let seed = madsim::runtime::Handle::current().seed() ^ salt;
@@ -409,7 +423,14 @@ impl<M> Jittered<M> {
             inner,
             rng: Mutex::new(rand_chacha::ChaCha8Rng::seed_from_u64(seed)),
             tally,
+            torn: false,
         }
+    }
+
+    /// This store, its `get_many` no longer one cut when `reach` is the twin that needs it so.
+    fn torn_for(mut self, reach: Reach) -> Self {
+        self.torn = reach == Reach::NamedOverTornReads;
+        self
     }
 
     async fn jitter(&self) {
@@ -426,6 +447,22 @@ impl<M: MetadataStore> MetadataStore for Jittered<M> {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         self.jitter().await;
         self.inner.get(key).await
+    }
+
+    /// One wait, then the model's own `get_many`: one cut, as on every store. Never the
+    /// testkit's loop over `get`, which would put a wait between two keys of one read. Only the
+    /// torn twin does that, on purpose.
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        if self.torn {
+            return wyrd_testkit::test_double_get_many(self, keys).await;
+        }
+        self.jitter().await;
+        let answer = self.inner.get_many(keys).await?;
+        let name = metadata::dirent_key(NB_PARENT, NB_A);
+        if keys.first() == Some(&name.as_slice()) && answer.first() == Some(&None) {
+            self.tally.lock().unwrap().unbound_at_the_cut += 1;
+        }
+        Ok(answer)
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -445,7 +482,7 @@ impl<M: MetadataStore> MetadataStore for Jittered<M> {
 
     async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
         if batch.puts.is_empty() && batch.deletes.is_empty() && !batch.preconditions.is_empty() {
-            self.tally.lock().unwrap().atomic_confirms += 1;
+            self.tally.lock().unwrap().commit_confirms += 1;
         }
         self.jitter().await;
         self.inner.commit(batch).await
@@ -453,8 +490,9 @@ impl<M: MetadataStore> MetadataStore for Jittered<M> {
 }
 
 /// Generation `round` of `x`: every even one **empty**, with one ETag for all of them, so
-/// their records are byte-identical and only an atomic check of the binding tells them apart
-/// from each other (`resolve_named_chunk_map`'s doc).
+/// their records are byte-identical and no number of separate reads tells them apart from each
+/// other: only a read of the name and the record at one instant does
+/// (`resolve_named_chunk_map`'s doc).
 fn x_generation(round: u64) -> (Vec<u8>, String) {
     if round.is_multiple_of(2) {
         (Vec::new(), "x-empty".to_owned())
@@ -586,7 +624,7 @@ async fn nb_read<M: MetadataStore>(
         etag: record.etag,
     };
     match reach {
-        Reach::Named => match verb % 3 {
+        Reach::Named | Reach::NamedOverTornReads => match verb % 3 {
             0 => Ok(metadata::resolve_named_record(meta, NB_PARENT, NB_A)
                 .await?
                 .map(framed)),
@@ -653,7 +691,7 @@ async fn nb_overwriter<M: MetadataStore>(
         ours.lock().unwrap().insert(etag.clone(), data.clone());
         let plan = nb_planned(&meta, &chunks, &data, &etag, &mut next_id).await;
         let outcome = match reach {
-            Reach::Named => {
+            Reach::Named | Reach::NamedOverTornReads => {
                 let Some(name) = NamePin::read(&meta, NB_PARENT, NB_A).await.unwrap() else {
                     continue;
                 };
@@ -664,7 +702,12 @@ async fn nb_overwriter<M: MetadataStore>(
                         tally.lock().unwrap().overwrites_lost += 1;
                         continue;
                     }
-                    // `unlink` and `commit_create` write the name and its record together.
+                    // `unlink` and `commit_create` write the name and its record together, so
+                    // one cut never shows the name over nothing. Torn reads can.
+                    NamedPrior::Dangling if reach == Reach::NamedOverTornReads => {
+                        tally.lock().unwrap().overwrites_lost += 1;
+                        continue;
+                    }
                     NamedPrior::Dangling => panic!("`a` bound an id holding no record"),
                 };
                 write::commit_named_overwrite(&meta, None, &name, &prior, &plan, 0).await
@@ -713,7 +756,8 @@ async fn binding_race<M: MetadataStore + 'static>(meta: Arc<M>, reach: Reach) ->
     ))];
     for reader in 0..NB_READERS {
         handles.push(madsim::task::spawn(nb_reader(
-            Jittered::new(Arc::clone(&meta), 0x5EED_0000 + reader, Arc::clone(&tally)),
+            Jittered::new(Arc::clone(&meta), 0x5EED_0000 + reader, Arc::clone(&tally))
+                .torn_for(reach),
             Arc::clone(&chunks),
             reach,
             Arc::clone(&ours),
@@ -722,9 +766,9 @@ async fn binding_race<M: MetadataStore + 'static>(meta: Arc<M>, reach: Reach) ->
         )));
     }
     handles.push(madsim::task::spawn(nb_overwriter(
-        // Its own confirmations (a PUT's check of a record it could not use) are not counted:
-        // `atomic_confirms` is the readers' evidence that they met an empty `x`.
-        Jittered::new(Arc::clone(&meta), 0x0BAD_C0DE, Tally::default()),
+        // What its store observes goes to the run's tally with the readers': no lookup, a
+        // read's or an overwrite's, may spend a commit on showing what the name binds.
+        Jittered::new(Arc::clone(&meta), 0x0BAD_C0DE, Arc::clone(&tally)).torn_for(reach),
         Arc::clone(&chunks),
         reach,
         Arc::clone(&ours),
@@ -775,18 +819,31 @@ fn binding_race_at(seed: u64, reach: Reach) -> BindingTally {
 /// **Not vacuous.** Over the same seeds, the by-id twin answers for `a` with `x` and
 /// overwrites `x`, so the schedules this race reaches do carry the hazard; the named reach
 /// never does, on any seed. The named side also has to have served `a`, answered not-found,
-/// both committed and lost overwrites, and met an empty `x` under `a` (its atomic
-/// confirmation ran), so its zero is not a run that never got going.
+/// both committed and lost overwrites, and read `a`'s name and record together after the
+/// churner had unbound the name it had just read, so its zero is not a run that never got
+/// going. It spends no commit on any of it.
+///
+/// The named lookups over **torn** reads reach the other object too: with a `get_many` that
+/// reads the name and the record one after the other, the churner's delete-and-reissue lands
+/// between them. That is the `get_many` one-cut clause (ADR-0051) shown load-bearing here, not
+/// only in the store conformance suite.
 #[test]
 fn the_by_id_twin_reaches_the_other_object_where_the_named_reach_never_does() {
     let mut named = BindingTally::default();
     let mut by_id = BindingTally::default();
+    let mut torn = BindingTally::default();
     for seed in 0..NB_SWEEP {
         let run = binding_race_at(seed, Reach::Named);
         assert_never_another_object(run, &format!("simulated TiKV, seed {seed}"));
         named.add(run);
         by_id.add(binding_race_at(seed, Reach::ById));
+        torn.add(binding_race_at(seed, Reach::NamedOverTornReads));
     }
+    assert!(
+        torn.foreign_answers > 0,
+        "the named lookups over torn reads never answered for {NB_A} with {NB_X} in {NB_SWEEP} \
+         seeds: the race does not reach the window one cut closes ({torn:?})"
+    );
     assert!(
         by_id.foreign_answers > 0,
         "the by-id twin never answered for {NB_A} with {NB_X} in {NB_SWEEP} seeds: the race does \
@@ -806,9 +863,13 @@ fn the_by_id_twin_reaches_the_other_object_where_the_named_reach_never_does() {
         "the named overwrites must both land and lose ({named:?})"
     );
     assert!(
-        named.atomic_confirms > 0,
-        "no named read ever met an empty {NB_X} under {NB_A}, so the atomic confirmation never \
-         ran ({named:?})"
+        named.unbound_at_the_cut > 0,
+        "no named lookup ever read {NB_A}'s name and record together after the churner had \
+         unbound it, so the window the read at one instant closes was never reached ({named:?})"
+    );
+    assert_eq!(
+        named.commit_confirms, 0,
+        "a named lookup spent a commit on showing what {NB_A} binds ({named:?})"
     );
 }
 
@@ -1151,6 +1212,10 @@ impl MetadataStore for AllocView {
         }
         self.recorded(Call::Read, start);
         read
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {

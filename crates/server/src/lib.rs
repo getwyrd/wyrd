@@ -44,6 +44,7 @@ use wyrd_core::multipart::{
 use wyrd_core::{read, write};
 use wyrd_traits::{
     ChunkId, CommitOutcome, Coordination, MetadataStore, PlacementChunkStore, Result, WriteBatch,
+    GET_MANY_CAP,
 };
 
 // The client-facing gateway seam this crate composes concretes behind (ADR-0010). The S3
@@ -380,9 +381,9 @@ where
     /// key deleted, or its id issued to another object, since the lookup loses with
     /// [`GatewayError::Conflict`] too: it never writes over that other object, and never
     /// answers with an error about it (a refusal to retire it, a record that will not decode, no
-    /// record at all) unless one atomic check shows the key bound what was found
-    /// ([`metadata::NamePin::prior`], [`metadata::NamePin::binds`]); a check that fails answers
-    /// its own error.
+    /// record at all) unless one read of the key's entry and the record together shows the key
+    /// bound what was found ([`metadata::NamePin::prior`], [`metadata::NamePin::still_binds`]); a
+    /// check that fails answers its own error.
     ///
     /// On an **overwrite** the prior object's fragments are superseded; they are orphaned in
     /// the *same atomic commit* that swaps the chunk map ([`write::commit_named_overwrite`] →
@@ -1274,8 +1275,9 @@ where
         Ok(listed)
     }
 
-    /// LIST a container's objects (issue #507, ADR-0046): the bucket-existence read plus the
-    /// per-bucket dirent scan, returned as the container's **complete**, lexicographically
+    /// LIST a container's objects (issue #507, ADR-0046): the bucket-existence read, the
+    /// per-bucket dirent scan, and one multi-key read of the objects' records for each 1,000
+    /// names (#1328, ADR-0051), returned as the container's **complete**, lexicographically
     /// sorted key set. The wire layer computes `prefix`/`delimiter`/`max-keys`/pagination over
     /// this one sorted view (the seam names no S3 vocabulary — ADR-0010, ADR-0046 decision 6).
     async fn list_container(&self, container: &str) -> Result<Option<Vec<ListedObject>>> {
@@ -1293,32 +1295,50 @@ where
         // bucket `foo` off from `foobar` — a prefix without it would spill across buckets.
         let scan_prefix = metadata::dirent_key(ROOT, &format!("{container}/"));
         let dirents = self.meta.scan(&scan_prefix).await?;
-        let mut listed = Vec::with_capacity(dirents.len());
+        let mut names = Vec::with_capacity(dirents.len());
         for (raw_key, value) in &dirents {
             // The object key relative to the container = the dirent key with the
             // `dirent:{ROOT}/{bucket}/` prefix stripped.
             let Some(rel) = raw_key.strip_prefix(scan_prefix.as_slice()) else {
                 continue;
             };
-            let key = String::from_utf8_lossy(rel).into_owned();
             let dirent: metadata::DirentRecord = metadata::decode(value)?;
-            // Resolve the inode for size/etag/modified. A dirent whose inode is missing (a
-            // torn write) or still `Pending` (an in-flight streaming write not yet committed)
-            // is not a listable object — skip it, matching the GET path's "only committed
-            // content is readable" semantics. This read is by id with the name not held over
-            // it, unlike the GET path's (#1246) — deferred: #1244.
-            let Some(inode) = read::read_inode(&*self.meta, dirent.inode).await? else {
-                continue;
-            };
-            if inode.state != metadata::InodeState::Committed {
-                continue;
+            names.push((String::from_utf8_lossy(rel).into_owned(), dirent.inode));
+        }
+        // Resolve the inodes for size/etag/modified: one multi-key read for each
+        // `GET_MANY_CAP` objects (`read::read_inodes`, ADR-0051), where this made one read per
+        // object (#1328). The answer is positional, so `inodes[i]` is what `ids[i]` held, a
+        // missing record included. Each window's records are turned into listing entries and
+        // dropped before the next window is read: a record carries its object's whole chunk
+        // map, and a listing must not hold a bucket's worth of them at once. These reads are by
+        // id with the name not held over them, unlike the GET path's (#1246) — deferred: #1244.
+        let mut listed = Vec::with_capacity(names.len());
+        let mut names = names.into_iter();
+        loop {
+            let window: Vec<(String, metadata::InodeId)> =
+                names.by_ref().take(GET_MANY_CAP).collect();
+            if window.is_empty() {
+                break;
             }
-            listed.push(ListedObject {
-                key,
-                size: inode.size,
-                etag: inode.etag,
-                modified: inode.modified,
-            });
+            let ids: Vec<metadata::InodeId> = window.iter().map(|(_, id)| *id).collect();
+            let inodes = read::read_inodes(&*self.meta, &ids).await?;
+            for ((key, _), inode) in window.into_iter().zip(inodes) {
+                // A dirent whose inode is missing (a torn write) or still `Pending` (an
+                // in-flight streaming write not yet committed) is not a listable object — skip
+                // it, matching the GET path's "only committed content is readable" semantics.
+                let Some(inode) = inode else {
+                    continue;
+                };
+                if inode.state != metadata::InodeState::Committed {
+                    continue;
+                }
+                listed.push(ListedObject {
+                    key,
+                    size: inode.size,
+                    etag: inode.etag,
+                    modified: inode.modified,
+                });
+            }
         }
         // `scan` order is unspecified (trait contract); the wire layer's grouping and
         // pagination require one deterministic order, so sort lexicographically by key here.
@@ -1773,6 +1793,10 @@ mod tests {
             self.inner.get(key).await
         }
 
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
+        }
+
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
             self.inner.scan(prefix).await
         }
@@ -1979,6 +2003,10 @@ mod tests {
             self.inner.get(key).await
         }
 
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
+        }
+
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
             self.inner.scan(prefix).await
         }
@@ -2145,6 +2173,10 @@ mod tests {
             Ok(row.pop().map(|(_, value)| value))
         }
 
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
+        }
+
         async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
             Self::judge((self.redb.scan(prefix).await?, None)).map(|(rows, _)| rows)
         }
@@ -2187,6 +2219,10 @@ mod tests {
     impl MetadataStore for Failing {
         async fn get(&self, _: &[u8]) -> Result<Option<Bytes>> {
             Err((self.read)())
+        }
+
+        async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+            wyrd_testkit::test_double_get_many(self, keys).await
         }
 
         async fn scan(&self, _: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {

@@ -91,7 +91,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use wyrd_traits::{
-    admit_value, page_limit, page_start, BoxError, CommitOutcome, CommitUnknownResult,
+    admit_many, admit_value, page_limit, page_start, BoxError, CommitOutcome, CommitUnknownResult,
     MetadataStore, PageStart, Precondition, ReadRows, Result, ScanCapExceeded, ScanPage,
     WriteBatch, MAX_VALUE_BYTES, SCAN_CAP,
 };
@@ -384,6 +384,22 @@ impl MetadataStore for SimTikvMetadataStore {
             network_hop().await; // a snapshot read is a network round-trip too.
         }
         get_admitted(&self.inner.lock().unwrap().truth, key)
+    }
+
+    /// One `batch_get` at one timestamp: the round-trip a `get` makes, once, then every key
+    /// read under the model's one lock, so the answer is one cut (ADR-0051), as the production
+    /// adapter's is.
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_traits::get_many_admits(keys.len())?;
+        if self.fidelity == Fidelity::AwaitInsideCommit {
+            network_hop().await;
+        }
+        let inner = self.inner.lock().unwrap();
+        admit_many(
+            keys,
+            keys.iter().map(|key| inner.truth.get(*key).cloned()),
+            |value| value,
+        )
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
@@ -951,6 +967,21 @@ impl MetadataStore for SimFdbMetadataStore {
         let mut inner = self.inner.lock().unwrap();
         inner.settle_in_flight(false);
         get_admitted(&inner.truth, key)
+    }
+
+    /// One transaction, so one read version: the round-trip a `get` makes, once, then every
+    /// key read under the model's one lock after the same in-flight settling, so the answer is
+    /// one cut (ADR-0051), as the production adapter's is.
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_traits::get_many_admits(keys.len())?;
+        network_hop().await;
+        let mut inner = self.inner.lock().unwrap();
+        inner.settle_in_flight(false);
+        admit_many(
+            keys,
+            keys.iter().map(|key| inner.truth.get(*key).cloned()),
+            |value| value,
+        )
     }
 
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {

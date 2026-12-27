@@ -162,6 +162,10 @@ impl MetadataStore for Refusing {
         Ok(row.pop().map(|(_, value)| value))
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         refuse_oversized(self.0.scan(prefix).await?, None).map(|(rows, _)| rows)
     }
@@ -181,10 +185,14 @@ impl MetadataStore for Refusing {
     }
 }
 
-/// A leg whose rows change under a call: after the answer to each `get` of `key`, whether bytes or
-/// a refusal, the next queued batch lands. Once none is left, the next `get` of it fails with
+/// A leg whose rows change under a call: after the answer to each read of `key`, whether bytes or
+/// a refusal, the next queued batch lands. Once none is left, the next read of it fails with
 /// `fault`, if there is one, and the batch beside it lands. A scripted commit comes first: nothing
 /// else happens until it was made.
+///
+/// A read of `key` is a `get` of it or a `get_many` that names it. A `get_many` is one read: the
+/// leg answers all its keys, then the batch lands. Nothing lands between two of its keys, as
+/// nothing can on a store.
 struct Changing<'a, S> {
     leg: &'a S,
     key: Vec<u8>,
@@ -315,6 +323,26 @@ impl<S: Leg> MetadataStore for Changing<'_, S> {
         answer
     }
 
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        if !keys.contains(&self.key.as_slice()) || self.scripted.lock().unwrap().is_some() {
+            return self.leg.get_many(keys).await;
+        }
+        let change = self.changes.lock().unwrap().pop_front();
+        let Some(change) = change else {
+            let fault = self.fault.lock().unwrap().take();
+            return match fault {
+                Some((fault, change)) => {
+                    land(self.leg, change);
+                    Err(fault)
+                }
+                None => self.leg.get_many(keys).await,
+            };
+        };
+        let answer = self.leg.get_many(keys).await;
+        land(self.leg, change);
+        answer
+    }
+
     async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
         self.leg.scan(prefix).await
     }
@@ -423,8 +451,8 @@ on_both_stores! {
     an_oversized_segment_of_a_retired_generation_restarts_the_resolve
     an_oversized_root_on_a_re_read_by_id_is_undecodable
     an_oversized_root_under_a_name_that_holds_is_reported
-    an_oversized_root_under_a_name_that_moved_restarts_the_read
-    a_value_oversized_only_at_the_confirming_read_restarts_the_read
+    an_oversized_root_under_a_name_that_moved_is_judged_as_read
+    a_value_oversized_only_at_a_later_read_restarts_the_read
     a_root_read_that_fails_is_never_taken_for_a_name_that_moved
     the_allocator_passes_an_id_an_oversized_row_occupies
     an_oversized_inode_counter_lets_the_gateway_start
@@ -1035,9 +1063,23 @@ mod cases {
             .unwrap();
         let prior = block_on(pin.prior(&leg)).expect_err("the record cannot be read");
         if S::refuses() {
-            assert_the_stores_own_refusal(&record.unwrap_err(), &key);
-            assert_the_stores_own_refusal(&map.expect_err("the read must fail"), &key);
-            assert_the_stores_own_refusal(&prior, &key);
+            // All three failed on the one read of the name's entry and its root together, so the
+            // store's own error is the one it gives that pair: it names the root, and a store that
+            // reads the pair natively carries the entry beside it.
+            let entry = dirent_key(PARENT, NAME);
+            let own = block_on(leg.get_many(&[&entry, &key])).expect_err("the root is refused");
+            let own = own
+                .downcast_ref::<ValueCeilingExceeded>()
+                .expect("the store's typed refusal");
+            assert_eq!(own.oversized.len(), 1);
+            assert_eq!(own.oversized[0].key, key);
+            for fault in [
+                record.unwrap_err(),
+                map.expect_err("the read must fail"),
+                prior,
+            ] {
+                assert_eq!(fault.downcast_ref(), Some(own), "{fault}");
+            }
         } else {
             for fault in [chunk_map_fault(record), chunk_map_fault(map.map(|_| ()))] {
                 assert!(matches!(fault, ChunkMapError::RootRecordUndecodable { .. }));
@@ -1045,9 +1087,15 @@ mod cases {
         }
     }
 
-    /// A name that moves right after the oversized root was read no longer binds it: a read starts
-    /// again from the name and serves what it binds now, and a commit's finding is that it moved.
-    pub fn an_oversized_root_under_a_name_that_moved_restarts_the_read<S: Leg>() {
+    /// A name that moves right after the oversized root was read. The root is read together with
+    /// the name's entry, at one instant, and the name bound it then.
+    ///
+    /// A store that refuses the root returned no bytes, so nothing shows what the name bound: the
+    /// read starts again from the name once the entry has changed and serves what it binds now,
+    /// and a commit's finding is that it moved. A store that returns the root showed the name
+    /// binding a record that will not decode, at that instant: that is the name's own fault to
+    /// report, whatever the name does afterwards.
+    pub fn an_oversized_root_under_a_name_that_moved_is_judged_as_read<S: Leg>() {
         let live = flat(3, 1);
         // The name binds the oversized root until the first read of that root returns.
         let moving = |leg: &S| {
@@ -1056,46 +1104,81 @@ mod cases {
             [moved]
         };
         let leg: S = holding([(inode_key(INODE), oversized())]);
+        let undecodable = |fault| matches!(fault, ChunkMapError::RootRecordUndecodable { .. });
 
         let store = Changing::after_each_get(&leg, inode_key(INODE), moving(&leg));
-        let record = block_on(resolve_named_record(&store, PARENT, NAME)).unwrap();
-        assert_eq!(record.as_ref(), Some(&live));
+        let record = block_on(resolve_named_record(&store, PARENT, NAME));
+        if S::refuses() {
+            assert_eq!(record.unwrap().as_ref(), Some(&live));
+        } else {
+            assert!(undecodable(chunk_map_fault(record)));
+        }
         store.assert_spent();
 
         let store = Changing::after_each_get(&leg, inode_key(INODE), moving(&leg));
+        let map = block_on(resolve_named_chunk_map(&store, PARENT, NAME));
+        if S::refuses() {
+            let map = map.unwrap().expect("the name binds the live object");
+            assert_eq!(map.chunks, [chunk(3)]);
+        } else {
+            assert!(undecodable(chunk_map_fault(map.map(|_| ()))));
+        }
+        store.assert_spent();
+
+        let store = Changing::after_each_get(&leg, inode_key(INODE), moving(&leg));
+        let pin = block_on(NamePin::read(&store, PARENT, NAME)).unwrap();
+        let prior = block_on(pin.expect("the name is bound").prior(&store));
+        if S::refuses() {
+            assert_eq!(prior.unwrap(), NamedPrior::Moved);
+        } else {
+            prior.expect_err("the name bound a record that will not decode");
+        }
+        store.assert_spent();
+    }
+
+    /// The name's entry, or the root it bound, is oversized when a lookup reads it again: it is no
+    /// longer the value the answer rests on, so the read starts again from the name. The entry and
+    /// the root are readable by then, and they are the answer.
+    ///
+    /// The entry is read again with the root, right after it was read alone. The root is read
+    /// again only by a lookup that reads past it, so that case is a segmented map: its resolver
+    /// re-reads the root to settle the range it read, and the lookup then reads the name and the
+    /// root together once more.
+    pub fn a_value_oversized_only_at_a_later_read_restarts_the_read<S: Leg>() {
+        let live = flat(3, 3);
+
+        let (key, value) = dirent(INODE);
+        let leg: S = holding([dirent(INODE), (inode_key(INODE), encode(&flat(1, 1)))]);
+        let store = Changing::after_each_get(
+            &leg,
+            key.clone(),
+            [
+                puts([(key.clone(), oversized())]),
+                puts([(inode_key(INODE), encode(&live)), (key, value)]),
+            ],
+        );
+        let record = block_on(resolve_named_record(&store, PARENT, NAME)).unwrap();
+        assert_eq!(record, Some(live.clone()));
+        store.assert_spent();
+
+        let (segmented, rows) = segmented();
+        let key = inode_key(INODE);
+        let bound = [dirent(INODE), (key.clone(), encode(&segmented))];
+        let leg: S = holding(rows.into_iter().chain(bound));
+        let store = Changing::after_each_get(
+            &leg,
+            key.clone(),
+            [
+                puts([(key.clone(), oversized())]),
+                puts([(key, encode(&live))]),
+            ],
+        );
         let map = block_on(resolve_named_chunk_map(&store, PARENT, NAME)).unwrap();
         assert_eq!(
             map.expect("the name binds the live object").chunks,
             [chunk(3)]
         );
         store.assert_spent();
-
-        let store = Changing::after_each_get(&leg, inode_key(INODE), moving(&leg));
-        let pin = block_on(NamePin::read(&store, PARENT, NAME)).unwrap();
-        let prior = block_on(pin.expect("the name is bound").prior(&store)).unwrap();
-        assert_eq!(prior, NamedPrior::Moved);
-        store.assert_spent();
-    }
-
-    /// The name's entry, or the root it bound, is oversized when a lookup reads it again to
-    /// confirm its answer: it is no longer the value the answer rests on, so the read starts again
-    /// from the name. The entry and the root are readable by then, and they are the answer.
-    pub fn a_value_oversized_only_at_the_confirming_read_restarts_the_read<S: Leg>() {
-        let live = flat(3, 3);
-        for (key, value) in [dirent(INODE), (inode_key(INODE), encode(&live))] {
-            let leg: S = holding([dirent(INODE), (inode_key(INODE), encode(&flat(1, 1)))]);
-            let store = Changing::after_each_get(
-                &leg,
-                key.clone(),
-                [
-                    puts([(key.clone(), oversized())]),
-                    puts([(inode_key(INODE), encode(&live)), (key, value)]),
-                ],
-            );
-            let record = block_on(resolve_named_record(&store, PARENT, NAME)).unwrap();
-            assert_eq!(record, Some(live.clone()));
-            store.assert_spent();
-        }
     }
 
     /// A root read that fails, other than by the refusal of that root, says nothing of the record,
