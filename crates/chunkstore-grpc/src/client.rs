@@ -1,18 +1,23 @@
 //! [`GrpcChunkStore`]: a [`ChunkStore`] that lives on the *client* side of the
 //! wire, dialing a D-server endpoint over tonic.
 
+use std::future::Future;
+use std::num::NonZeroUsize;
+use std::time::Duration;
+
 use async_trait::async_trait;
 use bytes::Bytes;
+use tokio::time::{sleep, timeout};
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status};
 use wyrd_proto::v0::chunk_store_client::ChunkStoreClient;
 use wyrd_proto::v0::{
-    FragmentDeleteRequest, FragmentGetRequest, FragmentListRequest, FragmentPutRequest,
-    HealthRequest,
+    FragmentDeleteRequest, FragmentGetRequest, FragmentListRequest, FragmentListResponse,
+    FragmentPutRequest, HealthRequest,
 };
 use wyrd_traits::{
-    BlockReadFault, BoxError, ChunkStore, ErrorClass, FragmentId, Health, IntegrityFault, Result,
-    TransientFault, WriteDeadlineExpired, WriteEffect,
+    BlockReadFault, BoxError, ChunkStore, ErrorClass, FragmentCursor, FragmentId, FragmentPage,
+    Health, IntegrityFault, Result, TransientFault, WriteDeadlineExpired, WriteEffect,
 };
 
 use crate::conv;
@@ -194,6 +199,86 @@ fn classify_put_status(id: FragmentId, status: Status, deadline_millis: Option<u
     })
 }
 
+/// How long one [`GrpcChunkStore::list_fragments`] call may take in all, unless
+/// [`GrpcChunkStore::with_listing_budget`] says otherwise. One
+/// [`GrpcChunkStore::list_fragments_page`] call has the same.
+///
+/// The channel's request timeout bounds each piece of a listing, not their number, so a D server
+/// that keeps answering "more" could otherwise hold its caller for good: the custodian lists
+/// inside a pass, and looks at a stop request only between passes. Five minutes leaves a large
+/// server room (`docs/design/architecture/05-building-block-view.md`, L4) and still ends.
+const DEFAULT_LISTING_BUDGET: Duration = Duration::from_secs(300);
+
+/// How often one piece of a listing is asked for again after the D server shed it.
+const SHED_RETRIES: u32 = 8;
+
+/// The wait before asking again for a piece that has been shed `sheds` times before: 100 ms,
+/// doubling up to 2 s. `None` once [`SHED_RETRIES`] are spent, 9.1 s of waiting in all.
+fn shed_wait(sheds: u32) -> Option<Duration> {
+    (sheds < SHED_RETRIES)
+        .then(|| Duration::from_millis(100 << sheds.min(5)).min(Duration::from_secs(2)))
+}
+
+/// Check one piece of a listing asked for with `after` and `limit`, add its ids to `ids`, and
+/// return the cursor of the next piece, or `None` when the listing is complete.
+///
+/// The ids must ascend from the position of `after` to that of `next`, which must lie after it.
+/// That is what makes the listing name each fragment once, and what makes a D server that answers
+/// "more" without advancing an error rather than an endless loop. There must be no more of them
+/// than `limit`.
+///
+/// A first answer with no `next` is the whole listing. It may come from a D server older than
+/// issue #1327, which promises no order and takes no limit, so neither is checked. A later answer
+/// must repeat `after`, which such a D server cannot do. Without that, one that took over in the
+/// middle on other storage could end the listing with whatever it holds there.
+fn accept_piece(
+    after: Option<FragmentCursor>,
+    limit: u32,
+    piece: FragmentListResponse,
+    ids: &mut Vec<FragmentId>,
+) -> Result<Option<FragmentCursor>> {
+    if piece.after.map(conv::from_wire_cursor).transpose()? != after {
+        return Err(Box::new(TransientFault::new(
+            "the D server's answer does not continue the listing it was asked to continue: \
+             another version may have taken over while it was listed",
+        )));
+    }
+    let next = piece.next.map(conv::from_wire_cursor).transpose()?;
+    let whole = after.is_none() && next.is_none();
+    if !whole && piece.ids.len() > limit as usize {
+        return Err(broken_listing(format!(
+            "it holds {} ids, and at most {limit} were asked for",
+            piece.ids.len()
+        )));
+    }
+    let after = after.map(|cursor| cursor.after);
+    let mut last = after;
+    for id in piece.ids {
+        let id = conv::from_wire_fragment_id(Some(id))?;
+        if !whole && last.is_some_and(|last| id <= last) {
+            return Err(broken_listing(format!("{id:?} is not after {last:?}")));
+        }
+        last = Some(id);
+        ids.push(id);
+    }
+    if let Some(FragmentCursor { after: next, .. }) = next {
+        if after.is_some_and(|after| next <= after) || last.is_some_and(|last| next < last) {
+            return Err(broken_listing(format!(
+                "after {last:?} it says to go on from {next:?}, which does not advance"
+            )));
+        }
+    }
+    Ok(next)
+}
+
+/// The D server broke the contract of a listing in pieces. Terminal: asking again would get the
+/// same answer.
+fn broken_listing(detail: String) -> BoxError {
+    Box::new(TransportError::Rpc(Status::internal(format!(
+        "the D server's answer is not a piece of its fragment listing: {detail}"
+    ))))
+}
+
 /// A [`ChunkStore`] implemented over a gRPC channel to one D server.
 ///
 /// The trait's `&self` methods clone the inner tonic client per call — tonic
@@ -202,6 +287,7 @@ fn classify_put_status(id: FragmentId, status: Status, deadline_millis: Option<u
 /// write paths) without external locking.
 pub struct GrpcChunkStore {
     client: ChunkStoreClient<Channel>,
+    listing_budget: Duration,
 }
 
 impl GrpcChunkStore {
@@ -232,7 +318,7 @@ impl GrpcChunkStore {
     /// stalling.
     pub async fn connect_with_timeout(
         endpoint: impl Into<String>,
-        timeout: std::time::Duration,
+        timeout: Duration,
     ) -> Result<Self> {
         let channel = Endpoint::try_from(endpoint.into())
             .map_err(TransportError::Connect)?
@@ -249,7 +335,78 @@ impl GrpcChunkStore {
     pub fn new(channel: Channel) -> Self {
         Self {
             client: ChunkStoreClient::new(channel),
+            listing_budget: DEFAULT_LISTING_BUDGET,
         }
+    }
+
+    /// Let one [`list_fragments`](ChunkStore::list_fragments) call take at most `budget`, over
+    /// all its requests and waits, instead of the default five minutes. Past it the call is an
+    /// error, never a part of the listing. The same goes for one
+    /// [`list_fragments_page`](ChunkStore::list_fragments_page) call.
+    pub fn with_listing_budget(mut self, budget: Duration) -> Self {
+        self.listing_budget = budget;
+        self
+    }
+
+    /// Ask for the piece of the listing after `after`, of at most `limit` ids, and ask again if the
+    /// D server sheds it.
+    ///
+    /// The D server admits a fixed number of requests and rejects the rest at once with
+    /// `RESOURCE_EXHAUSTED` (`crates/server/src/dserver.rs`, `DEFAULT_MAX_CONCURRENT_REQUESTS`).
+    /// A listing needs one admission per piece, so a single rejection must not throw away the
+    /// pieces already read. Only that status is asked again: the service itself never answers
+    /// with it, so it always means the request did no work. Any other failure ends the listing.
+    async fn list_piece(
+        &self,
+        after: Option<FragmentCursor>,
+        limit: u32,
+    ) -> Result<FragmentListResponse> {
+        let mut client = self.client.clone();
+        let mut sheds = 0;
+        loop {
+            let request = FragmentListRequest {
+                page_limit: Some(limit),
+                after: after.map(conv::to_wire_cursor),
+            };
+            let status = match client.list_fragments(Request::new(request)).await {
+                Ok(piece) => return Ok(piece.into_inner()),
+                Err(status) => status,
+            };
+            let wait = match status.code() {
+                Code::ResourceExhausted => shed_wait(sheds),
+                _ => None,
+            };
+            let Some(wait) = wait else {
+                return Err(transport_error(status));
+            };
+            sheds += 1;
+            sleep(wait).await;
+        }
+    }
+
+    /// The whole listing, piece by piece.
+    async fn list_in_pieces(&self) -> Result<Vec<FragmentId>> {
+        let mut ids = Vec::new();
+        let mut after = None;
+        loop {
+            let piece = self.list_piece(after, conv::LIST_PAGE_IDS).await?;
+            after = accept_piece(after, conv::LIST_PAGE_IDS, piece, &mut ids)?;
+            if after.is_none() {
+                return Ok(ids);
+            }
+        }
+    }
+
+    /// `listing`, or an error once this store's listing budget is spent.
+    async fn within_budget<T>(&self, listing: impl Future<Output = Result<T>> + Send) -> Result<T> {
+        timeout(self.listing_budget, listing)
+            .await
+            .unwrap_or_else(|_| {
+                Err(Box::new(TransientFault::new(format!(
+                    "listing the D server's fragments took longer than its budget of {:?}",
+                    self.listing_budget
+                ))))
+            })
     }
 }
 
@@ -308,18 +465,46 @@ impl ChunkStore for GrpcChunkStore {
         Ok(response.into_inner().fragment.map(Bytes::from))
     }
 
+    /// Reads the listing in pieces that each fit one message (issue #1327), within this store's
+    /// listing budget ([`GrpcChunkStore::with_listing_budget`]). The answer is the whole listing
+    /// or an error. Nothing read so far is returned with a failure, since a caller would take a
+    /// shorter listing for the truth.
+    ///
+    /// **Mixed-version:** a D server older than the pieces answers the first request with its
+    /// whole listing, or the call fails when that is too large for one message, as before.
     async fn list_fragments(&self) -> Result<Vec<FragmentId>> {
-        let mut client = self.client.clone();
-        let response = client
-            .list_fragments(Request::new(FragmentListRequest {}))
-            .await
-            .map_err(transport_error)?;
-        response
-            .into_inner()
-            .ids
-            .into_iter()
-            .map(|wire| conv::from_wire_fragment_id(Some(wire)).map_err(Into::into))
-            .collect()
+        self.within_budget(self.list_in_pieces()).await
+    }
+
+    /// One piece, cut by the D server's store: the cursor goes there and comes back as it is, so
+    /// it is that store that refuses to go on once its contents were swapped. The piece is asked
+    /// for again when shed, and checked, as the pieces of [`Self::list_fragments`] are, within the
+    /// same budget. It holds at most 65,536 ids, however large `limit` is.
+    ///
+    /// **Mixed-version:** a D server older than the pieces answers with its whole listing. That is
+    /// a page if `limit` ids are enough for it. Otherwise it is an error, since that D server could
+    /// not say whether the next page still comes from the same contents.
+    async fn list_fragments_page(
+        &self,
+        after: Option<FragmentCursor>,
+        limit: NonZeroUsize,
+    ) -> Result<FragmentPage> {
+        let limit = u32::try_from(limit.get())
+            .map_or(conv::LIST_PAGE_IDS, |limit| limit.min(conv::LIST_PAGE_IDS));
+        let piece = self.within_budget(self.list_piece(after, limit)).await?;
+        let mut ids = Vec::new();
+        let next = accept_piece(after, limit, piece, &mut ids)?;
+        if ids.len() > limit as usize {
+            return Err(broken_listing(format!(
+                "it holds {} ids and no cursor, and at most {limit} were asked for. A D server \
+                 older than listing in pieces answers like this",
+                ids.len()
+            )));
+        }
+        // Nor does such a D server promise an order.
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(FragmentPage { ids, next })
     }
 
     async fn delete_fragment(&self, id: FragmentId) -> Result<()> {
@@ -427,5 +612,412 @@ mod tests {
                 "{code:?} on a deadline-carrying request is a deadline outcome"
             );
         }
+    }
+
+    // ---- Listing in pieces (issue #1327) ----
+
+    use std::sync::{Arc, Mutex};
+    use tonic::Response;
+    use wyrd_proto::v0::chunk_store_server::{ChunkStore as ChunkStoreRpc, ChunkStoreServer};
+    use wyrd_proto::v0::{
+        FragmentDeleteResponse, FragmentGetResponse, FragmentPutResponse, HealthResponse,
+    };
+
+    /// What the whole listing asks for in each of its pieces.
+    const FULL: u32 = conv::LIST_PAGE_IDS;
+
+    fn fid(chunk: u128, index: u16) -> FragmentId {
+        FragmentId { chunk, index }
+    }
+
+    /// A cursor at `id`, with an incarnation the client must hand back as it got it.
+    fn at(id: FragmentId) -> Option<FragmentCursor> {
+        Some(FragmentCursor {
+            after: id,
+            incarnation: 0xD15C,
+        })
+    }
+
+    /// A [`Peer`] fills in the `after` of the request it answers.
+    fn piece(ids: &[FragmentId], next: Option<FragmentCursor>) -> FragmentListResponse {
+        FragmentListResponse {
+            ids: ids.iter().copied().map(conv::to_wire_fragment_id).collect(),
+            next: next.map(conv::to_wire_cursor),
+            after: None,
+        }
+    }
+
+    type Answer = std::result::Result<FragmentListResponse, Status>;
+
+    /// A D server as the wire allows it to be: it answers the `n`th listing request with whatever
+    /// the test says, and keeps the cursors and the limits it was asked for.
+    struct Peer {
+        answer: Box<dyn Fn(usize) -> Answer + Send + Sync>,
+        asked: Mutex<Vec<Option<FragmentCursor>>>,
+        limits: Mutex<Vec<Option<u32>>>,
+    }
+
+    #[async_trait]
+    impl ChunkStoreRpc for Peer {
+        async fn list_fragments(
+            &self,
+            request: Request<FragmentListRequest>,
+        ) -> std::result::Result<Response<FragmentListResponse>, Status> {
+            let request = request.into_inner();
+            self.limits.lock().unwrap().push(request.page_limit);
+            let after = request.after;
+            let nth = {
+                let mut asked = self.asked.lock().unwrap();
+                asked.push(after.map(|after| conv::from_wire_cursor(after).expect("a cursor")));
+                asked.len() - 1
+            };
+            (self.answer)(nth).map(|piece| Response::new(FragmentListResponse { after, ..piece }))
+        }
+        async fn put_fragment(
+            &self,
+            _: Request<FragmentPutRequest>,
+        ) -> std::result::Result<Response<FragmentPutResponse>, Status> {
+            Err(Status::unimplemented("only listed"))
+        }
+        async fn get_fragment(
+            &self,
+            _: Request<FragmentGetRequest>,
+        ) -> std::result::Result<Response<FragmentGetResponse>, Status> {
+            Err(Status::unimplemented("only listed"))
+        }
+        async fn delete_fragment(
+            &self,
+            _: Request<FragmentDeleteRequest>,
+        ) -> std::result::Result<Response<FragmentDeleteResponse>, Status> {
+            Err(Status::unimplemented("only listed"))
+        }
+        async fn health(
+            &self,
+            _: Request<HealthRequest>,
+        ) -> std::result::Result<Response<HealthResponse>, Status> {
+            Err(Status::unimplemented("only listed"))
+        }
+    }
+
+    /// A client of a [`Peer`] behind a real connection, and the peer.
+    async fn dial(
+        answer: impl Fn(usize) -> Answer + Send + Sync + 'static,
+    ) -> (GrpcChunkStore, Arc<Peer>) {
+        let peer = Arc::new(Peer {
+            answer: Box::new(answer),
+            asked: Mutex::new(Vec::new()),
+            limits: Mutex::new(Vec::new()),
+        });
+        (dial_service(peer.clone()).await, peer)
+    }
+
+    /// A client of `service` behind a real connection.
+    async fn dial_service(service: Arc<impl ChunkStoreRpc>) -> GrpcChunkStore {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let service = ChunkStoreServer::from_arc(service);
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+        });
+        GrpcChunkStore::connect(endpoint).await.unwrap()
+    }
+
+    /// A D server from before the pieces ignores the new fields and sends everything it holds, in
+    /// any order, with no `next`. That is the whole listing, taken in one request.
+    #[tokio::test]
+    async fn an_old_d_servers_unordered_whole_listing_is_complete() {
+        // Descending, and more than a new client asks for in one piece.
+        let held: Vec<_> = (0..=u128::from(conv::LIST_PAGE_IDS))
+            .rev()
+            .map(|chunk| fid(chunk, 0))
+            .collect();
+        let whole = piece(&held, None);
+        let (store, peer) = dial(move |_| Ok(whole.clone())).await;
+        assert_eq!(store.list_fragments().await.unwrap(), held);
+        assert_eq!(*peer.asked.lock().unwrap(), [None]);
+        assert_eq!(*peer.limits.lock().unwrap(), [Some(FULL)]);
+    }
+
+    /// Everything a piece may get wrong ends the listing as an error. The first two are how an
+    /// endless loop looks from here: "more", without having advanced.
+    #[test]
+    fn a_piece_that_is_not_what_was_asked_for_is_refused() {
+        let after = at(fid(5, 0));
+        let ascending =
+            |count: u32| -> Vec<_> { (0..count).map(|i| fid(6 + u128::from(i), 0)).collect() };
+        let too_many = ascending(FULL + 1);
+        for (what, after, answer) in [
+            ("the cursor again", after, piece(&[], after)),
+            ("an earlier cursor", after, piece(&[], at(fid(4, 9)))),
+            ("an id at the cursor", after, piece(&[fid(5, 0)], None)),
+            ("an id before the cursor", after, piece(&[fid(1, 0)], None)),
+            (
+                "an id twice",
+                None,
+                piece(&[fid(1, 0), fid(1, 0)], at(fid(2, 0))),
+            ),
+            (
+                "ids out of order",
+                after,
+                piece(&[fid(7, 0), fid(6, 0)], None),
+            ),
+            (
+                "an id past its own cursor",
+                after,
+                piece(&[fid(8, 0)], at(fid(7, 0))),
+            ),
+            (
+                "more ids than asked for, first",
+                None,
+                piece(&too_many, at(too_many[too_many.len() - 1])),
+            ),
+            (
+                "more ids than asked for, last",
+                after,
+                piece(&too_many, None),
+            ),
+        ] {
+            let refused = accept_piece(after, FULL, answering(after, answer), &mut Vec::new());
+            let refused = refused.expect_err(what);
+            assert_eq!(
+                wyrd_traits::classify(refused.as_ref()),
+                ErrorClass::Terminal,
+                "{what}: asking again cannot help"
+            );
+        }
+
+        let mut ids = vec![fid(5, 0)];
+        let good = piece(&[fid(5, 1), fid(6, 0)], at(fid(6, 0)));
+        let next = accept_piece(after, FULL, answering(after, good), &mut ids);
+        assert_eq!(next.unwrap(), at(fid(6, 0)));
+        assert_eq!(ids, [fid(5, 0), fid(5, 1), fid(6, 0)]);
+
+        let as_many_as_asked = answering(after, piece(&ascending(FULL), None));
+        accept_piece(after, FULL, as_many_as_asked, &mut Vec::new()).expect("a full piece");
+    }
+
+    /// `piece` as the answer to a request with `after`.
+    fn answering(
+        after: Option<FragmentCursor>,
+        piece: FragmentListResponse,
+    ) -> FragmentListResponse {
+        FragmentListResponse {
+            after: after.map(conv::to_wire_cursor),
+            ..piece
+        }
+    }
+
+    /// A D server older than the pieces can take over in the middle of a listing, on storage of its
+    /// own. It answers with all it holds and no cursor. That must not end the listing, however
+    /// well its ids happen to fit behind the cursor. Neither may an answer to another cursor.
+    #[test]
+    fn an_answer_that_does_not_continue_the_listing_is_refused() {
+        let after = at(fid(5, 0));
+        let other = after.map(|cursor| FragmentCursor {
+            incarnation: cursor.incarnation + 1,
+            ..cursor
+        });
+        for (what, answer) in [
+            ("an old D server with nothing", piece(&[], None)),
+            ("an old D server, ids that fit", piece(&[fid(6, 0)], None)),
+            ("another incarnation", answering(other, piece(&[], None))),
+        ] {
+            let refused = accept_piece(after, FULL, answer, &mut Vec::new()).expect_err(what);
+            assert_eq!(
+                wyrd_traits::classify(refused.as_ref()),
+                ErrorClass::Transient,
+                "{what}: a new listing can succeed"
+            );
+        }
+        let unasked = answering(after, piece(&[], None));
+        accept_piece(None, FULL, unasked, &mut Vec::new()).expect_err("no cursor was sent");
+    }
+
+    /// The D server's admission control rejects a request at once when it is busy. A listing asks
+    /// again for the piece it was refused, from the same cursor, and loses nothing.
+    #[tokio::test]
+    async fn a_shed_piece_is_asked_for_again_from_the_same_cursor() {
+        let (store, peer) = dial(|nth| match nth {
+            0 => Ok(piece(&[fid(1, 0)], at(fid(1, 0)))),
+            1 | 2 => Err(Status::resource_exhausted("overloaded")),
+            _ => Ok(piece(&[fid(2, 0)], None)),
+        })
+        .await;
+        assert_eq!(
+            store.list_fragments().await.unwrap(),
+            [fid(1, 0), fid(2, 0)]
+        );
+        let cursor = at(fid(1, 0));
+        assert_eq!(*peer.asked.lock().unwrap(), [None, cursor, cursor, cursor]);
+    }
+
+    /// Only a shed request is asked again. Any other failure of a later piece ends the call, with
+    /// nothing of the pieces already read.
+    #[tokio::test]
+    async fn any_other_failure_of_a_later_piece_ends_the_listing() {
+        for code in [Code::Unavailable, Code::Internal] {
+            let (store, peer) = dial(move |nth| match nth {
+                0 => Ok(piece(&[fid(1, 0)], at(fid(1, 0)))),
+                1 => Err(Status::new(code, "the disk stopped answering")),
+                _ => Ok(piece(&[], None)),
+            })
+            .await;
+            store.list_fragments().await.unwrap_err();
+            assert_eq!(peer.asked.lock().unwrap().len(), 2, "{code:?}");
+        }
+    }
+
+    /// The waits before asking again double from 100 ms to a cap of 2 s, and there is an end to
+    /// them: a D server that sheds everything fails the listing after 9.1 s.
+    #[test]
+    fn the_waits_for_a_shed_piece_grow_and_end() {
+        let waits: Vec<_> = (0..).map_while(shed_wait).collect();
+        let millis: Vec<_> = waits.iter().map(Duration::as_millis).collect();
+        assert_eq!(millis, [100, 200, 400, 800, 1600, 2000, 2000, 2000]);
+    }
+
+    /// Abuse case (`docs/design/architecture/14-threat-model.md`, 14.6): a compromised D server
+    /// that answers every request promptly, always advances, and never finishes cannot hold its
+    /// caller. The listing ends at its budget, as an error without the ids read so far. A D server
+    /// that sheds every request is cut off by the same budget.
+    #[tokio::test]
+    async fn a_listing_that_never_finishes_ends_at_its_budget() {
+        let endless = |nth: usize| {
+            let id = fid(nth as u128, 0);
+            Ok(piece(&[id], at(id)))
+        };
+        let shedding = |_| Err(Status::resource_exhausted("overloaded"));
+        for (what, (store, peer)) in [
+            ("endless", dial(endless).await),
+            ("shedding", dial(shedding).await),
+        ] {
+            let store = store.with_listing_budget(Duration::from_millis(500));
+            let ended = timeout(Duration::from_secs(5), store.list_fragments())
+                .await
+                .expect("the listing ends by itself");
+            let error = ended.expect_err("an unfinished listing is an error");
+            assert!(
+                error.to_string().contains("its budget of 500ms"),
+                "{what}: {error}"
+            );
+            assert_eq!(
+                wyrd_traits::classify(error.as_ref()),
+                ErrorClass::Transient,
+                "it timed out"
+            );
+            assert!(
+                peer.asked.lock().unwrap().len() > 1,
+                "{what}: it was asked more than once"
+            );
+        }
+    }
+
+    // ---- One piece at a time, through `ChunkStore::list_fragments_page` ----
+
+    fn limit(ids: usize) -> NonZeroUsize {
+        NonZeroUsize::new(ids).unwrap()
+    }
+
+    /// A real D server over a real connection: the caller gets the pieces the store cuts, and the
+    /// store judges the cursor each of them ends on. So a root that is swapped between two calls
+    /// fails the second one. Listing afresh for each call would answer it from the new root.
+    #[tokio::test]
+    async fn pages_asked_for_one_by_one_read_one_store_or_fail() {
+        let held = [fid(1, 0), fid(1, 1), fid(2, 0)];
+        for swapped in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("store");
+            let disk = Arc::new(wyrd_chunkstore_fs::FsChunkStore::open(&root).unwrap());
+            for id in held {
+                let mut header = wyrd_chunk_format::FragmentHeader::new_v1(id.chunk, 1);
+                header.ec_fragment_index = id.index;
+                let body = Bytes::from(wyrd_chunk_format::encode(&header, b"x"));
+                disk.put_fragment(id, body, None).await.unwrap();
+            }
+            let service = crate::ChunkStoreService::from_arc(disk);
+            let store = dial_service(Arc::new(service)).await;
+
+            let first = store.list_fragments_page(None, limit(2)).await.unwrap();
+            assert_eq!(first.ids, held[..2]);
+            assert!(first.next.is_some(), "there is more to list");
+            if swapped {
+                std::fs::rename(&root, dir.path().join("aside")).unwrap();
+                std::fs::create_dir(&root).unwrap();
+            }
+            let second = store.list_fragments_page(first.next, limit(2)).await;
+            if swapped {
+                let error = second.expect_err("the second page is of another store");
+                assert_eq!(
+                    wyrd_traits::classify(error.as_ref()),
+                    ErrorClass::Transient,
+                    "a new listing can succeed: {error}"
+                );
+            } else {
+                let second = second.unwrap();
+                assert_eq!((&second.ids[..], second.next), (&held[2..], None));
+            }
+        }
+    }
+
+    /// One page is one request. It carries the caller's cursor as it is, and the caller's limit as
+    /// far as one message allows, and the D server's cursor comes back as it is.
+    #[tokio::test]
+    async fn a_page_is_one_request_with_the_callers_cursor_and_limit() {
+        let next = at(fid(6, 0));
+        let (store, peer) = dial(move |_| Ok(piece(&[fid(6, 0)], next))).await;
+        let after = at(fid(5, 0));
+        for asked in [1, FULL as usize + 1, usize::MAX] {
+            let page = store.list_fragments_page(after, limit(asked)).await;
+            let page = page.unwrap();
+            assert_eq!((&page.ids[..], page.next), (&[fid(6, 0)][..], next));
+        }
+        assert_eq!(*peer.asked.lock().unwrap(), [after; 3]);
+        let most = Some(FULL);
+        assert_eq!(*peer.limits.lock().unwrap(), [Some(1), most, most]);
+    }
+
+    /// A page is checked like any other piece, against the limit it was asked for with.
+    #[tokio::test]
+    async fn a_page_that_is_not_what_was_asked_for_is_refused() {
+        for (what, answer) in [
+            ("too many ids", piece(&[fid(6, 0), fid(7, 0)], None)),
+            ("a cursor that does not advance", piece(&[], at(fid(5, 0)))),
+        ] {
+            let (store, _) = dial(move |_| Ok(answer.clone())).await;
+            let page = store.list_fragments_page(at(fid(5, 0)), limit(1)).await;
+            page.expect_err(what);
+        }
+    }
+
+    /// A D server from before the pieces answers with all it holds, in no order, and no cursor.
+    /// When that is no more than the page may hold, it is the only page. When it is more, there is
+    /// nothing to cut it with that a later request could be checked against, so it is refused.
+    #[tokio::test]
+    async fn an_old_d_servers_listing_is_one_page_or_an_error() {
+        let whole = piece(&[fid(2, 0), fid(1, 1), fid(1, 0)], None);
+        let (store, _) = dial(move |_| Ok(whole.clone())).await;
+        let page = store.list_fragments_page(None, limit(3)).await.unwrap();
+        assert_eq!(page.ids, [fid(1, 0), fid(1, 1), fid(2, 0)]);
+        assert_eq!(page.next, None);
+
+        let page = store.list_fragments_page(None, limit(2)).await;
+        let error = page.expect_err("more than a page, and no way to go on");
+        assert_eq!(wyrd_traits::classify(error.as_ref()), ErrorClass::Terminal);
+    }
+
+    /// A page waits out a D server that sheds it, no longer than the listing budget.
+    #[tokio::test]
+    async fn a_page_that_is_always_shed_ends_at_the_budget() {
+        let (store, _) = dial(|_| Err(Status::resource_exhausted("overloaded"))).await;
+        let store = store.with_listing_budget(Duration::from_millis(500));
+        let page = timeout(
+            Duration::from_secs(5),
+            store.list_fragments_page(None, limit(1)),
+        );
+        let error = page.await.expect("it ends by itself").unwrap_err();
+        assert!(error.to_string().contains("its budget of 500ms"), "{error}");
     }
 }

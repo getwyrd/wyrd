@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -41,7 +42,9 @@ pub fn chunk_hex(id: ChunkId) -> String {
 /// `ec_fragment_index` (ADR-0019). A chunk under `replication(1)`/`none` has a
 /// single fragment at index 0; an erasure-coded chunk has `k + m` fragments at
 /// indices `0..k+m`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// Ordered by chunk, then index: the order [`ChunkStore::list_fragments_page`] walks in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FragmentId {
     /// The chunk this fragment belongs to.
     pub chunk: ChunkId,
@@ -1390,6 +1393,29 @@ pub fn write_deadline_outcome<'a>(
     None
 }
 
+/// One bounded piece of a store's fragment listing
+/// ([`ChunkStore::list_fragments_page`], which states what it promises).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FragmentPage {
+    /// The fragments held in the range this piece covers, strictly ascending.
+    pub ids: Vec<FragmentId>,
+    /// Where this piece ends, and what to pass as `after` for the next one. `None` when it
+    /// covers everything to the end of the store.
+    pub next: Option<FragmentCursor>,
+}
+
+/// Where a listing in pieces goes on from: the `next` of one [`FragmentPage`], passed back
+/// unchanged as the `after` of the next call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FragmentCursor {
+    /// The next piece starts strictly after this position.
+    pub after: FragmentId,
+    /// Which contents the listing is reading, as a number only the store can judge. It changes
+    /// when the store's contents are swapped for others, so a listing begun on the old ones is
+    /// refused instead of being finished on the new.
+    pub incarnation: u64,
+}
+
 /// A coarse health signal a backend reports about itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Health {
@@ -1508,6 +1534,51 @@ pub trait ChunkStore: Send + Sync {
     /// additively for M3; it neither moves bytes nor interprets them beyond
     /// their addressing.
     async fn list_fragments(&self) -> Result<Vec<FragmentId>>;
+
+    /// List **one bounded piece** of what this store holds: at most `limit` fragments, starting
+    /// strictly after `after` (from the start when `None`), plus the cursor to resume from. It is
+    /// how a D server answers a listing too large for one message (issue #1327). The contract
+    /// follows [`MetadataStore::scan_page`]:
+    ///
+    /// 1. **Order.** `ids` ascends strictly by [`FragmentId`], and every id is after `after`.
+    /// 2. **Range.** The piece answers for every position after `after`, up to and including
+    ///    `next`, or to the end when `next` is `None`. A `next` is after `after` and not before
+    ///    the last id, so the ranges of a walk never overlap and always advance.
+    /// 3. **No skip.** A fragment held throughout the call and inside the range is in `ids`. So a
+    ///    walk from `None` to `None` returns each fragment held from its start to its end exactly
+    ///    once. One added or removed during the walk may or may not appear.
+    /// 4. **One store.** Every piece of a walk reads the same contents. If they were swapped for
+    ///    others since the piece `after` came from, say another disk mounted in their place, the
+    ///    call fails. Its pieces would otherwise add up to a listing of neither, and a caller
+    ///    would take what is missing for deleted. The walk starts again from `None`.
+    ///
+    /// Only `next: None` ends the walk. A piece may hold fewer than `limit` ids, or none, and
+    /// still have a `next`: a store may stop early to keep the work of one call bounded, for
+    /// instance across a long run of emptied chunks.
+    ///
+    /// The default lists the whole store and cuts the piece out of it, at the cost of a whole
+    /// listing per piece. A store whose listing is expensive overrides it. So does one whose
+    /// contents can be swapped while it runs, since the default cannot tell: its cursors all carry
+    /// incarnation 0. A client of a remote store passes the cursor on to that store. A store made
+    /// of several refuses the call, since a cursor names the contents of one.
+    async fn list_fragments_page(
+        &self,
+        after: Option<FragmentCursor>,
+        limit: NonZeroUsize,
+    ) -> Result<FragmentPage> {
+        let mut ids = self.list_fragments().await?;
+        ids.retain(|id| after.is_none_or(|cursor| *id > cursor.after));
+        ids.sort_unstable();
+        ids.dedup();
+        let more = ids.len() > limit.get();
+        ids.truncate(limit.get());
+        let last = ids.last().filter(|_| more);
+        let next = last.map(|&after| FragmentCursor {
+            after,
+            incarnation: 0,
+        });
+        Ok(FragmentPage { ids, next })
+    }
 
     /// Remove the bytes stored for `id`. **Idempotent**: deleting a fragment the
     /// store does not hold succeeds with `Ok(())`, so a retried or duplicated GC

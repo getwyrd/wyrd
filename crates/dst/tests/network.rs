@@ -28,6 +28,10 @@
 //! (`support/mod.rs`). Its streaming brink leg (issue #1276) runs the same race for a
 //! streaming PUT.
 //!
+//! Property 10 (issue #1327) lists a D server piece by piece while other clients add and delete
+//! fragments, and fails one of the pieces or swaps the D server's storage before it: the listing
+//! is complete, or it is an error.
+//!
 //! Determinism holds despite the parallel fan-out: `try_join_all` /
 //! `FuturesUnordered` poll cooperatively on one task, so completion ordering is
 //! decided by madsim's seed-driven scheduler, not the wall clock.
@@ -40,6 +44,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -60,8 +65,8 @@ use wyrd_custodian::{reconcile_step, Custodian, ExpiredPendingPolicy, FencedZone
 use wyrd_metadata_redb::RedbMetadataStore;
 use wyrd_testkit::{NetFault, SeededNetFaults};
 use wyrd_traits::{
-    ChunkStore, CommitOutcome, DServerId, FragmentId, Health, MetadataStore, Result, ScanPage,
-    WriteBatch,
+    ChunkStore, CommitOutcome, DServerId, FragmentCursor, FragmentId, FragmentPage, Health,
+    MetadataStore, Result, ScanPage, WriteBatch,
 };
 
 #[path = "support/mod.rs"]
@@ -1144,7 +1149,7 @@ fn between(rng: &mut rand_chacha::ChaCha8Rng, lo: u64, hi: u64) -> u64 {
     lo + rng_u64(rng) % (hi - lo + 1)
 }
 
-/// An RNG for one stream of a property-9 run, drawn from the madsim run seed.
+/// An RNG for one stream of a property-9 or property-10 run, drawn from the madsim run seed.
 fn paced_rng(stream: u64) -> rand_chacha::ChaCha8Rng {
     use rand::SeedableRng;
     rand_chacha::ChaCha8Rng::seed_from_u64(Handle::current().seed() ^ stream)
@@ -2323,6 +2328,288 @@ fn the_streaming_brink_leg_reaches_every_outcome_of_the_race() {
     assert!(
         revoked_first >= 1,
         "no seed's GC revoked a lease before the renewal landed"
+    );
+}
+
+/// What reached the D server of a property-10 run, in the order it applied it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Served {
+    Piece,
+    PieceFailed,
+    Added,
+    Deleted,
+}
+
+/// The D server of property 10: the **real** [`FsChunkStore`](wyrd_chunkstore_fs::FsChunkStore)
+/// behind the real service, changed in three ways. It answers at most [`PIECE`] ids at a time, so
+/// a few dozen fragments make a listing of many pieces. It takes a seed-chosen moment over each
+/// piece, as a disk does. And it can meet one [`ListingFault`], once.
+struct ListedDServer {
+    inner: wyrd_chunkstore_fs::FsChunkStore,
+    dir: tempfile::TempDir,
+    rng: Mutex<rand_chacha::ChaCha8Rng>,
+    log: Mutex<Vec<Served>>,
+    /// The listing request that meets the fault, counted from 0.
+    fail: Option<(usize, ListingFault)>,
+}
+
+/// What can happen to a D server of property 10 in the middle of a listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListingFault {
+    /// The disk is busy, and says so.
+    Busy,
+    /// The disk stops answering.
+    Broken,
+    /// The disk goes away and a write arrives at the empty place it leaves, for the very chunk
+    /// the listing has reached. Nothing fails by itself: the store has to notice.
+    Swapped,
+}
+
+/// Ids per piece, at most.
+const PIECE: usize = 4;
+/// Fragments no one touches while the listing runs.
+const HELD: usize = 40;
+
+impl ListedDServer {
+    fn new(fail: Option<(usize, ListingFault)>) -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("store");
+        Self {
+            inner: wyrd_chunkstore_fs::FsChunkStore::open(root).expect("fs store"),
+            dir,
+            rng: Mutex::new(paced_rng(0x1327_0001)),
+            log: Mutex::new(Vec::new()),
+            fail,
+        }
+    }
+
+    fn log(&self) -> Vec<Served> {
+        self.log.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ChunkStore for ListedDServer {
+    async fn put_fragment(
+        &self,
+        id: FragmentId,
+        fragment: Bytes,
+        deadline_millis: Option<u64>,
+    ) -> Result<()> {
+        self.inner
+            .put_fragment(id, fragment, deadline_millis)
+            .await?;
+        self.log.lock().unwrap().push(Served::Added);
+        Ok(())
+    }
+
+    async fn get_fragment(&self, id: FragmentId) -> Result<Option<Bytes>> {
+        self.inner.get_fragment(id).await
+    }
+
+    async fn list_fragments(&self) -> Result<Vec<FragmentId>> {
+        self.inner.list_fragments().await
+    }
+
+    async fn list_fragments_page(
+        &self,
+        after: Option<FragmentCursor>,
+        limit: NonZeroUsize,
+    ) -> Result<FragmentPage> {
+        let pause = between(&mut self.rng.lock().unwrap(), 5, 25);
+        sleep(Duration::from_millis(pause)).await;
+        let fault = {
+            let mut log = self.log.lock().unwrap();
+            let nth = log.iter().filter(|e| **e == Served::Piece).count();
+            let met = log.contains(&Served::PieceFailed);
+            let fault = self.fail.filter(|(fail, _)| *fail == nth && !met);
+            log.push(fault.map_or(Served::Piece, |_| Served::PieceFailed));
+            fault.map(|(_, fault)| fault)
+        };
+        match fault {
+            None => {}
+            Some(ListingFault::Busy) => {
+                return Err(Box::new(wyrd_traits::TransientFault::new(
+                    "the disk is busy",
+                )))
+            }
+            Some(ListingFault::Broken) => return Err("the disk stopped answering".into()),
+            Some(ListingFault::Swapped) => {
+                let dir = self.dir.path();
+                std::fs::rename(dir.join("store"), dir.join("aside")).expect("move the root");
+                let id = after.expect("a piece after the first").after;
+                let id = FragmentId { index: 0, ..id };
+                self.inner.put_fragment(id, listed_body(id), None).await?;
+            }
+        }
+        let piece = limit.min(NonZeroUsize::new(PIECE).unwrap());
+        self.inner.list_fragments_page(after, piece).await
+    }
+
+    async fn delete_fragment(&self, id: FragmentId) -> Result<()> {
+        self.inner.delete_fragment(id).await?;
+        self.log.lock().unwrap().push(Served::Deleted);
+        Ok(())
+    }
+
+    async fn health(&self) -> Result<Health> {
+        self.inner.health().await
+    }
+}
+
+/// A valid fragment for `id`.
+fn listed_body(id: FragmentId) -> Bytes {
+    let mut header = FragmentHeader::new_v1(id.chunk, 6);
+    header.ec_fragment_index = id.index;
+    Bytes::from(encode(&header, b"listed"))
+}
+
+/// Seed-chosen fragments for one property-10 run: [`HELD`] that stay, and as many that come and
+/// go. Both are drawn from the same few chunks, so they share directories and lie on either side
+/// of any cursor.
+fn listed_ids(rng: &mut rand_chacha::ChaCha8Rng) -> (BTreeSet<FragmentId>, Vec<FragmentId>) {
+    let mut ids = BTreeSet::new();
+    while ids.len() < 2 * HELD {
+        ids.insert(FragmentId {
+            chunk: u128::from(between(rng, 1, 30)) << 60,
+            index: between(rng, 0, 8) as u16,
+        });
+    }
+    let (mut held, mut passing) = (BTreeSet::new(), Vec::new());
+    for id in ids {
+        let stays = match (held.len() < HELD, passing.len() < HELD) {
+            (true, true) => rng_u64(rng).is_multiple_of(2),
+            (room, _) => room,
+        };
+        if stays {
+            held.insert(id);
+        } else {
+            passing.push(id);
+        }
+    }
+    (held, passing)
+}
+
+/// Property 10, first leg (issue #1327): a listing runs in pieces beside writes and deletes. Every
+/// fragment held from its start to its end is in the answer, and nothing is in it twice. GC deletes
+/// the marks of positions no listing reported, so a held fragment that fell between two pieces
+/// would cost its mark.
+///
+/// The run must have reached the race: at least three pieces, with an add and a delete between the
+/// first and the last.
+#[madsim::test]
+async fn a_listing_in_pieces_beside_writes_and_deletes_names_every_held_fragment_once() {
+    let mut rng = paced_rng(0x1327_0002);
+    let (held, passing) = listed_ids(&mut rng);
+    let store = Arc::new(ListedDServer::new(None));
+    let mut present = BTreeSet::new();
+    for (i, &id) in held.iter().chain(&passing).enumerate() {
+        // Every other passing fragment is there when the listing starts.
+        if i < HELD || i % 2 == 0 {
+            store
+                .put_fragment(id, listed_body(id), None)
+                .await
+                .expect("fill");
+            present.insert(id);
+        }
+    }
+    store.log.lock().unwrap().clear();
+
+    let cluster = Cluster::start_serving(std::array::from_fn(|_| store.clone())).await;
+    let endpoint = cluster.endpoints[0].clone();
+    let listed = on_client(&cluster, move || async move {
+        let dial =
+            || GrpcChunkStore::connect_with_timeout(endpoint.clone(), Duration::from_secs(10));
+        let writer = dial().await.expect("connect");
+        let lister = dial().await.expect("connect");
+        let churn = madsim::task::spawn(async move {
+            loop {
+                sleep(Duration::from_millis(between(&mut rng, 0, 15))).await;
+                let id = passing[rng_u64(&mut rng) as usize % passing.len()];
+                if present.remove(&id) {
+                    writer.delete_fragment(id).await.expect("delete");
+                } else {
+                    let body = listed_body(id);
+                    writer.put_fragment(id, body, None).await.expect("put");
+                    present.insert(id);
+                }
+            }
+        });
+        let listed = lister.list_fragments().await.expect("list");
+        churn.abort();
+        listed
+    })
+    .await;
+
+    let once: BTreeSet<_> = listed.iter().copied().collect();
+    assert_eq!(once.len(), listed.len(), "a fragment is listed twice");
+    assert!(
+        held.is_subset(&once),
+        "held throughout and not listed: {:?}",
+        held.difference(&once).collect::<Vec<_>>()
+    );
+
+    let log = store.log();
+    let pieces = log.iter().filter(|e| **e == Served::Piece).count();
+    assert!(pieces >= 3, "the listing took {pieces} pieces");
+    let first = log.iter().position(|e| *e == Served::Piece).unwrap();
+    let last = log.iter().rposition(|e| *e == Served::Piece).unwrap();
+    for change in [Served::Added, Served::Deleted] {
+        assert!(
+            log[first..last].contains(&change),
+            "nothing was {change:?} between two pieces: {log:?}"
+        );
+    }
+}
+
+/// Property 10, second leg (issue #1327): a seed-chosen piece after the first meets the
+/// [`ListingFault`] the seed says. The whole call is an error, never the pieces that had been read,
+/// and the run must have served at least one of those first.
+#[madsim::test]
+async fn a_listing_whose_later_piece_fails_is_an_error() {
+    let mut rng = paced_rng(0x1327_0003);
+    let (held, _) = listed_ids(&mut rng);
+    // The held fragments fill at least this many pieces.
+    let pieces = held.len().div_ceil(PIECE) as u64;
+    let fail = between(&mut rng, 1, pieces - 1) as usize;
+    let fault = match between(&mut rng, 0, 2) {
+        0 => ListingFault::Busy,
+        1 => ListingFault::Broken,
+        _ => ListingFault::Swapped,
+    };
+    let store = Arc::new(ListedDServer::new(Some((fail, fault))));
+    for &id in &held {
+        store
+            .put_fragment(id, listed_body(id), None)
+            .await
+            .expect("fill");
+    }
+    store.log.lock().unwrap().clear();
+
+    let cluster = Cluster::start_serving(std::array::from_fn(|_| store.clone())).await;
+    let endpoint = cluster.endpoints[0].clone();
+    let listing = on_client(&cluster, move || async move {
+        GrpcChunkStore::connect_with_timeout(endpoint, Duration::from_secs(10))
+            .await
+            .expect("connect")
+            .list_fragments()
+            .await
+            .map_err(|e| wyrd_traits::classify(e.as_ref()))
+    })
+    .await;
+
+    let class = listing.expect_err("part of a listing was returned as the listing");
+    assert_eq!(
+        class.is_transient(),
+        fault != ListingFault::Broken,
+        "{fault:?} keeps its class: {class:?}"
+    );
+    let mut served = vec![Served::Piece; fail];
+    served.push(Served::PieceFailed);
+    assert_eq!(
+        store.log(),
+        served,
+        "{fail} pieces were served before the one that failed, and none after it"
     );
 }
 

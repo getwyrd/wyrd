@@ -16,19 +16,26 @@ wyrd-traits.workspace = true
 wyrd-proto.workspace = true
 bytes.workspace = true
 async-trait.workspace = true
+# `Message::encoded_len`: the service weighs a whole listing against one message before it
+# answers a client that cannot take the listing in pieces (issue #1327).
+prost.workspace = true
 
 # Cfg-aliased like `proto` (proposal 0004): a normal build links real `tonic`; a
 # `--cfg madsim` build links `madsim-tonic` *as* `tonic`, so the *same*
 # `GrpcChunkStore` client + service code runs on madsim's simulated network in
 # the Tier-1 DST (ADR-0009) with no source change.
+# `tokio` is aliased the same way, for its timers alone: the client bounds a whole listing and
+# waits before it asks again for a piece the D server shed (issue #1327).
 [target.'cfg(not(madsim))'.dependencies]
 tonic.workspace = true
+tokio.workspace = true
 
 # Declared directly (not workspace-inherited): cargo cannot rename an inherited
 # dependency, and the alias must carry `package = "madsim-tonic"`. Version pinned
 # to match the workspace `madsim-tonic` entry.
 [target.'cfg(madsim)'.dependencies]
 tonic = { package = "madsim-tonic", version = "0.6.0", default-features = false }
+tokio = { package = "madsim-tokio", version = "0.2.30", features = ["time"] }
 
 [dev-dependencies]
 # The round-trip test injects the real filesystem store behind the service and

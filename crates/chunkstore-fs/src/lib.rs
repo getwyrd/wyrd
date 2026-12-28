@@ -10,20 +10,25 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::ErrorKind;
+use std::num::NonZeroUsize;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use wyrd_chunk_format::{decode, FragmentError};
 use wyrd_testkit::{Clock, SystemClock};
 use wyrd_traits::{
-    ChunkId, ChunkStore, FragmentId, Health, IntegrityFault, PlacementChunkStore, Result,
-    WriteDeadlineExpired,
+    BoxError, ChunkId, ChunkStore, FragmentCursor, FragmentId, FragmentPage, Health,
+    IntegrityFault, PlacementChunkStore, Result, TransientFault, WriteDeadlineExpired,
 };
 
 /// A [`ChunkStore`] that keeps each fragment as a file under a root directory.
@@ -52,6 +57,9 @@ pub struct FsChunkStore<C: Clock = SystemClock> {
     /// verdict immediately before the publishing rename (issue #638), without
     /// demanding `Clone` of a caller's clock.
     clock: Arc<C>,
+    /// The root directory a listing last opened, by which the pieces of one listing are held to one
+    /// directory (issue #1327). `None` until the first listing.
+    listed_root: Arc<Mutex<Option<ListedRoot>>>,
 }
 
 impl FsChunkStore<SystemClock> {
@@ -74,6 +82,7 @@ impl<C: Clock> FsChunkStore<C> {
             root,
             scratch_seq: AtomicU64::new(0),
             clock: Arc::new(clock),
+            listed_root: Arc::default(),
         };
         // Clear write scratch orphaned by a crash before this store was opened, and
         // the empty chunk directories a failed, refused or reclaimed write leaves.
@@ -455,46 +464,33 @@ impl<C: Clock + Send + Sync + 'static> ChunkStore for FsChunkStore<C> {
     }
 
     async fn list_fragments(&self) -> Result<Vec<FragmentId>> {
-        // The on-disk layout is `root/<32-hex chunk>/<05-index>.frag`, so a walk
-        // of two directory levels recovers exactly the placed fragment ids — the
-        // inverse of `fragment_path`. Names that don't match (e.g. a `.tmp` from
-        // an interrupted put, or any foreign entry) are skipped, so a crash mid
-        // write never surfaces as a phantom fragment.
         // The O(N) walk is the worst worker-thread-starvation source (issue
         // #204), so the whole two-level directory walk runs off the reactor.
         let root = self.root.clone();
-        offload(move || -> Result<Vec<FragmentId>> {
-            let mut ids = Vec::new();
-            let chunk_dirs = match fs::read_dir(&root) {
-                Ok(dirs) => dirs,
-                // A never-written store has no root contents yet — an empty walk.
-                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ids),
-                Err(e) => return Err(e.into()),
-            };
-            for chunk_entry in chunk_dirs {
-                let chunk_entry = chunk_entry?;
-                if !chunk_entry.file_type()?.is_dir() {
-                    continue;
-                }
-                let Some(chunk) = chunk_entry
-                    .file_name()
-                    .to_str()
-                    .and_then(parse_chunk_dir_name)
-                else {
-                    continue;
-                };
-                for frag_entry in fs::read_dir(chunk_entry.path())? {
-                    let frag_entry = frag_entry?;
-                    if let Some(index) = frag_entry
-                        .file_name()
-                        .to_str()
-                        .and_then(parse_fragment_file_name)
-                    {
-                        ids.push(FragmentId { chunk, index });
-                    }
-                }
-            }
-            Ok(ids)
+        let listed = Arc::clone(&self.listed_root);
+        let page = offload(move || list_piece(&root, &listed, None, usize::MAX, || false)).await?;
+        Ok(page.ids)
+    }
+
+    /// Opens at most `limit` chunk directories, the next ones in chunk order, and stops opening
+    /// more once it has spent [`PAGE_WALK_MILLIS`] on them, so on a slow disk a piece gets
+    /// smaller instead of outlasting the request that asked for it.
+    async fn list_fragments_page(
+        &self,
+        after: Option<FragmentCursor>,
+        limit: NonZeroUsize,
+    ) -> Result<FragmentPage> {
+        let root = self.root.clone();
+        let listed = Arc::clone(&self.listed_root);
+        let clock = Arc::clone(&self.clock);
+        offload(move || {
+            // This store's own clock, and only to size the piece: a clock that jumps cuts a
+            // piece short or leaves it to `limit`, and either piece is a correct one.
+            let mut opened_first_at = None;
+            list_piece(&root, &listed, after, limit.get(), || {
+                let now = clock.now_millis();
+                now.saturating_sub(*opened_first_at.get_or_insert(now)) >= PAGE_WALK_MILLIS
+            })
         })
         .await
     }
@@ -595,15 +591,231 @@ impl std::error::Error for FsChunkStoreError {
 /// The path a fragment for `id` would occupy under `root`. Exposed so tests (and
 /// a future scrubber) can locate a fragment on disk.
 pub fn fragment_path(root: &Path, id: FragmentId) -> PathBuf {
-    root.join(format!("{:032x}", id.chunk))
-        .join(format!("{:05}.frag", id.index))
+    chunk_path(root, id.chunk).join(format!("{:05}.frag", id.index))
+}
+
+/// The directory that holds `chunk`'s fragments under `root`.
+fn chunk_path(root: &Path, chunk: ChunkId) -> PathBuf {
+    root.join(format!("{chunk:032x}"))
+}
+
+/// How long one [`ChunkStore::list_fragments_page`] call goes on opening chunk directories. Well
+/// inside the 10 s after which the custodian's client gives up on a request
+/// (`crates/server/src/cli/custodian_role.rs`), with the rest left for reading the root's names.
+const PAGE_WALK_MILLIS: u64 = 2_000;
+
+/// The directory a store's root path named when a listing last opened it.
+///
+/// A path is not a store. While a listing runs, the root can be removed and written again,
+/// unmounted, or replaced by an older copy, and the names under the new directory may be the very
+/// ones the old one held. So a listing is held to the directory itself.
+#[derive(Clone)]
+struct ListedRoot {
+    /// What a listing reads the store through ([`Self::path`]). Kept open between listings too, so
+    /// that nothing else can be given this directory's device and inode number while they are
+    /// compared against. It also means a disk that has been listed is busy, and cannot be
+    /// unmounted (short of a lazy unmount), until the store is dropped.
+    open: Arc<fs::File>,
+    device_and_inode: (u64, u64),
+    /// What the cursors of a listing of this directory carry ([`FragmentCursor::incarnation`]).
+    ///
+    /// Drawn at random when the directory is first listed, so a cursor from before a restart of
+    /// the D server is refused too: nothing links the directory it was cut from to this one. The
+    /// draw is std's hash keys, seeded from the OS (from the run's seed under madsim), as for the
+    /// lap incarnations of `wyrd_custodian`'s `orphan_identity`. It only has to differ, and is no
+    /// security boundary.
+    incarnation: u64,
+}
+
+impl ListedRoot {
+    /// The directory `root` names now, or `None` if it names none.
+    fn open(listed: &Mutex<Option<Self>>, root: &Path) -> std::io::Result<Option<Self>> {
+        let open = match fs::File::open(root) {
+            Ok(open) => open,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let device_and_inode = device_and_inode(&open.metadata()?);
+        let mut listed = listed.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(same) = listed
+            .as_ref()
+            .filter(|listed| listed.device_and_inode == device_and_inode)
+        {
+            return Ok(Some(same.clone()));
+        }
+        let now = Self {
+            open: Arc::new(open),
+            device_and_inode,
+            incarnation: RandomState::new().build_hasher().finish(),
+        };
+        *listed = Some(now.clone());
+        Ok(Some(now))
+    }
+
+    /// Whether `root` still names this directory.
+    fn is_at(&self, root: &Path) -> std::io::Result<bool> {
+        match fs::metadata(root) {
+            Ok(metadata) => Ok(device_and_inode(&metadata) == self.device_and_inode),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A path that leads into this very directory for as long as `self` lives, whatever has become
+    /// of the root path: Linux follows `/proc/self/fd/<n>` to the open file itself. It stands in
+    /// for `openat`, which std does not offer on stable Rust. Where there is no such path (another
+    /// OS, or `/proc` not mounted) a listing is an error, never a short answer.
+    fn path(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.open.as_raw_fd()))
+    }
+}
+
+/// What tells one directory from another while both exist.
+fn device_and_inode(metadata: &fs::Metadata) -> (u64, u64) {
+    (metadata.dev(), metadata.ino())
+}
+
+/// One piece of the listing of the store at `root`: [`walk`], held to one root directory. It must
+/// be the one `after` was cut from, and `root` must still name it once the walk is done. The walk
+/// itself reads that directory and no other, so a root that is swapped away and back in the
+/// meantime takes nothing from the piece.
+fn list_piece(
+    root: &Path,
+    listed: &Mutex<Option<ListedRoot>>,
+    after: Option<FragmentCursor>,
+    limit: usize,
+    out_of_time: impl FnMut() -> bool,
+) -> Result<FragmentPage> {
+    let listed = ListedRoot::open(listed, root)?;
+    let incarnation = listed.as_ref().map(|listed| listed.incarnation);
+    if after.is_some_and(|after| Some(after.incarnation) != incarnation) {
+        return Err(root_changed());
+    }
+    let Some(listed) = listed else {
+        // A never-written store has no root contents yet — an empty walk.
+        return Ok(FragmentPage {
+            ids: Vec::new(),
+            next: None,
+        });
+    };
+    let walked = walk(&listed, after.map(|after| after.after), limit, out_of_time);
+    // Before the walk's own error: if the root was deleted under it, that is why it failed, and
+    // listing again can succeed.
+    if !listed.is_at(root)? {
+        return Err(root_changed());
+    }
+    let (ids, next) = walked?;
+    let next = next.map(|after| FragmentCursor {
+        after,
+        incarnation: listed.incarnation,
+    });
+    Ok(FragmentPage { ids, next })
+}
+
+/// A listing cannot go on: it would mix two directories. Transient, because listing again from the
+/// start reads just one.
+fn root_changed() -> BoxError {
+    Box::new(TransientFault::new(
+        "the store's root directory is not the one this listing started on: it was removed, \
+         unmounted or replaced, or the store was opened again, while it was listed",
+    ))
+}
+
+/// The fragments in `listed` that come after `after`, in order: at most `limit` of them, out of at
+/// most `limit` chunk directories, and out of no further directory once `out_of_time` answers
+/// `true`. It is asked before each directory but never stops the first, so a walk always gets past
+/// at least one chunk. With them, how far the walk got, or `None` if that was the end.
+///
+/// The on-disk layout is `root/<32-hex chunk>/<05-index>.frag`, so a walk of two directory levels
+/// recovers exactly the placed fragment ids — the inverse of `fragment_path`. Names that don't
+/// match (e.g. a `.tmp` from an interrupted put, or any foreign entry) are skipped, so a crash mid
+/// write never surfaces as a phantom fragment.
+fn walk(
+    listed: &ListedRoot,
+    after: Option<FragmentId>,
+    limit: usize,
+    mut out_of_time: impl FnMut() -> bool,
+) -> Result<(Vec<FragmentId>, Option<FragmentId>)> {
+    let mut ids = Vec::new();
+    // The first chunk that can still hold a fragment after `after`.
+    let first = match after {
+        None => 0,
+        Some(after) if after.index < u16::MAX => after.chunk,
+        Some(after) => match after.chunk.checked_add(1) {
+            Some(chunk) => chunk,
+            None => return Ok((ids, None)),
+        },
+    };
+    // deferred: #1364 — every piece reads all the root's names again, so what one piece costs
+    // still grows with the number of chunks. It keeps only the `limit` it will open.
+    let mut chunks = BTreeSet::new();
+    let mut more = false;
+    let root = listed.path();
+    let names = fs::read_dir(&root).map_err(|e| {
+        let through = root.display();
+        std::io::Error::new(e.kind(), format!("read the store's root as {through}: {e}"))
+    })?;
+    for entry in names {
+        let entry = entry?;
+        let Some(chunk) = entry.file_name().to_str().and_then(parse_chunk_dir_name) else {
+            continue;
+        };
+        if chunk < first || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        chunks.insert(chunk);
+        if chunks.len() > limit {
+            chunks.pop_last();
+            more = true;
+        }
+    }
+
+    // Everything up to here is answered for.
+    let mut covered = None;
+    for chunk in chunks {
+        let out_of_time = out_of_time();
+        if covered.is_some() && (ids.len() == limit || out_of_time) {
+            more = true;
+            break;
+        }
+        let mut here = Vec::new();
+        for entry in fs::read_dir(chunk_path(&root, chunk))? {
+            if let Some(index) = entry?
+                .file_name()
+                .to_str()
+                .and_then(parse_fragment_file_name)
+            {
+                let id = FragmentId { chunk, index };
+                if after.is_none_or(|after| id > after) {
+                    here.push(id);
+                }
+            }
+        }
+        here.sort_unstable();
+        here.dedup();
+        let room = limit - ids.len();
+        if here.len() > room {
+            here.truncate(room);
+            ids.append(&mut here);
+            let last = ids.last().copied();
+            return Ok((ids, last));
+        }
+        ids.append(&mut here);
+        covered = Some(FragmentId {
+            chunk,
+            index: u16::MAX,
+        });
+    }
+    Ok((ids, covered.filter(|_| more)))
 }
 
 /// Recover a chunk id from a chunk directory name, inverting the `{:032x}` in
 /// [`fragment_path`]. `None` for any name that is not exactly 32 lowercase-hex
-/// digits, so a foreign directory is skipped by the walk rather than misread.
+/// digits, so a foreign directory is skipped by the walk rather than misread. An
+/// uppercase spelling is foreign too: no get or delete ever reaches it, and the walk
+/// opens the directory [`chunk_path`] names.
 fn parse_chunk_dir_name(name: &str) -> Option<ChunkId> {
-    if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if name.len() != 32 || !name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
     ChunkId::from_str_radix(name, 16).ok()
@@ -659,6 +871,11 @@ mod tests {
             parse_chunk_dir_name(&"z".repeat(32)),
             None,
             "32 non-hex chars are not a chunk dir"
+        );
+        assert_eq!(
+            parse_chunk_dir_name(&"A".repeat(32)),
+            None,
+            "an uppercase name is not the directory the store files that chunk under"
         );
     }
 

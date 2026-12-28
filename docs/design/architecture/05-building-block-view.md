@@ -190,6 +190,26 @@ Where atomicity lives and where the bulk of correctness risk concentrates.
 
 A zone is the unit of atomicity and the unit of (intra-provider) federation.
 
+#### Listing a D server
+
+Garbage collection, the post-restore pass and retirement by chunk id each need the id of every fragment a D server holds. A D server sends that listing in **pieces**, each its own gRPC message, so what one message can hold does not decide whether a D server can be listed (#1327). `ListFragments` takes a `page_limit` and a cursor, `after`; it answers with ids in ascending order and, unless it has reached the end, the cursor to go on from, `next`. The client asks until an answer has no `next`. A piece holds at most 65,536 ids, and may hold none and still have a `next`. How old and new versions meet is in section 8.7.
+
+- **Complete, or an error.** A fragment held from the start of the listing to its end is in it exactly once. One added or deleted meanwhile may or may not be. If any piece fails, the whole call fails and returns no ids, because GC deletes the marks of positions that no listing reported. A piece that does not move past the cursor it was asked with, or holds more ids than were asked for, is a failure too.
+- **One store.** All the pieces of a listing read the same root directory. The filesystem store opens the directory its root path names and draws a random number for it, the `incarnation`, which the cursor carries. It refuses a cursor with any other number, and it refuses a piece if the path no longer names that directory when the piece is done. So a root that was removed, unmounted or replaced since the listing started fails it, whatever the new directory holds. A D server that was restarted refuses the cursor too. The error is a transient one, also when the swap made the reading itself fail, and the next listing starts afresh. Between those two looks at the path a piece is read through the open directory, not through the path, so a root that is swapped away and back in the meantime hides nothing. The check is about the directory, not what is in it: fragments deleted by hand from under the same root count as deleted.
+- **One store, asked page by page.** A caller can also take the pieces one at a time (`ChunkStore::list_fragments_page`). The gRPC client then passes the cursor on, so the D server makes the same checks. A fan-out over several D servers (`FanoutChunkStore`) can be listed whole but refuses to be listed in pieces, because a cursor names the contents of one store.
+- **What this asks of the host.** The store keeps the listed directory open, so once a D server has been listed, its disk cannot be unmounted (short of a lazy unmount) until the D server stops. It reads that directory through `/proc/self/fd`, so listing needs Linux with `/proc` mounted, as it is in a container or under systemd. Without it every listing is an error, never a short one.
+- **Bounded work per piece.** The filesystem store opens at most 65,536 chunk directories for one piece, and opens no more after 2 s, so a slow disk gives smaller pieces rather than requests that time out.
+- **A busy D server.** One that is over its admission limit rejects a request at once (section 8.9). The client asks again for that piece, up to eight times over 9.1 s, before it gives up on the listing.
+- **Bounded time.** One listing may take five minutes in all, over every piece and wait, and is an error past that. A program that embeds the client can change this (`GrpcChunkStore::with_listing_budget`); there is no CLI flag.
+
+Three limits remain, so a D server with enough chunks still cannot be listed:
+
+- Each piece reads all the names in the store's root directory again to find the next chunks, and it must still fit the client's request timeout (10 s in the custodian).
+- All the pieces together must fit the five minutes. On a slow disk a piece ends after 2 s of opening directories, so there the budget decides how many chunks can be listed.
+- The caller holds the whole listing in memory (section 14.8).
+
+Where the first two lie depends on the disk and has not been measured (#1364).
+
 #### The metadata model
 
 Hierarchical: **inode + dirent**, not path-as-key.
