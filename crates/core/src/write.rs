@@ -16,8 +16,7 @@
 //! chunk at a time). A writer whose chunks keep completing less than half a TTL apart, and whose
 //! renewals each land before the earliest lease lapses, keeps its leases however long its data
 //! phase runs (issue #560); one that goes a TTL or more without completing a chunk loses them and
-//! fails closed, as does a buffered writer whose renewal lands at or past the earliest lease's
-//! expiry.
+//! fails closed, as does one whose renewal lands at or past the earliest lease's expiry.
 //!
 //! A crash before step 3 leaves leased garbage; a crash between 3 and 4 leaves
 //! ledger entries. [`sweep_expired_leases`], the test-invoked stand-in for the
@@ -676,9 +675,9 @@ pub async fn write_new_object_placed(
 /// So once a renewal has applied, the write's clock is read again: a reading still short of the
 /// earliest deadline proves every lease was live when the batch landed, and any later reading
 /// fails the write closed, exactly as a refused renewal does. The entries the late batch extended
-/// are left for the sweep, which reaps them once their new expiry passes. The buffered paths
-/// read their clock again there. The streaming path, which reads its clock once per chunk, passes
-/// the progress point's own instant instead, so it does not catch a late renewal yet.
+/// are left for the sweep, which reaps them once their new expiry passes. Every PUT path reads
+/// its clock again there, the buffered paths since issue #560 and the streaming path since issue
+/// #1276.
 ///
 /// It owns no clock: each caller passes instants from, and the reading after a renewal is taken
 /// on, the one clock its write stamps, renews and commits on (`now_fn`).
@@ -781,11 +780,14 @@ impl InFlightLeases {
     }
 }
 
-/// Lease + write one streaming chunk at `now_millis`, the arrival of a chunk being the
-/// streaming path's progress point: first **renew the in-flight leases** written so far if
-/// they are due ([`InFlightLeases`]), then lease this chunk and fan its fragments out. A
-/// refused renewal aborts the upload with [`WriteError::LeaseLapsed`] before this chunk is
-/// encoded or written.
+/// Lease + write one streaming chunk, the arrival of a chunk being the streaming path's progress
+/// point: first **renew the in-flight leases** written so far if they are due
+/// ([`InFlightLeases`]), then lease this chunk and fan its fragments out. A refused renewal, or
+/// one that landed at or past the earliest lease's expiry, aborts the upload with
+/// [`WriteError::LeaseLapsed`] before this chunk is encoded, leased or written.
+///
+/// `now_fn` is the write's one clock. It is read once as the chunk arrives, the instant the
+/// renewal is judged at and the chunk is leased from, and again after a renewal has landed.
 ///
 /// Returns the chunk's metadata with its fragment **bytes dropped** — they are already
 /// written, so only the id/scheme/len/placement is retained for the commit, keeping the
@@ -796,14 +798,11 @@ async fn lease_write_chunk(
     scheme: EcScheme,
     id: ChunkId,
     piece: &[u8],
-    now_millis: u64,
+    mut now_fn: impl FnMut() -> u64,
     leases: &mut InFlightLeases,
 ) -> Result<PlannedChunk> {
-    // The streaming path reads its clock once per chunk, as it did before #560, which leaves it
-    // unchanged: the reading a renewal is checked against is this progress point's own instant,
-    // which `renew_pending` has just judged short of every expiry. So, unlike the buffered paths
-    // (`lease_and_write`), it does not yet catch a renewal that lands after its deadline.
-    if leases.renew_if_due(meta, now_millis, || now_millis).await? != CommitOutcome::Committed {
+    let now_millis = now_fn();
+    if leases.renew_if_due(meta, now_millis, now_fn).await? != CommitOutcome::Committed {
         return Err(WriteError::LeaseLapsed {
             chunks: leases.leased.clone(),
         }
@@ -842,12 +841,16 @@ async fn lease_write_chunk(
 /// sweep reclaims it. `next_id` mints the chunk ids and `source` yields the body
 /// buffers in order (any sizes); an empty stream yields an empty plan.
 ///
-/// `now_fn` is read **per chunk** (not once), so each chunk is leased from its own write
-/// time and the in-flight leases are **renewed** as the upload progresses ([`lease_write_chunk`]).
-/// A slow upload therefore never lets the custodian GC reclaim an already-written chunk before
-/// the commit — the durability hole a single start-of-upload deadline left open (issue #364
-/// durability finding 2). It takes a clock closure rather than a fixed instant so a DST run
-/// still drives a deterministic logical clock (ADR-0009).
+/// `now_fn` is the write's one clock, read as **each chunk** arrives (not once per upload), so
+/// each chunk is leased from its own write time and the in-flight leases are **renewed** as the
+/// upload progresses ([`lease_write_chunk`]). A slow upload therefore never lets the custodian GC
+/// reclaim an already-written chunk before the commit — the durability hole a single
+/// start-of-upload deadline left open (issue #364 durability finding 2). It is read **again after
+/// each renewal lands**: a renewal counts only if that reading is still short of the earliest
+/// lease's expiry. Otherwise it may have extended a lease that had already lapsed, so the upload
+/// stops there with [`WriteError::LeaseLapsed`], as it does when a renewal is refused, and writes
+/// no further chunk (issue #1276). It takes a clock closure rather than a fixed instant so a DST
+/// run still drives a deterministic logical clock (ADR-0009).
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_write_data<S>(
     meta: &impl MetadataStore,
@@ -881,7 +884,7 @@ where
             if buf.len() == chunk_size {
                 let id = next_id();
                 planned.push(
-                    lease_write_chunk(meta, chunks, scheme, id, &buf, now_fn(), &mut leases)
+                    lease_write_chunk(meta, chunks, scheme, id, &buf, &mut now_fn, &mut leases)
                         .await?,
                 );
                 size += buf.len() as u64;
@@ -891,8 +894,9 @@ where
     }
     if !buf.is_empty() {
         let id = next_id();
-        planned
-            .push(lease_write_chunk(meta, chunks, scheme, id, &buf, now_fn(), &mut leases).await?);
+        planned.push(
+            lease_write_chunk(meta, chunks, scheme, id, &buf, &mut now_fn, &mut leases).await?,
+        );
         size += buf.len() as u64;
     }
 
@@ -1037,12 +1041,13 @@ fn parse_pending_key(key: &[u8]) -> Option<ChunkId> {
 pub enum WriteError {
     /// A streaming upload's in-flight pending lease could not be **renewed** because it had
     /// already lapsed — swept out from under the upload, or expired past its recorded deadline
-    /// (issue #490). A lapsed lease is dead authority; renewing it would resurrect protection
-    /// the custodian sweep already revoked and let the upload commit an inode over fragments the
-    /// GC is free to reclaim. The upload is aborted before its next chunk is written toward
-    /// commit, so nothing is published.
+    /// (issue #490) — or its renewal landed at or past the earliest lease's expiry, so it may
+    /// have extended a lease that was already dead (issue #1276). A lapsed lease is dead
+    /// authority; renewing it would resurrect protection the custodian sweep already revoked and
+    /// let the upload commit an inode over fragments the GC is free to reclaim. The upload is
+    /// aborted before its next chunk is written toward commit, so nothing is published.
     LeaseLapsed {
-        /// The in-flight chunk ids whose leases the renewal could not extend.
+        /// The chunk ids whose leases the renewal covered.
         chunks: Vec<ChunkId>,
     },
     /// The lease sweep ([`sweep_expired_leases`]) met `pending:` entries it could not read as an
