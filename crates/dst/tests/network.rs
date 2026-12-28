@@ -25,7 +25,8 @@
 //! property 9 (issue #560) races a slow buffered PUT's lease renewals against the
 //! custodian GC reclaiming expired-lease garbage, over D servers that publish each
 //! write on their own schedule, on the simulated-TiKV metadata model
-//! (`support/mod.rs`).
+//! (`support/mod.rs`). Its streaming brink leg (issue #1276) runs the same race for a
+//! streaming PUT.
 //!
 //! Determinism holds despite the parallel fan-out: `try_join_all` /
 //! `FuturesUnordered` poll cooperatively on one task, so completion ordering is
@@ -1079,9 +1080,10 @@ async fn a_publication_the_d_server_could_not_verify_is_reported_not_acknowledge
 }
 
 // ---- Property 9 (issue #560): a buffered PUT keeps its pending leases across a slow data
-// phase, with several chunks in flight, racing the custodian GC ----
+// phase, with several chunks in flight, racing the custodian GC; its brink leg also runs for a
+// streaming PUT (issue #1276) ----
 
-/// The pending-lease TTL of property 9's buffered PUTs.
+/// The pending-lease TTL of property 9's PUTs.
 const PACED_TTL: u64 = 10_000;
 /// Property 9's chunk size: small, so one object spans many RS(6,3) chunks.
 const PACED_CHUNK: usize = 64;
@@ -1653,10 +1655,24 @@ enum Leg {
     Brink { early: u64, renewal_lag: u64 },
 }
 
+/// Which PUT path a property-9 run drives.
+#[derive(Debug, Clone, Copy)]
+enum Path {
+    /// `write::write_new_object`.
+    Buffered,
+    /// `write::stream_write_data` and then `write::commit_create`, as the gateway's streaming PUT
+    /// composes them.
+    Streaming,
+}
+
 /// What one property-9 PUT did.
 #[derive(Debug)]
 struct PacedRun {
+    /// The create's answer; `Conflict` too for a streaming PUT that ended with
+    /// [`write::WriteError::LeaseLapsed`] before it had a plan to commit.
     outcome: CommitOutcome,
+    /// Whether a streaming PUT ended with [`write::WriteError::LeaseLapsed`].
+    lease_lapsed: bool,
     /// How long the PUT ran.
     took: u64,
     /// GC passes that ran to their end beside it.
@@ -1676,6 +1692,8 @@ struct PacedRun {
     renewed_while_writing: u64,
     /// Renewals the store refused because GC had revoked a lease before they landed.
     renewals_refused: u64,
+    /// Renewals that applied while every lease they extended was still live.
+    renewed_in_time: usize,
     /// The first renewal that applied at or past its deadline: `(at, deadline)`.
     late_renewal: Option<(u64, u64)>,
 }
@@ -1698,10 +1716,9 @@ async fn start_paced() -> (Cluster, Arc<Pacer>, [Arc<DStore>; N]) {
     (cluster, pacer, stores)
 }
 
-/// One buffered PUT of [`PACED_CHUNKS`] RS(6,3) chunks through `write::write_new_object`, over the
-/// cluster's real gRPC fan-out to D servers paced by `leg`, while the custodian GC runs beside it
-/// on the same clock. Chunk ids are minted above `base`. Once the PUT returns, any write the D
-/// servers still hold is let land.
+/// One PUT of [`PACED_CHUNKS`] RS(6,3) chunks through `path`, over the cluster's real gRPC fan-out
+/// to D servers paced by `leg`, while the custodian GC runs beside it on the same clock. Chunk ids
+/// are minted above `base`. Once the PUT returns, any write the D servers still hold is let land.
 ///
 /// Asserted at every seed, whichever way the race went, from the order the commits applied in:
 ///  * **no lease is revived** — no `pending:` key GC retired is ever leased or renewed again;
@@ -1729,6 +1746,7 @@ async fn paced_put(
     cluster: &Cluster,
     pacer: &Arc<Pacer>,
     stores: &[Arc<DStore>; N],
+    path: Path,
     leg: Leg,
     base: u128,
 ) -> PacedRun {
@@ -1794,21 +1812,27 @@ async fn paced_put(
             .map(|i| (i * 7) as u8)
             .collect();
 
-        let outcome = write::write_new_object(
-            &*meta,
-            &chunks,
-            0,
-            "obj",
-            1,
-            &payload,
-            PACED_CHUNK,
-            RS,
-            move || clock.now(),
-            PACED_TTL,
-            ids_from(base),
-        )
-        .await
-        .expect("the PUT answers Committed or Conflict, never an error");
+        let (outcome, lease_lapsed) = match path {
+            Path::Buffered => {
+                let outcome = write::write_new_object(
+                    &*meta,
+                    &chunks,
+                    0,
+                    "obj",
+                    1,
+                    &payload,
+                    PACED_CHUNK,
+                    RS,
+                    move || clock.now(),
+                    PACED_TTL,
+                    ids_from(base),
+                )
+                .await
+                .expect("the PUT answers Committed or Conflict, never an error");
+                (outcome, false)
+            }
+            Path::Streaming => streaming_put(&meta, &chunks, &payload, clock, base).await,
+        };
         let finished = clock.now();
         let outstanding = pacer.returned(finished);
         let reclaimed = pacer.state.lock().unwrap().reclaimed.len();
@@ -1832,6 +1856,7 @@ async fn paced_put(
         let applied = meta.applied.lock().unwrap().clone();
         let mut retired: BTreeSet<Vec<u8>> = Default::default();
         let mut late_renewal = None;
+        let mut renewed_in_time = 0;
         for event in &applied {
             match event {
                 Applied::Retired(keys) => retired.extend(keys.iter().cloned()),
@@ -1844,7 +1869,9 @@ async fn paced_put(
                         );
                     }
                     if let Applied::Renewed { at, deadline, .. } = *event {
-                        if at >= deadline && late_renewal.is_none() {
+                        if at < deadline {
+                            renewed_in_time += 1;
+                        } else if late_renewal.is_none() {
                             late_renewal = Some((at, deadline));
                         }
                     }
@@ -1992,6 +2019,7 @@ async fn paced_put(
         let asked = pacer.state.lock().unwrap().asked.clone();
         PacedRun {
             outcome,
+            lease_lapsed,
             took: finished - start,
             gc_passes,
             gc_between_landings,
@@ -2008,10 +2036,58 @@ async fn paced_put(
             late: late.len(),
             renewed_while_writing: meta.renewed_while_writing.load(Ordering::SeqCst),
             renewals_refused: meta.renewals_refused.load(Ordering::SeqCst),
+            renewed_in_time,
             late_renewal,
         }
     })
     .await
+}
+
+/// A streaming PUT of `payload` through `write::stream_write_data`, committed and released as the
+/// gateway's streaming PUT does. Returns its outcome and whether it ended with
+/// [`write::WriteError::LeaseLapsed`], the one error it may answer.
+async fn streaming_put(
+    meta: &Ledger,
+    chunks: &FanoutChunkStore<GrpcChunkStore>,
+    payload: &[u8],
+    clock: PacedClock,
+    base: u128,
+) -> (CommitOutcome, bool) {
+    let body: Vec<Result<Bytes>> = payload
+        .chunks(PACED_CHUNK)
+        .map(|piece| Ok(Bytes::copy_from_slice(piece)))
+        .collect();
+    let plan = match write::stream_write_data(
+        meta,
+        chunks,
+        futures_util::stream::iter(body),
+        PACED_CHUNK,
+        RS,
+        move || clock.now(),
+        PACED_TTL,
+        ids_from(base),
+    )
+    .await
+    {
+        Ok(plan) => plan,
+        Err(err) => {
+            assert!(
+                matches!(
+                    err.downcast_ref::<write::WriteError>(),
+                    Some(write::WriteError::LeaseLapsed { .. })
+                ),
+                "a streaming PUT that loses its leases answers LeaseLapsed, not {err}"
+            );
+            return (CommitOutcome::Conflict, true);
+        }
+    };
+    let outcome = write::commit_create(meta, None, 0, "obj", 1, &plan, clock.now())
+        .await
+        .expect("the commit answers Committed or Conflict, never an error");
+    if outcome == CommitOutcome::Committed {
+        write::release(meta, &plan).await.expect("release");
+    }
+    (outcome, false)
 }
 
 /// The brink leg's seed-chosen timing: [`BRINK_CHUNK`] publishes up to 60 ms before one TTL in,
@@ -2034,7 +2110,15 @@ fn brink() -> Leg {
 async fn buffered_put_keeps_its_leases_through_a_slow_data_phase_beside_gc() {
     let (cluster, pacer, stores) = start_paced().await;
 
-    let run = paced_put(&cluster, &pacer, &stores, Leg::Steady, 0x560_000).await;
+    let run = paced_put(
+        &cluster,
+        &pacer,
+        &stores,
+        Path::Buffered,
+        Leg::Steady,
+        0x560_000,
+    )
+    .await;
     assert_eq!(
         run.outcome,
         CommitOutcome::Committed,
@@ -2071,7 +2155,15 @@ async fn a_stalled_put_waits_out_its_writes_and_fails_closed_beside_gc() {
     let from = 1 + (rng_u64(&mut rand_seed()) as usize) % (PACED_CHUNKS - window - 1);
     let (cluster, pacer, stores) = start_paced().await;
 
-    let run = paced_put(&cluster, &pacer, &stores, Leg::Gate { from }, 0x560_100).await;
+    let run = paced_put(
+        &cluster,
+        &pacer,
+        &stores,
+        Path::Buffered,
+        Leg::Gate { from },
+        0x560_100,
+    )
+    .await;
     assert_eq!(
         run.outcome,
         CommitOutcome::Conflict,
@@ -2108,7 +2200,15 @@ async fn a_stalled_put_waits_out_its_writes_and_fails_closed_beside_gc() {
 #[madsim::test]
 async fn a_renewal_racing_gc_at_the_deadline_never_publishes_over_a_lapsed_lease() {
     let (cluster, pacer, stores) = start_paced().await;
-    paced_put(&cluster, &pacer, &stores, brink(), 0x560_200).await;
+    paced_put(
+        &cluster,
+        &pacer,
+        &stores,
+        Path::Buffered,
+        brink(),
+        0x560_200,
+    )
+    .await;
 }
 
 /// The brink leg over [`PACED_SEEDS`] fixed seeds reaches every way the race can go, so the
@@ -2122,7 +2222,15 @@ fn the_brink_leg_reaches_every_outcome_of_the_race() {
         let rt = madsim::runtime::Runtime::with_seed_and_config(seed, madsim::Config::default());
         let run = rt.block_on(async {
             let (cluster, pacer, stores) = start_paced().await;
-            paced_put(&cluster, &pacer, &stores, brink(), 0x560_200).await
+            paced_put(
+                &cluster,
+                &pacer,
+                &stores,
+                Path::Buffered,
+                brink(),
+                0x560_200,
+            )
+            .await
         });
         match run.outcome {
             CommitOutcome::Committed => committed += 1,
@@ -2138,6 +2246,80 @@ fn the_brink_leg_reaches_every_outcome_of_the_race() {
         late_refused >= 1,
         "no seed's renewal landed past its deadline"
     );
+    assert!(
+        revoked_first >= 1,
+        "no seed's GC revoked a lease before the renewal landed"
+    );
+}
+
+/// One streaming brink run. Asserted at every seed, beside [`paced_put`]'s invariants: if a renewal
+/// **applied** at or past its deadline, the PUT ended with [`write::WriteError::LeaseLapsed`], no
+/// D server received a write for a chunk after [`BRINK_CHUNK`], and nothing was published.
+///
+/// The timing is the buffered leg's ([`brink`]). At the renewal the streaming PUT holds the leases of
+/// the nine chunks it has written, where the buffered one already holds those of all
+/// [`PACED_CHUNKS`], so it re-reads fewer, but the same delays still land its batch on both sides of
+/// the deadline and of GC's revocation (the sweep below counts them).
+async fn streaming_brink_run() -> PacedRun {
+    let (cluster, pacer, stores) = start_paced().await;
+    let run = paced_put(
+        &cluster,
+        &pacer,
+        &stores,
+        Path::Streaming,
+        brink(),
+        0x127_6000,
+    )
+    .await;
+    if let Some((at, deadline)) = run.late_renewal {
+        assert!(
+            run.lease_lapsed,
+            "a renewal landed at {at}, past the deadline {deadline}, and the PUT went on to {:?}",
+            run.outcome
+        );
+        assert_eq!(
+            run.asked.last().copied(),
+            Some(BRINK_CHUNK),
+            "the PUT dispatched a chunk after its late renewal"
+        );
+    }
+    run
+}
+
+/// Property 9, streaming brink leg (issue #1276) — [`BRINK_CHUNK`] completes just before the first
+/// lease's deadline, and the renewal the next chunk's arrival triggers lands on either side of that
+/// deadline while GC runs every millisecond across it. Whichever way the race goes,
+/// [`streaming_brink_run`]'s invariants hold: a streaming PUT never publishes after a late renewal.
+#[madsim::test]
+async fn a_streaming_renewal_racing_gc_at_the_deadline_never_publishes_over_a_lapsed_lease() {
+    streaming_brink_run().await;
+}
+
+/// The streaming brink leg over [`PACED_SEEDS`] fixed seeds reaches every way the race can go: a
+/// renewal that landed in time and a PUT that committed; a renewal that applied at or past its
+/// deadline; and a renewal refused because GC had revoked a lease first. The last ends the PUT
+/// whether or not it reads its clock again, so only the second tests that it does.
+#[test]
+fn the_streaming_brink_leg_reaches_every_outcome_of_the_race() {
+    let (mut committed, mut late, mut revoked_first) = (0, 0, 0);
+    for seed in 0..PACED_SEEDS {
+        let rt = madsim::runtime::Runtime::with_seed_and_config(seed, madsim::Config::default());
+        let run = rt.block_on(streaming_brink_run());
+        if run.outcome == CommitOutcome::Committed && run.renewed_in_time > 0 {
+            committed += 1;
+        }
+        if run.late_renewal.is_some() {
+            late += 1;
+        }
+        if run.renewals_refused > 0 {
+            revoked_first += 1;
+        }
+    }
+    assert!(
+        committed >= 1,
+        "no seed's renewal landed in time for a PUT that committed"
+    );
+    assert!(late >= 1, "no seed's renewal applied past its deadline");
     assert!(
         revoked_first >= 1,
         "no seed's GC revoked a lease before the renewal landed"
