@@ -74,14 +74,49 @@ message FragmentGetResponse {
   optional bytes fragment = 1;
 }
 
-// Walk what a D server holds (M3, proposal 0005): scrub enumerates a store's
-// fragments to diff them against the chunk map. No request parameters — a store
-// reports the whole set it holds.
-message FragmentListRequest {}
+// Walk what a D server holds (M3, proposal 0005), in pieces that each fit one message
+// (#1327): GC lists a D server and diffs it against the chunk map. A caller that sends
+// `page_limit` asks for one piece at a time and repeats with `after` until an answer carries
+// no `next`.
+//
+// **Skew.** Both request fields and the response's last two are additive. An old client sends
+// neither field, so it is answered with the whole listing in one message, as before, or with
+// OUT_OF_RANGE when that does not fit one: never with a part it would take for the whole. An
+// old D server ignores both fields and answers with the whole listing and no `next`, which a
+// new client reads as the listing being complete.
+message FragmentListRequest {
+  // The most ids the caller takes in one answer. The D server may send fewer. Zero is
+  // refused (INVALID_ARGUMENT).
+  optional uint32 page_limit = 1;
+  // Go on from here: the `next` of the answer before, unchanged. Absent on the first request.
+  // Refused without `page_limit` (INVALID_ARGUMENT).
+  FragmentListCursor after = 2;
+}
+
+// Where a listing in pieces goes on from.
+message FragmentListCursor {
+  // Answer only for fragments strictly after this one, in the order of `ids`.
+  FragmentId after = 1;
+  // Which contents the listing is reading. The D server sets it and refuses a cursor whose
+  // value is no longer its own (UNAVAILABLE): it was restarted, or its storage was replaced,
+  // and what it holds now cannot complete that listing. The client starts again without a
+  // cursor. Only the D server gives the number a meaning.
+  fixed64 incarnation = 2;
+}
 
 message FragmentListResponse {
-  // Every fragment id this store currently holds. Order is unspecified.
+  // The fragments this store holds: all of them for a request without `page_limit`, in no
+  // particular order; otherwise those after `after` and up to `next`, ascending by chunk id,
+  // then index.
   repeated FragmentId ids = 1;
+  // How far this answer reaches, and the `after` of the next request. Absent when it reaches
+  // the end of the store. An answer may hold few ids, or none, and still carry a `next`: only
+  // its absence ends the listing.
+  FragmentListCursor next = 2;
+  // The `after` of the request, unchanged. An older D server cannot set it, so a client that
+  // sent a cursor can tell a piece that continues its listing from the whole listing of an
+  // older D server that took over in the middle.
+  FragmentListCursor after = 3;
 }
 
 // Reclaim a fragment's bytes (M3, proposal 0005): GC deletes orphaned fragments.

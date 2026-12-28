@@ -8,11 +8,18 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeSet, VecDeque};
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
 use bytes::Bytes;
 use pollster::block_on;
 use wyrd_chunk_format::{encode, FragmentHeader};
 use wyrd_chunkstore_fs::{fragment_path, FsChunkStore};
-use wyrd_traits::{ChunkId, ChunkStore, FragmentId, Health};
+use wyrd_traits::{
+    classify, ChunkId, ChunkStore, ErrorClass, FragmentCursor, FragmentId, FragmentPage, Health,
+};
 
 fn fid(chunk: ChunkId, index: u16) -> FragmentId {
     FragmentId { chunk, index }
@@ -161,6 +168,459 @@ fn list_skips_foreign_and_temp_entries() {
             s.list_fragments().await.unwrap(),
             vec![id],
             "only the valid .frag under a 32-hex chunk dir is listed"
+        );
+    });
+}
+
+// ---- Listing in pieces (issue #1327) ---------------------------------------
+
+async fn page(
+    store: &impl ChunkStore,
+    after: Option<FragmentCursor>,
+    limit: usize,
+) -> FragmentPage {
+    store
+        .list_fragments_page(after, NonZeroUsize::new(limit).expect("a limit"))
+        .await
+        .expect("list a piece")
+}
+
+async fn put(store: &impl ChunkStore, id: FragmentId) {
+    store
+        .put_fragment(id, fragment(id, b"listed"), None)
+        .await
+        .expect("put");
+}
+
+/// Whatever the piece size, and while other fragments come and go between the pieces, on both
+/// sides of the cursor, a fragment held from start to end is listed exactly once.
+#[test]
+fn a_listing_in_pieces_names_what_was_held_throughout_exactly_once() {
+    for limit in [1, 2, 5, 9, 1_000] {
+        block_on(async {
+            let (s, _dir) = store();
+            // Ten chunks with room between them: full stripes, and single fragments.
+            let held: BTreeSet<_> = (1..=10)
+                .flat_map(|c| (0..if c % 2 == 0 { 9 } else { 1 }).map(move |i| fid(c * 10, i)))
+                .collect();
+            let doomed: Vec<_> = (1..=10).map(|c| fid(c * 10 + 1, 0)).collect();
+            for &id in held.iter().chain(&doomed) {
+                put(&s, id).await;
+            }
+
+            let mut listed = Vec::new();
+            let mut after = None;
+            for round in 0.. {
+                assert!(round < 1_000, "the walk ends");
+                let piece = page(&s, after, limit).await;
+                assert!(piece.ids.len() <= limit, "a piece keeps to its limit");
+                listed.extend(piece.ids);
+                let Some(next) = piece.next else { break };
+                assert!(
+                    after.is_none_or(|after: FragmentCursor| next.after > after.after),
+                    "the cursor advances"
+                );
+                after = Some(next);
+
+                // One fragment goes and two come, each somewhere before or after the cursor.
+                let c = round as u128 * 3 % 10 + 1;
+                s.delete_fragment(doomed[c as usize - 1]).await.unwrap();
+                put(&s, fid(c * 10 + 2, 0)).await;
+                put(&s, fid(c * 10, 20)).await;
+            }
+
+            assert!(
+                listed.windows(2).all(|pair| pair[0] < pair[1]),
+                "nothing is listed twice, and the pieces are in order: {listed:?}"
+            );
+            let listed: BTreeSet<_> = listed.into_iter().collect();
+            assert!(
+                held.is_subset(&listed),
+                "limit {limit}: missing {:?}",
+                held.difference(&listed).collect::<Vec<_>>()
+            );
+        });
+    }
+}
+
+/// A piece reads names as strictly as the whole listing: scratch and foreign entries are not
+/// fragments. A root with nothing in it, or none at all, is one empty, final piece.
+#[test]
+fn a_piece_skips_scratch_and_foreign_entries_and_an_empty_store_is_one_final_piece() {
+    block_on(async {
+        let (s, dir) = store();
+        let nothing = FragmentPage {
+            ids: vec![],
+            next: None,
+        };
+        assert_eq!(page(&s, None, 3).await, nothing, "an empty root");
+
+        let id = fid(0x33, 0);
+        put(&s, id).await;
+        let chunk_dir = dir.path().join(format!("{:032x}", id.chunk));
+        std::fs::write(chunk_dir.join("00001.7.tmp"), b"interrupted").unwrap();
+        std::fs::write(chunk_dir.join("notes.txt"), b"foreign").unwrap();
+        std::fs::create_dir_all(dir.path().join("not-a-chunk")).unwrap();
+        std::fs::write(dir.path().join(format!("{:032x}", 0x34)), b"a file").unwrap();
+        assert_eq!(
+            page(&s, None, 3).await,
+            FragmentPage {
+                ids: vec![id],
+                next: None
+            }
+        );
+
+        std::fs::remove_dir_all(dir.path()).unwrap();
+        assert_eq!(page(&s, None, 3).await, nothing, "a missing root");
+    });
+}
+
+/// Every way a root can stop being the directory a listing started on fails the listing at its
+/// next piece. Going on would pass off a mix of two directories as everything the store holds, and
+/// GC deletes the marks of positions no listing reported.
+///
+/// The names under the new root prove nothing, so most cases put the cursor's own chunk there,
+/// and in one every fragment the old root held.
+#[test]
+fn a_root_that_is_swapped_between_two_pieces_is_an_error_not_the_end() {
+    let held = [fid(1, 0), fid(1, 1), fid(2, 0), fid(3, 0)];
+    let copy = |ids: &'static [(ChunkId, u16)]| ids.iter().map(|&(c, i)| fid(c, i));
+    // What the new root holds; `None` is no root at all.
+    let cases = [
+        ("removed", None),
+        ("left empty, as by an unmount", Some(copy(&[]))),
+        ("written to again elsewhere", Some(copy(&[(3, 0)]))),
+        ("written to again at the cursor", Some(copy(&[(1, 0)]))),
+        ("an older copy", Some(copy(&[(1, 0), (1, 1), (2, 0)]))),
+        ("a full copy", Some(copy(&[(1, 0), (1, 1), (2, 0), (3, 0)]))),
+    ];
+    block_on(async {
+        for (what, new) in cases {
+            // Whether the old directory is moved aside or deleted. Deleted, its inode number is
+            // free, and a file system may give it to the next directory made.
+            for deleted in [false, true] {
+                // One cursor inside a chunk, and one past the chunk it names.
+                for limit in [1, 2] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let (root, aside) = (dir.path().join("store"), dir.path().join("aside"));
+                    let s = FsChunkStore::open(&root).unwrap();
+                    for id in held {
+                        put(&s, id).await;
+                    }
+                    let first = page(&s, None, limit).await;
+                    assert_eq!(first.ids, held[..limit]);
+                    assert!(first.next.is_some(), "there is more to list");
+
+                    if deleted {
+                        std::fs::remove_dir_all(&root).unwrap();
+                    } else {
+                        std::fs::rename(&root, &aside).unwrap();
+                    }
+                    if let Some(ids) = new.clone() {
+                        std::fs::create_dir(&root).unwrap();
+                        for id in ids {
+                            put(&s, id).await;
+                        }
+                    }
+
+                    let limit = NonZeroUsize::new(limit).unwrap();
+                    let ended = s.list_fragments_page(first.next, limit).await;
+                    let error = ended.expect_err(what);
+                    assert!(
+                        error.to_string().contains("root directory is not the one"),
+                        "{what}: {error}"
+                    );
+                    assert_eq!(classify(error.as_ref()), ErrorClass::Transient, "{what}");
+
+                    // A new listing reads the root that is there now, whole.
+                    let now: Vec<_> = new.clone().into_iter().flatten().collect();
+                    let again = s.list_fragments().await.unwrap();
+                    assert_eq!(
+                        BTreeSet::from_iter(again),
+                        BTreeSet::from_iter(now),
+                        "{what}"
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// A root that is moved away and back between two pieces is the same directory, so the listing goes
+/// on. Not if another root was listed in the meantime: the store then stopped holding the first one
+/// open, so it cannot recognise it, and refuses.
+#[test]
+fn a_listing_goes_on_only_if_no_other_root_was_listed_in_between() {
+    block_on(async {
+        for listed_in_between in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (root, aside) = (dir.path().join("store"), dir.path().join("aside"));
+            let s = FsChunkStore::open(&root).unwrap();
+            for id in [fid(1, 0), fid(2, 0)] {
+                put(&s, id).await;
+            }
+            let first = page(&s, None, 1).await;
+
+            std::fs::rename(&root, &aside).unwrap();
+            std::fs::create_dir(&root).unwrap();
+            if listed_in_between {
+                assert!(s.list_fragments().await.unwrap().is_empty());
+            }
+            std::fs::remove_dir(&root).unwrap();
+            std::fs::rename(&aside, &root).unwrap();
+
+            let limit = NonZeroUsize::new(1).unwrap();
+            match s.list_fragments_page(first.next, limit).await {
+                Ok(second) => {
+                    assert!(!listed_in_between);
+                    assert_eq!(second.ids, [fid(2, 0)]);
+                }
+                Err(_) => assert!(listed_in_between, "the same directory is the same listing"),
+            }
+        }
+    });
+}
+
+/// A store opened again refuses a cursor from before: a restarted D server cannot know that the
+/// directory it finds is the one the listing started on.
+#[test]
+fn a_cursor_does_not_outlive_the_store_that_gave_it() {
+    block_on(async {
+        let (s, dir) = store();
+        for id in [fid(1, 0), fid(2, 0)] {
+            put(&s, id).await;
+        }
+        let first = page(&s, None, 1).await;
+        drop(s);
+
+        let reopened = FsChunkStore::open(dir.path()).unwrap();
+        let limit = NonZeroUsize::new(1).unwrap();
+        let ended = reopened.list_fragments_page(first.next, limit).await;
+        ended.expect_err("a cursor from another run of the store");
+    });
+}
+
+/// Something done to a store's directories.
+type Step = Box<dyn FnOnce() + Send>;
+
+/// A clock that takes the next step each time it is read. A piece reads its store's clock before
+/// it opens each chunk directory, and nothing else here does, so step `n` runs in the middle of a
+/// piece: after the root's names were read, and before the `n`th chunk directory is.
+struct Meanwhile(Arc<Mutex<VecDeque<Step>>>);
+
+impl wyrd_testkit::Clock for Meanwhile {
+    fn now_millis(&self) -> u64 {
+        let step = self.0.lock().unwrap().pop_front();
+        if let Some(step) = step {
+            step();
+        }
+        0
+    }
+}
+
+/// Fill a store with one fragment in each of `chunks`, and list it in one piece while `steps` run.
+/// The second argument of `steps` is a place beside the root on the same file system.
+fn a_piece_meanwhile(
+    chunks: &[ChunkId],
+    steps: impl FnOnce(PathBuf, PathBuf) -> Vec<Step>,
+) -> wyrd_traits::Result<FragmentPage> {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, aside) = (dir.path().join("store"), dir.path().join("aside"));
+    let left = Arc::new(Mutex::new(VecDeque::new()));
+    let s = FsChunkStore::open_with_clock(&root, Meanwhile(left.clone())).unwrap();
+    block_on(async {
+        for &chunk in chunks {
+            put(&s, fid(chunk, 0)).await;
+        }
+        left.lock().unwrap().extend(steps(root, aside));
+        let limit = NonZeroUsize::new(100).unwrap();
+        let piece = s.list_fragments_page(None, limit).await;
+        assert!(left.lock().unwrap().is_empty(), "every step ran");
+        piece
+    })
+}
+
+/// Make a root directory with these chunk directories, and nothing in them.
+fn make_root(root: &Path, chunks: &[ChunkId]) {
+    std::fs::create_dir(root).unwrap();
+    for chunk in chunks {
+        std::fs::create_dir(root.join(format!("{chunk:032x}"))).unwrap();
+    }
+}
+
+/// The root is swapped for another in the middle of a piece, and is back before the piece ends.
+/// Looking at the root before and after cannot show that, so the piece must not have read the
+/// other one: it names every fragment, also those of the chunk it opened in the meantime. Whether
+/// the other root has a directory for that chunk must not matter.
+#[test]
+fn a_root_that_is_swapped_away_and_back_within_a_piece_hides_nothing() {
+    const CHUNKS: [ChunkId; 3] = [1, 2, 3];
+    for (opened_meanwhile, other_root) in [(0, &CHUNKS[..]), (0, &[]), (1, &CHUNKS), (1, &[])] {
+        let piece = a_piece_meanwhile(&CHUNKS, |root, aside| {
+            let (root_again, aside_again) = (root.clone(), aside.clone());
+            let mut steps: Vec<Step> = Vec::new();
+            steps.resize_with(opened_meanwhile, || Box::new(|| ()));
+            steps.push(Box::new(move || {
+                std::fs::rename(&root, &aside).unwrap();
+                make_root(&root, other_root);
+            }));
+            steps.push(Box::new(move || {
+                std::fs::remove_dir_all(&root_again).unwrap();
+                std::fs::rename(&aside_again, &root_again).unwrap();
+            }));
+            steps
+        });
+        assert_eq!(
+            piece.expect("the root is the one the piece started on"),
+            FragmentPage {
+                ids: CHUNKS.map(|chunk| fid(chunk, 0)).to_vec(),
+                next: None
+            },
+            "chunk {} was opened while the root held {other_root:?}",
+            CHUNKS[opened_meanwhile]
+        );
+    }
+}
+
+/// The root is swapped in the middle of a piece and stays swapped. The piece is refused, and the
+/// error says to list again, whatever became of the old root and whatever the new one holds. If
+/// the old root was deleted, the piece also fails to open a directory of it. That is a result of
+/// the swap, so it must not be reported in its place as a permanent fault.
+#[test]
+fn a_root_that_is_swapped_within_a_piece_is_a_transient_error() {
+    let new_roots: [Option<&[ChunkId]>; 3] = [None, Some(&[]), Some(&[1, 2])];
+    for new_root in new_roots {
+        for deleted in [false, true] {
+            let what = format!("new root {new_root:?}, old one deleted: {deleted}");
+            let piece = a_piece_meanwhile(&[1, 2], |root, aside| {
+                vec![
+                    Box::new(|| ()),
+                    Box::new(move || {
+                        std::fs::rename(&root, &aside).unwrap();
+                        if deleted {
+                            std::fs::remove_dir_all(&aside).unwrap();
+                        }
+                        if let Some(chunks) = new_root {
+                            make_root(&root, chunks);
+                        }
+                    }),
+                ]
+            });
+            let error = piece.expect_err(&what);
+            assert!(
+                error.to_string().contains("root directory is not the one"),
+                "{what}: {error}"
+            );
+            assert_eq!(classify(error.as_ref()), ErrorClass::Transient, "{what}");
+        }
+    }
+}
+
+/// A chunk directory that vanishes from a root that stays is not a chunk without fragments. The
+/// piece fails, and for that reason: the root did not change.
+#[test]
+fn a_chunk_directory_that_vanishes_within_a_piece_is_an_error() {
+    let piece = a_piece_meanwhile(&[1, 2], |root, aside| {
+        let second = root.join(format!("{:032x}", 2));
+        vec![
+            Box::new(|| ()),
+            Box::new(move || std::fs::rename(second, aside).unwrap()),
+        ]
+    });
+    let error = piece.expect_err("the piece cannot say what the chunk held");
+    let source = error
+        .downcast_ref::<std::io::Error>()
+        .expect("an I/O error");
+    assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+}
+
+/// A piece opens a bounded number of chunk directories even where they hold nothing: it returns
+/// no ids and a cursor past the ones it opened, and the walk still reaches what lies behind them.
+#[test]
+fn a_run_of_emptied_chunks_is_crossed_in_bounded_pieces() {
+    block_on(async {
+        let (s, _dir) = store();
+        for chunk in 1..=5 {
+            put(&s, fid(chunk, 0)).await;
+            s.delete_fragment(fid(chunk, 0)).await.unwrap();
+        }
+        put(&s, fid(6, 0)).await;
+
+        let mut after = None;
+        for crossed in [2, 4] {
+            let piece = page(&s, after, 2).await;
+            assert!(
+                piece.ids.is_empty(),
+                "the chunks up to {crossed} hold nothing"
+            );
+            after = piece.next;
+            let reached = after.map(|cursor| cursor.after);
+            assert_eq!(reached, Some(fid(crossed, u16::MAX)));
+        }
+        assert_eq!(
+            page(&s, after, 2).await,
+            FragmentPage {
+                ids: vec![fid(6, 0)],
+                next: None
+            }
+        );
+    });
+}
+
+/// On a slow disk a piece ends early rather than outlast the request that asked for it, but
+/// always past at least one chunk, so the walk still ends. Here the store's clock moves by more
+/// than a piece may spend each time it is read.
+#[test]
+fn a_piece_that_runs_out_of_time_ends_early_and_still_advances() {
+    struct SlowDisk(std::sync::atomic::AtomicU64);
+    impl wyrd_testkit::Clock for SlowDisk {
+        fn now_millis(&self) -> u64 {
+            self.0
+                .fetch_add(60_000, std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+    block_on(async {
+        let (s, _dir) = store_with_clock(SlowDisk(0.into()));
+        let ids: Vec<_> = (1..=3).map(|chunk| fid(chunk, 0)).collect();
+        for &id in &ids {
+            put(&s, id).await;
+        }
+
+        let mut after = None;
+        for (i, &id) in ids.iter().enumerate() {
+            let piece = page(&s, after, 1_000).await;
+            assert_eq!(piece.ids, vec![id], "one chunk per piece");
+            assert_eq!(piece.next.is_some(), i < 2, "only the last piece is final");
+            after = piece.next;
+        }
+        assert_eq!(
+            s.list_fragments().await.unwrap(),
+            ids,
+            "the whole listing has no such limit"
+        );
+    });
+}
+
+/// The two ends of the id space: a cursor on a chunk's last index moves on to the next chunk, and
+/// one on the last id there is has nothing after it.
+#[test]
+fn a_cursor_at_the_edge_of_a_chunk_or_of_the_id_space_has_an_answer() {
+    block_on(async {
+        let (s, _dir) = store();
+        let last = fid(ChunkId::MAX, u16::MAX);
+        for id in [fid(1, u16::MAX), fid(2, 0), last] {
+            put(&s, id).await;
+        }
+        let first = page(&s, None, 1).await.next.expect("there is more");
+        let at = |after| Some(FragmentCursor { after, ..first });
+        assert_eq!(first.after, fid(1, u16::MAX));
+        assert_eq!(page(&s, Some(first), 9).await.ids, vec![fid(2, 0), last]);
+        assert_eq!(
+            page(&s, at(last), 9).await,
+            FragmentPage {
+                ids: vec![],
+                next: None
+            }
         );
     });
 }

@@ -1,9 +1,11 @@
 //! [`ChunkStoreService`]: the D-server-side gRPC service, generic over the
 //! [`ChunkStore`] it hosts.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use prost::Message;
 use tonic::{Code, Request, Response, Status};
 use wyrd_proto::v0::chunk_store_server::ChunkStore as ChunkStoreRpc;
 use wyrd_proto::v0::{
@@ -14,6 +16,10 @@ use wyrd_proto::v0::{
 use wyrd_traits::ChunkStore;
 
 use crate::conv;
+
+/// The largest whole listing the service sends to a client that does not ask for pieces: tonic's
+/// default decode limit, which every client of this service runs with.
+const MAX_WHOLE_LISTING_BYTES: usize = 4 * 1024 * 1024;
 
 /// The wire status for a store error that is not one of `get_fragment`'s two *permanent*
 /// fault categories — the outbound half of the seam's class mapping.
@@ -174,15 +180,56 @@ impl<S: ChunkStore + 'static> ChunkStoreRpc for ChunkStoreService<S> {
 
     async fn list_fragments(
         &self,
-        _request: Request<FragmentListRequest>,
+        request: Request<FragmentListRequest>,
     ) -> std::result::Result<Response<FragmentListResponse>, Status> {
-        let ids = self
+        let request = request.into_inner();
+        let after = request.after.map(conv::from_wire_cursor).transpose()?;
+        let Some(limit) = request.page_limit else {
+            // A client from before issue #1327: it takes this one answer as the whole listing,
+            // so it gets all of it or an error. `OUT_OF_RANGE` is the code its own decoder
+            // raises for a message this large, so what it sees for a listing that does not fit
+            // keeps its class.
+            if after.is_some() {
+                return Err(Status::invalid_argument(
+                    "`after` resumes a listing in pieces, so it needs a `page_limit`",
+                ));
+            }
+            let ids = self
+                .inner
+                .list_fragments()
+                .await
+                .map_err(|e| transient_or_internal(&e))?;
+            let whole = FragmentListResponse {
+                ids: ids.into_iter().map(conv::to_wire_fragment_id).collect(),
+                next: None,
+                after: None,
+            };
+            let size = whole.encoded_len();
+            if size > MAX_WHOLE_LISTING_BYTES {
+                return Err(Status::out_of_range(format!(
+                    "this D server holds {} fragments; listing them takes {size} bytes, more \
+                     than the {MAX_WHOLE_LISTING_BYTES} of one message: ask for the listing in \
+                     pieces (`page_limit`)",
+                    whole.ids.len()
+                )));
+            }
+            return Ok(Response::new(whole));
+        };
+        let limit = NonZeroUsize::new(limit.min(conv::LIST_PAGE_IDS) as usize)
+            .ok_or_else(|| Status::invalid_argument("`page_limit` is zero"))?;
+        let page = self
             .inner
-            .list_fragments()
+            .list_fragments_page(after, limit)
             .await
             .map_err(|e| transient_or_internal(&e))?;
         Ok(Response::new(FragmentListResponse {
-            ids: ids.into_iter().map(conv::to_wire_fragment_id).collect(),
+            ids: page
+                .ids
+                .into_iter()
+                .map(conv::to_wire_fragment_id)
+                .collect(),
+            next: page.next.map(conv::to_wire_cursor),
+            after: after.map(conv::to_wire_cursor),
         }))
     }
 
@@ -212,5 +259,142 @@ impl<S: ChunkStore + 'static> ChunkStoreRpc for ChunkStoreService<S> {
         Ok(Response::new(HealthResponse {
             status: conv::to_wire_health(health) as i32,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wyrd_traits::{FragmentCursor, FragmentId, Health, TransientFault};
+
+    /// A store that lists what it is given, as given, and leaves the pieces to the trait's
+    /// default body. `None` is a store that cannot list just now.
+    struct Listed(Option<Vec<FragmentId>>);
+
+    #[tonic::async_trait]
+    impl ChunkStore for Listed {
+        async fn put_fragment(
+            &self,
+            _: FragmentId,
+            _: Bytes,
+            _: Option<u64>,
+        ) -> wyrd_traits::Result<()> {
+            unreachable!("only listed")
+        }
+        async fn get_fragment(&self, _: FragmentId) -> wyrd_traits::Result<Option<Bytes>> {
+            unreachable!("only listed")
+        }
+        async fn list_fragments(&self) -> wyrd_traits::Result<Vec<FragmentId>> {
+            self.0
+                .clone()
+                .ok_or_else(|| Box::new(TransientFault::new("the disk is busy")) as _)
+        }
+        async fn delete_fragment(&self, _: FragmentId) -> wyrd_traits::Result<()> {
+            unreachable!("only listed")
+        }
+        async fn health(&self) -> wyrd_traits::Result<Health> {
+            unreachable!("only listed")
+        }
+    }
+
+    fn fid(chunk: u128, index: u16) -> FragmentId {
+        FragmentId { chunk, index }
+    }
+
+    /// The cursor at `id` that the trait's default body hands out.
+    fn at(id: FragmentId) -> Option<FragmentCursor> {
+        Some(FragmentCursor {
+            after: id,
+            incarnation: 0,
+        })
+    }
+
+    async fn ask(
+        held: Option<Vec<FragmentId>>,
+        page_limit: Option<u32>,
+        after: Option<FragmentCursor>,
+    ) -> std::result::Result<FragmentListResponse, Status> {
+        ChunkStoreService::new(Listed(held))
+            .list_fragments(Request::new(FragmentListRequest {
+                page_limit,
+                after: after.map(conv::to_wire_cursor),
+            }))
+            .await
+            .map(Response::into_inner)
+    }
+
+    fn answer(
+        after: Option<FragmentCursor>,
+        ids: &[FragmentId],
+        next: Option<FragmentCursor>,
+    ) -> FragmentListResponse {
+        FragmentListResponse {
+            ids: ids.iter().copied().map(conv::to_wire_fragment_id).collect(),
+            next: next.map(conv::to_wire_cursor),
+            after: after.map(conv::to_wire_cursor),
+        }
+    }
+
+    /// A store that lists in no order, and names one id twice, is still served in ordered pieces
+    /// that meet without overlap. Each repeats the cursor it was asked with, and only the last one
+    /// carries no `next`.
+    #[tokio::test]
+    async fn pieces_are_ordered_and_resume_strictly_after_the_cursor() {
+        let held = || Some(vec![fid(2, 1), fid(1, 7), fid(3, 0), fid(1, 7), fid(2, 0)]);
+        assert_eq!(
+            ask(held(), Some(2), None).await.unwrap(),
+            answer(None, &[fid(1, 7), fid(2, 0)], at(fid(2, 0)))
+        );
+        assert_eq!(
+            ask(held(), Some(2), at(fid(2, 0))).await.unwrap(),
+            answer(at(fid(2, 0)), &[fid(2, 1), fid(3, 0)], None),
+            "a piece that ends exactly at the last fragment is the last piece"
+        );
+        assert_eq!(
+            ask(held(), Some(2), at(fid(3, 0))).await.unwrap(),
+            answer(at(fid(3, 0)), &[], None)
+        );
+    }
+
+    /// However much the caller asks for, a piece fits one message, also when its ids are as wide
+    /// as ids get.
+    #[tokio::test]
+    async fn a_piece_fits_one_message_whatever_was_asked_for() {
+        let widest = (0..=conv::LIST_PAGE_IDS)
+            .map(|i| fid(u128::MAX - u128::from(i), u16::MAX))
+            .collect();
+        let piece = ask(Some(widest), Some(u32::MAX), None).await.unwrap();
+        assert_eq!(piece.ids.len(), conv::LIST_PAGE_IDS as usize);
+        assert!(piece.next.is_some(), "one more fragment is held");
+        assert!(piece.encoded_len() <= MAX_WHOLE_LISTING_BYTES);
+    }
+
+    /// Without `page_limit` the caller takes the answer for the whole listing. Too large for one
+    /// message, it is refused with the code that caller's own decoder used to raise.
+    #[tokio::test]
+    async fn a_whole_listing_is_sent_whole_or_refused() {
+        let held = vec![fid(2, 0), fid(1, 0)];
+        assert_eq!(
+            ask(Some(held.clone()), None, None).await.unwrap(),
+            answer(None, &held, None)
+        );
+        let too_many = (0..200_000).map(|i| fid(u128::MAX - i, 0)).collect();
+        let refused = ask(Some(too_many), None, None).await.unwrap_err();
+        assert_eq!(refused.code(), Code::OutOfRange, "{refused}");
+    }
+
+    /// A request that cannot be answered as meant is refused, and a store that fails is an error
+    /// in both forms of the call.
+    #[tokio::test]
+    async fn a_malformed_request_or_a_failing_store_is_an_error() {
+        let held = || Some(vec![fid(1, 0)]);
+        for (page_limit, after) in [(Some(0), None), (None, at(fid(1, 0)))] {
+            let refused = ask(held(), page_limit, after).await.unwrap_err();
+            assert_eq!(refused.code(), Code::InvalidArgument, "{refused}");
+        }
+        for page_limit in [None, Some(9)] {
+            let failed = ask(None, page_limit, None).await.unwrap_err();
+            assert_eq!(failed.code(), Code::Unavailable, "{failed}");
+        }
     }
 }

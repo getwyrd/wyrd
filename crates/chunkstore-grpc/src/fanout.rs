@@ -25,9 +25,14 @@
 //! fan-out itself lives in `core::write_fragments`, which fires the per-fragment
 //! puts concurrently; this store only routes each to its placed backend.
 
+use std::num::NonZeroUsize;
+
 use async_trait::async_trait;
 use bytes::Bytes;
-use wyrd_traits::{ChunkStore, DServerId, FragmentId, Health, PlacementChunkStore, Result};
+use wyrd_traits::{
+    ChunkStore, DServerId, FragmentCursor, FragmentId, FragmentPage, Health, PlacementChunkStore,
+    Result,
+};
 
 /// A [`ChunkStore`] over an ordered set of backing stores, routing each fragment
 /// by `index % n`.
@@ -106,6 +111,22 @@ impl<C: ChunkStore> ChunkStore for FanoutChunkStore<C> {
             ids.extend(store.list_fragments().await?);
         }
         Ok(ids)
+    }
+
+    /// Refused, always (issue #1327). A page must come from the same contents as the one before
+    /// it, and the cursor carries the incarnation of one store, not of the several behind this
+    /// one. The trait's default would list all of them afresh for each page, and pass off a mix of
+    /// old and new contents as one listing. To list in pieces, page each backing store by itself.
+    async fn list_fragments_page(
+        &self,
+        _after: Option<FragmentCursor>,
+        _limit: NonZeroUsize,
+    ) -> Result<FragmentPage> {
+        Err(
+            "a fan-out over several stores cannot be listed in pieces: a cursor names the \
+             contents of one store only; list each backing store by itself"
+                .into(),
+        )
     }
 
     /// Delete from the one backend the fragment is placed on, matching how `put`
@@ -252,6 +273,28 @@ mod tests {
             MemStore::healthy(),
         ]);
         assert_eq!(fanout.width(), 3, "width is the number of backing stores");
+    }
+
+    /// A fan-out is listed whole or not at all (issue #1327). Its backends are separate stores, and
+    /// one cursor cannot say which contents each of them was read from, so a page would mix them
+    /// without anyone noticing that one was swapped.
+    #[tokio::test]
+    async fn a_fan_out_is_listed_whole_and_refuses_to_be_listed_in_pages() {
+        let fanout = FanoutChunkStore::new(vec![MemStore::healthy(), MemStore::healthy()]);
+        for index in 0..3 {
+            let body = Bytes::from_static(b"x");
+            fanout.put_fragment(fid(index), body, None).await.unwrap();
+        }
+        assert_eq!(fanout.list_fragments().await.unwrap().len(), 3);
+        for limit in [1, 100] {
+            let limit = NonZeroUsize::new(limit).unwrap();
+            let refused = fanout.list_fragments_page(None, limit).await.unwrap_err();
+            assert_eq!(
+                wyrd_traits::classify(refused.as_ref()),
+                wyrd_traits::ErrorClass::Terminal,
+                "asking again cannot help: {refused}"
+            );
+        }
     }
 
     /// `:59` `% -> +` / `% -> /` — routing places index `i` on store `i % n`.

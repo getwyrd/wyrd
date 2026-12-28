@@ -8,8 +8,15 @@
 //! [`Status`] the service surfaces directly.
 
 use tonic::Status;
-use wyrd_proto::v0::{ChunkId as WireChunkId, FragmentId as WireFragmentId, Health as WireHealth};
-use wyrd_traits::{ChunkId, FragmentId, Health};
+use wyrd_proto::v0::{
+    ChunkId as WireChunkId, FragmentId as WireFragmentId, FragmentListCursor, Health as WireHealth,
+};
+use wyrd_traits::{ChunkId, FragmentCursor, FragmentId, Health};
+
+/// The most fragment ids one answer of a listing in pieces carries: what the client asks for and
+/// the most the service gives (issue #1327). An id encodes to at most 26 bytes, so a full piece is
+/// at most 1.7 MB, inside the 4 MiB a tonic client decodes by default.
+pub(crate) const LIST_PAGE_IDS: u32 = 65_536;
 
 /// `u128` chunk id → its high/low 64-bit wire halves.
 fn to_wire_chunk_id(chunk: ChunkId) -> WireChunkId {
@@ -45,6 +52,23 @@ pub(crate) fn from_wire_fragment_id(wire: Option<WireFragmentId>) -> Result<Frag
     Ok(FragmentId {
         chunk: from_wire_chunk_id(chunk),
         index,
+    })
+}
+
+/// `traits::FragmentCursor` → the wire message (infallible).
+pub(crate) fn to_wire_cursor(cursor: FragmentCursor) -> FragmentListCursor {
+    FragmentListCursor {
+        after: Some(to_wire_fragment_id(cursor.after)),
+        incarnation: cursor.incarnation,
+    }
+}
+
+/// Wire cursor → `traits::FragmentCursor`. A cursor without a whole position is malformed, as in
+/// [`from_wire_fragment_id`].
+pub(crate) fn from_wire_cursor(wire: FragmentListCursor) -> Result<FragmentCursor, Status> {
+    Ok(FragmentCursor {
+        after: from_wire_fragment_id(wire.after)?,
+        incarnation: wire.incarnation,
     })
 }
 
