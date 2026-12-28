@@ -93,6 +93,8 @@ run the checks that match the surface you changed.
   (`cooldown` in `.github/dependabot.yml`).
 - Give every `actions/checkout` `persist-credentials: false`, and each job only the
   `permissions:` it needs.
+- Never put a `${{ … }}` expression in a `run:` script, not even in a comment: pass the value
+  through the step's `env:` (`xtask/tests/workflow_run_expressions.rs` enforces it).
 - A job that branch protection requires is listed in `.github/required-checks.txt`. When
   you rename, add or drop one, change the file in the same PR and tell the maintainer to
   re-apply the settings after the merge; it needs admin rights.
