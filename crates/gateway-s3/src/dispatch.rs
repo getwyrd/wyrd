@@ -1,10 +1,8 @@
 use std::time::SystemTime;
 
-use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
-use futures_util::StreamExt;
 use wyrd_gateway_core::{ContainerGateway, ContentHash, MultipartGateway, ObjectGateway};
 use wyrd_traits::BoxError;
 
@@ -17,6 +15,7 @@ use crate::copy::{copy_object, unsigned_copy_header, COPY_SOURCE};
 use crate::error::{error_response, gateway_error_response};
 use crate::listing::list_objects;
 use crate::multipart::{multipart_response, MultipartTarget};
+use crate::multipart_body::{RequestBody, RequestBodyError};
 use crate::object::{
     declared_content_type, empty_response, put_object_response, serve_get, serve_head,
 };
@@ -50,6 +49,9 @@ where
     G: ObjectGateway + ContainerGateway + MultipartGateway,
 {
     let (parts, body) = req.into_parts();
+    // Every route is handed the request body as this, and nothing else to read it from, so none
+    // waits on a client that has stopped sending past the one bound (#1191). Nothing is read here.
+    let body = RequestBody::of(body);
     let method = parts.method.clone();
     let path = parts.uri.path().to_string();
     let query = parts.uri.query().unwrap_or("").to_string();
@@ -371,11 +373,7 @@ where
                     );
                 }
             };
-            // The raw request-body byte stream (never buffered whole).
-            let raw = Box::pin(
-                body.into_data_stream()
-                    .map(|item| item.map_err(|e| Box::new(e) as BoxError)),
-            );
+            // The body is streamed into the write path as it arrives, never buffered whole.
             let result = match payload {
                 // An `aws-chunked` streaming-signature upload — the form a stock SDK sends.
                 // De-frame + verify each chunk as it streams (fail-closed) and feed the raw
@@ -384,7 +382,7 @@ where
                 // post-stream — hence `Unverified` to the writer (issue #364 carry-forward,
                 // real-SDK streaming interop).
                 sigv4::PayloadHash::Streaming(ctx) => {
-                    let decoded = streaming::decode(raw, ctx);
+                    let decoded = streaming::decode(body, ctx);
                     state
                         .gateway
                         .put_object_streaming(
@@ -403,7 +401,7 @@ where
                         .gateway
                         .put_object_streaming(
                             &object_key,
-                            raw,
+                            body,
                             declared_len,
                             ContentHash::Expected(hex),
                             content_type,
@@ -416,7 +414,7 @@ where
                         .gateway
                         .put_object_streaming(
                             &object_key,
-                            raw,
+                            body,
                             declared_len,
                             ContentHash::Unverified,
                             content_type,
@@ -427,7 +425,7 @@ where
             match result {
                 // Answer with the committed object's ETag (ADR-0047): S3 quotes the value.
                 Ok(etag) => put_object_response(&etag),
-                Err(err) => gateway_error_response(request_id, &err),
+                Err(err) => gateway_error_response(request_id, &torn_put(err)),
             }
         }
         // GET honours a `Range` header (206 partial content / 416) and the conditional
@@ -545,7 +543,7 @@ pub(crate) struct RoutedRequest<'a> {
     pub(crate) headers: &'a HeaderMap,
     pub(crate) query: &'a DecodedQuery,
     pub(crate) payload: sigv4::PayloadHash,
-    pub(crate) body: Body,
+    pub(crate) body: RequestBody,
 }
 
 /// `400 InvalidBucketName` for a bucket name that decoded to contain `/`, which no S3 bucket
@@ -557,6 +555,21 @@ fn invalid_bucket_name(request_id: RequestId) -> Response {
         "InvalidBucketName",
         "the specified bucket is not valid: a bucket name cannot contain `/`",
     )
+}
+
+/// `err` from a PutObject's write, with a torn single-shot body handed on as the transport's own
+/// error, which answers `500 InternalError`. That is the answer such a PUT had before its body
+/// was held to a bound (#1191), and the bound does not change it: what a failed body should
+/// answer is a question of its own (#1218). An `aws-chunked` PUT's decoder names the same failure
+/// itself, and answers `400 IncompleteBody`.
+fn torn_put(err: BoxError) -> BoxError {
+    match err.downcast::<RequestBodyError>() {
+        Ok(body) => match *body {
+            RequestBodyError::Torn(transport) => transport,
+            quiet @ RequestBodyError::Stalled { .. } => Box::new(quiet),
+        },
+        Err(other) => other,
+    }
 }
 
 /// A single-shot PUT body's declared length (#671): its `Content-Length`. `Ok(None)` when it

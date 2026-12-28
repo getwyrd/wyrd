@@ -1,4 +1,3 @@
-use axum::body::Body;
 use axum::http::StatusCode;
 use axum::response::Response;
 use futures_util::StreamExt;
@@ -11,6 +10,7 @@ use crate::error::{
     classify, error_response, gateway_error_response, record_gateway_error, xml_escape,
 };
 use crate::listing::list_response;
+use crate::multipart_body::{RequestBody, RequestBodyError};
 use crate::request_id::RequestId;
 use crate::sigv4;
 use crate::AppState;
@@ -62,12 +62,16 @@ const _: () = assert!(
      stay under the 9 MiB oversized-body test's body",
 );
 
-/// Why buffering a bulk-delete body was refused: over the byte cap, or a broken read. Also the
-/// answer of the multipart session verbs' body read (`multipart::intact_body`, #668).
+/// Why buffering a request body was refused: over the byte cap, a client that went quiet, or a
+/// broken read. Each route that buffers its body ([`buffer_capped`]) answers the first and the
+/// last as its operation does, and a quiet client `400 RequestTimeout`, as every route does.
 pub(crate) enum BufferError {
     /// The accumulated bytes would exceed the cap — refused AS READ, by construction (never by
     /// trusting `Content-Length`), before the whole body is resident.
     TooLarge,
+    /// The client sent nothing for the body's bound (#1191). It carries the body's own error,
+    /// which [`gateway_error_response`] answers `400 RequestTimeout` and logs.
+    Stalled(BoxError),
     /// The request-body stream yielded an error before it completed (a truncated / aborted body).
     Read(#[allow(dead_code)] BoxError),
 }
@@ -77,12 +81,21 @@ pub(crate) enum BufferError {
 /// that would breach it, so an oversized body is never fully resident (issue #509, DeleteObjects
 /// buffering). Used ONLY for small bodies — the signed bulk-delete body, and the body of a
 /// multipart Create or Abort, which carries nothing (`multipart::intact_body`, #668); the object
-/// PUT/GET paths stay streaming.
-pub(crate) async fn buffer_capped(body: Body, cap: usize) -> Result<Vec<u8>, BufferError> {
-    let mut stream = body.into_data_stream();
+/// PUT/GET paths stay streaming. How long it waits on a client that sends nothing is the body's
+/// own bound ([`RequestBody`]).
+pub(crate) async fn buffer_capped(
+    mut body: RequestBody,
+    cap: usize,
+) -> Result<Vec<u8>, BufferError> {
     let mut buf: Vec<u8> = Vec::new();
-    while let Some(frame) = stream.next().await {
-        let chunk = frame.map_err(|e| BufferError::Read(Box::new(e) as BoxError))?;
+    while let Some(piece) = body.next().await {
+        let chunk = piece.map_err(|err| {
+            if RequestBodyError::is_stalled(&err) {
+                BufferError::Stalled(err)
+            } else {
+                BufferError::Read(err)
+            }
+        })?;
         if buf.len() + chunk.len() > cap {
             return Err(BufferError::TooLarge);
         }
@@ -164,17 +177,19 @@ pub(crate) async fn delete_objects<G>(
     request_id: RequestId,
     bucket: &str,
     payload: sigv4::PayloadHash,
-    body: Body,
+    body: RequestBody,
 ) -> Response
 where
     G: ObjectGateway + ContainerGateway + MultipartGateway,
 {
     // Buffer the signed body whole under the byte cap (refused as read; see [`buffer_capped`]).
-    // An over-cap body is `MalformedXML` — S3 refuses an over-large request body, and this fires
-    // before any key is touched.
+    // An over-cap body is `MalformedXML` — S3 refuses an over-large request body — and so is one
+    // that broke off; a client that went quiet is `RequestTimeout` (#1191). Each fires before any
+    // key is touched.
     let bytes = match buffer_capped(body, MAX_DELETE_BODY_BYTES).await {
         Ok(bytes) => bytes,
-        Err(_) => return malformed_xml(request_id),
+        Err(BufferError::Stalled(quiet)) => return gateway_error_response(request_id, &quiet),
+        Err(BufferError::TooLarge | BufferError::Read(_)) => return malformed_xml(request_id),
     };
 
     // **Body integrity is a PRECONDITION of the destructive fan-out**, not an optional extra: the

@@ -46,10 +46,10 @@
 //! that panics while it is read unwinds through the consumer's own poll. None of these is
 //! ever a clean end, so the write path never commits a body its transport did not finish.
 //!
-//! The wait for that end has no deadline of its own. A client that declares more than it
-//! sends and keeps its connection open is waited on for as long as it stays connected, as
-//! one that stalls mid-chunk already is: the front door runs with no request-body deadline,
-//! and that deadline belongs to the front door, not to this decoder (deferred: #1191).
+//! The decoder keeps no clock of its own: how long it waits on a quiet client, for that end or
+//! mid-chunk, is its source's to bound. The front door hands it a request body that fails once
+//! the client has sent nothing for 30 s (`multipart_body`, #1191), and that failure is refused as
+//! any failure of the transport is, its cause answering `400 RequestTimeout`.
 //!
 //! # Bounded per-chunk allocation (issue #364 carry-forward, iter-6 item 2)
 //! A chunk must be buffered whole to verify its signature (the signature is computed over
@@ -473,8 +473,7 @@ where
                 self.check_decoded_length()?;
                 // The body ends where its transport ends (#1192): a byte past the
                 // terminator is refused, and a transport that fails here is a body that did
-                // not arrive whole, never a clean end. This waits for as long as the client
-                // stays connected; the deadline is the front door's (deferred: #1191).
+                // not arrive whole, never a clean end.
                 self.expect_transport_end("bytes present after the terminating aws-chunked chunk")
                     .await?;
             }
@@ -621,8 +620,8 @@ where
     /// until a byte arrives) and refuse (→ HTTP 400, saying `what`) if the client sent
     /// anything there, rather than silently dropping it. A transport that fails before its
     /// end is [`IncompleteBody`] ([`Self::fill_bounded`]). Shared by both framings (#1192;
-    /// the `-TRAILER` path's refusal, #505). The wait has no deadline of its own (module doc,
-    /// *Where the body ends*; deferred: #1191).
+    /// the `-TRAILER` path's refusal, #505). The wait is the source's to bound (module doc,
+    /// *Where the body ends*).
     async fn expect_transport_end(&mut self, what: &str) -> Result<()> {
         while self.buf.is_empty() {
             if !self.fill().await? {

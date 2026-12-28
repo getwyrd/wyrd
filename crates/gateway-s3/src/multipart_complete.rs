@@ -22,7 +22,8 @@
 //! The body is read whole under [`MAX_COMPLETE_BODY_BYTES`], counted as it arrives on the wire,
 //! framing included, and refused as it is read once it passes the cap, so an oversize body is
 //! never held whole: `400 MalformedXML`, the answer S3 gives a part list it cannot take. A read
-//! the transport ends in error is a torn body: `400 IncompleteBody`.
+//! the transport ends in error is a torn body: `400 IncompleteBody`. One that waits on a client
+//! that has gone quiet is ended by the body itself: `400 RequestTimeout` (#1191).
 //!
 //! # The grammar
 //!
@@ -85,6 +86,7 @@ use wyrd_traits::BoxError;
 use crate::bulk_delete::{buffer_capped, char_data, malformed_xml, BufferError};
 use crate::error::{error_response, gateway_error_response, xml_escape};
 use crate::multipart::{refusal_response, xml10_text};
+use crate::multipart_body::RequestBody;
 use crate::request_id::RequestId;
 use crate::routing::parse_part_number;
 use crate::{crypto, sigv4, streaming, AppState};
@@ -156,7 +158,7 @@ pub(crate) async fn complete_response<G>(
     request_id: RequestId,
     request: CompleteRequest<'_>,
     payload: sigv4::PayloadHash,
-    body: Body,
+    body: RequestBody,
 ) -> Response
 where
     G: MultipartGateway,
@@ -197,7 +199,7 @@ where
 async fn signed_body(
     request_id: RequestId,
     payload: sigv4::PayloadHash,
-    body: Body,
+    body: RequestBody,
 ) -> Result<Vec<u8>, Response> {
     match payload {
         sigv4::PayloadHash::Signed(expected) => {
@@ -231,14 +233,11 @@ async fn signed_body(
 
 /// The raw body, read whole under [`MAX_COMPLETE_BODY_BYTES`] and refused as it is read once past
 /// it (module doc).
-async fn read_capped(request_id: RequestId, body: Body) -> Result<Vec<u8>, Response> {
-    // This read waits on the client with no deadline, as the bodiless verbs' does
-    // (`multipart::intact_body`); a request-body deadline for every route but UploadPart is
-    // #1191's.
-    // deferred: #1191
+async fn read_capped(request_id: RequestId, body: RequestBody) -> Result<Vec<u8>, Response> {
     match buffer_capped(body, MAX_COMPLETE_BODY_BYTES).await {
         Ok(bytes) => Ok(bytes),
         Err(BufferError::TooLarge) => Err(malformed_xml(request_id)),
+        Err(BufferError::Stalled(quiet)) => Err(gateway_error_response(request_id, &quiet)),
         Err(BufferError::Read(_)) => Err(error_response(
             request_id,
             StatusCode::BAD_REQUEST,
@@ -540,7 +539,7 @@ mod tests {
         let decoded = signed_body(
             request_id,
             sigv4::PayloadHash::Streaming(ctx),
-            Body::from(framed),
+            RequestBody::of(Body::from(framed)),
         )
         .await
         .unwrap_or_else(|refused| panic!("refused: {}", refused.status()));
