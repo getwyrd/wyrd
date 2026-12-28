@@ -27,8 +27,10 @@
 //! resolve has finished), and leg 11 faults that `get`. A root flip lands **on the way into the
 //! adoption** — the commit that rewrites the placement record, after the move's destination
 //! pre-mark and its fragment write (#1084), so the leg shows an adoption losing to a supersede
-//! after the bytes landed. These are scripted interleavings; the seeded Tier-0 DST property for
-//! the move (repoint versus supersede) is deferred: #682.
+//! after the bytes landed. These are scripted interleavings; the seeded Tier-0 DST properties for
+//! the move are in `crates/dst/tests/custodian.rs`: property 19 races a drain's commit against a
+//! supersede, and property 27 lands a supersede anywhere in a repair or a drain, a restarted
+//! resolve (leg 13) included.
 
 #![forbid(unsafe_code)]
 
