@@ -134,9 +134,10 @@ jobs:
         env:
           MAX_MUTANTS: "150"
           BUDGET: "25m"
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
-          git diff "origin/${{ github.base_ref }}" > pr.diff
+          git fetch --no-tags --depth=1 origin "$BASE_REF"
+          git diff "origin/$BASE_REF" > pr.diff
           pkgs=(--package wyrd-chunk-format --package wyrd-core --package wyrd-traits
                 --package wyrd-metadata-redb --package wyrd-chunkstore-fs
                 --package wyrd-chunkstore-grpc --package wyrd-coordination-mem
@@ -221,6 +222,9 @@ jobs:
         # OOM-kill only the runaway *test* subprocess; cargo-mutants survives,
         # records the mutant as caught, and the sweep finishes. The runner agent
         # lives outside the scope, so the cap can never take the runner down.
+        env:
+          # Expanded by this step's shell: `sudo` does not pass the variable on.
+          SHARD: ${{ matrix.shard }}
         run: |
           sudo systemd-run --scope --quiet --collect \
             -p MemoryMax=12G -p MemorySwapMax=0 -p OOMPolicy=continue \
@@ -228,7 +232,7 @@ jobs:
             --setenv=HOME="$HOME" --setenv=PATH="$PATH" \
             --setenv=CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
             --setenv=RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
-            "$(command -v cargo)" mutants --no-shuffle --shard ${{ matrix.shard }}/32 \
+            "$(command -v cargo)" mutants --no-shuffle --shard "$SHARD/32" \
             --package wyrd-chunk-format \
             --package wyrd-core \
             --package wyrd-traits \
@@ -271,13 +275,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           SHARDS: "32"
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           missed="$(cat reports/*/missed.txt 2>/dev/null | sort -u || true)"
           n_missed="$(printf '%s' "$missed" | grep -c . || true)"
           absent=""
           for i in $(seq 0 $((SHARDS - 1))); do
-            [ -f "reports/mutants-${{ github.event_name }}-shard$i/outcomes.json" ] || absent="$absent $i"
+            [ -f "reports/mutants-$EVENT_NAME-shard$i/outcomes.json" ] || absent="$absent $i"
           done
           label="mutants-survivors"
           gh label create "$label" --color B60205 \
