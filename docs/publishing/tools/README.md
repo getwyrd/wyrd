@@ -29,7 +29,15 @@ python3 docs/publishing/tools/render_site.py --check   # builds ./build, audits 
 python3 -m http.server -d build 8000                   # preview at http://localhost:8000
 ```
 
-`render_site.py` fetches a pinned `mermaid.min.js` once into `./.cache/` (set `MERMAID_JS` to a local file to skip the download) and copies it into the build; the published site serves it from `/assets/`, with no runtime CDN. Both scripts are standalone (no Rust toolchain) so documentation can be published before the workspace compiles.
+`render_site.py` fetches a pinned `mermaid.min.js` once into `./.cache/` (set `MERMAID_JS` to a local file to skip the download) and copies it into the build; the published site serves it from `/assets/`, with no runtime CDN. Every build checks those bytes, whether downloaded, cached, or named by `MERMAID_JS`, against `MERMAID_SHA256` in `render_site.py`. A download or a `MERMAID_JS` file that does not match fails the build; a cached file that does not match is downloaded again. Both scripts are standalone (no Rust toolchain) so documentation can be published before the workspace compiles.
+
+To upgrade Mermaid, change `MERMAID_VERSION` and `MERMAID_SHA256` together. Take the digest from the npm package, and check that the file the build downloads has the same one:
+
+```sh
+v=11.4.1   # the new version
+curl -fsSL "https://registry.npmjs.org/mermaid/-/mermaid-$v.tgz" | tar -xzOf - package/dist/mermaid.min.js | sha256sum
+curl -fsSL "https://cdn.jsdelivr.net/npm/mermaid@$v/dist/mermaid.min.js" | sha256sum
+```
 
 ## Editing in Obsidian
 
