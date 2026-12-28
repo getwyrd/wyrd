@@ -345,9 +345,13 @@ fn contain(contained: &mut BTreeSet<Vec<u8>>, key: &[u8], fault: &str) {
 ///
 /// **Every move is conditioned on the generation the resolve ANSWERED FROM** — the record
 /// this scan read, or the live one a retired resolution restarted onto — so the chunk a plan
-/// is built from and the root its CAS pins come from the same generation. A generation that
-/// moves on after that costs the move its CAS and nothing else (the fleet-wide version of
-/// that question is deferred: #699).
+/// is built from and the root its CAS pins come from the same generation. That is the rule for
+/// every maintenance pass that writes a chunk map (#699). One that only reads them (GC, restore)
+/// records nothing about a restarted resolve: the newer generation's chunks are the live ones,
+/// and the next pass reads again.
+///
+/// A generation that moves on after the resolve costs the move its CAS and nothing else: this
+/// pass does not certify, and the next one plans on the newer generation.
 ///
 /// Planning stays per *(object, chunk)*: two objects naming one `ChunkId` get one plan
 /// each, so EVERY committed reference to a drained fragment is repointed. Deduplicating by

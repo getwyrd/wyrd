@@ -248,10 +248,12 @@ impl MetadataStore for CrashMeta {
 /// pre-mark and the fragment write. Neither of those earlier commits, nor any intent, enqueue or
 /// drain commit, writes such a key.
 fn rewrites_placement(batch: &WriteBatch) -> bool {
-    batch
-        .puts
-        .iter()
-        .any(|(key, _)| key.starts_with(b"inode:") || key.starts_with(b"seg:"))
+    batch.puts.iter().any(|(key, _)| holds_placement(key))
+}
+
+/// Whether `key` is a placement record's: a flat object's `inode:` record or one `seg:` record.
+fn holds_placement(key: &[u8]) -> bool {
+    key.starts_with(b"inode:") || key.starts_with(b"seg:")
 }
 
 /// A **crash-injecting** D server wrapping a [`MemDServer`]: while *armed*, every
@@ -7830,6 +7832,737 @@ async fn prop_drain_ceiling_refusal_is_confirmed_on_the_segment(rng: &mut ChaCha
     assert!(copied.is_none(), "a refused move copied a fragment ({arm})");
 }
 
+// ---- property 27: a repair or a drain whose resolve restarted onto a newer version (#699) ----
+//
+// A maintenance pass resolves a segmented object's chunk map from the root its scan read. When a
+// writer replaces the object under that resolve, the resolve restarts onto the live root and
+// answers from the NEWER version (`0016:2452-2471`). A pass that writes then conditions the write
+// on the version the resolve ANSWERED from, so a move's chunks and its commit's precondition always
+// come from the same version. Property 9 restarts a reader, which writes nothing, and property 19
+// races only the move's commit. Here a production repair or drain runs over the simulated-TiKV
+// model, whose every call spans a madsim hop, while a genuinely concurrent task replaces the
+// object with a version that names the same chunk on the same servers, so there is a move to make
+// on either one. The chunk starts at a different offset in each version, and a move finds its chunk
+// by offset, so chunks planned from one version cannot be moved on the other. The seed picks the
+// pass, the new version's shape, which `seg:` record of the old version the writer deletes with it,
+// if any, and when it lands.
+//
+// What must hold is judged from what the store answered the pass, never from the intended timing:
+//
+// * the resolve answered from the new version — the move lands on it, in this pass;
+// * it answered from the old one and the writer landed before the move's commit — the move loses:
+//   no placement changes, the pass does not certify, and one more pass makes the move on the new
+//   version;
+// * the move's commit landed first — it stands on the old version, and the writer still lands,
+//   because a move inside a `seg:` record never changes the root the writer's commit requires.
+//
+// The first arm goes red whichever half of a plan comes from the wrong version. Take either pass's
+// snapshot of the object (`Object::prior` in `crates/custodian/src/reconstruction.rs`,
+// `EvacObject::prior` in `crates/custodian/src/rebalance.rs`) from the scanned record rather than
+// the resolved one, and the move looks for the chunk in the old version at its offset in the new
+// one. Have the resolver (`resolve_chunk_map`, `crates/core/src/metadata/resolve.rs`) answer the old
+// version's chunks beside the new root, and it looks in the new version at the chunk's old offset.
+// Either way `metadata::repoint_chunk` finds no such chunk there and prepares no commit, so the
+// pass loses a race it should win.
+
+/// The segment groups of the old version and of a segmented new one (32 lowercase hex characters).
+const RESTART_OLD_NONCE: &str = "69900000000000000000000000000001";
+const RESTART_NEW_NONCE: &str = "69900000000000000000000000000002";
+/// The chunk ahead of [`CHUNK`] in the old version and in the new one: its id and its bytes, held as
+/// one fragment on server 3. It gives a segmented version a second `seg:` record, so the writer can
+/// delete the one that does not hold the moved chunk. The two differ in **length**, which is where
+/// [`CHUNK`] starts, so a chunk list planned from one version does not fit the other.
+const RESTART_OLD_SIBLING: (ChunkId, &[u8]) = (0x6990, b"s");
+const RESTART_NEW_SIBLING: (ChunkId, &[u8]) = (0x6991, b"ss");
+/// Which of a segmented version's two `seg:` records holds [`CHUNK`].
+const RESTART_CHUNK_SEGMENT: usize = 1;
+/// The instant the pass reads, and the D servers judge its writes' deadlines on.
+const RESTART_NOW: u64 = 500;
+/// How long after the writer's task the pass starts, in simulated milliseconds: a writer drawn to
+/// send its commit at once is then done before the pass's scan.
+const RESTART_LEAD_MILLIS: u64 = 1;
+/// How far into the run the writer sends its commit, in half milliseconds. A `network_hop` is 1 ms
+/// and the pass's hops fall on whole ones, so an even step ties with one and an odd step lands
+/// between two of them (all but the first: the simulator sleeps for 1 ms at least).
+/// [`prop_a_move_over_a_restarted_resolve_reaches_every_landing`] proves the span covers the whole
+/// pass.
+const RESTART_SPAN: u32 = 30;
+/// How many times the writer sends its commit before the run fails: a move holds the root's lock
+/// for two commits at most.
+const RESTART_WRITER_TRIES: usize = 8;
+
+/// The maintenance passes that write after resolving a segmented object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestartPass {
+    Repair,
+    Drain,
+}
+
+/// Where a version keeps its chunk list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestartShape {
+    Flat,
+    Segmented,
+}
+
+/// One run's draw.
+#[derive(Clone, Copy, Debug)]
+struct RestartArm {
+    pass: RestartPass,
+    /// The new version's shape. The old one is always segmented: only that shape's resolve can
+    /// restart.
+    successor: RestartShape,
+    /// Which of the old version's `seg:` records the writer deletes as it replaces the root.
+    reclaimed: Option<usize>,
+    /// The server the move takes [`CHUNK`]'s fragment off: it lost the fragment, or is draining.
+    leaving: u16,
+    /// When the writer sends its commit, in [`RESTART_SPAN`]'s half milliseconds.
+    step: u32,
+}
+
+/// Which side of the writer's landing the pass fell on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestartOutcome {
+    /// The resolve answered from the new version, and the move landed on it. `restarted`: the pass
+    /// scanned the old root, read a page of the old `seg:` records and then met the new root,
+    /// rather than scanning the new root to begin with.
+    MovedNew { restarted: bool },
+    /// The resolve answered from the old version, and the writer landed before the move could.
+    Lost,
+    /// The move landed on the old version before the writer replaced it.
+    MovedOld,
+}
+
+/// One version of the object: the records it is stored as.
+struct RestartVersion {
+    root: Bytes,
+    /// Its `seg:` records, in index order: none for a flat version.
+    segments: Vec<(Vec<u8>, Bytes)>,
+    /// The one record a move of [`CHUNK`]'s fragment to server 3 rewrites, as the move leaves it.
+    moved: (Vec<u8>, Bytes),
+}
+
+impl RestartVersion {
+    /// The version whose chunks are `sibling` and then `chunk`, and what it becomes once `chunk` is
+    /// `moved`.
+    fn new(
+        shape: RestartShape,
+        nonce: &str,
+        version: u64,
+        (sibling, bytes): (ChunkId, &[u8]),
+        chunk: &ChunkRef,
+        moved: &ChunkRef,
+    ) -> Self {
+        let sibling = ChunkRef {
+            id: sibling,
+            scheme: EcScheme::None,
+            len: bytes.len() as u64,
+            placement: vec![3],
+        };
+        let size = sibling.len + chunk.len;
+        let root = |chunk_map: metadata::ChunkMap, version: u64| {
+            metadata::encode(&InodeRecord {
+                size,
+                chunk_map,
+                state: InodeState::Committed,
+                version,
+                ..Default::default()
+            })
+        };
+        match shape {
+            RestartShape::Flat => Self {
+                root: root(vec![sibling.clone(), chunk.clone()].into(), version),
+                segments: Vec::new(),
+                moved: (
+                    metadata::inode_key(INODE),
+                    root(vec![sibling, moved.clone()].into(), version + 1),
+                ),
+            },
+            RestartShape::Segmented => {
+                let group = metadata::SegmentGroup::new(nonce, 1).unwrap();
+                let offset = sibling.len;
+                let holding = |chunk: &ChunkRef| {
+                    metadata::SegmentRecord::new(vec![chunk.clone()], offset).unwrap()
+                };
+                let records = [
+                    metadata::SegmentRecord::new(vec![sibling], 0).unwrap(),
+                    holding(chunk),
+                ];
+                let table = (0u32..)
+                    .zip(&records)
+                    .map(|(index, record)| metadata::SegmentRef {
+                        index,
+                        byte_offset: record.byte_offset(),
+                        byte_len: record.byte_len(),
+                    })
+                    .collect();
+                let segments: Vec<(Vec<u8>, Bytes)> = (0u32..)
+                    .zip(&records)
+                    .map(|(index, record)| (seg_row(&group, index), metadata::encode(record)))
+                    .collect();
+                let moved = (
+                    segments[RESTART_CHUNK_SEGMENT].0.clone(),
+                    metadata::encode(&holding(moved)),
+                );
+                let map = metadata::SegmentedMap::new(group, table).unwrap();
+                Self {
+                    root: root(metadata::ChunkMap::Segmented(map), version),
+                    segments,
+                    moved,
+                }
+            }
+        }
+    }
+
+    /// `batch` with this version's records put by it.
+    fn publish(&self, batch: WriteBatch) -> WriteBatch {
+        self.segments.iter().fold(
+            batch.put(metadata::inode_key(INODE), self.root.clone()),
+            |batch, (key, value)| batch.put(key.clone(), value.clone()),
+        )
+    }
+}
+
+/// One answer the store gave, in the order it gave them. A read is answered at the instant it is
+/// taken and a commit that lands at the instant it is applied, so the order is the store's own.
+#[derive(Clone, Debug)]
+enum RestartEvent {
+    /// The pass read the object's root, by its scan or by key, and was answered this.
+    Root(Option<Bytes>),
+    /// The pass read a page under this `seg:` prefix.
+    SegmentPage(Vec<u8>),
+    /// The pass read something else.
+    Other,
+    /// The pass's commit was answered.
+    Commit(WriteBatch, CommitOutcome),
+    /// The writer sent its commit.
+    WriterSent,
+    /// The writer's commit was answered.
+    WriterAnswered(CommitOutcome),
+}
+
+impl RestartEvent {
+    /// Whether this is something the pass did, rather than the writer.
+    fn is_the_pass(&self) -> bool {
+        !matches!(self, Self::WriterSent | Self::WriterAnswered(_))
+    }
+
+    /// Whether a commit of the pass was answered `outcome` and required the root to be `root`.
+    fn pins(&self, root: &Bytes, outcome: CommitOutcome) -> bool {
+        matches!(self, Self::Commit(batch, answer)
+            if *answer == outcome && root_pins(batch) == [Some(root.clone())])
+    }
+}
+
+/// Everything `batch` requires of the object's root.
+fn root_pins(batch: &WriteBatch) -> Vec<Option<Bytes>> {
+    let root_key = metadata::inode_key(INODE);
+    batch
+        .preconditions
+        .iter()
+        .filter(|pin| pin.key == root_key)
+        .map(|pin| pin.expected.clone())
+        .collect()
+}
+
+/// The simulated-TiKV model with every answer it gives the pass and the writer logged. Each call is
+/// forwarded unchanged, network hops included. Instance state only (never a `static`), so it lives
+/// inside the simulated world (ADR-0035), as [`RecordingMeta`] does.
+#[derive(Default)]
+struct RestartMeta {
+    inner: SimTikvMetadataStore,
+    log: Mutex<Vec<RestartEvent>>,
+}
+
+impl RestartMeta {
+    fn log(&self, event: RestartEvent) {
+        self.log.lock().unwrap().push(event);
+    }
+
+    fn events(&self) -> Vec<RestartEvent> {
+        self.log.lock().unwrap().clone()
+    }
+
+    fn log_key(&self, key: &[u8], value: &Option<Bytes>) {
+        self.log(if key == metadata::inode_key(INODE) {
+            RestartEvent::Root(value.clone())
+        } else {
+            RestartEvent::Other
+        });
+    }
+
+    fn log_rows(&self, prefix: &[u8], rows: &[(Vec<u8>, Bytes)]) {
+        let root_key = metadata::inode_key(INODE);
+        self.log(if root_key.starts_with(prefix) {
+            let root = rows.iter().find(|(key, _)| *key == root_key);
+            RestartEvent::Root(root.map(|(_, value)| value.clone()))
+        } else if prefix.starts_with(b"seg:") {
+            RestartEvent::SegmentPage(prefix.to_vec())
+        } else {
+            RestartEvent::Other
+        });
+    }
+
+    /// The writer's own commit.
+    async fn supersede(&self, batch: WriteBatch) -> CommitOutcome {
+        self.log(RestartEvent::WriterSent);
+        let outcome = self.inner.commit(batch).await.unwrap();
+        self.log(RestartEvent::WriterAnswered(outcome));
+        outcome
+    }
+
+    /// Every record that holds a placement, as the store has them now.
+    async fn placements(&self) -> BTreeMap<Vec<u8>, Bytes> {
+        let mut rows = self.inner.scan(b"inode:").await.unwrap();
+        rows.extend(self.inner.scan(b"seg:").await.unwrap());
+        rows.into_iter().collect()
+    }
+}
+
+#[async_trait]
+impl MetadataStore for RestartMeta {
+    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        let value = self.inner.get(key).await?;
+        self.log_key(key, &value);
+        Ok(value)
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        let values = self.inner.get_many(keys).await?;
+        for (key, value) in keys.iter().zip(&values) {
+            self.log_key(key, value);
+        }
+        Ok(values)
+    }
+
+    async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+        let rows = self.inner.scan(prefix).await?;
+        self.log_rows(prefix, &rows);
+        Ok(rows)
+    }
+
+    async fn scan_page(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<wyrd_traits::ScanPage> {
+        let page = self.inner.scan_page(prefix, after, limit).await?;
+        self.log_rows(prefix, &page.0);
+        Ok(page)
+    }
+
+    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+        let outcome = self.inner.commit(batch.clone()).await?;
+        self.log(RestartEvent::Commit(batch, outcome));
+        Ok(outcome)
+    }
+}
+
+/// One production pass over the object, through the real fenced control point.
+async fn restart_pass(
+    meta: &RestartMeta,
+    d: &[MemDServer; 4],
+    clock: &wyrd_testkit::ManualClock,
+    arm: RestartArm,
+) -> Reconciled {
+    let coord = MemCoordination::new();
+    let (zone, custodian) = elect(&coord, "zone-restarted-resolve").await;
+    let answer = match arm.pass {
+        RestartPass::Repair => {
+            let (topo, healthy) = healthy_view(arm.leaving, d);
+            let ctx = ReconstructionContext {
+                meta,
+                fleet: &healthy,
+                topology: &topo,
+                unreachable: &[],
+                clock,
+                staged_write_window_millis: wyrd_custodian::gc::W_WRITE_MILLIS,
+                operator_fleet_size: healthy.len(),
+                tombstone: wyrd_custodian::Tombstone::Retain,
+            };
+            let (now, repair) = (RESTART_NOW, Some(&ctx));
+            reconcile_step(&zone, &custodian, None, None, repair, None, None, now).await
+        }
+        RestartPass::Drain => {
+            let topo = four_domains();
+            let fleet: Vec<(DServerId, &dyn ChunkStore)> = (0u64..4)
+                .map(|id| (id, &d[id as usize] as &dyn ChunkStore))
+                .collect();
+            let ctx = wyrd_custodian::RebalanceContext {
+                meta,
+                fleet: &fleet,
+                topology: &topo,
+                clock,
+                write_window_millis: wyrd_custodian::gc::W_WRITE_MILLIS,
+            };
+            let (now, drain) = (RESTART_NOW, Some(&ctx));
+            reconcile_step(&zone, &custodian, None, None, None, drain, None, now).await
+        }
+    };
+    answer.expect("an object replaced under the pass is never an error that ends it")
+}
+
+/// The root one pass's resolve answered from, and whether it got there by restarting: read off the
+/// pass's own `events`. The resolve is the run of root and `seg:` page reads that begins with the
+/// pass's scan of the objects. It answers from the last root it read, since a segmented version is
+/// answered only once a re-read finds the root unchanged, and a flat one is its root.
+fn restart_resolve(events: &[RestartEvent], old: &RestartVersion) -> (Bytes, bool) {
+    let resolve: Vec<&RestartEvent> = events
+        .iter()
+        .filter(|event| event.is_the_pass())
+        .skip_while(|event| !matches!(event, RestartEvent::Root(_)))
+        .take_while(|event| matches!(event, RestartEvent::Root(_) | RestartEvent::SegmentPage(_)))
+        .collect();
+    let Some(RestartEvent::Root(Some(answered))) = resolve.last() else {
+        panic!("a resolve ends on the live root it answers from: {resolve:?}");
+    };
+    let scanned_old = matches!(resolve[0], RestartEvent::Root(Some(root)) if *root == old.root);
+    let read_an_old_page = resolve.iter().any(|event| {
+        matches!(event, RestartEvent::SegmentPage(prefix)
+            if old.segments[0].0.starts_with(prefix))
+    });
+    let restarted = scanned_old && read_an_old_page && *answered != old.root;
+    (answered.clone(), restarted)
+}
+
+/// Where in `events` the move of a pass whose resolve answered from `from` landed, if it did.
+/// Every commit of the pass that rewrites a placement, landed or lost, must require exactly the
+/// root of `from` and rewrite exactly the one record of `from` that holds the chunk. So a pass that
+/// answered from the new version writes neither the old root nor an old `seg:` record.
+fn restart_move(events: &[RestartEvent], from: &RestartVersion, context: &str) -> Option<usize> {
+    let mut landed = None;
+    for (at, event) in events.iter().enumerate() {
+        let RestartEvent::Commit(batch, outcome) = event else {
+            continue;
+        };
+        if !rewrites_placement(batch) {
+            continue;
+        }
+        assert_eq!(
+            root_pins(batch),
+            [Some(from.root.clone())],
+            "a move requires exactly the root its resolve answered from ({context})"
+        );
+        assert_eq!(
+            batch
+                .puts
+                .iter()
+                .filter(|(key, _)| holds_placement(key))
+                .collect::<Vec<_>>(),
+            [&from.moved],
+            "a move rewrites the chunk's record in the version its resolve answered from, and no \
+             other ({context})"
+        );
+        if *outcome == CommitOutcome::Committed {
+            assert_eq!(
+                landed, None,
+                "one pass moved the fragment twice ({context})"
+            );
+            landed = Some(at);
+        }
+    }
+    landed
+}
+
+/// One run: a production pass over the object while the writer replaces it, and a second pass if
+/// the first one's move lost. Asserts the whole property and returns which side of the writer's
+/// landing the first pass fell on.
+async fn a_move_races_a_replacement(arm: RestartArm) -> RestartOutcome {
+    let clock = wyrd_testkit::ManualClock::new(RESTART_NOW);
+    let d = servers_on(&clock);
+    let meta = Arc::new(RestartMeta::default());
+    let root_key = metadata::inode_key(INODE);
+
+    // The chunk itself, by the real write path, and then the old version by hand (this build ships
+    // no producer of segmented maps). Server 3's domain is the only one free for the fragment, so
+    // the move's answer is known up front.
+    write_rs_2_1(&*meta, &fleet_of(&d)).await;
+    for (sibling, bytes) in [RESTART_OLD_SIBLING, RESTART_NEW_SIBLING] {
+        d[3].put_fragment(frag_of(sibling), Bytes::from_static(bytes), None)
+            .await
+            .unwrap();
+    }
+    let chunk = read_inode(&*meta).await.chunk_map.as_flat().unwrap()[0].clone();
+    let mut moved = chunk.clone();
+    moved.placement[usize::from(arm.leaving)] = 3;
+    let version = |shape, nonce, version, sibling| {
+        RestartVersion::new(shape, nonce, version, sibling, &chunk, &moved)
+    };
+    let old = version(
+        RestartShape::Segmented,
+        RESTART_OLD_NONCE,
+        2,
+        RESTART_OLD_SIBLING,
+    );
+    let new = version(arm.successor, RESTART_NEW_NONCE, 3, RESTART_NEW_SIBLING);
+    let seeded = meta.commit(old.publish(WriteBatch::new())).await.unwrap();
+    assert_eq!(seeded, CommitOutcome::Committed);
+    let leaving = frag(arm.leaving);
+    match arm.pass {
+        RestartPass::Repair => {
+            let lost = &d[usize::from(arm.leaving)];
+            lost.delete_fragment(leaving).await.unwrap();
+            repair::enqueue_repair(&*meta, CHUNK, "health")
+                .await
+                .unwrap();
+        }
+        RestartPass::Drain => wyrd_custodian::desired_state::set_lifecycle(
+            &*meta,
+            u64::from(arm.leaving),
+            wyrd_custodian::desired_state::DServerLifecycle::Draining,
+        )
+        .await
+        .unwrap(),
+    }
+    // The run starts here: what the fixture wrote above is not the race.
+    meta.log.lock().unwrap().clear();
+
+    // The writer: the new version, on condition that the root is still the old one. Nobody else
+    // changes the root before it does, so a commit it loses lost to a lock, which the run checks
+    // below, and it sends the same one again.
+    let mut replace = new.publish(WriteBatch::new().require(root_key.clone(), old.root.clone()));
+    if let Some(index) = arm.reclaimed {
+        replace = replace.delete(old.segments[index].0.clone());
+    }
+    let writer = madsim::task::spawn({
+        let meta = Arc::clone(&meta);
+        async move {
+            // Zero means now: see `RESTORE_NEMESIS_SPAN`.
+            if arm.step > 0 {
+                madsim::time::sleep(Duration::from_micros(u64::from(arm.step) * 500)).await;
+            }
+            for _ in 0..RESTART_WRITER_TRIES {
+                if meta.supersede(replace.clone()).await == CommitOutcome::Committed {
+                    return;
+                }
+                madsim::time::sleep(Duration::from_millis(1)).await;
+            }
+            panic!("the writer never landed ({arm:?})");
+        }
+    });
+
+    madsim::time::sleep(Duration::from_millis(RESTART_LEAD_MILLIS)).await;
+    let answer = restart_pass(&meta, &d, &clock, arm).await;
+    let ended = meta.events().len();
+    writer.await.expect("the writer ran to completion");
+    let events = meta.events();
+    let pass = &events[..ended];
+
+    let context = format!("{arm:?}");
+    let replaced = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                RestartEvent::WriterAnswered(CommitOutcome::Committed)
+            )
+        })
+        .expect("the writer ran until it landed");
+    let sent = events[..replaced]
+        .iter()
+        .rposition(|event| matches!(event, RestartEvent::WriterSent))
+        .expect("a commit is sent before it lands");
+    // The writer's precondition is the root alone, and no move changes a segmented version's root.
+    // So it lands, and loses only while a commit of the pass that requires that root holds its lock.
+    for (at, event) in events.iter().enumerate() {
+        if matches!(event, RestartEvent::WriterAnswered(CommitOutcome::Conflict)) {
+            let holder = events[at..].iter().find(|event| event.is_the_pass());
+            assert!(
+                holder.is_some_and(|held| held.pins(&old.root, CommitOutcome::Committed)),
+                "the writer lost with the root it requires still in place and unlocked ({context})"
+            );
+        }
+    }
+
+    let (answered, restarted) = restart_resolve(pass, &old);
+    let from_new = answered == new.root;
+    assert!(
+        from_new || answered == old.root,
+        "the resolve answered from neither version ({context})"
+    );
+    let from = if from_new { &new } else { &old };
+    let landed = restart_move(pass, from, &context);
+    let outcome = if from_new {
+        assert!(
+            landed.is_some(),
+            "the resolve answered from the new version, so the move lands on it in this pass; the \
+             pass answered {answer:?} (restarted: {restarted}, {context})"
+        );
+        RestartOutcome::MovedNew { restarted }
+    } else if let Some(landed) = landed {
+        assert!(
+            landed < replaced,
+            "a move planned on the old version landed after it was replaced ({context})"
+        );
+        RestartOutcome::MovedOld
+    } else {
+        // The writer is what the move lost to: it was already in flight when the pass met the first
+        // sign of it, a commit refused or the new root.
+        let lost = pass
+            .iter()
+            .position(|event| match event {
+                RestartEvent::Commit(_, outcome) => *outcome == CommitOutcome::Conflict,
+                RestartEvent::Root(root) => root.as_ref() == Some(&new.root),
+                _ => false,
+            })
+            .unwrap_or_else(|| panic!("the move neither landed nor lost ({context})"));
+        assert!(
+            sent < lost,
+            "the move lost before the writer had sent anything ({context})"
+        );
+        RestartOutcome::Lost
+    };
+
+    // Every record that holds a placement, once `moved` is the version the fragment was moved on:
+    // the new version's root and `seg:` records and whichever of the old version's `seg:` records
+    // the writer left, each as it was published but for the one the move rewrote.
+    let expected = |moved: Option<&RestartVersion>| {
+        let mut records: BTreeMap<Vec<u8>, Bytes> =
+            old.segments.iter().chain(&new.segments).cloned().collect();
+        records.insert(root_key.clone(), new.root.clone());
+        records.extend(moved.map(|version| version.moved.clone()));
+        if let Some(index) = arm.reclaimed {
+            records.remove(&old.segments[index].0);
+        }
+        records
+    };
+    let moved_on = match outcome {
+        RestartOutcome::MovedNew { .. } => Some(&new),
+        RestartOutcome::MovedOld => Some(&old),
+        RestartOutcome::Lost => None,
+    };
+    assert_eq!(
+        meta.placements().await,
+        expected(moved_on),
+        "{outcome:?}: the placements are not the ones that move leaves ({context})"
+    );
+    let certified = match outcome {
+        RestartOutcome::Lost => Reconciled::Blocked,
+        _ => Reconciled::Changed,
+    };
+    assert_eq!(
+        answer, certified,
+        "{outcome:?}: the pass's answer ({context})"
+    );
+    let owed = arm.pass == RestartPass::Repair && outcome == RestartOutcome::Lost;
+    assert_eq!(
+        queued(&meta.inner, CHUNK).await,
+        owed,
+        "{outcome:?}: a repair is owed until it lands, and no longer ({context})"
+    );
+
+    if outcome == RestartOutcome::Lost {
+        let start = meta.events().len();
+        let answer = restart_pass(&meta, &d, &clock, arm).await;
+        let events = meta.events();
+        let pass = &events[start..];
+        assert_eq!(
+            restart_resolve(pass, &old),
+            (new.root.clone(), false),
+            "the next pass reads the new version ({context})"
+        );
+        let landed = restart_move(pass, &new, &context);
+        assert!(
+            landed.is_some() && answer == Reconciled::Changed,
+            "one more pass makes the move that lost; it answered {answer:?} ({context})"
+        );
+        assert_eq!(
+            meta.placements().await,
+            expected(Some(&new)),
+            "the next pass moves the fragment on the new version and changes nothing else \
+             ({context})"
+        );
+        assert!(
+            !queued(&meta.inner, CHUNK).await,
+            "the repair that landed is still owed ({context})"
+        );
+    }
+
+    // However the race went, the fragment was moved by now: a placement on server 3 landed, and
+    // still stands unless the writer deleted the old version's record that held it.
+    let there = d[3].get_fragment(leaving).await.unwrap();
+    let scheme = EcScheme::ReedSolomon {
+        k: K as u8,
+        m: M as u8,
+    };
+    assert!(
+        there.is_some_and(|bytes| repair::fragment_intact(&bytes, leaving, scheme)),
+        "{outcome:?}: the move landed on server 3, which does not hold the fragment intact \
+         ({context})"
+    );
+    outcome
+}
+
+/// The campaign leg: the seed picks the pass, the new version's shape, what the writer deletes, the
+/// server the fragment leaves and when the writer lands, so the sweep covers the schedule space
+/// around the whole pass.
+async fn prop_a_move_lands_on_the_version_its_resolve_answered_from(rng: &mut ChaCha8Rng) {
+    let pass = if rng.next_u32().is_multiple_of(2) {
+        RestartPass::Repair
+    } else {
+        RestartPass::Drain
+    };
+    let successor = if rng.next_u32().is_multiple_of(2) {
+        RestartShape::Flat
+    } else {
+        RestartShape::Segmented
+    };
+    let reclaimed = match rng.next_u32() % 4 {
+        0 => Some(0),
+        1 => Some(RESTART_CHUNK_SEGMENT),
+        _ => None,
+    };
+    a_move_races_a_replacement(RestartArm {
+        pass,
+        successor,
+        reclaimed,
+        leaving: (rng.next_u32() as usize % N) as u16,
+        step: rng.next_u32() % (RESTART_SPAN + 1),
+    })
+    .await;
+}
+
+/// **The restart is genuinely REACHED.** Walks the writer's landing across the whole span for each
+/// pass and each shape of the new version, with the old version's `seg:` records left and with the
+/// moved chunk's deleted, asserting the full property at every point. Each walk must then have had a
+/// run whose resolve restarted and whose move landed, one whose move lost, and one on either side of
+/// them: the writer done before the pass's scan, and the move done before the writer. Without it, a
+/// span that drifted off the resolve would leave the property green with its one new schedule never
+/// run.
+async fn prop_a_move_over_a_restarted_resolve_reaches_every_landing() {
+    for pass in [RestartPass::Repair, RestartPass::Drain] {
+        for successor in [RestartShape::Flat, RestartShape::Segmented] {
+            for reclaimed in [None, Some(RESTART_CHUNK_SEGMENT)] {
+                let mut seen: Vec<(u32, RestartOutcome)> = Vec::new();
+                for step in 0..=RESTART_SPAN {
+                    let outcome = a_move_races_a_replacement(RestartArm {
+                        pass,
+                        successor,
+                        reclaimed,
+                        leaving: 1,
+                        step,
+                    })
+                    .await;
+                    seen.push((step, outcome));
+                }
+                for wanted in [
+                    RestartOutcome::MovedNew { restarted: false },
+                    RestartOutcome::MovedNew { restarted: true },
+                    RestartOutcome::Lost,
+                    RestartOutcome::MovedOld,
+                ] {
+                    assert!(
+                        seen.iter().any(|&(_, outcome)| outcome == wanted),
+                        "{pass:?} onto a {successor:?} version, `seg:` record deleted \
+                         {reclaimed:?}: no landing in the span ended {wanted:?}: {seen:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 // ---- property 21: a committed move's per-move nonce replays under its seed (#1084) ----
 //
 // Every committed move's destination pre-mark carries a fresh per-move nonce (proposal 0016,
@@ -14773,6 +15506,18 @@ dst_campaign_test! {
 }
 
 dst_campaign_test! {
+    async fn a_move_lands_on_the_version_its_resolve_answered_from() {
+        prop_a_move_lands_on_the_version_its_resolve_answered_from(&mut rand_seed()).await;
+    }
+}
+
+dst_campaign_test! {
+    async fn a_move_over_a_restarted_resolve_reaches_every_landing() {
+        prop_a_move_over_a_restarted_resolve_reaches_every_landing().await;
+    }
+}
+
+dst_campaign_test! {
     async fn retirement_restamp_races_gc_swap() {
         prop_retirement_restamp_races_gc_swap(&mut rand_seed()).await;
     }
@@ -15100,6 +15845,7 @@ dst_replay_test! {
             lap_rows::prop_two_laps_race_over_a_refused_record(&mut rng).await;
             vacated_rows::prop_an_unreadable_vacated_mark_never_costs_the_grace(&mut rng).await;
             prop_a_batch_pinning_several_leases_is_all_or_nothing_under_the_sweep(&mut rng).await;
+            prop_a_move_lands_on_the_version_its_resolve_answered_from(&mut rng).await;
         }
     }
 }
