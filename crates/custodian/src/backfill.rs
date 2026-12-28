@@ -114,9 +114,12 @@ fn parse_inode_key(key: &[u8]) -> Option<InodeId> {
 /// loses the CAS rather than clobbering the newer generation.
 ///
 /// deferred: #682 — the segmented write path (`repoint_chunk`, the record ceilings) is that
-/// slice's, and the decline here is what leaves room for it. deferred: #699 — telling a
-/// restarted resolution apart from the scanned generation is that slice's; this pass needs
-/// no such comparison, per the paragraph above.
+/// slice's, and the decline here is what leaves room for it.
+///
+/// So this pass never compares a restarted resolution with the scanned generation. The rule for
+/// every maintenance pass (#699) is that a write to a chunk map is conditioned on the generation
+/// its chunks came from: the one the resolve answered from where a resolve can restart
+/// (reconstruction, rebalance), and here the flat scanned record itself, per the paragraph above.
 pub async fn reconcile(ctx: &BackfillContext<'_>) -> Result<Reconciled> {
     let mut changed = false;
     // The empty-placement population still owed when this pass ends, counted in the SAME
@@ -282,9 +285,9 @@ pub async fn reconcile(ctx: &BackfillContext<'_>) -> Result<Reconciled> {
             // pass never read the winner's bytes, so only a fill IT committed is evidence
             // one landed, and a drain signal may only ever err toward still-owed work.
             //
-            // deferred: #699 — reading the winner back to settle what its placements now
-            // are is a comparison of two generations, which is that slice's; re-reading it
-            // here would also spend a second reading of a record this pass already read.
+            // Nor does it read them now (#699): a pass whose write lost to a newer generation
+            // leaves that generation to the next pass, which reads it again. Re-reading it
+            // here would spend a second reading of a record this pass already read.
             // The residue is accounting only, and self-corrects: the next pass scans the
             // winner's own generation and reports the population from THAT reading.
             CommitOutcome::Conflict => emit_conflict(inode_id),
@@ -366,11 +369,12 @@ fn emit_unresolvable(object: &str, fault: &str) {
 /// the empty placements this pass read stay on the remaining gauge, and the pass does not
 /// certify.
 ///
-/// deferred: #699 — `placements` is what the shared resolver answered, which for a generation
-/// superseded mid-resolve is the live root's chunk list rather than the scanned one. Every word
-/// of the decline still holds there (this pass wrote nothing, and a fill it read is still owed,
-/// which is exactly what the gauge is a sample of); telling those two readings apart is a
-/// generation comparison, and that is #699's slice, not this one's.
+/// `placements` is what the shared resolver answered, which for a generation superseded
+/// mid-resolve is the live root's chunk list rather than the scanned one. Every word of the
+/// decline still holds there (this pass wrote nothing, and a fill it read is still owed, which is
+/// exactly what the gauge is a sample of), and the line does not say which of the two it was: a
+/// pass that writes nothing over a restarted resolve records nothing about the restart (#699). The
+/// newer generation's chunks are the live ones, and the next pass reads again.
 fn emit_declined(object: &str, placements: usize) {
     tracing::warn!(monotonic_counter.backfill_declined_records = 1_u64);
     tracing::warn!(
