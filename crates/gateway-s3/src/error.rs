@@ -4,7 +4,7 @@ use axum::response::Response;
 use wyrd_gateway_core::GatewayError;
 use wyrd_traits::BoxError;
 
-use crate::multipart_body::PartBodyError;
+use crate::multipart_body::RequestBodyError;
 use crate::request_id::RequestId;
 use crate::streaming;
 
@@ -257,20 +257,20 @@ pub(crate) fn classify(err: &BoxError) -> (StatusCode, &'static str, String) {
             ),
         };
     }
-    // An UploadPart body that failed on its transport (#1194, `multipart_body`): the client's
+    // A request body that failed on its transport (#1194, #1191, `multipart_body`): the client's
     // fault, never the gateway's. Checked before `IncompleteBody`, which is how the `aws-chunked`
     // decoder hands such a failure on, so a quiet client is answered `RequestTimeout` in every
-    // payload mode. Nothing was committed or replaced: staging stopped on the body's error.
-    if let Some(body) = part_body_error(err) {
+    // payload mode. Nothing was committed or replaced: the route stopped on the body's error.
+    if let Some(body) = request_body_error(err) {
         return match body {
-            PartBodyError::Stalled { .. } => (
+            RequestBodyError::Stalled { .. } => (
                 StatusCode::BAD_REQUEST,
                 "RequestTimeout",
                 "your socket connection to the server was not read from or written to within \
                  the timeout period"
                     .to_string(),
             ),
-            PartBodyError::Torn(_) => (
+            RequestBodyError::Torn(_) => (
                 StatusCode::BAD_REQUEST,
                 "IncompleteBody",
                 "the request body did not arrive whole".to_string(),
@@ -340,15 +340,15 @@ pub(crate) fn classify(err: &BoxError) -> (StatusCode, &'static str, String) {
     }
 }
 
-/// The UploadPart body failure `err` reports, if it reports one: the body's own error
-/// ([`PartBodyError`]), or that error as the `aws-chunked` decoder hands it on, as the source of
-/// a [`streaming::IncompleteBody`] (#1192). No deeper cause is read: an error that only carries
-/// a body failure somewhere further down its chain (a part commit left in doubt, say) is
+/// The request body failure `err` reports, if it reports one: the body's own error
+/// ([`RequestBodyError`]), or that error as the `aws-chunked` decoder hands it on, as the source
+/// of a [`streaming::IncompleteBody`] (#1192). No deeper cause is read: an error that only
+/// carries a body failure somewhere further down its chain (a part commit left in doubt, say) is
 /// answered as itself.
-fn part_body_error(err: &BoxError) -> Option<&PartBodyError> {
-    if let Some(body) = err.downcast_ref::<PartBodyError>() {
+fn request_body_error(err: &BoxError) -> Option<&RequestBodyError> {
+    if let Some(body) = err.downcast_ref::<RequestBodyError>() {
         return Some(body);
     }
     let decoded = err.downcast_ref::<streaming::IncompleteBody>()?;
-    std::error::Error::source(decoded)?.downcast_ref::<PartBodyError>()
+    std::error::Error::source(decoded)?.downcast_ref::<RequestBodyError>()
 }
