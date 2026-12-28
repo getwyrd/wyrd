@@ -482,23 +482,76 @@ fn the_recognised_error_classes_keep_their_s3_codes() {
     assert_eq!(classify(&sig).1, "SignatureDoesNotMatch");
 }
 
-/// An UploadPart body's own failure (#1194) is the client's fault, whether it arrives as the
+/// Buffering a body tells a client that has gone quiet from a torn body and from one past the cap
+/// (#1191): each route answers the last two as its operation does, and the first `400
+/// RequestTimeout`, after 30 s and no later. The clock here is virtual, so the bound every route
+/// is handed is held to its value to the millisecond, as no test over a socket can.
+#[tokio::test(start_paused = true)]
+async fn a_buffered_body_tells_a_quiet_client_from_a_torn_or_oversize_body() {
+    use futures_util::stream;
+    use futures_util::StreamExt;
+
+    use crate::bulk_delete::{buffer_capped, BufferError};
+    use crate::multipart_body::{RequestBody, REQUEST_BODY_IDLE};
+
+    let body = |then: Vec<wyrd_traits::Result<bytes::Bytes>>, ends: bool| {
+        let sent = stream::iter(
+            [Ok(bytes::Bytes::from_static(b"ab"))]
+                .into_iter()
+                .chain(then),
+        );
+        let raw = if ends {
+            sent.boxed()
+        } else {
+            sent.chain(stream::pending()).boxed()
+        };
+        RequestBody::of(Body::from_stream(raw))
+    };
+    // Under a limit of its own, so that a body with no bound fails here instead of hanging.
+    let started = tokio::time::Instant::now();
+    let quiet = buffer_capped(body(vec![], false), 2);
+    match tokio::time::timeout(REQUEST_BODY_IDLE * 2, quiet).await {
+        Ok(Err(BufferError::Stalled(quiet))) => {
+            assert_eq!(classify(&quiet).1, "RequestTimeout");
+        }
+        _ => panic!("a client that sends nothing more has gone quiet"),
+    }
+    // The stated bound as a literal, so that a change to the constant fails here. The timer wakes
+    // on whole milliseconds, so it may be one late.
+    let waited = started.elapsed();
+    let bound = std::time::Duration::from_secs(30);
+    assert!(
+        waited >= bound && waited - bound <= std::time::Duration::from_millis(1),
+        "quiet after {waited:?}, not {bound:?}"
+    );
+    assert!(matches!(
+        buffer_capped(body(vec![Err("connection reset".into())], true), 2).await,
+        Err(BufferError::Read(_))
+    ));
+    assert!(matches!(
+        buffer_capped(body(vec![], false), 1).await,
+        Err(BufferError::TooLarge)
+    ));
+    assert!(matches!(buffer_capped(body(vec![], true), 2).await, Ok(whole) if whole == b"ab"));
+}
+
+/// A request body's own failure (#1194, #1191) is the client's fault, whether it arrives as the
 /// body's error or as the `aws-chunked` decoder hands it on: a body gone quiet answers `400
 /// RequestTimeout`, a torn one `400 IncompleteBody`. An upload under another clock answers `503`.
 #[tokio::test]
 async fn part_body_failures_and_a_foreign_clock_keep_their_s3_codes() {
     use futures_util::StreamExt;
 
-    use crate::multipart_body::{PartBodyError, PART_BODY_IDLE};
+    use crate::multipart_body::{RequestBodyError, REQUEST_BODY_IDLE};
 
     let quiet = || -> BoxError {
-        Box::new(PartBodyError::Stalled {
-            idle: PART_BODY_IDLE,
+        Box::new(RequestBodyError::Stalled {
+            idle: REQUEST_BODY_IDLE,
         })
     };
     let (status, code, _) = classify(&quiet());
     assert_eq!((status, code), (StatusCode::BAD_REQUEST, "RequestTimeout"));
-    let torn: BoxError = Box::new(PartBodyError::Torn("connection reset".into()));
+    let torn: BoxError = Box::new(RequestBodyError::Torn("connection reset".into()));
     let (status, code, _) = classify(&torn);
     assert_eq!((status, code), (StatusCode::BAD_REQUEST, "IncompleteBody"));
 

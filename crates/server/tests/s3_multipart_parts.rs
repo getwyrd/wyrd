@@ -135,7 +135,7 @@ const MIB: usize = 1024 * 1024;
 /// How long one request/response exchange may take before the test fails instead of hanging.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the S3 front door waits on an UploadPart body that sends nothing before it refuses
-/// it (`wyrd_gateway_s3`, `PART_BODY_IDLE`), which the stalled and slow-body tests wait out.
+/// it (`wyrd_gateway_s3`, `REQUEST_BODY_IDLE`), which the stalled and slow-body tests wait out.
 const PART_BODY_IDLE: Duration = Duration::from_secs(30);
 /// How long an exchange that waits out [`PART_BODY_IDLE`] may take.
 const PACED_TIMEOUT: Duration = Duration::from_secs(90);

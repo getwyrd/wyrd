@@ -1,26 +1,38 @@
-//! An UploadPart body as it comes off the transport (#1194): the raw request body, held to two
-//! rules before anything de-frames or stages it, so that what the client did wrong reaches it as
-//! a client error (`400`), never as a gateway fault (`500`, logged as one).
+//! An S3 request body as it comes off the transport, held to two rules before anything de-frames,
+//! buffers or stages it, so that what the client did wrong reaches it as a client error and never
+//! as the gateway's fault. The rules were UploadPart's first (#1194), which the module is still
+//! named for; they are every route's (#1191).
 //!
-//! * **A body that sends nothing for [`PART_BODY_IDLE`] fails** with
-//!   [`PartBodyError::Stalled`] (`400 RequestTimeout`). The bound is measured on the transport:
-//!   from the moment a read finds no byte waiting until one arrives. So it bounds how long a part
-//!   waits on a client that has gone quiet, and never cuts off one that keeps sending, however
-//!   slowly. Measured anywhere past the transport it would: an `aws-chunked` chunk is de-framed
-//!   only once all of it has arrived (`streaming`, `Decoder::next_chunk`), so one chunk can take
-//!   far longer than the bound to arrive while its bytes never stop. Time the part spends not
-//!   reading (staging a chunk) is not counted, an empty piece does not count as sending, and an
-//!   answer the waiting read only sees at or past the bound is as late as none, as staging
-//!   judges its own reads (`wyrd_core::multipart::stage`, *The body*).
-//! * **A transport that fails is a torn body**, [`PartBodyError::Torn`] (`400 IncompleteBody`):
-//!   fewer bytes than the `Content-Length`, or `chunked` framing that is malformed or stops
-//!   before its last chunk. That is the answer the other multipart verbs give the same failure
-//!   (`multipart::intact_body`).
+//! **Every route reads its body as a [`RequestBody`].** `dispatch` wraps the body once, before it
+//! chooses a route, and hands the route nothing else to read it from. So no route waits on a
+//! silent client past the bound, whichever way it reads, and there is one bound and one timer.
+//!
+//! * **A body that sends nothing for [`REQUEST_BODY_IDLE`] fails** with
+//!   [`RequestBodyError::Stalled`] (`400 RequestTimeout`, on every route). The bound is measured
+//!   on the transport: from the moment a read finds no byte waiting until one arrives. So it
+//!   bounds how long a request waits on a client that has gone quiet, and never cuts off one that
+//!   keeps sending body bytes, however slowly. Measured anywhere past the transport it would: an
+//!   `aws-chunked` chunk is de-framed only once all of it has arrived (`streaming`,
+//!   `Decoder::next_chunk`), so one chunk can take far longer than the bound to arrive while its
+//!   bytes never stop. Time the route spends not reading (writing a chunk) is not counted, an
+//!   empty piece does not count as sending, and an answer the waiting read only sees at or past
+//!   the bound is as late as none, as staging judges its own reads
+//!   (`wyrd_core::multipart::stage`, *The body*). Nor does HTTP's own `chunked` framing count: its
+//!   size lines and trailers never reach this read, so a client that sends only those for the
+//!   whole of the bound has sent nothing.
+//! * **A transport that fails is a torn body**, [`RequestBodyError::Torn`]: fewer bytes than the
+//!   `Content-Length`, or `chunked` framing that is malformed or stops before its last chunk.
+//!   Each route answers it as its operation does, most `400 IncompleteBody`.
+//!
+//! The bound covers reads of the request body and nothing else: no commit is ever cut by it. Nor
+//! does it promise that every slow upload succeeds. A PutObject's chunk leases have a rule of
+//! their own (#490), which a body that takes too long to fill its next chunk still fails while its
+//! bytes keep arriving (#1363).
 //!
 //! On the `aws-chunked` path the decoder reads this stream, and it hands a failure of its source
 //! on wrapped as [`streaming::IncompleteBody`](crate::streaming::IncompleteBody), with this
 //! module's error as the wrapper's direct source. The error classifier looks for a
-//! [`PartBodyError`] in exactly those two places, the error itself and that wrapper's source
+//! [`RequestBodyError`] in exactly those two places, the error itself and that wrapper's source
 //! (`error::classify`), so a quiet `aws-chunked` client is answered `RequestTimeout` too, and an
 //! error that carries one only further down its chain is answered as itself.
 //!
@@ -33,21 +45,23 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use axum::body::Body;
 use bytes::Bytes;
-use futures_util::Stream;
+use futures_util::stream::BoxStream;
+use futures_util::{Stream, StreamExt};
 use wyrd_traits::{BoxError, Result};
 
-/// How long an UploadPart body may send nothing before it fails: 30 s, the ceiling the D server
-/// puts on one request handler (`crates/server/src/dserver.rs`, `DEFAULT_REQUEST_TIMEOUT`). A
-/// client that sends nothing holds one of its upload's in-flight slots, and the part's lease
-/// renewals keep the reaper from judging the upload idle, so this bound is what ends such a
-/// part.
-pub(crate) const PART_BODY_IDLE: Duration = Duration::from_secs(30);
+/// How long a request body may send nothing before it fails: 30 s, the ceiling the D server puts
+/// on one request handler (`crates/server/src/dserver.rs`, `DEFAULT_REQUEST_TIMEOUT`). A client
+/// that sends nothing holds a handler, its connection and whatever the route has buffered, and
+/// nothing else at the front door ends that wait. An UploadPart holds one of its upload's
+/// in-flight slots besides, and its lease renewals keep the reaper from judging the upload idle.
+pub(crate) const REQUEST_BODY_IDLE: Duration = Duration::from_secs(30);
 
-/// Why an UploadPart body failed on the transport.
+/// Why a request body failed on the transport.
 #[derive(Debug)]
-pub(crate) enum PartBodyError {
-    /// The client sent nothing for `idle` while the part waited on it.
+pub(crate) enum RequestBodyError {
+    /// The client sent nothing for `idle` while the request waited on it.
     Stalled {
         /// The bound it passed.
         idle: Duration,
@@ -56,18 +70,29 @@ pub(crate) enum PartBodyError {
     Torn(BoxError),
 }
 
-impl fmt::Display for PartBodyError {
+impl RequestBodyError {
+    /// Whether `err` is a body's own report that its client went quiet.
+    pub(crate) fn is_stalled(err: &BoxError) -> bool {
+        matches!(err.downcast_ref::<Self>(), Some(Self::Stalled { .. }))
+    }
+}
+
+impl fmt::Display for RequestBodyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Stalled { idle } => {
-                write!(f, "the part body sent nothing for {} ms", idle.as_millis())
+                write!(
+                    f,
+                    "the request body sent nothing for {} ms",
+                    idle.as_millis()
+                )
             }
-            Self::Torn(_) => write!(f, "the part body did not arrive whole"),
+            Self::Torn(_) => write!(f, "the request body did not arrive whole"),
         }
     }
 }
 
-impl std::error::Error for PartBodyError {
+impl std::error::Error for RequestBodyError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Stalled { .. } => None,
@@ -76,10 +101,11 @@ impl std::error::Error for PartBodyError {
     }
 }
 
-/// The raw body of an UploadPart, held to the module's two rules. Its pieces pass through
-/// unchanged. After an error, or the end, it yields nothing more and never polls the transport
-/// again. `Unpin` whenever the transport stream is, as the seam asks of a body.
-pub(crate) struct PartBody<S> {
+/// The raw body of a request, held to the module's two rules: the one form in which a route is
+/// handed a body ([`RequestBody::of`]). Its pieces pass through unchanged. After an error, or the
+/// end, it yields nothing more and never polls the transport again. `Unpin` whenever the
+/// transport stream is, as the seam asks of a body.
+pub(crate) struct RequestBody<S = BoxStream<'static, Result<Bytes>>> {
     raw: S,
     idle: Duration,
     /// The bound of the read now waiting, armed when that read first found nothing (no piece
@@ -88,7 +114,18 @@ pub(crate) struct PartBody<S> {
     ended: bool,
 }
 
-impl<S> PartBody<S> {
+impl RequestBody {
+    /// The body of an HTTP request, failing once it sends nothing for [`REQUEST_BODY_IDLE`].
+    /// It is streamed, never buffered here.
+    pub(crate) fn of(body: Body) -> Self {
+        let raw = body
+            .into_data_stream()
+            .map(|item| item.map_err(|e| Box::new(e) as BoxError));
+        Self::new(raw.boxed(), REQUEST_BODY_IDLE)
+    }
+}
+
+impl<S> RequestBody<S> {
     /// `raw`, failing once it sends nothing for `idle` while a read waits on it.
     pub(crate) fn new(raw: S, idle: Duration) -> Self {
         Self {
@@ -120,13 +157,13 @@ impl<S> PartBody<S> {
     /// End the body: the read now waiting passed its bound.
     fn stalled(&mut self) -> Poll<Option<Result<Bytes>>> {
         self.ended = true;
-        Poll::Ready(Some(Err(Box::new(PartBodyError::Stalled {
+        Poll::Ready(Some(Err(Box::new(RequestBodyError::Stalled {
             idle: self.idle,
         }))))
     }
 }
 
-impl<S> Stream for PartBody<S>
+impl<S> Stream for RequestBody<S>
 where
     S: Stream<Item = Result<Bytes>> + Unpin,
 {
@@ -150,7 +187,7 @@ where
         // body*). The wake that brought it may have come in time, but a task polled late proves
         // nothing about when the bytes came, so a late answer fails the body as quiet, however
         // the scheduling fell. A read that found its answer waiting armed no bound, so time the
-        // part spent not reading is never judged.
+        // route spent not reading is never judged.
         if read.is_ready() && this.past_bound() {
             return this.stalled();
         }
@@ -162,7 +199,7 @@ where
             }
             Poll::Ready(Some(Err(torn))) => {
                 this.ended = true;
-                Poll::Ready(Some(Err(Box::new(PartBodyError::Torn(torn)))))
+                Poll::Ready(Some(Err(Box::new(RequestBodyError::Torn(torn)))))
             }
             Poll::Ready(None) => {
                 this.ended = true;
@@ -182,7 +219,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::rc::Rc;
 
-    use futures_util::{FutureExt, StreamExt};
+    use futures_util::FutureExt;
 
     use super::*;
 
@@ -204,8 +241,8 @@ mod tests {
     }
 
     fn stalled(err: &BoxError) -> Option<Duration> {
-        match err.downcast_ref::<PartBodyError>() {
-            Some(PartBodyError::Stalled { idle }) => Some(*idle),
+        match err.downcast_ref::<RequestBodyError>() {
+            Some(RequestBodyError::Stalled { idle }) => Some(*idle),
             _ => None,
         }
     }
@@ -214,7 +251,7 @@ mod tests {
     async fn a_body_that_keeps_sending_is_never_cut_off_however_long_it_takes() {
         // Five pieces 29 s apart: two and a half minutes in all, never 30 s without a byte.
         let gap = IDLE - Duration::from_secs(1);
-        let mut body = PartBody::new(trickle(vec![(gap, b"a"); 5]), IDLE);
+        let mut body = RequestBody::new(trickle(vec![(gap, b"a"); 5]), IDLE);
         for _ in 0..5 {
             let piece = body.next().await.expect("a piece").expect("not stalled");
             assert_eq!(&piece[..], b"a");
@@ -230,7 +267,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_bound_runs_only_while_a_read_waits_and_ignores_empty_pieces() {
-        let mut body = PartBody::new(
+        let mut body = RequestBody::new(
             trickle(vec![
                 (Duration::ZERO, b"a"),
                 (Duration::from_secs(20), b""),
@@ -256,7 +293,8 @@ mod tests {
     async fn empty_pieces_always_ready_do_not_hold_off_the_bound() {
         // A transport that never waits and never sends a byte: its read finds an empty piece
         // every time it looks.
-        let mut body = PartBody::new(futures_util::stream::repeat_with(|| Ok(Bytes::new())), IDLE);
+        let mut body =
+            RequestBody::new(futures_util::stream::repeat_with(|| Ok(Bytes::new())), IDLE);
         assert_eq!(&body.next().await.unwrap().unwrap()[..], b"");
         tokio::time::advance(IDLE - Duration::from_millis(1)).await;
         assert_eq!(
@@ -279,7 +317,8 @@ mod tests {
         // The reader never waits, so the runtime's timer driver never turns between its reads:
         // only the deadline read against the clock can see the bound pass.
         let idle = Duration::from_millis(20);
-        let mut body = PartBody::new(futures_util::stream::repeat_with(|| Ok(Bytes::new())), idle);
+        let mut body =
+            RequestBody::new(futures_util::stream::repeat_with(|| Ok(Bytes::new())), idle);
         assert_eq!(&body.next().await.unwrap().unwrap()[..], b"");
         std::thread::sleep(idle * 3);
         let err = body
@@ -292,7 +331,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_byte_after_empty_pieces_restarts_the_bound() {
-        let mut body = PartBody::new(
+        let mut body = RequestBody::new(
             futures_util::stream::iter([
                 Ok(Bytes::new()),
                 Ok(Bytes::from_static(b"a")),
@@ -339,9 +378,9 @@ mod tests {
     }
 
     /// A body over a [`ByHand`] transport, and the queue that answers it.
-    fn by_hand() -> (PartBody<ByHand>, Answers) {
+    fn by_hand() -> (RequestBody<ByHand>, Answers) {
         let answers = Answers::default();
-        let body = PartBody::new(
+        let body = RequestBody::new(
             ByHand {
                 answers: Rc::clone(&answers),
             },
@@ -351,7 +390,7 @@ mod tests {
     }
 
     /// One poll of `body`: `None` while it waits.
-    fn poll_once(body: &mut PartBody<ByHand>) -> Option<Option<Result<Bytes>>> {
+    fn poll_once(body: &mut RequestBody<ByHand>) -> Option<Option<Result<Bytes>>> {
         body.next().now_or_never()
     }
 
@@ -402,7 +441,7 @@ mod tests {
             .push_back(Some(Ok(Bytes::from_static(b"a"))));
         assert_eq!(&body.next().await.unwrap().unwrap()[..], b"a");
         // The read for what follows waits, and nothing polls it until past its bound, when the
-        // transport's end is there. Taken, it would let the part commit.
+        // transport's end is there. Taken, it would let the request commit.
         assert!(poll_once(&mut body).is_none(), "nothing waiting yet");
         tokio::time::advance(IDLE).await;
         answers.borrow_mut().push_back(None);
@@ -440,8 +479,8 @@ mod tests {
             assert_eq!(stalled(&err).is_some(), late, "after {wait:?}: {err}");
             if !late {
                 assert!(matches!(
-                    err.downcast_ref::<PartBodyError>(),
-                    Some(PartBodyError::Torn(_))
+                    err.downcast_ref::<RequestBodyError>(),
+                    Some(RequestBodyError::Torn(_))
                 ));
             }
         }
@@ -450,12 +489,12 @@ mod tests {
     #[test]
     fn a_body_error_says_what_the_client_did() {
         assert_eq!(
-            PartBodyError::Stalled { idle: IDLE }.to_string(),
-            "the part body sent nothing for 30000 ms"
+            RequestBodyError::Stalled { idle: IDLE }.to_string(),
+            "the request body sent nothing for 30000 ms"
         );
         assert_eq!(
-            PartBodyError::Torn("reset".into()).to_string(),
-            "the part body did not arrive whole"
+            RequestBodyError::Torn("reset".into()).to_string(),
+            "the request body did not arrive whole"
         );
     }
 
@@ -466,12 +505,12 @@ mod tests {
             Err::<Bytes, BoxError>("connection reset".into()),
             Ok(Bytes::from_static(b"never read")),
         ]);
-        let mut body = PartBody::new(failing, IDLE);
+        let mut body = RequestBody::new(failing, IDLE);
         assert_eq!(&body.next().await.unwrap().unwrap()[..], b"a");
         let torn = body.next().await.unwrap().expect_err("torn");
         assert!(matches!(
-            torn.downcast_ref::<PartBodyError>(),
-            Some(PartBodyError::Torn(_))
+            torn.downcast_ref::<RequestBodyError>(),
+            Some(RequestBodyError::Torn(_))
         ));
         assert_eq!(
             std::error::Error::source(torn.as_ref()).map(ToString::to_string),

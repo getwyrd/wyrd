@@ -6,7 +6,6 @@
 //! and the S3 answers — and the composition root holds the record, which it creates once under
 //! `require_absent` and never changes, and removes only behind the bucket's deletion fence.
 
-use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use wyrd_gateway_core::{
@@ -18,6 +17,7 @@ use crate::bulk_delete::{char_data, malformed_xml};
 use crate::error::{error_response, gateway_error_response, xml_escape};
 use crate::listing::{iso8601, list_response};
 use crate::multipart::{read_intact_body, xml10_text};
+use crate::multipart_body::RequestBody;
 use crate::object::empty_response;
 use crate::request_id::RequestId;
 use crate::routing::{parse_part_number, DecodedQuery};
@@ -278,7 +278,7 @@ pub(crate) async fn create_bucket<G>(
     query: &DecodedQuery,
     headers: &HeaderMap,
     payload: sigv4::PayloadHash,
-    body: Body,
+    body: RequestBody,
 ) -> Response
 where
     G: ContainerGateway,
@@ -349,10 +349,6 @@ where
     // gateway does (`x-amz-acl: private`, `x-amz-object-ownership: BucketOwnerEnforced`).
     // deferred: #513 — refuse ACL, grant and object-ownership headers instead of ignoring them
     // Nothing reaches the seam, which commits, until the body has arrived whole and as signed.
-    // This read waits on the client with no deadline, as multipart Create's does
-    // (`multipart::intact_body`); a request-body deadline for every route but UploadPart, which
-    // has its own (`PartBody`), is #1191's.
-    // deferred: #1191
     let body = match read_intact_body(request_id, payload, body, MAX_CREATE_BUCKET_BODY_BYTES).await
     {
         Ok(body) => body,
@@ -435,7 +431,7 @@ pub(crate) async fn delete_bucket<G>(
     request_id: RequestId,
     bucket: &str,
     payload: sigv4::PayloadHash,
-    body: Body,
+    body: RequestBody,
 ) -> Response
 where
     G: ContainerGateway,
@@ -444,7 +440,6 @@ where
     // one owner, ADR-0046 decision 4).
     // deferred: #513 — answer x-amz-expected-bucket-owner on every verb
     // Nothing reaches the seam, which commits, until the body has arrived whole and as signed.
-    // deferred: #1191 — a request-body deadline, as for CreateBucket's read
     if let Err(refused) =
         read_intact_body(request_id, payload, body, MAX_DELETE_BUCKET_BODY_BYTES).await
     {
