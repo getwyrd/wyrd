@@ -35,6 +35,8 @@ pub enum FragmentError {
     ReservedEcScheme(u8),
     /// The buffer ends before the declared payload and its checksum.
     TruncatedPayload,
+    /// The buffer continues past the payload checksum.
+    TrailingBytes,
     /// The payload checksum does not match the stored payload bytes.
     PayloadChecksumMismatch,
 }
@@ -74,6 +76,9 @@ impl fmt::Display for FragmentError {
             FragmentError::TruncatedPayload => {
                 write!(f, "buffer ends before the declared payload and checksum")
             }
+            FragmentError::TrailingBytes => {
+                write!(f, "buffer has bytes after the payload checksum")
+            }
             FragmentError::PayloadChecksumMismatch => write!(f, "payload checksum mismatch"),
         }
     }
@@ -99,6 +104,7 @@ impl FragmentError {
             FragmentError::UnsupportedEncryptionScheme(_) => "UnsupportedEncryptionScheme",
             FragmentError::ReservedEcScheme(_) => "ReservedEcScheme",
             FragmentError::TruncatedPayload => "TruncatedPayload",
+            FragmentError::TrailingBytes => "TrailingBytes",
             FragmentError::PayloadChecksumMismatch => "PayloadChecksumMismatch",
         }
     }

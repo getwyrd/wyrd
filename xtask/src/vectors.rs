@@ -193,6 +193,9 @@ pub fn invalid_vectors() -> Vec<InvalidVector> {
     encrypted.flags = FLAG_ENCRYPTED;
     let encryption_flag_set = encode(&encrypted, b"payload");
 
+    let mut trailing_bytes = base.clone();
+    trailing_bytes.push(0);
+
     vec![
         InvalidVector {
             name: "bad-magic",
@@ -230,5 +233,57 @@ pub fn invalid_vectors() -> Vec<InvalidVector> {
             expected_variant: "EncryptedPayloadUnsupported",
             reason: "flags bit 0 is set; a v1 reader must refuse to return the payload",
         },
+        InvalidVector {
+            name: "trailing-bytes",
+            bytes: trailing_bytes,
+            expected_variant: "TrailingBytes",
+            reason: "one byte follows the payload checksum, so no checksum covers it",
+        },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::fs;
+
+    /// The files committed in `dir`, by name.
+    fn committed(dir: PathBuf) -> BTreeMap<String, Vec<u8>> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name().into_string().unwrap();
+                (name, fs::read(entry.path()).unwrap())
+            })
+            .collect()
+    }
+
+    /// `cargo xtask conformance` reads only the committed files, so it cannot see a
+    /// definition here that no longer matches them, or a file no definition produces.
+    #[test]
+    fn committed_vectors_match_their_definitions() {
+        let valid: BTreeMap<_, _> = valid_vectors()
+            .into_iter()
+            .map(|v| {
+                (
+                    format!("{}.fragment", v.name),
+                    encode(&v.header, &v.payload),
+                )
+            })
+            .collect();
+        let mut on_disk = committed(valid_dir());
+        // `conformance` already compares each `.expected.json` with a decode.
+        on_disk.retain(|name, _| name.ends_with(".fragment"));
+        assert_eq!(on_disk, valid);
+
+        let mut invalid = BTreeMap::new();
+        for v in invalid_vectors() {
+            let reason = format!("error: {}\n{}\n", v.expected_variant, v.reason);
+            invalid.insert(format!("{}.fragment", v.name), v.bytes);
+            invalid.insert(format!("{}.reason.txt", v.name), reason.into_bytes());
+        }
+        assert_eq!(committed(invalid_dir()), invalid);
+    }
 }
