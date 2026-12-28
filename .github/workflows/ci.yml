@@ -5,8 +5,9 @@ name: ci
 # run identically on a laptop and here. CI logic lives in Rust (xtask), not
 # YAML (ADR-0016).
 #
-# Docs-only changes skip the heavy `rust` job (issue #125): nothing under docs/
-# or any Markdown/legal file can affect the Rust build. Previously that skip was
+# Docs-only changes skip the heavy `rust` job (issue #125): Markdown, legal files, and
+# everything under docs/ except the scripts in docs/publishing/tools/. Those count as
+# code, because xtask's tests run them (#284). Previously that skip was
 # a workflow-level `paths-ignore`, which meant the WHOLE workflow was skipped on
 # docs-only PRs — and a skipped workflow's checks stay "pending", so the gate
 # could never be a required status check without wedging docs-only PRs.
@@ -34,8 +35,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Decide whether the change touches anything outside the docs/legal set. Mirrors
-  # the #125 docs paths (docs/**, **/*.md, LICENSE, NOTICE) but at the JOB level so
+  # Decide whether the change touches anything outside the docs/legal set: the #125
+  # docs paths (docs/**, **/*.md, LICENSE, NOTICE) minus the scripts in
+  # docs/publishing/tools/, which xtask's tests run (#284). Done at the JOB level so
   # the workflow itself always runs and the `gate` job can always report. Uses the
   # same `gh api` idiom as dco.yml / require-issue.yml — no extra action dependency.
   # Fails safe: if the changed-file list can't be determined, treat the change as
@@ -72,8 +74,9 @@ jobs:
           while IFS= read -r f; do
             [ -z "$f" ] && continue
             case "$f" in
-              docs/*)        continue ;;  # docs/**
               *.md)          continue ;;  # **/*.md
+              docs/publishing/tools/*) ;;  # code: xtask's tests run these scripts
+              docs/*)        continue ;;  # the rest of docs/**
               LICENSE|NOTICE) continue ;;
             esac
             code=true

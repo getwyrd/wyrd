@@ -185,6 +185,12 @@ def description_of(text: str) -> str:
     return "Wyrd documentation."
 
 
+def fill_template(template: str, slots: dict[str, str]) -> str:
+    """Put each value in its `{{SLOT}}`, in one pass: `{{CONTENT}}` written in a
+    document is that document's text, not a slot to fill inside an attribute."""
+    return re.sub(r"\{\{([A-Z_]+)\}\}", lambda m: slots[m[1]], template)
+
+
 # --- output-URL model --------------------------------------------------------
 
 def out_url(rel: str) -> str | None:
@@ -224,7 +230,9 @@ def section_of(url: str) -> str | None:
 # --- markdown rendering ------------------------------------------------------
 
 def make_md() -> MarkdownIt:
-    md = MarkdownIt("gfm-like")
+    # The docs are data: raw HTML in them is escaped, so it shows as written and
+    # never runs. gfm-like on its own copies it into the page.
+    md = MarkdownIt("gfm-like", {"html": False})
     # gfm-like enables linkify (bare-URL autolinking, as on GitHub/Obsidian),
     # which needs the optional linkify-it-py package. Install
     # `markdown-it-py[linkify]` for it; degrade gracefully without it rather than
@@ -360,14 +368,13 @@ class Renderer:
                 '<script src="/assets/mermaid.min.js"></script>\n'
                 "<script>mermaid.initialize({startOnLoad:true,theme:\"neutral\"});</script>"
             )
-        page = (
-            self.template
-            .replace("{{TITLE}}", html.escape(title))
-            .replace("{{DESCRIPTION}}", html.escape(self.cur_desc))
-            .replace("{{DOC_HEADER}}", header)
-            .replace("{{CONTENT}}", content_html)
-            .replace("{{SCRIPTS}}", scripts)
-        )
+        page = fill_template(self.template, {
+            "TITLE": html.escape(title),
+            "DESCRIPTION": html.escape(self.cur_desc),
+            "DOC_HEADER": header,
+            "CONTENT": content_html,
+            "SCRIPTS": scripts,
+        })
         dest = url_to_path(self.out, url)
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(page, encoding="utf-8")
@@ -386,6 +393,16 @@ class Renderer:
         entities), with no surrounding <p>. Empty input -> empty string."""
         return self.md.renderInline(text or "").strip()
 
+    def href(self, url: str) -> str:
+        """An `href` field of index.yml / references.yml, ready for the attribute.
+        A target the parser refuses in a Markdown link (`javascript:`, `data:`, ...)
+        fails the build."""
+        # Without controls and spaces: a browser drops them from `java\tscript:`.
+        if not self.md.validateLink(re.sub(r"[\x00-\x20]", "", url)):
+            sys.exit(f"render_site: ERROR href {url!r} could run script; "
+                     "use a site path or an https: URL")
+        return html.escape(url)
+
     def home_content(self, data: dict) -> str:
         """Build the landing body HTML from the structured index.yml content.
         The design (classes, layout) is fixed here + in style.css; index.yml
@@ -395,7 +412,7 @@ class Renderer:
         for c in hero.get("ctas") or []:
             cls = "btn primary" if c.get("primary") else "btn"
             arrow = ' <span class="arr" aria-hidden="true">→</span>' if c.get("arrow") else ""
-            ctas.append(f'    <a class="{cls}" href="{html.escape(c["href"])}">'
+            ctas.append(f'    <a class="{cls}" href="{self.href(c["href"])}">'
                         f'{self.inline(c["label"])}{arrow}</a>')
         cta_block = ('  <div class="cta-row">\n' + "\n".join(ctas) + "\n  </div>\n") if ctas else ""
         hero_html = (
@@ -448,14 +465,13 @@ class Renderer:
         meta = data.get("meta") or {}
         title = meta.get("title", "Wyrd")
         desc = meta.get("description", "Wyrd documentation.")
-        page = (
-            self.home_template
-            .replace("{{TITLE}}", html.escape(title))
-            .replace("{{DESCRIPTION}}", html.escape(desc))
-            .replace("{{OG_TITLE}}", html.escape(meta.get("og_title", title)))
-            .replace("{{OG_DESCRIPTION}}", html.escape(meta.get("og_description", desc)))
-            .replace("{{CONTENT}}", self.home_content(data))
-        )
+        page = fill_template(self.home_template, {
+            "TITLE": html.escape(title),
+            "DESCRIPTION": html.escape(desc),
+            "OG_TITLE": html.escape(meta.get("og_title", title)),
+            "OG_DESCRIPTION": html.escape(meta.get("og_description", desc)),
+            "CONTENT": self.home_content(data),
+        })
         dest = self.out / "index.html"
         dest.write_text(page, encoding="utf-8")
 
@@ -463,8 +479,8 @@ class Renderer:
     def references_content(self, data: dict) -> str:
         """Build the references body HTML from the structured references.yml: an
         intro, then a heading + list of linked sources per group. Inline-Markdown
-        text fields are rendered with renderInline; hrefs are emitted verbatim
-        (absolute site URLs or external), so the --check audit verifies them."""
+        text fields are rendered with renderInline; hrefs are absolute site URLs,
+        which the --check audit verifies, or external."""
         title = (data.get("meta") or {}).get("title", "Prior art & foundations")
         parts = [f"<h1>{self.inline(title)}</h1>"]
         if data.get("intro"):
@@ -477,7 +493,7 @@ class Renderer:
             for item in group.get("items") or []:
                 label = self.inline(item.get("title", ""))
                 href = item.get("href")
-                head = f'<a href="{html.escape(href)}">{label}</a>' if href else label
+                head = f'<a href="{self.href(href)}">{label}</a>' if href else label
                 note = item.get("note")
                 lis.append(f'    <li>{head}{(" — " + self.inline(note)) if note else ""}</li>')
             if lis:
@@ -526,7 +542,7 @@ class Renderer:
         if not items:
             return ""
         lis = "\n".join(
-            f'    <li><a href="{u}">{html.escape(t)}</a></li>' for u, t in items
+            f'    <li><a href="{html.escape(u)}">{html.escape(t)}</a></li>' for u, t in items
         )
         return f"<h2>Documents</h2>\n<ul>\n{lis}\n</ul>\n"
 
@@ -547,7 +563,7 @@ class Renderer:
         diagram_urls = {u for u in self.titles if u.startswith("/architecture/diagrams/")}
         if diagram_urls:
             lis = "\n".join(
-                f'    <li><a href="{u}">{html.escape(self.titles[u])}</a></li>'
+                f'    <li><a href="{html.escape(u)}">{html.escape(self.titles[u])}</a></li>'
                 for u in sorted(diagram_urls)
             )
             self.cur_desc = "Architecture diagrams, kept as Mermaid source."
@@ -625,7 +641,9 @@ class Renderer:
         attr_re = re.compile(r'(?:href|src)="([^"]+)"')
         for html_file in sorted(self.out.rglob("*.html")):
             base = html_file.parent
-            for ref in attr_re.findall(html_file.read_text(encoding="utf-8")):
+            for attr in attr_re.findall(html_file.read_text(encoding="utf-8")):
+                # Decoded as a browser does, and before the split: `'` is `&#x27;`.
+                ref = html.unescape(attr)
                 target, _, _ = ref.partition("#")
                 if not target or re.match(r"^[a-z]+:", target) or target.startswith(("//", "mailto:")):
                     continue
