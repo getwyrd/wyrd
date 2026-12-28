@@ -1,6 +1,6 @@
 # docs/publishing/tools — documentation publishing
 
-The repository is the single source of truth for documentation. These tools render the Markdown under `docs/` into the bespoke hand-rolled getwyrd.dev site and CI publishes it. Nothing here adds or rewrites content; it renders, wires up navigation, and guards conventions. You author the same Markdown files in Obsidian, in Git, or in any editor.
+The repository is the single source of truth for documentation. These tools render the Markdown under `docs/` into the bespoke hand-rolled getwyrd.dev site and CI publishes it. Nothing here adds or rewrites content; it renders, wires up navigation, and guards conventions. Raw HTML in the docs is shown as text, and an `href` in `index.yml` or `references.yml` that could run script fails the build. You author the same Markdown files in Obsidian, in Git, or in any editor.
 
 ## What each piece does
 
