@@ -22,7 +22,6 @@
 use std::fmt;
 use std::sync::Arc;
 
-use axum::body::Body;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use wyrd_gateway_core::{ContentHash, GatewayError, Generation, ObjectGateway, PublishedObject};
@@ -33,6 +32,7 @@ use crate::dates::{date_header, epoch_secs_now, parse_http_date, shown_modified}
 use crate::error::{error_response, gateway_error_response};
 use crate::listing::{iso8601, list_response};
 use crate::multipart::{verify_intact, xml10_text};
+use crate::multipart_body::RequestBody;
 use crate::object::{
     declared_content_type, etag_header, evaluate_conditionals, no_such_key, precondition_failed,
     quote_etag, Conditionals,
@@ -96,7 +96,7 @@ pub(crate) async fn copy_object<G>(
     object_key: &str,
     headers: &HeaderMap,
     payload: sigv4::PayloadHash,
-    body: Body,
+    body: RequestBody,
 ) -> Response
 where
     G: ObjectGateway,
@@ -161,9 +161,7 @@ where
              without changing the object's metadata",
         );
     }
-    // Nothing reaches the seam until the body is known to be empty and as signed. This read
-    // waits on the client with no deadline, as CreateBucket's does (`bucket::create_bucket`).
-    // deferred: #1191
+    // Nothing reaches the seam until the body is known to be empty and as signed.
     if let Err(refused) = read_empty_body(request_id, payload, body).await {
         return refused;
     }
@@ -395,7 +393,7 @@ impl SourceRefusal {
 async fn read_empty_body(
     request_id: RequestId,
     payload: sigv4::PayloadHash,
-    body: Body,
+    body: RequestBody,
 ) -> Result<(), Response> {
     let not_empty = || {
         error_response(
@@ -408,6 +406,7 @@ async fn read_empty_body(
     let bytes = match buffer_capped(body, MAX_COPY_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(BufferError::TooLarge) => return Err(not_empty()),
+        Err(BufferError::Stalled(quiet)) => return Err(gateway_error_response(request_id, &quiet)),
         Err(BufferError::Read(_)) => {
             return Err(error_response(
                 request_id,
