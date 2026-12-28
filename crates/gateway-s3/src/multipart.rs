@@ -13,7 +13,7 @@ use wyrd_traits::BoxError;
 use crate::bulk_delete::{buffer_capped, BufferError};
 use crate::dispatch::{RoutedRequest, MAX_KEY_BYTES};
 use crate::error::{error_response, gateway_error_response, xml_escape};
-use crate::multipart_body::{PartBody, PART_BODY_IDLE};
+use crate::multipart_body::RequestBody;
 use crate::multipart_complete::{complete_response, CompleteRequest};
 use crate::multipart_listing::{
     list_parts_response, list_uploads_response, ParameterRefusal, PartsQuery, UploadsQuery,
@@ -330,10 +330,6 @@ where
         Served::Bodiless(verb) => verb,
     };
     // Nothing reaches the seam, which may commit, until the body has arrived whole and as signed.
-    // This read waits on the client with no deadline, for ListParts and ListMultipartUploads as
-    // for Create and Abort. A request-body deadline for every route but UploadPart, which has
-    // its own (`PartBody`), is #1191's.
-    // deferred: #1191
     if let Err(refused) = intact_body(request_id, payload, body).await {
         return refused;
     }
@@ -413,9 +409,10 @@ where
 
 /// UploadPart's arm, past the gate: the body streamed to the seam as it arrives, in the payload
 /// mode SigV4 verified, as the object PUT arm streams a PUT's (`dispatch.rs`). Whatever the mode,
-/// the raw body is first held to the transport's rules ([`PartBody`]): a client that sends
-/// nothing for [`PART_BODY_IDLE`] answers `400 RequestTimeout`, and a transport that fails `400
-/// IncompleteBody`, neither with a part committed or replaced.
+/// the raw body is held to the transport's rules ([`RequestBody`]): a client that sends nothing
+/// for [`REQUEST_BODY_IDLE`](crate::multipart_body::REQUEST_BODY_IDLE) answers `400
+/// RequestTimeout`, and a transport that fails `400 IncompleteBody`, neither with a part
+/// committed or replaced.
 ///
 /// * a signed digest goes to the seam as [`ContentHash::Expected`], which holds the body to it
 ///   before the part commits, so a body that is not the one signed answers `400
@@ -433,7 +430,7 @@ async fn upload_part_response<G>(
     request_id: RequestId,
     part: PartRequest<'_>,
     payload: sigv4::PayloadHash,
-    body: Body,
+    body: RequestBody,
 ) -> Response
 where
     G: MultipartGateway,
@@ -444,19 +441,10 @@ where
         upload_id,
         part_number,
     } = part;
-    // The raw request-body byte stream (never buffered whole), held to the transport's rules
-    // before anything de-frames or stages it.
-    let raw = PartBody::new(
-        Box::pin(
-            body.into_data_stream()
-                .map(|item| item.map_err(|e| Box::new(e) as BoxError)),
-        ),
-        PART_BODY_IDLE,
-    );
     let gateway = &state.gateway;
     let answer = match payload {
         sigv4::PayloadHash::Streaming(ctx) => {
-            let decoded = streaming::decode(raw, ctx);
+            let decoded = streaming::decode(body, ctx);
             gateway
                 .upload_part(
                     bucket,
@@ -475,7 +463,7 @@ where
                     key,
                     &upload_id,
                     part_number,
-                    raw,
+                    body,
                     ContentHash::Expected(hex),
                 )
                 .await
@@ -487,7 +475,7 @@ where
                     key,
                     &upload_id,
                     part_number,
-                    raw,
+                    body,
                     ContentHash::Unverified,
                 )
                 .await
@@ -524,7 +512,7 @@ fn multipart_not_implemented(request_id: RequestId, op: &MultipartOp) -> Respons
 async fn intact_body(
     request_id: RequestId,
     payload: sigv4::PayloadHash,
-    body: Body,
+    body: RequestBody,
 ) -> Result<(), Response> {
     read_intact_body(request_id, payload, body, MAX_SESSION_BODY_BYTES)
         .await
@@ -535,9 +523,10 @@ async fn intact_body(
 /// carries, de-framed. The body is read under `cap` bytes, counted on the wire (`aws-chunked`
 /// framing included), refused as it is read once it passes the cap, so an oversize body is
 /// never held whole. A read the transport ends in error is a torn body: fewer bytes than its
-/// `Content-Length`, or `chunked` framing that is malformed or stops before its last chunk. Then
-/// the body is checked against its payload mode, in a match with no default arm, so a new mode
-/// cannot skip the check:
+/// `Content-Length`, or `chunked` framing that is malformed or stops before its last chunk. A
+/// client that stops sending is ended by the body's own bound, `400 RequestTimeout`
+/// ([`RequestBody`]). Then the body is checked against its payload mode, in a match with no
+/// default arm, so a new mode cannot skip the check:
 ///
 /// * a signed digest must be the digest of the bytes delivered (`400 XAmzContentSHA256Mismatch`);
 /// * `UNSIGNED-PAYLOAD` leaves the bytes outside the signature by the client's choice, so its
@@ -552,7 +541,7 @@ async fn intact_body(
 pub(crate) async fn read_intact_body(
     request_id: RequestId,
     payload: sigv4::PayloadHash,
-    body: Body,
+    body: RequestBody,
     cap: usize,
 ) -> Result<Vec<u8>, Response> {
     let bytes = match buffer_capped(body, cap).await {
@@ -565,6 +554,7 @@ pub(crate) async fn read_intact_body(
                 &format!("the request body is longer than the {cap} bytes this operation accepts"),
             ))
         }
+        Err(BufferError::Stalled(quiet)) => return Err(gateway_error_response(request_id, &quiet)),
         Err(BufferError::Read(_)) => {
             return Err(error_response(
                 request_id,
