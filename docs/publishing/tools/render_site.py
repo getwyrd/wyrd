@@ -49,11 +49,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import os
 import re
 import shutil
 import sys
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -73,8 +75,11 @@ HOME_DATA = DOCS_ROOT / "index.yml"
 REFERENCES_DATA = DOCS_ROOT / "references.yml"
 
 # Pinned so the published site is reproducible; fetched at build time into the
-# output (build/ is git-ignored), never committed to this repo.
+# output (build/ is git-ignored), never committed to this repo. MERMAID_SHA256 is
+# the digest of that version's dist/mermaid.min.js, and nothing else is published:
+# change the two together (how to get the new digest: README.md in this directory).
 MERMAID_VERSION = "11.4.1"
+MERMAID_SHA256 = "a43bc1afd446f9c4cc66ac5dd45d02e8d65e26fc5344ec0ef787f88d6ddb6f9e"
 MERMAID_URL = f"https://cdn.jsdelivr.net/npm/mermaid@{MERMAID_VERSION}/dist/mermaid.min.js"
 
 # Human label per document class, shown in the page's doc-header.
@@ -101,6 +106,15 @@ _INLINE_FMT_RE = re.compile(r"[*_`\[\]]")
 
 
 # --- small helpers (shared shape with the retired gen_summary.py) ------------
+
+def mermaid_mismatch(data: bytes, source: object) -> str | None:
+    """Say how `data`, read from `source`, misses the pinned digest (None: it matches)."""
+    found = hashlib.sha256(data).hexdigest()
+    if found == MERMAID_SHA256:
+        return None
+    return (f"{source} is not the pinned mermaid {MERMAID_VERSION}: "
+            f"expected SHA-256 {MERMAID_SHA256}, found {found}")
+
 
 def strip_frontmatter(text: str) -> str:
     return _FRONTMATTER_RE.sub("", text, count=1)
@@ -578,14 +592,32 @@ class Renderer:
         dest.parent.mkdir(parents=True, exist_ok=True)
         # Cache outside the (wiped-each-run) output dir so local rebuilds and CI
         # restores avoid re-downloading. MERMAID_JS env can point at a local file.
-        cache = Path(os.environ.get("MERMAID_JS")
-                     or REPO_ROOT / ".cache" / f"mermaid-{MERMAID_VERSION}.min.js")
-        if not cache.exists():
-            cache.parent.mkdir(parents=True, exist_ok=True)
+        override = os.environ.get("MERMAID_JS")
+        cache = Path(override or REPO_ROOT / ".cache" / f"mermaid-{MERMAID_VERSION}.min.js")
+        # Whichever way the bytes arrive, only a digest match is published. Other
+        # renders may share the cache: read it once, publish those same bytes, and
+        # replace a bad entry in one step rather than deleting it under them.
+        try:
+            data = cache.read_bytes()
+        except FileNotFoundError:
+            data = None
+        if data is not None and (problem := mermaid_mismatch(data, cache)):
+            if override:  # the user's own file: report it, never replace it
+                sys.exit(f"render_site: ERROR MERMAID_JS file {problem}")
+            print(f"render_site: WARNING cached file {problem}", file=sys.stderr)
+            data = None
+        if data is None:
             print(f"render_site: fetching mermaid {MERMAID_VERSION} ...", file=sys.stderr)
             with urllib.request.urlopen(MERMAID_URL) as r:  # noqa: S310 (pinned URL)
-                cache.write_bytes(r.read())
-        dest.write_bytes(cache.read_bytes())
+                data = r.read()
+            if problem := mermaid_mismatch(data, MERMAID_URL):
+                sys.exit(f"render_site: ERROR download from {problem}")
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=cache.parent) as tmp:
+                fresh = Path(tmp) / cache.name
+                fresh.write_bytes(data)
+                fresh.replace(cache)
+        dest.write_bytes(data)
 
     # -- link audit --
     def audit(self) -> list[str]:
