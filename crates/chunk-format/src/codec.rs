@@ -66,7 +66,8 @@ pub fn encode(header: &FragmentHeader, payload: &[u8]) -> Vec<u8> {
 /// Enforces the reader rules in order: the header checksum is verified before
 /// any other field is acted on, unknown code points and reserved/encryption
 /// flags are rejected, an unrecognized header extension is skipped via
-/// `header_length`, and the payload checksum is verified before the payload is
+/// `header_length`, a buffer that does not end at the payload checksum is
+/// rejected, and the payload checksum is verified before the payload is
 /// returned.
 pub fn decode(buf: &[u8]) -> Result<DecodedFragment, FragmentError> {
     if buf.len() < CORE_HEADER_LEN as usize {
@@ -128,6 +129,10 @@ pub fn decode(buf: &[u8]) -> Result<DecodedFragment, FragmentError> {
         .ok_or(FragmentError::TruncatedPayload)?;
     if checksum_end > buf.len() {
         return Err(FragmentError::TruncatedPayload);
+    }
+    // Neither checksum covers a byte past this point.
+    if checksum_end < buf.len() {
+        return Err(FragmentError::TrailingBytes);
     }
 
     let payload = &buf[payload_start..payload_end];

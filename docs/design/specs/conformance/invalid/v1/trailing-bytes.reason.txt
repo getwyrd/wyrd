@@ -1,0 +1,2 @@
+error: TrailingBytes
+one byte follows the payload checksum, so no checksum covers it
