@@ -20,6 +20,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use bytes::Bytes;
 use futures_util::stream;
 use pollster::block_on;
@@ -27,11 +30,33 @@ use wyrd_chunkstore_fs::FsChunkStore;
 use wyrd_core::metadata::{self, EcScheme, PendingEntry};
 use wyrd_core::{read, write};
 use wyrd_metadata_redb::RedbMetadataStore;
-use wyrd_traits::{CommitOutcome, MetadataStore};
+use wyrd_traits::{CommitOutcome, MetadataStore, Result};
 
 const ROOT: u64 = 0;
 /// The pending-lease lifetime the streaming write stamps.
 const TTL: u64 = 30_000;
+
+/// `payload` as a body of `size`-byte pieces, piece `i` arriving at `instants[i]`: the shared
+/// logical clock is set to that instant as the source yields the piece, and holds until the next
+/// one, however often the write reads it in between.
+fn arriving_at(
+    clock: &Rc<Cell<u64>>,
+    payload: &[u8],
+    size: usize,
+    instants: &[u64],
+) -> impl stream::Stream<Item = Result<Bytes>> + Unpin {
+    let pieces: Vec<(u64, Bytes)> = instants
+        .iter()
+        .copied()
+        .zip(payload.chunks(size).map(Bytes::copy_from_slice))
+        .collect();
+    assert_eq!(pieces.len(), payload.len().div_ceil(size), "a piece each");
+    let clock = Rc::clone(clock);
+    stream::iter(pieces.into_iter().map(move |(at, piece)| {
+        clock.set(at);
+        Ok(piece)
+    }))
+}
 
 #[test]
 fn slow_streaming_put_renews_in_flight_leases_before_commit() {
@@ -43,7 +68,6 @@ fn slow_streaming_put_renews_in_flight_leases_before_commit() {
         // 12 bytes at chunk_size 4 → exactly three single-fragment chunks (scheme None), so
         // the streaming path leases three chunks in sequence.
         let payload: Vec<u8> = (0u8..12).collect();
-        let source = stream::iter(vec![Ok(Bytes::from(payload.clone()))]);
 
         // A logical clock that advances JUST UNDER a full lease-TTL between chunk writes:
         // chunk 0 at t=0, chunk 1 at t=TTL-1, chunk 2 at t=2·(TTL-1). Each renewal therefore
@@ -53,12 +77,9 @@ fn slow_streaming_put_renews_in_flight_leases_before_commit() {
         // path must renew strictly BEFORE expiry, which this clock does. Under the OLD
         // single-stamp behaviour every chunk's lease would still expire near t=TTL, so a sweep
         // at t=2·TTL reclaims the early chunks BEFORE the commit publishes the object.
-        let mut tick = 0usize;
-        let clock = move || {
-            let t = [0u64, TTL - 1, 2 * (TTL - 1)][tick.min(2)];
-            tick += 1;
-            t
-        };
+        let now = Rc::new(Cell::new(0u64));
+        let source = arriving_at(&now, &payload, 4, &[0, TTL - 1, 2 * (TTL - 1)]);
+        let clock = move || now.get();
         let mut cid = 0u128;
         let mint = move || {
             cid += 1;
@@ -132,16 +153,12 @@ fn renewal_at_exact_deadline_aborts_the_upload() {
 
         // 8 bytes at chunk_size 4 → two chunks, so the second chunk fires a renewal of the first.
         let payload: Vec<u8> = (0u8..8).collect();
-        let source = stream::iter(vec![Ok(Bytes::from(payload))]);
 
         // chunk 0 at t=0 (lease expiry = TTL, renew clock armed at TTL/2), chunk 1 at t=TTL —
         // so the renewal is evaluated at exactly `now == expiry` of chunk 0.
-        let mut tick = 0usize;
-        let clock = move || {
-            let t = [0u64, TTL][tick.min(1)];
-            tick += 1;
-            t
-        };
+        let now = Rc::new(Cell::new(0u64));
+        let source = arriving_at(&now, &payload, 4, &[0, TTL]);
+        let clock = move || now.get();
         let mut cid = 0u128;
         let mint = move || {
             cid += 1;

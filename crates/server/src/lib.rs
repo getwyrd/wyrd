@@ -690,7 +690,8 @@ where
             self.durability,
             // A clock closure, not a fixed instant: `stream_write_data` reads it per chunk so
             // each chunk is leased from its own write time and the in-flight leases are renewed
-            // as a slow upload progresses (issue #364 finding 2).
+            // as a slow upload progresses (issue #364 finding 2), and again after each renewal
+            // lands, which counts only if every lease was still live then (issue #1276).
             now_millis,
             self.lease_ttl_millis,
             || self.mint_chunk_id(),
