@@ -66,3 +66,10 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: "ci"
+    groups:
+      # `init`, `analyze` and `upload-sarif` are one release of one action, and CodeQL
+      # fails a run that mixes versions. Ungrouped, Dependabot files one PR per step
+      # and the `init` and `analyze` ones are each red (#1354, #1358).
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
