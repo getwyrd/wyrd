@@ -224,6 +224,12 @@ impl InodeRecord {
     /// `Committed` for an object that no GET, overwrite or DELETE could reach again. Every commit
     /// that puts a whole inode record encodes it here or weighs it by
     /// [`flat_value_ceiling_crossed`] itself ([`repoint_chunk`], `crate::staged_publication`).
+    ///
+    /// What this admits a later write can remove, a record of exactly the ceiling included. The
+    /// retirement obligation naming a flat map is held to a lower ceiling
+    /// ([`RETIRE_VALUE_CEILING`](crate::multipart::RETIRE_VALUE_CEILING)), and a chunk list too
+    /// long for it is written out as `seg:` records in the batch that removes the map (the module
+    /// `retirement`), so nothing has to be refused here for its obligation's length.
     pub fn encoded_for_commit(&self, id: InodeId) -> std::result::Result<Bytes, InodeOverCeiling> {
         let encoded = encode(self);
         match flat_value_ceiling_crossed(&encoded) {
