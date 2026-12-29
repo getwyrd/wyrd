@@ -756,8 +756,9 @@ impl View {
         }
     }
 
-    /// A pass whose fleet lacks `missing`: left out at startup (never connected, so not
-    /// unreachable either) or, when `dropped`, unreachable this pass.
+    /// A pass whose fleet lacks `missing`: left out at startup, or, when `dropped`, unreachable
+    /// this pass. The first is not named unreachable here, though the deployed loop names both
+    /// (#562): the leg must hold on the size of the fleet alone.
     fn without(missing: DServerId, dropped: bool) -> Self {
         Self {
             missing: vec![missing],

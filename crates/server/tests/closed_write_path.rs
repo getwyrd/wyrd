@@ -191,6 +191,7 @@ async fn one_custodian_pass(
         &zone,
         &custodian,
         configured,
+        Vec::new(),
         configured.len(),
         ExpiredPendingPolicy::Defer,
         Duration::from_secs(3600),
@@ -314,7 +315,7 @@ async fn a_gateway_written_object_is_a_custodian_derived_repair_obligation_and_r
         "C".to_string(),
         "D".to_string(),
     ];
-    let configured = connect_fleet(
+    let (configured, absent) = connect_fleet(
         &RealDServerConnector,
         &endpoints,
         &ids,
@@ -329,6 +330,7 @@ async fn a_gateway_written_object_is_a_custodian_derived_repair_obligation_and_r
         vec![0, 1, 2, 3],
         "all four D-servers are reachable; the role comes up over the whole fleet"
     );
+    assert!(absent.is_empty(), "and none is left to dial again");
 
     // ---- 3. PASS 1 — the deployable custodian, opened over the SAME store the gateway PUT
     //         wrote, DERIVES the loss from the placement (scrub) and computes it as a

@@ -105,14 +105,16 @@ pub struct ReconstructionContext<'a> {
     /// The zone-local failure-domain view the rebuilt fragments are re-placed against
     /// (the **same** selector the write fan-out uses, `0005:241-242`).
     pub topology: &'a Topology,
-    /// The D servers that are **configured but currently unreachable** this pass — they
-    /// failed the role's reachability probe and were dropped from `fleet`. A placed fragment
+    /// The D servers that are **configured but currently unreachable** this pass, and so not
+    /// in `fleet` — they failed the role's reachability probe, or were down when the role
+    /// started and no dial has reached them since (#562). A placed fragment
     /// on one of these is *transiently unavailable*, **not** confirmed lost: it returns when
     /// the server does. So a below-`k` shortfall that these fragments alone explain is a
     /// recoverable **degraded** state, NOT the high-severity data-loss the storage system
     /// raises when fragments are confirmably gone (iteration-7 MUST-FIX: distinguish
     /// "unreachable right now" from "fragments confirmed gone" before the data-loss alarm;
-    /// the deployable role supplies the dropped set from `live_reconstruction_view`).
+    /// the deployable role supplies the set from `live_reconstruction_view` and its own list of
+    /// servers no dial has reached).
     ///
     /// **Empty for the library / M3 property contexts** (no reachability filtering): with no
     /// known-unreachable server, every missing fragment is treated as `confirmed gone` —
@@ -868,8 +870,8 @@ enum Assessment {
     /// Nothing to rebuild — drain the obligation (deleted chunk, or already healthy).
     Drain,
     /// Below `k` intact fragments only because one or more placed D servers are
-    /// **transiently unreachable** this pass (dropped from the fleet by the reachability
-    /// probe) — counting those fragments as present would reach `k`. The data is NOT
+    /// **transiently unreachable** this pass ([`ReconstructionContext::unreachable`]) —
+    /// counting those fragments as present would reach `k`. The data is NOT
     /// confirmed lost; it recovers when the servers return. Raised on the distinct,
     /// lower-severity `reconstruction_unreachable` signal, never the data-loss counter
     /// (iteration-7 MUST-FIX). The obligation stays queued for re-assessment.

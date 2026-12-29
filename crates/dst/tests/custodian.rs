@@ -11262,6 +11262,618 @@ mod vacated_rows {
     }
 }
 
+// ---- property 28: D servers that were down when the role started return one by one (#562) ----
+
+/// The deployed role's own loop (`CustodianService::run_reconstruction_until`) over a fleet its
+/// startup dials (`connect_fleet`) found short. Every pass dials the missing servers again, all at
+/// once, and one that connects changes the fleet that decides whether GC may run. So these rows
+/// hold what GC must not lose while that fleet changes under it:
+///
+/// * the servers return one by one, at instants the seed draws, so that in some passes one dial
+///   connects while another is refused or runs out its timeout. Until the last is back, GC touches
+///   nothing, and every pass counts exactly the servers that are down as unreachable;
+/// * the lookup of a server's name can outlast any number of passes. It is one dial all the while,
+///   and connects once the lookup is over;
+/// * one of them then drops again, anywhere in a pass, and returns: GC pauses and resumes;
+/// * throughout, a referenced fragment and one inside its grace window are kept, and no chunk is
+///   reported lost;
+/// * a role whose term is over collects nothing, though its own dials make the fleet whole.
+///
+/// The gRPC client and the binary are driven over real sockets in
+/// `crates/server/tests/custodian_reconnects_a_peer.rs`; here [`Peer`] answers in their place, and
+/// the seed decides who is reachable when. One clock, the simulated wall clock
+/// ([`sim_now_millis`]), stamps and judges every lease and mark, as the deployed role's does.
+mod late_server_rows {
+    use super::*;
+    use wyrd_custodian::gc::G_ORPHAN_MILLIS;
+    use wyrd_custodian::ReconcileError;
+    use wyrd_server::custodian::{
+        connect_fleet, AbsentDServer, ConfiguredDServer, CustodianService, DServerConnector,
+    };
+    use wyrd_server::logging::LogConfig;
+    use wyrd_traits::TransientFault;
+
+    const FLEET: usize = 4;
+    const INTERVAL: Duration = Duration::from_millis(100);
+    const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+    /// The longest from one pass's dials to the next one's, in milliseconds: the interval, one
+    /// connect timeout for every dial or for the one connected server that is down, and well over
+    /// what the pass's own calls take, a few milliseconds each. Two timeouts do not fit.
+    const PASS: u64 = 100 + 2_000 + 500;
+    /// How long a pass can last in which a connected server goes silent after its probe: the reads
+    /// scrub, repair and GC each make of it run out a timeout.
+    const PASS_OVER_A_DROP: u64 = PASS + 3 * 2_000;
+    /// The longest a role may run before its leg fails, in simulated time.
+    const ROLE_BOUND: Duration = Duration::from_secs(600);
+
+    /// `LIVE + i` is the one chunk of an object with both its fragments on server `i`, so it is out
+    /// of reach exactly while that server is.
+    const LIVE: ChunkId = 0x5620_0000;
+    /// Two crashed writes, each with a fragment on every server. The lease of the second runs out
+    /// during the second outage.
+    const LEAKED: ChunkId = 0x5621_0000;
+    const LEAKED_LATER: ChunkId = 0x5621_0001;
+    /// A fragment unreferenced so lately that its grace window outlasts the second outage.
+    const YOUNG: ChunkId = 0x5622_0000;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Link {
+        Up,
+        /// Nothing listens there: a call fails at once.
+        Refused,
+        /// Nothing answers there: a call runs out its whole timeout.
+        Silent,
+        /// The server's name is being looked up, for as long as this lasts. Only a dial needs the
+        /// lookup, so only a server no dial has reached yet can be down in this way.
+        Unresolved,
+    }
+
+    /// One D server behind a link that can be down. A call over it is answered as the gRPC client
+    /// answers one: served after a hop, or the transient fault of a server out of reach. A store
+    /// handed out while the link was up works again once it is back, as a gRPC channel does.
+    struct Peer {
+        disk: MemDServer,
+        hop: Duration,
+        link: Mutex<Link>,
+        /// Every dial, the startup one included: when it began, and whether it connected.
+        dials: Mutex<Vec<(u64, bool)>>,
+    }
+
+    impl Peer {
+        async fn call(&self) -> Result<()> {
+            madsim::time::sleep(self.hop).await;
+            let link = *self.link.lock().unwrap();
+            if link == Link::Silent {
+                madsim::time::sleep(CONNECT_TIMEOUT).await;
+            }
+            match link {
+                Link::Up => Ok(()),
+                Link::Refused | Link::Silent | Link::Unresolved => Err(Box::new(
+                    TransientFault::new("the D server is out of reach"),
+                )),
+            }
+        }
+
+        fn holds(&self, chunk: ChunkId, index: u16) -> bool {
+            let frags = self.disk.frags.lock().unwrap();
+            frags.contains_key(&FragmentId { chunk, index })
+        }
+    }
+
+    #[async_trait]
+    impl ChunkStore for Peer {
+        async fn put_fragment(
+            &self,
+            id: FragmentId,
+            fragment: Bytes,
+            deadline_millis: Option<u64>,
+        ) -> Result<()> {
+            self.call().await?;
+            self.disk.put_fragment(id, fragment, deadline_millis).await
+        }
+
+        async fn get_fragment(&self, id: FragmentId) -> Result<Option<Bytes>> {
+            self.call().await?;
+            self.disk.get_fragment(id).await
+        }
+
+        async fn list_fragments(&self) -> Result<Vec<FragmentId>> {
+            self.call().await?;
+            self.disk.list_fragments().await
+        }
+
+        async fn delete_fragment(&self, id: FragmentId) -> Result<()> {
+            self.call().await?;
+            self.disk.delete_fragment(id).await
+        }
+
+        async fn health(&self) -> Result<Health> {
+            self.call().await?;
+            self.disk.health().await
+        }
+    }
+
+    /// What the seed decides.
+    #[derive(Debug)]
+    struct Plan {
+        /// The servers that are down when the role starts and how, in the order they return.
+        late: Vec<(usize, Link)>,
+        /// How long after the role's loop starts, or after the one before it, each returns.
+        gaps: Vec<u64>,
+        /// Which of them drops again, how, how long after its leases and marks are laid out for
+        /// it, and for how long.
+        drops: (usize, Link),
+        drop_after: u64,
+        outage: u64,
+        hops: [Duration; FLEET],
+    }
+
+    impl Plan {
+        fn draw(rng: &mut ChaCha8Rng) -> Self {
+            let mut below = |n: u64| u64::from(rng.next_u32()) % n;
+            let down = [Link::Refused, Link::Silent, Link::Unresolved];
+            // One server stays up, or the role would not start.
+            let mut servers: Vec<usize> = (0..FLEET).collect();
+            servers.remove(below(FLEET as u64) as usize);
+            let count = 2 + below(2) as usize;
+            let late: Vec<(usize, Link)> = (0..count)
+                .map(|_| {
+                    let server = servers.remove(below(servers.len() as u64) as usize);
+                    (server, down[below(3) as usize])
+                })
+                .collect();
+            // Whole passes fit before the first return, and between it and the second: in those
+            // one late server is in use while another is still absent. The third may return at any
+            // time after the second, in the same pass even.
+            let mut gaps = vec![PASS + below(PASS), 2 * PASS + below(PASS)];
+            gaps.resize_with(count, || below(2 * PASS));
+            Self {
+                drops: (
+                    late[below(count as u64) as usize].0,
+                    down[below(2) as usize],
+                ),
+                late,
+                gaps,
+                // Longer than laying them out takes, then anywhere in more than one round of the
+                // loop.
+                drop_after: 50 + below(300),
+                outage: PASS_OVER_A_DROP + 2 * PASS + below(PASS),
+                hops: std::array::from_fn(|_| Duration::from_millis(1 + below(5))),
+            }
+        }
+    }
+
+    struct Cluster {
+        store: SimTikvMetadataStore,
+        peers: [Arc<Peer>; FLEET],
+        /// How many servers are down, from each instant that changed on.
+        down: Mutex<Vec<(u64, usize)>>,
+    }
+
+    /// The transport: an endpoint is the server's index.
+    #[async_trait]
+    impl DServerConnector for Cluster {
+        async fn connect(&self, endpoint: &str, timeout: Duration) -> Result<Arc<dyn ChunkStore>> {
+            assert_eq!(timeout, CONNECT_TIMEOUT, "the operator's connect timeout");
+            let peer = &self.peers[endpoint.parse::<usize>()?];
+            // Noted as it begins: the role gives a silent dial up before it answers.
+            let dial = {
+                let mut dials = peer.dials.lock().unwrap();
+                dials.push((sim_now_millis(), false));
+                dials.len() - 1
+            };
+            while *peer.link.lock().unwrap() == Link::Unresolved {
+                sleep_millis(10).await;
+            }
+            peer.call().await?;
+            peer.dials.lock().unwrap()[dial].1 = true;
+            Ok(Arc::clone(peer) as Arc<dyn ChunkStore>)
+        }
+    }
+
+    impl Cluster {
+        /// The fleet with everything the rows look at on it, all servers up, and the marks and
+        /// leases that go with it.
+        async fn new(plan: &Plan) -> Self {
+            let cluster = Self {
+                store: SimTikvMetadataStore::new(),
+                peers: plan.hops.map(|hop| {
+                    Arc::new(Peer {
+                        disk: MemDServer::default(),
+                        hop,
+                        link: Mutex::new(Link::Up),
+                        dials: Mutex::default(),
+                    })
+                }),
+                down: Mutex::default(),
+            };
+            open_the_gate(&cluster.store).await;
+            for (id, peer) in (0..).zip(&cluster.peers) {
+                for index in 0..2 {
+                    let bytes = write::encode_ec_fragment(live(id).chunk, index, 1, 1, b"live");
+                    let frag = FragmentId { index, ..live(id) };
+                    peer.disk.put_fragment(frag, bytes, None).await.unwrap();
+                }
+                let record = InodeRecord {
+                    size: 4,
+                    chunk_map: vec![ChunkRef {
+                        id: live(id).chunk,
+                        scheme: EcScheme::ReedSolomon { k: 1, m: 1 },
+                        len: 4,
+                        placement: vec![id, id],
+                    }]
+                    .into(),
+                    state: InodeState::Committed,
+                    version: 1,
+                    ..Default::default()
+                };
+                let name = format!("live-{id}");
+                let outcome =
+                    metadata::create(&cluster.store, ROOT, &name, INODE + id, &record).await;
+                assert_eq!(outcome.unwrap(), CommitOutcome::Committed);
+                // A stale mark on a fragment, long past its grace: only the reference protects it.
+                let stale = sim_now_millis() - 2 * G_ORPHAN_MILLIS;
+                mark_orphaned(&cluster.store, id, live(id), stale)
+                    .await
+                    .unwrap();
+            }
+            cluster
+        }
+
+        /// A crashed write: a fragment on every server, and the one lease that accounts for all.
+        async fn leak(&self, chunk: ChunkId, lease_expiry_millis: u64) {
+            for (index, peer) in (0..).zip(&self.peers) {
+                let id = FragmentId { chunk, index };
+                let bytes = Bytes::from_static(b"never committed");
+                peer.disk.put_fragment(id, bytes, None).await.unwrap();
+            }
+            let lease = lease_until(lease_expiry_millis);
+            metadata::put_pending(&self.store, chunk, &lease)
+                .await
+                .unwrap();
+        }
+
+        /// How many of the crashed write's fragments are left, and its lease entry.
+        async fn leaked(&self, chunk: ChunkId) -> (usize, Option<Bytes>) {
+            let entry = self.store.get(&metadata::pending_key(chunk)).await.unwrap();
+            let held = (0..).zip(&self.peers).filter(|(i, p)| p.holds(chunk, *i));
+            (held.count(), entry)
+        }
+
+        /// Nothing of the crashed write is reclaimed, and its lease entry is as it was written.
+        async fn assert_untouched(&self, chunk: ChunkId, lease_expiry_millis: u64, when: &str) {
+            let entry = metadata::encode(&lease_until(lease_expiry_millis));
+            assert_eq!(
+                self.leaked(chunk).await,
+                (FLEET, Some(entry)),
+                "{when}: GC ran over part of the fleet"
+            );
+        }
+
+        async fn assert_reclaimed(&self, chunk: ChunkId, when: &str) {
+            assert_eq!(
+                self.leaked(chunk).await,
+                (0, None),
+                "{when}: every server answers again, and GC has not resumed"
+            );
+        }
+
+        fn set(&self, server: usize, link: Link) {
+            *self.peers[server].link.lock().unwrap() = link;
+            let up = |peer: &&Arc<Peer>| *peer.link.lock().unwrap() == Link::Up;
+            let down = FLEET - self.peers.iter().filter(up).count();
+            self.down.lock().unwrap().push((sim_now_millis(), down));
+        }
+
+        /// The server goes down, and a health report queues the chunk that is only there.
+        async fn lose(&self, (server, link): (usize, Link)) {
+            self.set(server, link);
+            repair::enqueue_repair(&self.store, LIVE + server as ChunkId, "health")
+                .await
+                .unwrap();
+        }
+
+        /// The role's startup dials.
+        async fn connect(&self) -> (Vec<ConfiguredDServer>, Vec<AbsentDServer<'_>>) {
+            let each = |item: fn(usize) -> String| (0..FLEET).map(item).collect::<Vec<_>>();
+            let (endpoints, domains) = (each(|i| i.to_string()), each(|i| format!("domain-{i}")));
+            let ids: Vec<u64> = (0..FLEET as u64).collect();
+            let require = |_: usize, _: &[u64], _: &[String]| Ok(());
+            let dials = connect_fleet(self, &endpoints, &ids, &domains, CONNECT_TIMEOUT, require);
+            madsim::time::timeout(ROLE_BOUND, dials)
+                .await
+                .expect("the startup dials are given up in time")
+                .unwrap()
+        }
+
+        /// The least and the most servers that were down at any one time from `from` to `to`.
+        fn down_between(&self, from: u64, to: u64) -> (usize, usize) {
+            let down = self.down.lock().unwrap();
+            let before = down.iter().rposition(|(at, _)| *at <= from).unwrap_or(0);
+            let within = down[before..].iter().take_while(|(at, _)| *at <= to);
+            let counts: Vec<usize> = within.map(|(_, count)| *count).collect();
+            (*counts.iter().min().unwrap(), *counts.iter().max().unwrap())
+        }
+    }
+
+    fn live(server: DServerId) -> FragmentId {
+        FragmentId {
+            chunk: LIVE + ChunkId::from(server),
+            index: 0,
+        }
+    }
+
+    fn lease_until(lease_expiry_millis: u64) -> PendingEntry {
+        PendingEntry {
+            lease_expiry_millis,
+            owner: None,
+            staged: None,
+        }
+    }
+
+    /// The role's log, line by line, each with the instant it was written.
+    #[derive(Clone, Default)]
+    struct RoleLog(Arc<Mutex<Vec<(u64, String)>>>);
+
+    impl std::io::Write for RoleLog {
+        fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+            let text = String::from_utf8_lossy(line).into_owned();
+            self.0.lock().unwrap().push((sim_now_millis(), text));
+            Ok(line.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl RoleLog {
+        /// How many chunks each repair pass counted as short only because of unreachable servers.
+        fn unreachable(&self) -> Vec<(u64, usize)> {
+            let count = |line: &str| {
+                let (_, rest) = line.split_once("gauge.reconstruction_unreachable=")?;
+                rest.trim().parse().ok()
+            };
+            let lines = self.0.lock().unwrap();
+            lines
+                .iter()
+                .filter_map(|(at, line)| Some((*at, count(line)?)))
+                .collect()
+        }
+    }
+
+    /// The role as `wyrd custodian` builds it, its log going to `log`.
+    fn role(log: &RoleLog) -> CustodianService {
+        let telemetry = DurabilityTelemetry::new(ExporterConfig::Prometheus).unwrap();
+        let config = LogConfig::new(Some("warn"), Some("text")).unwrap();
+        let log = log.clone();
+        CustodianService::with_logging_to(telemetry, &config, move || log.clone())
+    }
+
+    async fn sleep_millis(millis: u64) {
+        madsim::time::sleep(Duration::from_millis(millis)).await;
+    }
+
+    async fn sleep_until(at: u64) {
+        let left = at.checked_sub(sim_now_millis());
+        sleep_millis(left.expect("an instant still ahead")).await;
+    }
+
+    /// The outages, and what each must have cost by its end. Runs beside the role's loop.
+    async fn outages(cluster: Arc<Cluster>, plan: Plan, leaked_expiry: u64) {
+        // The late servers return. The one that is last is still down when this looks, so no pass
+        // can have seen the whole fleet yet.
+        for (&(server, _), &gap) in plan.late.iter().zip(&plan.gaps) {
+            sleep_millis(gap).await;
+            cluster
+                .assert_untouched(LEAKED, leaked_expiry, "a server is still down")
+                .await;
+            cluster.set(server, Link::Up);
+        }
+        sleep_millis(2 * PASS).await;
+        cluster
+            .assert_reclaimed(LEAKED, "after the first outage")
+            .await;
+
+        // One of them drops again. The second lease runs out once a pass that had already probed
+        // the server is over, so every pass that could act on it sees the server is down.
+        let dropped = plan.drops.0;
+        let drops_at = sim_now_millis() + plan.drop_after;
+        let returns_at = drops_at + plan.outage;
+        let expiry = drops_at + PASS_OVER_A_DROP;
+        cluster.leak(LEAKED_LATER, expiry).await;
+        // Unreferenced at a time that keeps it for a while after the server is back.
+        let young = FragmentId {
+            chunk: YOUNG,
+            index: 0,
+        };
+        let kept_until = returns_at + 4 * PASS;
+        let bytes = Bytes::from_static(b"a reader may still hold this");
+        let disk = &cluster.peers[dropped].disk;
+        disk.put_fragment(young, bytes, None).await.unwrap();
+        let unreferenced = kept_until - G_ORPHAN_MILLIS;
+        mark_orphaned(&cluster.store, dropped as u64, young, unreferenced)
+            .await
+            .unwrap();
+        sleep_until(drops_at).await;
+        cluster.lose(plan.drops).await;
+        sleep_until(returns_at).await;
+        assert!(sim_now_millis() > expiry, "the second lease has run out");
+        cluster
+            .assert_untouched(LEAKED_LATER, expiry, "a server dropped again")
+            .await;
+        cluster.set(dropped, Link::Up);
+        sleep_millis(2 * PASS).await;
+        cluster
+            .assert_reclaimed(LEAKED_LATER, "after the second outage")
+            .await;
+
+        // GC runs again, and keeps the young fragment for exactly its grace.
+        sleep_until(kept_until - 1).await;
+        assert!(
+            cluster.peers[dropped].holds(YOUNG, 0),
+            "a fragment inside its grace window was reclaimed"
+        );
+        sleep_millis(PASS).await;
+        assert!(
+            !cluster.peers[dropped].holds(YOUNG, 0),
+            "the fragment is past its grace window, and GC has not reclaimed it"
+        );
+    }
+
+    /// The campaign leg: the seed picks which servers are down and how, when each returns, and
+    /// where in the loop one of them drops again.
+    pub(super) async fn prop_late_servers_return_one_by_one(rng: &mut ChaCha8Rng) {
+        let plan = Plan::draw(rng);
+        let run = format!("{plan:?}");
+        let late = plan.late.clone();
+        let cluster = Arc::new(Cluster::new(&plan).await);
+        let leaked_expiry = sim_now_millis() - 1;
+        cluster.leak(LEAKED, leaked_expiry).await;
+        for &down in &plan.late {
+            cluster.lose(down).await;
+        }
+
+        let coord = MemCoordination::new();
+        let (zone, custodian) = elect(&coord, "zone-late-servers").await;
+        let (configured, absent) = cluster.connect().await;
+        assert_eq!(configured.len(), FLEET - late.len(), "{run}");
+        assert_eq!(absent.len(), late.len(), "{run}");
+        let started = sim_now_millis();
+        let operator = madsim::task::spawn(outages(Arc::clone(&cluster), plan, leaked_expiry));
+        let log = RoleLog::default();
+        let service = role(&log);
+        let role = service.run_reconstruction_until(
+            &zone,
+            &custodian,
+            &cluster.store,
+            &configured,
+            absent,
+            FLEET,
+            ExpiredPendingPolicy::Reclaim,
+            INTERVAL,
+            sim_now_millis,
+            async { operator.await.expect("the outages ran to their end") },
+        );
+        madsim::time::timeout(ROLE_BOUND, role)
+            .await
+            .expect("the role stops once the outages are over")
+            .expect("no outage stops the role");
+
+        // Every configured server is in use or counted as unreachable, in every pass: each holds
+        // the whole of one queued chunk, so a pass counts as many of those as servers were down.
+        let passes = log.unreachable();
+        for &(at, counted) in &passes {
+            let (least, most) = cluster.down_between(at - PASS, at);
+            assert!(
+                (least..=most).contains(&counted),
+                "a pass counted {counted} unreachable where {least} to {most} were down: {run}"
+            );
+        }
+        for reached in [late.len(), late.len() - 1, 0] {
+            assert!(
+                passes.iter().any(|&(_, counted)| counted == reached),
+                "no pass ran with {reached} servers down: {run}"
+            );
+        }
+        for (at, line) in log.0.lock().unwrap().iter() {
+            assert!(!line.contains("DATA IS LOST"), "at {at}: {line}: {run}");
+        }
+
+        for (id, peer) in (0..).zip(&cluster.peers) {
+            assert!(
+                peer.holds(live(id).chunk, 0) && peer.holds(live(id).chunk, 1),
+                "GC reclaimed a referenced fragment on server {id}: {run}"
+            );
+            // Every pass dials every absent server until it connects, and none after that. While a
+            // name is looked up, the one dial that waits for it is all of them.
+            let dials = peer.dials.lock().unwrap();
+            let connected: Vec<bool> = dials.iter().map(|(_, connected)| *connected).collect();
+            let (last, failed) = connected.split_last().expect("dialed at startup");
+            assert!(
+                *last && !failed.contains(&true),
+                "server {id} connects once, on its last dial: {dials:?}: {run}"
+            );
+            if late.contains(&(id as usize, Link::Unresolved)) {
+                assert_eq!(dials.len(), 1, "server {id}: a second lookup began: {run}");
+                continue;
+            }
+            let retries = dials.iter().map(|(at, _)| *at).filter(|at| *at >= started);
+            let mut last = started;
+            for at in retries {
+                assert!(
+                    at - last <= PASS,
+                    "server {id} was not dialed for {} ms: {run}",
+                    at - last
+                );
+                last = at;
+            }
+        }
+        assert_eq!(
+            repair::queued_repairs(&cluster.store).await.unwrap(),
+            [],
+            "every chunk is whole again: {run}"
+        );
+    }
+
+    /// The fence leg. Servers are down when a role starts and back before its first pass, whose own
+    /// dials then make the fleet whole. If its term is over it is stopped there and nothing is
+    /// collected; the role that holds the term, over the same fleet, collects the same garbage.
+    pub(super) async fn prop_a_deposed_role_collects_nothing(rng: &mut ChaCha8Rng) {
+        let plan = Plan::draw(rng);
+        let cluster = Cluster::new(&plan).await;
+        let expiry = sim_now_millis() - 1;
+        cluster.leak(LEAKED, expiry).await;
+        let coord = MemCoordination::new();
+        let (mut zone, deposed) = elect(&coord, "zone-late-servers").await;
+        let current = Custodian::elect(&coord, "zone-late-servers").await.unwrap();
+        zone.install(current.leadership());
+
+        for (custodian, is_current) in [(&deposed, false), (&current, true)] {
+            for &(server, link) in &plan.late {
+                cluster.set(server, link);
+            }
+            let (configured, absent) = cluster.connect().await;
+            assert_eq!(absent.len(), plan.late.len(), "{plan:?}");
+            for &(server, _) in &plan.late {
+                cluster.set(server, Link::Up);
+            }
+            let service = role(&RoleLog::default());
+            let role = service.run_reconstruction_until(
+                &zone,
+                custodian,
+                &cluster.store,
+                &configured,
+                absent,
+                FLEET,
+                ExpiredPendingPolicy::Reclaim,
+                INTERVAL,
+                sim_now_millis,
+                sleep_millis(2 * PASS),
+            );
+            let answer = madsim::time::timeout(ROLE_BOUND, role)
+                .await
+                .expect("the role stops when it is told to, or fenced");
+            for &(server, _) in &plan.late {
+                let dials = cluster.peers[server].dials.lock().unwrap();
+                let connected = dials.last().is_some_and(|(_, connected)| *connected);
+                assert!(connected, "the role took server {server} in: {plan:?}");
+            }
+            if is_current {
+                answer.expect("the role that holds the term runs on");
+                cluster.assert_reclaimed(LEAKED, "under the term").await;
+            } else {
+                assert!(
+                    matches!(answer, Err(ReconcileError::Fenced(_))),
+                    "a role whose term is over is stopped: {answer:?}"
+                );
+                let when = "under a term that is over";
+                cluster.assert_untouched(LEAKED, expiry, when).await;
+            }
+        }
+    }
+}
+
 // ---- #625: the multipart reaper's seeded Tier-0 rows (proposal 0016 decision 6) ----
 
 /// The reaper's interleavings (`0016:2254-2278`), each forced at the exact reaper step it names
@@ -15790,6 +16402,18 @@ dst_campaign_test! {
     }
 }
 
+dst_campaign_test! {
+    async fn late_servers_return_one_by_one_and_gc_waits_for_the_last() {
+        late_server_rows::prop_late_servers_return_one_by_one(&mut rand_seed()).await;
+    }
+}
+
+dst_campaign_test! {
+    async fn a_deposed_role_collects_nothing_from_a_fleet_its_dials_made_whole() {
+        late_server_rows::prop_a_deposed_role_collects_nothing(&mut rand_seed()).await;
+    }
+}
+
 // ---- committed regression seeds (ADR-0009: a bug-finding seed is a permanent test) ----
 
 /// Seeds committed as **permanent regressions** (ADR-0009, `0005:374`): the campaign
@@ -15846,6 +16470,8 @@ dst_replay_test! {
             vacated_rows::prop_an_unreadable_vacated_mark_never_costs_the_grace(&mut rng).await;
             prop_a_batch_pinning_several_leases_is_all_or_nothing_under_the_sweep(&mut rng).await;
             prop_a_move_lands_on_the_version_its_resolve_answered_from(&mut rng).await;
+            late_server_rows::prop_late_servers_return_one_by_one(&mut rng).await;
+            late_server_rows::prop_a_deposed_role_collects_nothing(&mut rng).await;
         }
     }
 }

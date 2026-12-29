@@ -822,6 +822,7 @@ async fn drive_deployed_loop_operator(
             &custodian,
             meta,
             servers,
+            Vec::new(),
             operator_fleet_size,
             expired_pending,
             Duration::from_millis(10),

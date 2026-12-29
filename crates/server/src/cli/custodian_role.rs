@@ -6,8 +6,35 @@ const DEFAULT_CUSTODIAN_ZONE: &str = "zone-0";
 const DEFAULT_CUSTODIAN_INTERVAL_SECS: u64 = 30;
 /// Default per-request / connect timeout for the custodian's D-server clients — a
 /// paused / partitioned peer must fail a fetch (transient `DEADLINE_EXCEEDED`) rather
-/// than hang the reconcile loop forever.
+/// than hang the reconcile loop forever. It bounds the wait for a whole dial too, the lookup of
+/// the server's name included.
 const DEFAULT_CUSTODIAN_CONNECT_TIMEOUT_SECS: u64 = 10;
+
+/// The runtime the role runs on. However the role ends (a return, an error, the panic over an empty
+/// fleet), it ends without waiting for a call still blocked on one of the runtime's threads.
+///
+/// Dropping a tokio runtime does wait for those. The role leaves one behind for each server that no
+/// dial has reached and whose name is still being looked up (#562): a pass waits for that lookup no
+/// longer than the connect timeout, but nothing can cancel it. Waiting for it here would hold the
+/// exit up for as long as the resolver hangs. Not waiting cuts nothing else short: name lookups are
+/// the only blocking calls made on this runtime. The store is closed, and the telemetry's last
+/// export sent or given up, as the role's future drops their handles, before this.
+struct RoleRuntime(Option<tokio::runtime::Runtime>);
+
+impl RoleRuntime {
+    fn block_on<T>(&self, role: impl std::future::Future<Output = T>) -> T {
+        let runtime = self.0.as_ref().expect("taken only as this is dropped");
+        runtime.block_on(role)
+    }
+}
+
+impl Drop for RoleRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
 
 /// `wyrd custodian`: the **deployable custodian role** (observability floor, proposal
 /// 0010 §"Scope boundary" item 2; the `wyrd custodian --otlp-endpoint …` bring-up command
@@ -187,7 +214,7 @@ pub fn cmd_custodian(args: &[String]) -> Result<ExitCode, BoxError> {
         ExpiredPendingPolicy::Defer
     };
 
-    let runtime = tokio_runtime()?;
+    let runtime = RoleRuntime(Some(tokio_runtime()?));
     runtime.block_on(async move {
         // Item 1: install the shared telemetry handle at role entry (the OTLP exporter is
         // built on this runtime). Item 2: run the leader-elected loop through it.
@@ -367,9 +394,10 @@ pub fn cmd_custodian(args: &[String]) -> Result<ExitCode, BoxError> {
         // A TIMEOUT (so a paused / partitioned peer fails transiently instead of hanging the
         // loop), and STARTS DEGRADED around any peer that is unreachable at startup — a
         // D-server killed before/during the day-one incident does not abort the role, it is
-        // repaired around (architecture §7.4 day-one step 4). id/failure-domain come from the
+        // repaired around (architecture §7.4 day-one step 4). Those peers come back in `absent`,
+        // and the run loop dials them again every pass (#562). id/failure-domain come from the
         // operator (matching each D-server's registered identity), never a fabricated index.
-        let configured = connect_fleet(
+        let (configured, absent) = connect_fleet(
             &GrpcDServerConnector,
             &endpoints,
             &ids,
@@ -379,8 +407,8 @@ pub fn cmd_custodian(args: &[String]) -> Result<ExitCode, BoxError> {
         )
         .await?;
         if configured.is_empty() {
-            // FAIL LOUD (iteration-7 MUST-FIX §6.5). Per-peer start-degraded (skip ONE down
-            // server, repair around it) is handled inside `connect_fleet`; but if EVERY
+            // FAIL LOUD (iteration-7 MUST-FIX §6.5). Per-peer start-degraded (start without ONE
+            // down server, repair around it) is handled inside `connect_fleet`; but if EVERY
             // configured D-server is unreachable at startup, a long-running deployable
             // custodian that returned `Ok(())` would exit 0 — the supervisor would not restart
             // it and the operator would see a clean vanish on a total fleet outage / a bad
@@ -390,16 +418,16 @@ pub fn cmd_custodian(args: &[String]) -> Result<ExitCode, BoxError> {
             // Before failing, exactly ONE multipart reaper pass, record-only, under the
             // leadership elected above (#625): it needs no fleet, and a deployment whose fleet is
             // down at every restart would otherwise never reap an abandoned upload. The role is
-            // not kept up for more: `connect_fleet` never re-dials, so it would sit on an empty
-            // fleet and vanish from the supervisor's view. Whatever the pass answers, the role
-            // then fails exactly as before; a pass fault (a redb store that is not there among
-            // them: none is created) is logged, never returned, so it cannot turn this panic into
-            // an ordinary error exit. The pass is the one the reaper one-shot runs, held to the
-            // same per-pass budgets, and on TiKV and FoundationDB each store call in it — the
-            // open included — to the adapter's own operation deadline. Like the one-shot it waits
-            // for no stop: the role fails right after it either way, so a Ctrl-C during it ends
-            // the process at once, and what the pass had committed stays for the next start's
-            // pass to go on from.
+            // not kept up for more: its loop would dial the servers again every pass, but a role up
+            // over an empty fleet hides the outage, or the bad `--endpoints`, from its supervisor.
+            // Whatever the pass answers, the role then fails exactly as before; a pass fault (a
+            // redb store that is not there among them: none is created) is logged, never
+            // returned, so it cannot turn this panic into an ordinary error exit. The pass is the
+            // one the reaper one-shot runs, held to the same per-pass budgets, and on TiKV and
+            // FoundationDB each store call in it — the open included — to the adapter's own
+            // operation deadline. Like the one-shot it waits for no stop: the role fails right after
+            // it either way, so a Ctrl-C during it ends the process at once, and what the pass had
+            // committed stays for the next start's pass to go on from.
             //
             // None under `--reconcile-after-restore`: that command runs one explicit pass over a
             // just-restored store with the writers stopped, and fences what the restore
@@ -436,9 +464,9 @@ pub fn cmd_custodian(args: &[String]) -> Result<ExitCode, BoxError> {
         // POST-RESTORE RECONCILIATION (#551) — an explicit one-shot, never a loop step.
         //
         // It REQUIRES THE WHOLE FLEET, and this is the difference between it and every other
-        // custodian pass. `connect_fleet` deliberately starts DEGRADED — it drops a D server
-        // that is unreachable at startup, so the repair loop reads *around* a down box rather
-        // than refusing to run. For this pass that behaviour is not merely unhelpful, it is
+        // custodian pass. `connect_fleet` deliberately starts DEGRADED — it leaves a D server
+        // that is unreachable at startup out of `configured`, so the repair loop reads *around* a
+        // down box rather than refusing to run. For this pass that is not merely unhelpful, it is
         // dangerous in both directions: a fragment on an unreachable server is invisible, so
         // its chunk looks short of fragments and could be reported **DANGLING — data lost**
         // when the bytes are sitting safe on a box that was merely rebooting; and the strays
@@ -501,10 +529,11 @@ pub fn cmd_custodian(args: &[String]) -> Result<ExitCode, BoxError> {
             &zone,
             &custodian,
             &configured,
+            absent,
             // The OPERATOR-configured fleet size (every `--endpoints` peer), NOT `configured.len()`
-            // — `connect_fleet` starts degraded and may have dropped a startup-unreachable peer, so
-            // `configured` can already be short. The GC pass gates on seeing the whole operator
-            // fleet (`run_reconstruction_until`), so it must be told what "whole" is (#554).
+            // — `connect_fleet` starts degraded around a startup-unreachable peer, so `configured`
+            // can already be short. The GC pass gates on seeing the whole operator fleet
+            // (`run_reconstruction_until`), so it must be told what "whole" is (#554).
             endpoints.len(),
             expired_pending,
             interval,
@@ -1102,8 +1131,10 @@ pub(super) async fn open_no_fleet_meta(
 /// `cmd_put` / `cmd_get`.
 ///
 /// `operator_fleet_size` is the operator-configured endpoint count (`--endpoints`), threaded
-/// down to the run loop so its GC pass can gate on seeing the WHOLE fleet — `configured` may be
-/// shorter after `connect_fleet`'s start-degraded drop, and only GC needs the difference (#554).
+/// down to the run loop so its GC pass can gate on seeing the WHOLE fleet — `configured` is
+/// shorter when `connect_fleet` started degraded, and only GC needs the difference (#554).
+/// `absent` is what makes up that difference: the D servers the run loop dials again every pass
+/// until each connects (#562).
 /// `expired_pending` is the operator's `--gc-expired-pending` decision, threaded to the same
 /// pass (see [`cmd_custodian`]'s flag parse for why it defaults to `Defer`).
 #[allow(clippy::too_many_arguments)]
@@ -1114,6 +1145,7 @@ pub async fn run_reconstruction_over_backend<Fut, Clock>(
     zone: &FencedZone,
     custodian: &Custodian,
     configured: &[ConfiguredDServer],
+    absent: Vec<AbsentDServer<'_>>,
     operator_fleet_size: usize,
     expired_pending: ExpiredPendingPolicy,
     interval: Duration,
@@ -1133,6 +1165,7 @@ where
                     custodian,
                     &meta,
                     configured,
+                    absent,
                     operator_fleet_size,
                     expired_pending,
                     interval,
@@ -1150,6 +1183,7 @@ where
                     custodian,
                     &meta,
                     configured,
+                    absent,
                     operator_fleet_size,
                     expired_pending,
                     interval,
@@ -1167,6 +1201,7 @@ where
                     custodian,
                     &meta,
                     configured,
+                    absent,
                     operator_fleet_size,
                     expired_pending,
                     interval,

@@ -526,10 +526,10 @@ async fn drive_deployed_loop_armed(meta: &MemMeta, servers: &[ConfiguredDServer]
 
 /// Drive the REAL production run loop with the operator-configured fleet size passed EXPLICITLY,
 /// so a test can make it LARGER than `servers.len()` — the startup-partial fleet the deployed role
-/// sees when `connect_fleet` dropped a peer that was unreachable at boot (`cli.rs`). This is the
-/// exact input path `cmd_custodian` produces: `run_reconstruction_over_backend` hands the loop the
-/// degraded `configured` slice plus `endpoints.len()` (the operator count). The loop's GC pass
-/// must gate on the operator count, never on `servers.len()` (#554 iteration-2 correction).
+/// sees when a peer was unreachable at boot. `run_reconstruction_over_backend` hands the loop that
+/// degraded `configured` slice plus `endpoints.len()` (the operator count), and the peers
+/// `connect_fleet` did not reach (#562). None are handed over here: the loop's GC pass must gate on
+/// the operator count alone, never on `servers.len()` (#554 iteration-2 correction).
 /// `expired_pending` is the operator's `--gc-expired-pending` decision, exactly as `cmd_custodian`
 /// threads it.
 async fn drive_deployed_loop_operator(
@@ -550,6 +550,7 @@ async fn drive_deployed_loop_operator(
             &custodian,
             meta,
             servers,
+            Vec::new(),
             operator_fleet_size,
             expired_pending,
             Duration::from_millis(10),
@@ -965,7 +966,7 @@ async fn deployed_role_reclaims_at_the_exact_grace_boundary() {
 #[tokio::test]
 async fn deployed_role_defers_gc_when_the_operator_fleet_is_startup_partial() {
     // The #554 ITERATION-2 correction. `connect_fleet` starts DEGRADED: a D-server unreachable at
-    // BOOT is silently dropped, so the `configured` slice the loop receives is already SHORTER than
+    // BOOT is not in the `configured` slice the loop receives, which is therefore SHORTER than
     // the operator-wired fleet — and `live_reconstruction_view(configured)` then returns an EMPTY
     // `unreachable`, because it only probes the servers that DID connect. Gating GC on
     // `unreachable.is_empty()` (iteration-2's gate) therefore PASSES on this partial fleet and the
@@ -1020,7 +1021,7 @@ async fn deployed_role_defers_gc_when_the_operator_fleet_is_startup_partial() {
     };
 
     // The operator wired THREE endpoints (servers 0,1,2). Server 2 — which holds fragment index 2 —
-    // was unreachable at STARTUP, so `connect_fleet` dropped it and the loop's `configured` holds
+    // was unreachable at STARTUP, so `connect_fleet` left it out and the loop's `configured` holds
     // only servers 0,1. Every connected server is reachable, so `unreachable.is_empty()` is TRUE:
     // iteration-2's gate would run GC over the partial fleet, reclaim fragments 0,1, retire the
     // chunk-wide pending entry, and strand server 2's fragment forever.
@@ -1455,6 +1456,7 @@ async fn drive_passes_at(
         &custodian,
         meta,
         servers,
+        Vec::new(),
         operator_fleet_size,
         ExpiredPendingPolicy::Defer,
         Duration::from_millis(1),
@@ -1551,7 +1553,7 @@ async fn deployed_retirement_leg_waits_for_the_whole_operator_fleet_and_keeps_co
     };
 
     // The operator wired SIX endpoints; server 5 — which holds fragment 5 of the untrusted chunk —
-    // was unreachable at startup, so `connect_fleet` dropped it and the loop holds five. Every one
+    // was unreachable at startup, so `connect_fleet` left it out and the loop holds five. Every one
     // of them is reachable, so nothing is `unreachable`: only the operator count says the fleet is
     // short.
     const OPERATOR_FLEET_SIZE: usize = 6;
@@ -2238,6 +2240,7 @@ async fn fleet_loop_polls_its_stop_before_its_first_pass() {
         &custodian,
         &meta,
         &servers,
+        Vec::new(),
         servers.len(),
         ExpiredPendingPolicy::Defer,
         Duration::from_millis(1),
@@ -2330,6 +2333,7 @@ async fn a_stop_ready_with_the_interval_timer_starts_no_further_pass() {
                     &custodian,
                     &meta,
                     &servers,
+                    Vec::new(),
                     servers.len(),
                     ExpiredPendingPolicy::Defer,
                     INTERVAL,
