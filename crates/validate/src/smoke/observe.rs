@@ -11,7 +11,8 @@
 //! arrived and are not the body's framing are one, on every verb alike: an answer no S3 server
 //! sends. Whether a PUT's source had ended when its answer came is the client's record of that
 //! moment, never a guess from how the answer's body ended. A request that got no response head
-//! is [`matrix::Answer::NoAnswer`], which the matrix never judges. An S3 error's
+//! is [`matrix::Answer::NoAnswer`], or [`matrix::Answer::UnusableReply`] when the endpoint
+//! answered with something the client cannot take as one; the matrix judges neither. An S3 error's
 //! document is reduced to its code with an empty body, the convention the matrix's own refusal
 //! checks read (`crates/validate/src/matrix.rs`, `refusal`): the client keeps the code and
 //! message of an `<Error>`, not its bytes.
@@ -98,9 +99,11 @@ pub(super) fn answered(result: Result<Answer, S3Error>) -> matrix::Answer {
 /// expired once the head had arrived carries a response too: the SDK's operation deadline
 /// covers the body it buffers for a PUT or a DELETE, so a server that sends a head and then
 /// stalls ends as [`S3Error::Timeout`], and the head it sent is still its answer
-/// ([`cut_after`]). Every other variant, and a deadline with no head recorded, is a call that
-/// got no head to judge (no connection, a deadline before the head, a request never sent), or
-/// the client's own source failing, which says nothing of the server.
+/// ([`cut_after`]). A reply the client could not take as a response
+/// ([`S3Error::UnusableReply`]) has no head either, and is told apart from no answer. Every other
+/// variant, and a deadline with no head recorded, is a call that got no head to judge (no
+/// connection, a deadline before the head, a request never sent), or the client's own source
+/// failing, which says nothing of the server.
 fn of_error(e: S3Error, seen: &Seen) -> matrix::Answer {
     let head = seen.head.as_ref();
     let at = |status: u16| {
@@ -120,6 +123,9 @@ fn of_error(e: S3Error, seen: &Seen) -> matrix::Answer {
             matrix::Answer::Response(at(status).with_body(body))
         }
         (deadline @ S3Error::Timeout { .. }, Some(head)) => cut_after(head, &deadline),
+        (reply @ S3Error::UnusableReply(_), _) => matrix::Answer::UnusableReply {
+            why: reply.to_string(),
+        },
         (other, _) => matrix::Answer::NoAnswer {
             why: other.to_string(),
         },

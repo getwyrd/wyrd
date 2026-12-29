@@ -41,7 +41,9 @@
 //!   arrived and are not framing. The same bodies cut by their connection with nothing wrong in
 //!   what arrived (half of the declared length, or closed before the first chunk) are
 //!   INCONCLUSIVE, never a FAIL. In both, that answer is the last request, and every object the
-//!   run PUT is on the gateway as sent and listed.
+//!   run PUT is on the gateway as sent and listed. So is a reply that is no HTTP response
+//!   (`NOT HTTP`), to a sweep listing, a bulk delete or the HEAD that follows one, and its reason
+//!   says that the endpoint answered and never that nothing did (#1105).
 //! * **(C)** the release: `Server: wyrd/0.0.0+git.<sha>` is used `(from Server header)`;
 //!   `--server-version` wins `(given)`; `wyrd/unknown`, `+git.unknown`, `+git.unknown.dirty`
 //!   or no `Server` header is INCONCLUSIVE naming `--server-version`, nothing written;
@@ -663,7 +665,8 @@ enum By {
 #[derive(Debug, Clone)]
 struct Exchange {
     request: Request,
-    /// The answer as written to the client: for a flood ([`Act::Flood`]), its head alone.
+    /// The answer as written to the client: for a flood ([`Act::Flood`]), its head alone; for
+    /// bytes that are no HTTP response ([`Act::NotHttp`]), none.
     reply: Option<Reply>,
     by: By,
     /// Whether the relay changed a byte of the gateway's body.
@@ -742,6 +745,9 @@ enum Act {
     Forward(Edit),
     /// Answer with exactly these bytes and close: the request never reaches the gateway.
     Answer(Vec<u8>),
+    /// Answer with these bytes, which are no HTTP response, and close: the request never reaches
+    /// the gateway, and its exchange holds no reply.
+    NotHttp(&'static [u8]),
     /// Answer with `head`, which must frame its body chunked, then `body` zero bytes in 64 KiB
     /// chunks, for as long as the client reads them, then the last chunk, and close: the
     /// request never reaches the gateway. Chunked, so the answer declares no length and what
@@ -877,8 +883,13 @@ async fn relay_one(
         record.len() - 1
     };
     let (mut flood, mut late) = (0, Duration::ZERO);
+    let mut http = true;
     let (bytes, by, flipped) = match act {
         Act::Answer(bytes) => (bytes, By::Relay, false),
+        Act::NotHttp(bytes) => {
+            http = false;
+            (bytes.to_vec(), By::Relay, false)
+        }
         Act::Flood { head, body } => {
             flood = body;
             (head, By::Relay, false)
@@ -903,7 +914,7 @@ async fn relay_one(
     {
         let mut record = record.lock().expect("relay lock");
         let exchange = &mut record[index];
-        exchange.reply = Some(parse_reply(&bytes, head_request));
+        exchange.reply = http.then(|| parse_reply(&bytes, head_request));
         exchange.by = by;
         exchange.flipped = flipped;
     }
@@ -2433,6 +2444,84 @@ async fn b_a_listing_that_never_ends_is_inconclusive_at_the_page_limit() {
     let last = *pages.last().expect("a listing page");
     assert_last(&record, last, case);
     assert_still_there_and_listed(&ran, &record, &gateway, &put_keys(&record, run_id), case).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b_a_reply_that_is_not_http_is_inconclusive_and_said_to_be_an_answer() {
+    // Garbage from a sweep listing, from a bulk delete the gateway never gets, and from the HEAD
+    // that follows a delete it did. No status arrived, so nothing is proved wrong; the reason is
+    // the parser's, and "no answer" would be false (#1105). RED before: "ListObjectsV2 not
+    // proved: no answer: no response from the endpoint: dispatch failure: …".
+    let legs: [(&str, Picks, &str); 3] = [
+        (
+            "smoke-b-not-http-listing",
+            |request| sweep_listing(request, Operation::ListObjectsV2),
+            "ListObjectsV2 not proved: ",
+        ),
+        (
+            "smoke-b-not-http-delete",
+            |request| request.operation() == Operation::DeleteObjects,
+            "DeleteObjects not proved: ",
+        ),
+        (
+            "smoke-b-not-http-follow-up",
+            |request| request.operation() == Operation::HeadObject,
+            "DeleteObjects not proved: the follow-up HEAD of ",
+        ),
+    ];
+    for (run_id, picked, names) in legs {
+        let case = format!("(B) {run_id}");
+        let follow_up = run_id.ends_with("follow-up");
+        let gateway = start_gateway(BUILD, run_id).await;
+        // The run sends HEADs from its first write on: only the one after a delete is picked.
+        let deleted = AtomicBool::new(false);
+        let policy: Policy = Arc::new(move |request: &Request| {
+            if request.operation() == Operation::DeleteObjects {
+                deleted.store(true, Ordering::SeqCst);
+            }
+            if picked(request) && (!follow_up || deleted.load(Ordering::SeqCst)) {
+                Act::NotHttp(b"NOT HTTP\r\n\r\n")
+            } else {
+                Act::Forward(Edit::None)
+            }
+        });
+        let relay = Relay::start(gateway.addr, policy).await;
+        let ran = smoke(&relay, run_id, &[], &[]).await;
+        ran.expect_code(EXIT_INCONCLUSIVE, &case);
+        let reason = ran
+            .stderr
+            .lines()
+            .find(|line| line.contains("smoke INCONCLUSIVE — "))
+            .unwrap_or_else(|| panic!("{case}: no outcome line:\n{}", ran.stderr));
+        assert!(
+            reason.contains(names) && reason.contains("the endpoint answered"),
+            "{case}: does not say that the endpoint answered: {reason}"
+        );
+        let both = ran.both().to_lowercase();
+        for denial in ["no answer", "no response"] {
+            assert!(!both.contains(denial), "{case}: says {denial:?}:\n{both}");
+        }
+        let record = relay.exchanges();
+        let garbage = position(&record, "request answered with garbage", |e| {
+            e.by == By::Relay
+        });
+        assert_last(&record, garbage, &case);
+        // The bulk delete's keys, or, with none sent, every key the run PUT: the single DELETE
+        // before the bulk one took its key, and was proved to.
+        let bulk = record
+            .iter()
+            .find(|e| e.request.operation() == Operation::DeleteObjects);
+        let kept = bulk.map_or_else(|| put_keys(&record, run_id), |e| e.request.delete_keys());
+        assert!(!kept.is_empty(), "{case}: no key to check");
+        if follow_up {
+            // Deleted and not proved to be: still listed.
+            for key in &kept {
+                assert_left_in_place(&ran, key);
+            }
+        } else {
+            assert_still_there_and_listed(&ran, &record, &gateway, &kept, &case).await;
+        }
+    }
 }
 
 // --- (C) the version source ----------------------------------------------------------------

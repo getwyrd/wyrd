@@ -27,6 +27,15 @@
 //! by then sent a whole response and the client has read it; what it sends later belongs to
 //! no response the client reads, and the connection is closed under it.
 //!
+//! A request that hyper gives no response to is told apart by what the endpoint sent
+//! ([`reply_fault`]; invariant: "no response" is said only when no whole response head arrived
+//! and nothing that did arrive was refused). A reply hyper's parser refuses is a [`ReplyFault`]
+//! with the parser's own reason. hyper can also give up before it has looked at a reply that is
+//! already here: it stops when a write fails, as one does when an endpoint answers and hangs up
+//! with the request unread, and it takes bytes that come before the request for an error. So the
+//! connection is taken back then too, what had arrived is read off it, and hyper's parser is
+//! asked what that is ([`parsed`]).
+//!
 //! The cost: no connection is reused. A connection that held bytes past a response cannot
 //! carry another request, and one that did not cannot be told apart from one whose extra
 //! bytes are still in flight, so each request has a fresh connection and the client closes
@@ -35,6 +44,7 @@
 use std::fmt;
 use std::future::{poll_fn, Future};
 use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, WouldBlock};
+use std::io::Read as _;
 use std::pin::Pin;
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
@@ -51,15 +61,24 @@ use http_body::Frame;
 use hyper::body::Incoming;
 use hyper::client::conn::http1::{self, Connection, Parts};
 use hyper::header::{HeaderValue, HOST};
-use hyper::Uri;
+use hyper::{Method, Request, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use super::body::error_chain;
+use super::error::ReplyFault;
+
 /// A connection's transport: a plain TCP socket (TLS is terminated in front of the gateway,
 /// proposal 0017 §10).
 type Io = TokioIo<TcpStream>;
+
+/// The most of a refused reply the client reads off the socket for hyper's parser
+/// ([`received`]): past the 417,792 bytes hyper holds of a head before it refuses it as too
+/// large (`hyper` 1.13.1 `proto/h1/io.rs:23`), so the parser never sees a head cut here.
+const REPLY_LIMIT: u64 = 512 * 1024;
 
 /// The client's [`HttpClient`]: one connection per request (module docs).
 #[derive(Debug, Clone, Copy, Default)]
@@ -118,6 +137,16 @@ async fn exchange(
     *request.uri_mut() = uri
         .path_and_query()
         .map_or_else(Uri::default, |target| Uri::from(target.clone()));
+    converse(request, stream).await
+}
+
+/// Send `request`, complete but for its connection, over `stream`, and hand back its response
+/// ([`exchange`]), or why there is none: a [`ReplyFault`] when the endpoint had answered.
+async fn converse(
+    request: Request<SdkBody>,
+    stream: TcpStream,
+) -> Result<HttpResponse, ConnectorError> {
+    let method = request.method().clone();
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|e| ConnectorError::io(e.into()))?;
@@ -128,13 +157,16 @@ async fn exchange(
         stop: Some(stop),
         handle: tokio::spawn(drive(connection, stopped)),
     };
-    let response = sender.send_request(request).await.map_err(|e| {
-        if e.is_user() {
-            ConnectorError::user(e.into())
-        } else {
-            ConnectorError::io(e.into())
+    let response = match sender.send_request(request).await {
+        Ok(response) => response,
+        Err(e) if e.is_user() => return Err(ConnectorError::user(e.into())),
+        Err(e) => {
+            return Err(match reply_fault(&e, task, method).await {
+                Some(fault) => ConnectorError::other(fault.into(), None),
+                None => ConnectorError::io(e.into()),
+            })
         }
-    })?;
+    };
     // `sender` drops with this function: the connection carries no second request. hyper
     // notices only once the response is over (its dispatcher polls for a next request only
     // when idle), so this cannot cut the response or a request body still being written.
@@ -181,8 +213,70 @@ async fn connect_to(
     Ok(stream)
 }
 
-/// Run `connection` until its response's reader asks what it held past the response's end
-/// (or drops the question), then take the connection back from hyper and count what it held.
+/// What the endpoint had answered to a `method` request hyper ended with `e` and no response,
+/// or `None` when it had answered nothing the client can speak of: no byte, part of a head, or
+/// only interim (1xx) heads.
+///
+/// hyper's parser refused what it read, or never got to it: hyper reads before it writes, and
+/// gives up on the first write that fails, with whatever arrived in between unread; and on a
+/// connection that has bytes before its request is written, it cancels the request
+/// (`hyper` 1.13.1 `proto/h1/dispatch.rs`, `poll_loop`; `proto/h1/conn.rs`,
+/// `require_empty_read`). For those the bytes are taken off the connection and parsed here. A
+/// write fails so only once the connection is over, and an endpoint's bytes reach the client
+/// before its reset does, so nothing more is waited for.
+async fn reply_fault(e: &hyper::Error, task: ConnectionTask, method: Method) -> Option<ReplyFault> {
+    if e.is_parse() {
+        return Some(ReplyFault::Unparsable {
+            why: error_chain(e),
+        });
+    }
+    match parsed(method, &task.received().await).await {
+        // hyper cancels only a request it has written nothing of.
+        Ok(status) if e.is_canceled() => Some(ReplyFault::BeforeRequest {
+            status: status.as_u16(),
+        }),
+        Ok(status) => Some(ReplyFault::RequestCut {
+            status: status.as_u16(),
+            why: error_chain(e),
+        }),
+        Err(refused) if refused.is_parse() => Some(ReplyFault::Unparsable {
+            why: error_chain(&refused),
+        }),
+        Err(_) => None,
+    }
+}
+
+/// What hyper's HTTP parser, which it gives no other way to call, makes of `reply` as the
+/// whole of what an endpoint sent in answer to a `method` request: the status of the response
+/// it is or starts with, or hyper's error. hyper is given a connection in memory whose other
+/// end takes the request, sends `reply` and closes, so nothing here waits on an endpoint.
+async fn parsed(method: Method, reply: &[u8]) -> Result<StatusCode, hyper::Error> {
+    // Room for the request below, which hyper writes at once.
+    let (client, mut endpoint) = tokio::io::duplex(1024);
+    let (mut sender, connection) = http1::handshake(TokioIo::new(client)).await?;
+    let mut request = Request::new(SdkBody::empty());
+    *request.method_mut() = method;
+    let answer = async move {
+        // Not before the request: hyper would refuse the reply for that alone.
+        let _ = endpoint.read_u8().await;
+        // Fails once hyper has seen enough and closed its end.
+        let _ = endpoint.write_all(reply).await;
+    };
+    // The sender and the response's body are dropped with this, which is what ends `connection`.
+    let status = async move {
+        sender
+            .send_request(request)
+            .await
+            .map(|response| response.status())
+    };
+    let (status, _, ()) = tokio::join!(status, connection, answer);
+    status
+}
+
+/// Run `connection` until it is asked for back (or the question is dropped), then take it back
+/// from hyper: the bytes hyper read and did not process, and the socket. Asked by a response's
+/// reader at the response's end ([`WholeResponse`]), or for a request that got no response
+/// ([`ConnectionTask::received`]).
 ///
 /// The connection's own outcome is not looked at: hyper reports a failure to the request
 /// through its response future and to the response through its body. hyper fails an idle
@@ -191,18 +285,18 @@ async fn connect_to(
 async fn drive(
     mut connection: Connection<Io, SdkBody>,
     mut stopped: oneshot::Receiver<()>,
-) -> Result<u64, String> {
+) -> (Bytes, Io) {
     let mut finished = false;
     poll_fn(|cx| {
         if !finished {
             finished = connection.poll_without_shutdown(cx).is_ready();
         }
-        // Asked, or the question dropped: either way the response is over.
+        // Asked, or the question dropped: either way hyper is done with the connection.
         Pin::new(&mut stopped).poll(cx).map(drop)
     })
     .await;
     let Parts { io, read_buf, .. } = connection.into_parts();
-    unread(&read_buf, io)
+    (read_buf, io)
 }
 
 /// The bytes a connection holds that hyper never processed: those in its read buffer,
@@ -224,11 +318,40 @@ fn unread(read_buf: &[u8], io: Io) -> Result<u64, String> {
     Ok(read_buf.len() as u64 + pending)
 }
 
-/// A connection's task and the question its response's reader asks it.
+/// Every byte a connection that gave no response holds: those in hyper's read buffer,
+/// `read_buf`, then those that have reached the socket, up to [`REPLY_LIMIT`]. The socket is
+/// read without waiting, and closed when this returns. One that cannot be read shows nothing
+/// that arrived, and the request's own failure is what is reported.
+fn received(read_buf: &[u8], io: Io) -> Vec<u8> {
+    let mut bytes = read_buf.to_vec();
+    if let Ok(socket) = io.into_inner().into_std() {
+        // Non-blocking, as tokio left it: it ends where the endpoint closed, or fails where
+        // nothing more is waiting or the connection was reset. What was read by then is kept.
+        let _ = socket.take(REPLY_LIMIT).read_to_end(&mut bytes);
+    }
+    bytes
+}
+
+/// A connection's task, and the question that asks it for the connection.
 struct ConnectionTask {
     stop: Option<oneshot::Sender<()>>,
-    /// What the connection held past the response's end.
-    handle: JoinHandle<Result<u64, String>>,
+    /// The connection taken back from hyper ([`drive`]).
+    handle: JoinHandle<(Bytes, Io)>,
+}
+
+impl ConnectionTask {
+    /// Ask for the connection of a request that got no response, and read what it holds
+    /// ([`received`]). The wait is not on the endpoint: the task answers on its next poll.
+    async fn received(mut self) -> Vec<u8> {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        match (&mut self.handle).await {
+            Ok((read_buf, io)) => received(&read_buf, io),
+            // It does not panic, so only a runtime shutting down ends it so, and this with it.
+            Err(_) => Vec::new(),
+        }
+    }
 }
 
 impl Drop for ConnectionTask {
@@ -336,9 +459,11 @@ impl http_body::Body for WholeResponse {
                         }
                     }
                     this.state = match ready!(Pin::new(&mut task.handle).poll(cx)) {
-                        Ok(Ok(0)) => State::Ended,
-                        Ok(Ok(after)) => State::Overran(Overrun { after }),
-                        Ok(Err(detail)) => State::Lost(detail),
+                        Ok((read_buf, io)) => match unread(&read_buf, io) {
+                            Ok(0) => State::Ended,
+                            Ok(after) => State::Overran(Overrun { after }),
+                            Err(detail) => State::Lost(detail),
+                        },
                         Err(e) => State::Lost(format!(
                             "the connection's task ended before it counted what followed the \
                              response: {e}"
@@ -362,6 +487,10 @@ mod tests {
     //!
     //! And [`exchange`]'s response body frame by frame, which the client's public calls do not
     //! show: that a trailer section is never among them.
+    //!
+    //! And [`converse`] with an endpoint that spoke before the request was written, which through
+    //! the client is a race. Every other reply fault is staged through the client, in
+    //! `tests/s3_client_refused_reply.rs`.
 
     use http_body::Body as _;
     use hyper::header::HeaderMap;
@@ -461,6 +590,140 @@ mod tests {
         let client = TcpStream::connect(addr).await.expect("connect");
         let (peer, _) = listener.accept().await.expect("accept");
         (client, peer)
+    }
+
+    /// Why [`converse`] gives no response to a `GET` on a connection where `early` had arrived,
+    /// and the endpoint had closed its end if `closed`, before any of the request was written:
+    /// the fault it names, or `None` for a failure that names none.
+    async fn fault_of(early: &[u8], closed: bool) -> Option<ReplyFault> {
+        let (client, mut peer) = pair().await;
+        peer.write_all(early).await.expect("write");
+        let open = (!closed).then_some(peer);
+        // Seen by the runtime, so hyper's first read finds it, before its first write.
+        client.readable().await.expect("readable");
+        let mut request = Request::new(SdkBody::empty());
+        *request.uri_mut() = Uri::from_static("/bucket/key");
+        let failed = tokio::time::timeout(Duration::from_secs(10), converse(request, client))
+            .await
+            .expect("bounded")
+            .expect_err("no response");
+        drop(open);
+        crate::s3::source_of::<ReplyFault>(&failed).cloned()
+    }
+
+    #[tokio::test]
+    async fn what_an_endpoint_said_before_the_request_is_told_from_silence() {
+        const WHOLE: &[u8] = b"HTTP/1.1 503 Slow Down\r\ncontent-length: 4\r\n\r\nbody";
+        // A banner of another protocol: hyper's parser has never seen it, and its reason is given.
+        let Some(ReplyFault::Unparsable { why }) =
+            fault_of(b"SSH-2.0-OpenSSH_9.6\r\n", false).await
+        else {
+            panic!("a banner is a reply that is not HTTP");
+        };
+        assert!(why.contains("version"), "the parser's own reason: {why}");
+        // A whole HTTP response: read as one, and not as an answer to the request.
+        for closed in [false, true] {
+            assert_eq!(
+                fault_of(WHOLE, closed).await,
+                Some(ReplyFault::BeforeRequest { status: 503 }),
+                "closed: {closed}"
+            );
+        }
+        // The same with a head longer than hyper reads at once, the rest still on the socket.
+        let long = [
+            b"HTTP/1.1 503 Slow Down\r\nx-pad: ".as_slice(),
+            &[b'x'; 32 * 1024],
+            b"\r\ncontent-length: 0\r\n\r\n",
+        ]
+        .concat();
+        let fault = fault_of(&long, true).await.expect("a whole head");
+        assert_eq!(fault, ReplyFault::BeforeRequest { status: 503 });
+        assert_eq!(
+            fault.to_string(),
+            "the endpoint answered HTTP 503 before the client had sent any of its request"
+        );
+        // Part of a head, an interim head alone, and nothing at all: no response.
+        for early in [
+            &WHOLE[..20],
+            b"HTTP/1.1 100 Continue\r\n\r\n".as_slice(),
+            b"",
+        ] {
+            assert_eq!(fault_of(early, true).await, None, "{early:?}");
+        }
+    }
+
+    /// A request body whose first read fails.
+    struct FailingBody;
+
+    impl http_body::Body for FailingBody {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
+            Poll::Ready(Some(Err(std::io::Error::other("the source failed"))))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_body_that_fails_is_the_caller_s_error_and_not_the_connection_s() {
+        let (client, _peer) = pair().await;
+        let mut request = Request::new(SdkBody::from_body_1_x(FailingBody));
+        *request.method_mut() = Method::PUT;
+        let failed = tokio::time::timeout(Duration::from_secs(10), converse(request, client))
+            .await
+            .expect("bounded")
+            .expect_err("no response");
+        assert!(failed.is_user(), "{failed:?}");
+    }
+
+    #[tokio::test]
+    async fn a_reply_is_parsed_to_its_status_however_long_it_is() {
+        // Larger than the in-memory connection holds at once, with a body nobody reads.
+        let mut long = b"HTTP/1.1 200 OK\r\ncontent-length: 100000\r\n\r\n".to_vec();
+        long.extend_from_slice(&[b'x'; 100_000]);
+        let bounded = |method, reply| {
+            tokio::time::timeout(Duration::from_secs(10), async move {
+                parsed(method, reply).await
+            })
+        };
+        let status = bounded(Method::GET, long.as_slice())
+            .await
+            .expect("bounded");
+        assert_eq!(status.expect("a response"), StatusCode::OK);
+        // A length that is not one is refused for a GET, and marks nothing for a HEAD, so the
+        // method asked decides, as it does on the wire.
+        const BAD_LENGTH: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: five\r\n\r\n";
+        let get = bounded(Method::GET, BAD_LENGTH).await.expect("bounded");
+        assert!(get.expect_err("refused").is_parse());
+        let head = bounded(Method::HEAD, BAD_LENGTH).await.expect("bounded");
+        assert_eq!(head.expect("a response"), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn the_bytes_of_a_failed_connection_are_read_in_order_up_to_the_limit() {
+        let (client, mut peer) = pair().await;
+        peer.write_all(b" and the socket").await.expect("write");
+        client.readable().await.expect("readable");
+        assert_eq!(
+            received(b"hyper's buffer", TokioIo::new(client)),
+            b"hyper's buffer and the socket"
+        );
+        // An endpoint that sends without end is read no further than the limit.
+        let (client, mut peer) = pair().await;
+        let flood = tokio::spawn(async move {
+            let piece = [b'x'; 64 * 1024];
+            while peer.write_all(&piece).await.is_ok() {}
+        });
+        client.readable().await.expect("readable");
+        let read = received(b"", TokioIo::new(client));
+        assert!(!read.is_empty() && read.len() as u64 <= REPLY_LIMIT);
+        tokio::time::timeout(Duration::from_secs(10), flood)
+            .await
+            .expect("the connection was closed")
+            .expect("the flood ended");
     }
 
     #[tokio::test]

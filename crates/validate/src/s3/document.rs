@@ -48,9 +48,9 @@ pub struct ListEntry {
 /// reported whole or not at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListingError {
-    /// Page `page` (the first is 1) holds no listing page: no answer, an answer other than a
-    /// 2xx, or a 2xx whose body failed or is not one whole listing page the client can
-    /// continue from.
+    /// Page `page` (the first is 1) holds no listing page: no answer, a reply that is not a
+    /// response, an answer other than a 2xx, or a 2xx whose body failed or is not one whole
+    /// listing page the client can continue from.
     Page { page: usize, cause: NoResult },
     /// The listing was still truncated after `pages` pages ([`MAX_LISTING_PAGES`]).
     TooManyPages { pages: usize },

@@ -583,8 +583,8 @@ enum ProbeBucket {
     /// 2xx other than `200`, or a `200` whose body is not one listing page, ill-framed included,
     /// and not merely cut short. It says nothing of whether the bucket exists.
     Protocol(String),
-    /// Anything else: no answer, or an answer that neither lists nor refuses the name as one
-    /// with no bucket. A bucket by that name may exist.
+    /// Anything else: no answer, a reply that is no response, or an answer that neither lists nor
+    /// refuses the name as one with no bucket. A bucket by that name may exist.
     Unproved(String),
 }
 
@@ -603,7 +603,8 @@ fn probe_bucket_check(
         }
         Err(NoResult::NoAnswer(e)) => {
             return ProbeBucket::Unproved(format!(
-                "a listing of the probe bucket {probe:?} got no answer ({e})"
+                "a listing of the probe bucket {probe:?} got {} ({e})",
+                e.got()
             ))
         }
     };
@@ -1081,9 +1082,9 @@ impl<E: Endpoint> Smoke<E> {
     /// the run's one absence check ([`absence`]), then a GET of it ([`Smoke::read_gone`]).
     /// Proved, the key is forgotten. A fatal fact is the run's own, on `operation`: a 2xx means
     /// something wrote the key although its probe was refused (`oracle`), and a wrong status or
-    /// a body is `protocol`, the class a delete's follow-up gets for the same answer. No answer,
-    /// or a cut before any byte, proves nothing either way. Either of those stops the run there,
-    /// and the key stays recorded.
+    /// a body is `protocol`, the class a delete's follow-up gets for the same answer. No answer, a
+    /// reply that is no response, or a cut before any byte, proves nothing either way. Either of
+    /// those stops the run there, and the key stays recorded.
     async fn probe_key_absent(&mut self, operation: Operation, key: &str) -> Step {
         let answer = self.endpoint().head(key).await;
         let mut found = absence(key, &answer);
@@ -1148,7 +1149,7 @@ impl<E: Endpoint> Smoke<E> {
 
     /// A delete of `keys` that has answered, as the exercise `delete` makes of its follow-ups.
     /// Its own answer is judged first, with no follow-up: if that already ends the run (a fatal
-    /// fact, or no answer at all), no `HEAD` is sent. Otherwise one `HEAD` of each key, in
+    /// fact, or no response at all), no `HEAD` is sent. Otherwise one `HEAD` of each key, in
     /// order, each sent only after the one before proved its key absent: its `HEAD` by
     /// [`absence`], then a GET of it by [`read_absence`], which together alone forget a key;
     /// then the delete is judged with every follow-up sent. A GET that does not prove its key
@@ -1200,12 +1201,12 @@ impl<E: Endpoint> Smoke<E> {
     }
 
     /// Whether a delete's own answer, judged with no follow-up yet, already ends the run: a
-    /// fatal fact, or no answer. The missing follow-ups only leave the row unproved, so those two
-    /// are what the answer itself shows.
+    /// fatal fact, no answer, or a reply that is no response. The missing follow-ups only leave
+    /// the row unproved, so those three are what the answer itself shows.
     fn ends_the_run(&self, delete: &Exercise) -> bool {
         matches!(
             self.result_of(delete),
-            RowResult::Fatal { .. } | RowResult::NoAnswer { .. }
+            RowResult::Fatal { .. } | RowResult::NoAnswer { .. } | RowResult::UnusableReply { .. }
         )
     }
 
@@ -1221,9 +1222,10 @@ impl<E: Endpoint> Smoke<E> {
                 true
             }
             RowResult::NotChecked { .. } => true,
-            RowResult::Fatal { .. } | RowResult::NoAnswer { .. } | RowResult::Unsettled { .. } => {
-                false
-            }
+            RowResult::Fatal { .. }
+            | RowResult::NoAnswer { .. }
+            | RowResult::UnusableReply { .. }
+            | RowResult::Unsettled { .. } => false,
         };
         if goes_on {
             self.witnesses.entry(operation).or_insert(exercise);
@@ -1286,7 +1288,8 @@ enum Absence {
     /// A fact that proves the answer wrong: a 2xx is `oracle` (the key exists), any other
     /// status but `404`, or a body after the head, is `protocol`.
     Fatal(matrix::FailureClass, String),
-    /// Nothing either way: no answer, or a `404` cut off before any of its body arrived.
+    /// Nothing either way: no answer, a reply that is no response, or a `404` cut off before any
+    /// of its body arrived.
     Unproved(String),
 }
 
@@ -1304,6 +1307,9 @@ fn absence(key: &str, answer: &matrix::Answer) -> Absence {
     let response = match answer {
         matrix::Answer::NoAnswer { why } => {
             return Absence::Unproved(format!("the HEAD of {key:?} got no answer ({why})"))
+        }
+        matrix::Answer::UnusableReply { why } => {
+            return Absence::Unproved(format!("the HEAD of {key:?} got an unusable reply ({why})"))
         }
         matrix::Answer::Response(response) => response,
     };
@@ -1341,11 +1347,15 @@ fn absence(key: &str, answer: &matrix::Answer) -> Absence {
 /// Whether a GET of `key`, sent after a `HEAD` of it answered `404` with no body, proves the key
 /// gone too: `404` with S3's `NoSuchKey` `<Error>`, read whole. A 2xx serves a key the `HEAD`
 /// called gone (`oracle`); another status, another code, or a body that is not one `<Error>`
-/// is `protocol`. No answer, or a `404` cut before its body ended, proves nothing either way.
+/// is `protocol`. No answer, a reply that is no response, or a `404` cut before its body ended,
+/// proves nothing either way.
 fn read_absence(key: &str, answer: &matrix::Answer) -> Absence {
     let response = match answer {
         matrix::Answer::NoAnswer { why } => {
             return Absence::Unproved(format!("the GET of {key:?} got no answer ({why})"))
+        }
+        matrix::Answer::UnusableReply { why } => {
+            return Absence::Unproved(format!("the GET of {key:?} got an unusable reply ({why})"))
         }
         matrix::Answer::Response(response) => response,
     };
@@ -1588,7 +1598,7 @@ fn unproved(why: &Unproved) -> String {
     match why {
         Unproved::NotExercised => "not exercised".to_owned(),
         Unproved::NoAnswer { why } => format!("no answer: {why}"),
-        Unproved::Unsettled { why } => why.clone(),
+        Unproved::UnusableReply { why } | Unproved::Unsettled { why } => why.clone(),
         Unproved::Undeclared => "exercised, but the profile declares no row for it".to_owned(),
     }
 }
