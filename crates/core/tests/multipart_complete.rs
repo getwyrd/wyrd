@@ -4113,20 +4113,41 @@ async fn a_flip_that_loses_its_fence_to_another_writer_is_answered_from_the_new_
 
 // ──────────────────── a damaged part or target behind the fence ────────────────────
 
-/// The session's target name bound to [`PUT_INODE`], whose record is at the last version, which
-/// has no successor: no flip onto it can be built ([`PublicationError::VersionOverflow`]).
-fn bound_at_last_version() -> WriteBatch {
-    let last = InodeRecord {
-        version: u64::MAX,
-        state: metadata::InodeState::Committed,
-        ..InodeRecord::default()
-    };
+/// The session's target name bound to [`PUT_INODE`], whose record is `inode`.
+fn bound_to(inode: &InodeRecord) -> WriteBatch {
     WriteBatch::new()
         .put(
             metadata::dirent_key(ROOT, "photos/object-1"),
             metadata::encode(&DirentRecord { inode: PUT_INODE }),
         )
-        .put(metadata::inode_key(PUT_INODE), metadata::encode(&last))
+        .put(metadata::inode_key(PUT_INODE), metadata::encode(inode))
+}
+
+/// A target at the last version, which has no successor: no flip onto it can be built
+/// ([`PublicationError::VersionOverflow`]).
+fn bound_at_last_version() -> WriteBatch {
+    bound_to(&InodeRecord {
+        version: u64::MAX,
+        state: metadata::InodeState::Committed,
+        ..InodeRecord::default()
+    })
+}
+
+/// A target of one chunk whose scheme has no data shard, its placement as long as that scheme asks:
+/// no obligation naming it decodes ([`RecordError::ChunkSchemeUnsupported`]).
+fn bound_to_unsupported_scheme() -> WriteBatch {
+    let chunk = ChunkRef {
+        id: 1,
+        scheme: EcScheme::ReedSolomon { k: 0, m: 1 },
+        len: 1,
+        placement: vec![0],
+    };
+    bound_to(&InodeRecord {
+        size: chunk.len,
+        chunk_map: vec![chunk].into(),
+        state: metadata::InodeState::Committed,
+        ..InodeRecord::default()
+    })
 }
 
 /// **A damaged part or target behind the fence stops, after one release.** In each case the list
@@ -4137,7 +4158,9 @@ fn bound_at_last_version() -> WriteBatch {
 ///   just before the fence commits ([`Stop::PartDisagrees`]): the pair is written in one batch,
 ///   so this is damage;
 /// * the target's dirent names an inode that has no record ([`Stop::Target`]);
-/// * the target's inode is at the last version, which has no successor ([`Stop::Publication`]).
+/// * the target's inode is at the last version, which has no successor ([`Stop::Publication`]);
+/// * the target's inode names a chunk of a scheme the coder does not support, so no obligation
+///   retiring it is a record the drain can read ([`Stop::Record`], that record's own fault).
 ///
 /// No flip is sent. The fence is released (`Open@2`, the attempt given back) and the stopped error
 /// says so, with that cause.
@@ -4187,10 +4210,33 @@ async fn a_damaged_part_or_target_behind_the_fence_stops_after_one_release() {
             metadata::dirent_key(ROOT, "photos/object-1"),
             metadata::encode(&DirentRecord { inode: 777 }),
         );
-        for (label, plant) in [
-            ("dangling", dangling),
-            ("at the last version", bound_at_last_version()),
-        ] {
+        type Says = fn(&Stop) -> bool;
+        let cases: [(&str, WriteBatch, Says); 3] = [
+            (
+                "dangling",
+                dangling,
+                |cause| matches!(cause, Stop::Target(torn) if torn.to_string().contains("777")),
+            ),
+            ("at the last version", bound_at_last_version(), |cause| {
+                matches!(
+                    cause,
+                    Stop::Publication(PublicationError::VersionOverflow { inode: PUT_INODE })
+                )
+            }),
+            (
+                "of an unsupported scheme",
+                bound_to_unsupported_scheme(),
+                |cause| {
+                    let fault = RecordError::ChunkSchemeUnsupported {
+                        chunk_id: 1,
+                        k: 0,
+                        m: 1,
+                    };
+                    matches!(cause, Stop::Record(found) if *found == fault)
+                },
+            ),
+        ];
+        for (label, plant, says) in cases {
             let rig = rig().await;
             assert_eq!(rig.up.object, "photos/object-1");
             let digests = stage_all(&rig, &[(1, body(100, 1))]).await;
@@ -4201,26 +4247,7 @@ async fn a_damaged_part_or_target_behind_the_fence_stops_after_one_release() {
 
             let (_, stopped) = stopped_error(as_fence(outcome), &rig.up.id);
             assert_eq!(stopped.fence, FenceState::Released { epoch: 1 }, "{label}");
-            if label == "dangling" {
-                assert!(
-                    matches!(
-                        &stopped.cause,
-                        Stop::Target(torn) if torn.to_string().contains("777")
-                    ),
-                    "{label}: {:?}",
-                    stopped.cause
-                );
-            } else {
-                assert!(
-                    matches!(
-                        stopped.cause,
-                        Stop::Publication(PublicationError::VersionOverflow { inode })
-                            if inode == PUT_INODE
-                    ),
-                    "{label}: {:?}",
-                    stopped.cause
-                );
-            }
+            assert!(says(&stopped.cause), "{label}: {:?}", stopped.cause);
             let commits = rig.up.store.take_commits();
             assert_eq!(
                 commits.len(),

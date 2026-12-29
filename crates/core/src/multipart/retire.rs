@@ -274,12 +274,13 @@ struct RetireGenerationWire {
     segments: Option<SegmentGroup>,
 }
 
-/// Which of the two reclamation sources a retired generation's bytes are named by — the
-/// **committed map this obligation mirrors**, and therefore a two-arm choice rather than a pair:
-/// [`crate::metadata::ChunkMap`] is `Flat(Vec<ChunkRef>) | Segmented(SegmentedMap)`
-/// (`metadata.rs:1002-1021`), and a [`crate::metadata::SegmentedMap`] carries **no** inline
-/// chunks — its chunks live in the `seg:` records its group names. A generation was published
-/// under one of those two shapes, so exactly one of them names its bytes.
+/// Which of the two reclamation sources a retired generation's bytes are named by: its chunks,
+/// here in the obligation, or a segment group whose `seg:` records hold them. The arms are those of
+/// the committed map ([`crate::metadata::ChunkMap`] is `Flat(Vec<ChunkRef>)` or
+/// `Segmented(SegmentedMap)`), and a generation is normally owed by the arm it was published
+/// under. The one exception is a flat generation whose chunk list is too long for one obligation:
+/// it is owed by a segment group its root never named (#1180). Whichever arm it is, that one names
+/// every chunk of the generation, so there is never a second.
 ///
 /// Making that a type rather than a rule over two optional fields is ADR-0045's
 /// parse-don't-validate over this child's category: a generation owing both, or neither, is
@@ -302,12 +303,16 @@ pub enum RetiredMap {
     /// bounded range and orphan-marks each record's *current* `ChunkRef.placement`, so a fragment
     /// a reconstruction or rebalance repoint moved before the supersede won its inode CAS is
     /// marked at the position it actually occupies (`0016:2417-2425`).
+    ///
+    /// Also a **flat** generation whose chunk list is too long for the arm above: the batch that
+    /// removes its root writes the list out as `seg:` records under a group of the generation's
+    /// own, which this names (`crate::metadata`'s `owed_generation`, #1180).
     Segmented(SegmentGroup),
 }
 
 /// A **superseded or deleted object generation** whose bytes a `retire:bytes:` obligation owes
 /// (`0016:355`, `:668`, `:2416-2425`): the `(inode, version)` pair exactly one publication
-/// produced, and the one [`RetiredMap`] that named its bytes.
+/// produced, and the one [`RetiredMap`] that names its bytes.
 ///
 /// # Exactly one source, and why `0016` looks like it says otherwise
 ///
@@ -315,14 +320,15 @@ pub enum RetiredMap {
 /// `{inode, version, chunks?, segments}` at `:2417`. Those are the **two cases**, not a union:
 /// a flat generation retires by its copied `chunks` (`:355`, the supersede of a flat root) and a
 /// segmented one by its `segments` group, re-read at drain time (`:2417`, the supersede of a
-/// segmented root). The obligation mirrors the committed map it retires, and that map is the
-/// two-arm [`crate::metadata::ChunkMap`] (`metadata.rs:1014`) — there is no published shape with
-/// both — so **both present is a decode error**
-/// ([`RecordError::RetireGenerationBothSources`]) and neither present is an obligation owing
-/// nothing ([`RecordError::RetireObligationOwesNothing`]). Settled for this record format by the
-/// human on 2026-09-11 after the two spellings above had been read as a union; the erratum
-/// against `0016`'s `:355` row rides the PR description, and this module does not edit the
-/// proposal.
+/// segmented root). A flat one whose chunk list is too long for one obligation retires by a
+/// `segments` group too, one its root never named ([`RetiredMap`], #1180): the group's records
+/// then hold the list **instead of** the obligation, never beside it. In every case the one source
+/// names every chunk of the generation and no writer installs a second, so **both present is a
+/// decode error** ([`RecordError::RetireGenerationBothSources`]) and neither present is an
+/// obligation owing nothing ([`RecordError::RetireObligationOwesNothing`]). Settled for this
+/// record format by the human on 2026-09-11 after the two spellings above had been read as a
+/// union; the erratum against `0016`'s `:355` row rides the PR description, and this module does
+/// not edit the proposal.
 ///
 /// A shape no writer can install is not a shape the record should be able to hold: accepting it
 /// would leave the first drain (#656–#659) to invent a meaning for a value the protocol never
@@ -591,10 +597,11 @@ impl RetireComponent {
 /// # Its room is reserved
 ///
 /// The widest cursor decode accepts encodes to [`RETIRE_CURSOR_MAX_BYTES`], and every obligation
-/// is installed within [`RETIRE_VALUE_CEILING`], [`MAX_VALUE_BYTES`] less that room, so the drain
-/// can always write the cursor back without crossing the store's value ceiling. An obligation
-/// installed without the reservation (by a build before #1061, or planted) is held by the drain
-/// rather than sent to a store that would refuse it for good.
+/// is installed within [`RETIRE_VALUE_CEILING`], [`MAX_VALUE_BYTES`] less that room, but for the
+/// one that constant's doc excepts, so the drain can write the cursor back without crossing the
+/// store's value ceiling. An obligation installed without the reservation (that one, one of an
+/// earlier build, or one planted) is held by the drain when its cursor does not fit, rather than
+/// sent to a store that would refuse it for good.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct RetireCursor {
     component: RetireComponent,
@@ -670,12 +677,25 @@ const _: () = assert!(MAX_PART_NUMBER <= 999_999);
 const _: () = assert!(metadata::MAX_SEGMENT_INDEX <= 999_999);
 const _: () = assert!(MAX_VALUE_BYTES <= 999_999);
 
-/// The value ceiling every retirement obligation is **installed** within: [`MAX_VALUE_BYTES`]
+/// The value ceiling a retirement obligation is **installed** within: [`MAX_VALUE_BYTES`]
 /// less [`RETIRE_CURSOR_MAX_BYTES`], 99,931 bytes. An obligation installed within it can carry
 /// any cursor decode accepts and still fit the store's ceiling, so its drain can always write
-/// its progress back. A Complete measures the part sets its flip installs against this
-/// ([`complete`], #1011, #1061); the other installers' values are a chunk list one value already
-/// carried, at most half of [`MAX_VALUE_BYTES`] (`metadata.rs:329-352`), or a few fixed fields.
+/// its progress back. Three installers' values can be long. The first two are held to it, the
+/// third is not:
+///
+/// * a Complete measures the part sets its flip installs against this ([`complete`], #1011,
+///   #1061);
+/// * a flat `{generation}` repeats the chunk list of a root that may be [`MAX_VALUE_BYTES`] long
+///   itself, so it can be past this. The operation that removes the root then writes the list out
+///   as `seg:` records and installs an obligation naming their group instead (`crate::metadata`'s
+///   `owed_generation`, #1180);
+/// * a `{chunks}` list names one part's chunks, at most [`MAX_PART_CHUNKS`], and is **not
+///   measured**. It is about half of [`MAX_VALUE_BYTES`] at most for references within
+///   [`MAX_CHUNKREF_BYTES`], the RS(6,3) width that cap is derived from. Under a scheme with many
+///   more fragments a chunk it can be past this, and the drain then holds it if its cursor does
+///   not fit.
+///
+/// The others are a few fixed fields.
 pub const RETIRE_VALUE_CEILING: usize = MAX_VALUE_BYTES - RETIRE_CURSOR_MAX_BYTES;
 
 /// The wire shape of [`RetirePayload`] — **closed** (`deny_unknown_fields`) and reading every
@@ -723,14 +743,14 @@ struct RetirePayloadWire {
 /// | `retire:bytes:s:<id>:<E>` | `{parts: <set>}` | the root flip's **unnamed** staged parts (`0016:662`, `:919-921`) |
 /// | `retire:bytes:s:<id>:<E>:<n>:<a>` | `{chunks: […]}` | a losing writer / re-upload compensation (`0016:659`, `:672`, `:1620`) |
 /// | `retire:bytes:g:<inode>:<version>` | `{generation: {…, chunks}}` | supersede or unlink of a **flat** generation, by the chunk list its root carried (`0016:355`, `:668`) |
-/// | `retire:bytes:g:<inode>:<version>` | `{generation: {…, segments}}` | supersede or unlink of a **segmented** one, by the `seg:` range its group names (`0016:2417`) — **exactly one of the two**, never both ([`RetiredMap`]) |
+/// | `retire:bytes:g:<inode>:<version>` | `{generation: {…, segments}}` | supersede or unlink of a **segmented** one, by the `seg:` range its group names (`0016:2417`), or of a flat one whose chunk list is too long for the row above, by the `seg:` records the same batch writes it out to (#1180) — **exactly one of the two**, never both ([`RetiredMap`]) |
 /// | `retire:records:s:<id>:<E>` | `{parts: <set>}` | the root flip's **published** parts (`0016:662`, `:919-921`) |
 /// | `retire:records:s:<id>:<E>` | `{seg: {…}}` | a `Completing` rollback's dangling segments (`0016:663`, `:665`): Complete's own release once a segment landed, the reaper's `W_completing` rollback ([`SessionRecord::completing_rollback`], #1098), and every `Completing`→`Aborting` fence ([`SessionRecord::completing_teardown`]) |
 /// | `retire:records:s:<id>:<E>` | `{parts: <set>, seg: {…}}` | both, in one payload (`0016:356`, "and/or") |
 ///
-/// The one place the record *is* a choice is one level in, and for the opposite reason: a
-/// generation's [`RetiredMap`] mirrors the two-arm committed map it retires, so its two sources
-/// are exclusive where the payload's components are combinable.
+/// The one place the record *is* a choice is one level in, and for the opposite reason: whichever
+/// arm of [`RetiredMap`] a generation is owed by names all of its bytes, so its two sources are
+/// exclusive where the payload's components are combinable.
 ///
 /// Beside what it owes, a payload may carry how far its drain has got: the optional
 /// [`RetireCursor`] (#1061), written only by the drain and omitted until then, so every row above
@@ -1294,8 +1314,8 @@ impl RetireObligation {
     }
 
     /// `retire:bytes:g:<inode>:<version>` owing `{generation: {inode, version, map}}` (`0016:355`,
-    /// `:663`, `:2417`): the generation a publication superseded, by the one map that named its
-    /// bytes. Refuses what [`decode_retire_obligation`] refuses: an empty flat list
+    /// `:663`, `:2417`): the generation a commit superseded or deleted, by the one map that names
+    /// its bytes. Refuses what [`decode_retire_obligation`] refuses: an empty flat list
     /// ([`RecordError::RetireObligationOwesNothing`]), so a zero-byte prior installs no obligation,
     /// and a chunk whose scheme the coder does not support.
     pub(crate) fn superseded_generation(
