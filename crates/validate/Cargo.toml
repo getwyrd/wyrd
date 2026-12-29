@@ -46,8 +46,9 @@ roxmltree.workspace = true
 # digest checkpoints and the oracle key on (`src/payload.rs`; proposal 0017 §2, §4).
 sha2.workspace = true
 # The body-idle and body deadlines (`tokio::time::timeout`); the SDK's own deadlines sleep on
-# the same runtime clock.
-tokio.workspace = true
+# the same runtime clock. `io-util` for the in-memory connection the connector hands hyper's
+# parser a reply over (`src/s3/wire.rs`).
+tokio = { workspace = true, features = ["io-util"] }
 
 # Wyrd crates are allowed here and only here (proposal 0017 §9; the blackbox guard leaves
 # dev-dependencies unconstrained): the client is proven against a real Wyrd S3 gateway served
