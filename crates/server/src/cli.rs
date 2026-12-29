@@ -35,7 +35,9 @@ use wyrd_metadata_redb::{NoExistingStore, RedbMetadataStore};
 use wyrd_telemetry::{DurabilityTelemetry, ExporterConfig};
 use wyrd_traits::{ChunkStore, CommitOutcome, MetadataStore, PlacementChunkStore};
 
-use crate::custodian::{connect_fleet, ConfiguredDServer, CustodianService, DServerConnector};
+use crate::custodian::{
+    connect_fleet, AbsentDServer, ConfiguredDServer, CustodianService, DServerConnector,
+};
 use crate::dserver::{self, DServer};
 use crate::logging::{self, LogConfig};
 use crate::{Gateway, DEFAULT_DURABILITY};
@@ -284,7 +286,11 @@ fn usage() {
     );
     eprintln!("  --interval-secs 0. If none of the --endpoints is reachable at startup, the role");
     eprintln!("  runs one reaper pass (none under --reconcile-after-restore) and then fails,");
-    eprintln!("  non-zero, as before.");
+    eprintln!(
+        "  non-zero, as before. --connect-timeout-secs bounds each request to a D server, and"
+    );
+    eprintln!("  the wait for each dial, the lookup of the server's name included: a server not");
+    eprintln!("  reached within it at startup counts as down then, and every pass tries it again.");
     eprintln!();
     eprintln!(
         "  s3: --chunk-size N sets the bytes per chunk (default 1 MiB). Accepted: {} to {}",

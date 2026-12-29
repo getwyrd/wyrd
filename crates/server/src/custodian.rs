@@ -50,7 +50,9 @@
 //! 1. the role derives its **live fleet by probing reachability every pass**
 //!    ([`live_reconstruction_view`]): a server that fails its health probe is dropped, so
 //!    the reconstruction plane reads *around* it (its fragments resolve as missing and are
-//!    rebuilt from the ≥ k survivors); and
+//!    rebuilt from the ≥ k survivors). A server that was already down when the role started is
+//!    treated the same way: it counts as unreachable, and every pass dials it again until it
+//!    connects (`redial_absent`), so it takes part again without a restart (#562); and
 //! 2. the continuous loop ([`Self::run_reconstruction_until`]) **logs-and-continues** on a
 //!    per-pass [`ReconcileError::Store`] fault (a server that dies *after* the probe, a
 //!    transient metadata blip), so a mid-pass death degrades the pass, not the process.
@@ -69,6 +71,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::future::{join_all, BoxFuture};
 use tracing::instrument::WithSubscriber;
 use tracing::Dispatch;
 use tracing_subscriber::prelude::*;
@@ -208,6 +211,7 @@ impl<F: FnMut() -> u64 + Send> wyrd_testkit::Clock for LoopClock<F> {
 /// test injects an in-memory fake) — [`connect_fleet`] assembles it, and it can be moved
 /// into and driven by the run loop without the whole assembly having to live inside
 /// `cmd_custodian` (iteration-5 BLOCKING #2b: introduce an owned fleet type).
+#[derive(Clone)]
 pub struct ConfiguredDServer {
     /// The D-server's stable id (the placement vector keys fragments by this).
     pub id: DServerId,
@@ -226,13 +230,101 @@ pub struct ConfiguredDServer {
 #[async_trait]
 pub trait DServerConnector {
     /// Dial `endpoint`, returning the connected store or a transport error. A returned `Err`
-    /// is a *startup-unreachable* peer, which [`connect_fleet`] reads around (it does not
-    /// abort fleet assembly).
+    /// is a peer that is down now. [`connect_fleet`] starts around it (it does not abort fleet
+    /// assembly), and the run loop dials it again next pass (`redial_absent`).
     async fn connect(
         &self,
         endpoint: &str,
         timeout: Duration,
     ) -> Result<Arc<dyn ChunkStore>, BoxError>;
+}
+
+/// A configured D server that no dial has reached since the role started: [`connect_fleet`]
+/// could not connect to it, and no pass has yet. It is still part of the fleet the operator
+/// configured, so the run loop counts it as unreachable and dials it again every pass until it
+/// connects (`redial_absent`). A dial still under way when a pass stops waiting for it is kept for
+/// the next one, never doubled.
+pub struct AbsentDServer<'a> {
+    id: DServerId,
+    failure_domain: String,
+    endpoint: String,
+    connector: &'a (dyn DServerConnector + Sync),
+    timeout: Duration,
+    /// The dial the last wait left unfinished, if it did ([`Self::dial`]).
+    unfinished: Option<BoxFuture<'a, Result<Arc<dyn ChunkStore>, BoxError>>>,
+}
+
+impl AbsentDServer<'_> {
+    /// Dial the server, and wait for at most the connect timeout. The timeout is held here as well
+    /// as handed to the connector, because the gRPC client's own covers the TCP connect only: the
+    /// lookup of the server's name can outlast it.
+    ///
+    /// A dial that is not over by then is **kept**, and the next pass goes on waiting for it instead
+    /// of beginning another. That does two things. A server whose name takes longer to look up than
+    /// the timeout still connects, some passes later. And no server ever has more than one lookup
+    /// running: nothing can cancel one, and each holds a thread of the runtime until it ends, so one
+    /// more every pass would in the end leave no thread to look up the name of a server that is up.
+    ///
+    /// A kept dial that then fails says that the server was down some time ago, not that it is down
+    /// now, so the server is dialed afresh in what is left of the same wait.
+    async fn dial(&mut self) -> Result<ConfiguredDServer, BoxError> {
+        let (connector, timeout) = (self.connector, self.timeout);
+        let dial = async {
+            loop {
+                let kept = self.unfinished.is_some();
+                let dial = self.unfinished.get_or_insert_with(|| {
+                    let endpoint = self.endpoint.clone();
+                    Box::pin(async move { connector.connect(&endpoint, timeout).await })
+                });
+                let answer = dial.await;
+                self.unfinished = None;
+                if answer.is_ok() || !kept {
+                    return answer;
+                }
+            }
+        };
+        let store = tokio::time::timeout(timeout, dial)
+            .await
+            .map_err(|_| format!("no connection within {timeout:?}"))??;
+        Ok(ConfiguredDServer {
+            id: self.id,
+            failure_domain: self.failure_domain.clone(),
+            store,
+        })
+    }
+}
+
+/// Dial every absent D server again, or go on with the dial it still has under way
+/// ([`AbsentDServer`]), **all at once**, and move each that connects into `configured`. The dials
+/// share one connect timeout, so however many servers are absent, they hold a pass up for about
+/// that long at most.
+///
+/// Dialing is all this does. Whether a server that connected answers is settled by the probe every
+/// connected server gets each pass ([`live_reconstruction_view`]).
+async fn redial_absent(
+    configured: &mut Vec<ConfiguredDServer>,
+    absent: &mut Vec<AbsentDServer<'_>>,
+) {
+    let dials = join_all(absent.iter_mut().map(AbsentDServer::dial)).await;
+    for (server, dial) in std::mem::take(absent).into_iter().zip(dials) {
+        match dial {
+            Ok(connected) => {
+                eprintln!(
+                    "wyrd custodian: D server `{}` connected after being down at startup",
+                    server.endpoint
+                );
+                configured.push(connected);
+            }
+            Err(e) => {
+                eprintln!(
+                    "wyrd custodian: D server `{}` still unreachable ({e}); trying again next \
+                     pass",
+                    server.endpoint
+                );
+                absent.push(server);
+            }
+        }
+    }
 }
 
 /// Assemble the configured D-server fleet from the operator's `endpoints` / `ids` /
@@ -249,40 +341,54 @@ pub trait DServerConnector {
 /// **Start-degraded (iteration-5 BLOCKING #3):** a peer that is *unreachable at startup* — a
 /// D-server killed before or during the very day-one incident the custodian exists to repair
 /// (architecture §7.4 step 4) — must NOT abort the whole role. Its `connect` `Err` is logged
-/// and the endpoint is **skipped**, so the role starts on the reachable subset and repairs
-/// *around* the down peer, exactly as `live_reconstruction_view` reads around a peer that
-/// dies mid-run. Returning the reachable subset (rather than propagating the first `Err`) is
-/// what makes a custodian *started or restarted during* the incident come up and repair,
-/// instead of exiting on the fault it is meant to fix.
-pub async fn connect_fleet<C, R>(
-    connector: &C,
+/// and the role starts on the reachable subset and repairs *around* the down peer, exactly as
+/// `live_reconstruction_view` reads around a peer that dies mid-run. Returning the reachable
+/// subset (rather than propagating the first `Err`) is what makes a custodian *started or
+/// restarted during* the incident come up and repair, instead of exiting on the fault it is
+/// meant to fix.
+///
+/// **No configured server is forgotten (#562):** every endpoint comes back in exactly one of the
+/// two lists, the servers that connected or the servers that did not. The caller hands both to
+/// the run loop ([`CustodianService::run_reconstruction_until`]), which counts the second as
+/// unreachable and dials them again every pass, so a server that was down here takes part once it
+/// answers, without a restart. A server not reached within `timeout`, the lookup of its name
+/// included, counts as down here, and the loop goes on with its dial.
+pub async fn connect_fleet<'a, R>(
+    connector: &'a (dyn DServerConnector + Sync),
     endpoints: &[String],
     ids: &[u64],
     domains: &[String],
     timeout: Duration,
     require: R,
-) -> Result<Vec<ConfiguredDServer>, BoxError>
+) -> Result<(Vec<ConfiguredDServer>, Vec<AbsentDServer<'a>>), BoxError>
 where
-    C: DServerConnector + ?Sized,
     R: FnOnce(usize, &[u64], &[String]) -> Result<(), BoxError>,
 {
     require(endpoints.len(), ids, domains)?;
-    let mut fleet = Vec::with_capacity(endpoints.len());
+    let mut configured = Vec::with_capacity(endpoints.len());
+    let mut absent = Vec::new();
     for (i, endpoint) in endpoints.iter().enumerate() {
-        match connector.connect(endpoint, timeout).await {
-            Ok(store) => fleet.push(ConfiguredDServer {
-                id: ids[i] as DServerId,
-                failure_domain: domains[i].clone(),
-                store,
-            }),
+        let mut server = AbsentDServer {
+            id: ids[i] as DServerId,
+            failure_domain: domains[i].clone(),
+            endpoint: endpoint.clone(),
+            connector,
+            timeout,
+            unfinished: None,
+        };
+        match server.dial().await {
+            Ok(connected) => configured.push(connected),
             // Start-degraded: a startup-unreachable peer is read around, not fatal.
-            Err(e) => eprintln!(
-                "wyrd custodian: D server `{endpoint}` unreachable at startup ({e}); \
-                 starting degraded and repairing around it"
-            ),
+            Err(e) => {
+                eprintln!(
+                    "wyrd custodian: D server `{endpoint}` unreachable at startup ({e}); \
+                     starting degraded and repairing around it"
+                );
+                absent.push(server);
+            }
         }
     }
-    Ok(fleet)
+    Ok((configured, absent))
 }
 
 /// Probe every configured D-server and return the **reachable** subset as the reconstruction
@@ -336,14 +442,15 @@ pub async fn live_reconstruction_view(
     (fleet, topology, unreachable)
 }
 
-/// The fleet a looping custodian role runs over, when it has one (#625): the D servers
-/// [`connect_fleet`] reached, the number the operator wired (GC's whole-fleet gate compares the
-/// two), and GC's expired-pending policy — the inputs [`CustodianService::run_reconstruction_until`]
-/// documents. The role's interval driver takes `None` for a role with no `--endpoints`, and
-/// then runs only the multipart reaper's step.
-#[derive(Clone, Copy)]
+/// The fleet a looping custodian role runs over, when it has one (#625): the D servers a dial has
+/// reached, those none has reached yet (a pass that connects one moves it to the first list,
+/// `redial_absent`), the number the operator wired (GC's whole-fleet gate compares the live fleet
+/// with it), and GC's expired-pending policy — the inputs
+/// [`CustodianService::run_reconstruction_until`] documents. The role's interval driver takes
+/// `None` for a role with no `--endpoints`, and then runs only the multipart reaper's step.
 struct FleetPlane<'a> {
-    configured: &'a [ConfiguredDServer],
+    configured: Vec<ConfiguredDServer>,
+    absent: Vec<AbsentDServer<'a>>,
     operator_fleet_size: usize,
     expired_pending: ExpiredPendingPolicy,
 }
@@ -583,9 +690,12 @@ impl CustodianService {
     /// The deployable **reconstruction run loop** — the spine the `wyrd custodian` binary
     /// drives over a configured D-server fleet. Each pass:
     ///
-    /// 1. derives the LIVE reconstruction view ([`live_reconstruction_view`]) — dropping
-    ///    any D-server that fails its reachability probe, so a killed server is read
-    ///    *around* rather than crashing the pass;
+    /// 1. dials every `absent` D server again, all at once, and takes in each that connects
+    ///    (`redial_absent`), then derives the LIVE reconstruction view
+    ///    ([`live_reconstruction_view`]) — dropping any D-server that fails its reachability
+    ///    probe, so a killed server is read *around* rather than crashing the pass. A server still
+    ///    absent counts as unreachable with those, so every configured server is either in use or
+    ///    unreachable in every pass, whatever its state was at startup (#562);
     /// 2. runs up to three fenced [`Self::reconcile_pass`] calls — first a **best-effort
     ///    scrub** of the live fleet to DERIVE this store's repair obligations from the committed
     ///    (gateway-written) placement ([`wyrd_custodian::scrub`] enqueues any referenced
@@ -603,16 +713,18 @@ impl CustodianService {
     ///    once their recorded reader-safe grace deadline elapsed. GC is the ONLY collector of
     ///    those bytes, so without this pass every delete/overwrite leaks its displaced fragments
     ///    forever (#554). GC is DEFERRED whenever ANY configured server is missing from the live
-    ///    view — whether it never connected at startup (`connect_fleet` starts DEGRADED, dropping
-    ///    a startup-unreachable peer, so `configured` itself can be short of the operator fleet)
+    ///    view — whether no dial has reached it yet (`connect_fleet` starts DEGRADED around a
+    ///    startup-unreachable peer, so `configured` itself can be short of the operator fleet)
     ///    or it dropped its reachability probe this pass: GC's expired-pending input retires
     ///    CHUNK-WIDE evidence, so sweeping a partial fleet could retire the sole record for a
     ///    fragment a missing server still holds and strand it forever once that server returns.
     ///    The gate is therefore `live_fleet.len() == operator_fleet_size` (not merely
     ///    `unreachable.is_empty()`, which only sees servers that dropped AFTER a successful
-    ///    startup connect — the #554-iteration-2 startup-partial hazard). Deferring preserves
+    ///    connect — the #554-iteration-2 startup-partial hazard). Deferring preserves
     ///    every orphan/pending record for a later whole-fleet pass, so a skipped server's garbage
-    ///    is reaped once the fleet is whole and "skipped" is never mistaken for "collected".
+    ///    is reaped once the fleet is whole and "skipped" is never mistaken for "collected". That
+    ///    pass comes without a restart, whether the missing server dropped out mid-run or was down
+    ///    when the role started: step 1 takes it back in once it answers.
     ///
     ///    TRADE-OFF (maintainer-visible, #554 §6): this gate is conservative in the pause
     ///    direction — ANY single configured D-server that is unreachable OR decommissioned but
@@ -634,11 +746,14 @@ impl CustodianService {
     /// exit on the kill. `now_millis` is advanced by the caller's wall `clock`, which is also
     /// the clock the reconstruction pass's `ReconstructionContext::clock` reads (`LoopClock`).
     ///
+    /// `configured` and `absent` are the two lists [`connect_fleet`] returns: the D servers it
+    /// reached, and those it did not.
+    ///
     /// `operator_fleet_size` is the number of D-server endpoints the OPERATOR wired
     /// (`--endpoints`), which the caller must pass separately from `configured`: `connect_fleet`
     /// starts degraded and may hand this loop a `configured` slice SHORTER than the operator
-    /// fleet (a peer down at startup is dropped), and only GC needs to know the difference — it
-    /// gates on seeing every operator endpoint, exactly as the #551 restore pass refuses a
+    /// fleet (a peer down at startup is in `absent`), and only GC needs to know the difference —
+    /// it gates on seeing every operator endpoint, exactly as the #551 restore pass refuses a
     /// partial fleet (`cli.rs:961-975`). The reconstruction/scrub passes are unaffected (they
     /// read around any absent peer, by design).
     ///
@@ -660,6 +775,7 @@ impl CustodianService {
         custodian: &Custodian,
         meta: &dyn MetadataStore,
         configured: &[ConfiguredDServer],
+        absent: Vec<AbsentDServer<'_>>,
         operator_fleet_size: usize,
         expired_pending: ExpiredPendingPolicy,
         interval: Duration,
@@ -671,7 +787,8 @@ impl CustodianService {
         Clock: FnMut() -> u64 + Send,
     {
         let plane = FleetPlane {
-            configured,
+            configured: configured.to_vec(),
+            absent,
             operator_fleet_size,
             expired_pending,
         };
@@ -707,9 +824,10 @@ impl CustodianService {
     /// mid-pass. Between two intervals the stop is looked at before the interval's timer, so a
     /// stop that is ready when the timer falls due — raised as the loop's wait ran out, or under
     /// an `interval` of zero — ends the loop there, and no further pass starts. What bounds a
-    /// pass is the work it may do — the reaper's and the drain's per-pass budgets — and, on TiKV
-    /// and FoundationDB, each store call's own operation deadline in the adapter; on redb each
-    /// call is a synchronous local-disk call. A [`ReconcileError::Store`] degrades one interval
+    /// pass is the work it may do — the reaper's and the drain's per-pass budgets — one connect
+    /// timeout for the dials of every absent D server together, and, on TiKV and FoundationDB,
+    /// each store call's own operation deadline in the adapter; on redb each call is a synchronous
+    /// local-disk call. A [`ReconcileError::Store`] degrades one interval
     /// and is logged; a [`ReconcileError::Fenced`] (a newer term holds the zone) stops the loop.
     #[allow(clippy::too_many_arguments)]
     async fn run_until<Fut, Clock>(
@@ -717,7 +835,7 @@ impl CustodianService {
         zone: &FencedZone,
         custodian: &Custodian,
         meta: &dyn MetadataStore,
-        plane: Option<FleetPlane<'_>>,
+        mut plane: Option<FleetPlane<'_>>,
         interval: Duration,
         clock: Clock,
         shutdown: Fut,
@@ -765,11 +883,12 @@ impl CustodianService {
                 }
             }
             first_interval = false;
-            let Some(FleetPlane {
-                configured,
+            let Some(&mut FleetPlane {
+                ref mut configured,
+                ref mut absent,
                 operator_fleet_size,
                 expired_pending,
-            }) = plane
+            }) = plane.as_mut()
             else {
                 // No fleet: the reaper's step alone. `None` for the reconstruction input makes
                 // `reconcile_step` run the retirement leg record-only, from the reaper's own
@@ -790,7 +909,12 @@ impl CustodianService {
                 }
                 continue;
             };
-            let (fleet, topology, unreachable) = live_reconstruction_view(configured).await;
+            redial_absent(configured, absent).await;
+            let (fleet, topology, mut unreachable) = live_reconstruction_view(configured).await;
+            // A server no dial has reached yet is as unreachable this pass as one that failed its
+            // probe. Left out, its fragments would count as confirmed gone, and a chunk short only
+            // because of it would be reported as lost data (#562).
+            unreachable.extend(absent.iter().map(|server| server.id));
             // DERIVE this pass's repair obligations from the committed (gateway-written)
             // placement rather than only draining ones some other producer already enqueued.
             // The scrub loop walks every referenced fragment on the live fleet and enqueues
@@ -813,8 +937,8 @@ impl CustodianService {
                 meta,
                 fleet: &fleet,
                 topology: &topology,
-                // The servers dropped as unreachable this pass: `assess` treats their placed
-                // fragments as transiently unavailable, not confirmed lost (no false data-loss).
+                // The servers unreachable this pass: `assess` treats their placed fragments as
+                // transiently unavailable, not confirmed lost (no false data-loss).
                 unreachable: &unreachable,
                 clock: &clock,
                 staged_write_window_millis: STAGED_WRITE_WINDOW_MILLIS,
@@ -898,16 +1022,16 @@ impl CustodianService {
             // sole evidence for a fragment a MISSING server still holds, stranding it forever once
             // that server returns.
             //
-            // The gate is `fleet.len() == operator_fleet_size`, NOT `unreachable.is_empty()`. The
-            // latter (iteration-2's gate) is defeated at STARTUP: `connect_fleet` starts degraded
-            // and silently drops a peer that is unreachable when the custodian boots
-            // (`custodian.rs` `connect_fleet`; `cli.rs`), so `configured` is ALREADY short of the
-            // operator fleet and `live_reconstruction_view(configured)` returns an empty
-            // `unreachable` — the first GC pass would then retire chunk-wide `pending:` evidence
-            // for a fragment the never-connected server still holds, the exact permanent leak the
-            // GC deferral exists to prevent (iteration-2 rejection). Gating on the operator fleet
-            // size closes BOTH holes at once: a startup-omitted server (never in `configured`) and
-            // a runtime-unreachable server (dropped this pass) both make `fleet.len()` fall short.
+            // The gate is `fleet.len() == operator_fleet_size`, NOT the probe's own `unreachable`
+            // being empty. The latter (iteration-2's gate) is defeated at STARTUP: `connect_fleet`
+            // starts degraded around a peer that is unreachable when the custodian boots, so
+            // `configured` can be short of the operator fleet and
+            // `live_reconstruction_view(configured)` then returns an empty `unreachable` — a GC
+            // pass would retire chunk-wide `pending:` evidence for a fragment the server that never
+            // connected still holds, the exact permanent leak the GC deferral exists to prevent
+            // (iteration-2 rejection). Gating on the operator fleet size closes BOTH holes at once:
+            // a server no dial has reached yet (in `absent`, not in `configured`) and a
+            // runtime-unreachable server (dropped this pass) both make `fleet.len()` fall short.
             // Since `fleet ⊆ configured` and `configured.len() ≤ operator_fleet_size`,
             // `fleet.len() == operator_fleet_size` holds IFF every operator endpoint is connected
             // AND reachable this pass. This mirrors the #551 restore pass, which refuses a partial
@@ -919,7 +1043,8 @@ impl CustodianService {
             // "collected". Conservative in the pause direction (see the run-loop doc trade-off):
             // any single absent/decommissioned-but-configured server pauses ALL reclamation until
             // the fleet is whole, but a paused reclaim is fully recovered whereas a false
-            // "collected" is a permanent silent leak.
+            // "collected" is a permanent silent leak. The pause ends by itself once the server
+            // answers, even one that was down at startup: every pass dials those again.
             //
             // A DISTINCT fenced pass, not folded into scrub/reconstruction: `reconcile_step`
             // runs GC FIRST within a combined pass and short-circuits on the first `?`, so
@@ -970,7 +1095,7 @@ impl CustodianService {
                 }
             } else {
                 // Defer GC: the loop cannot see the whole operator fleet this pass (a server is
-                // unreachable now, or never connected at startup), so sweeping could retire
+                // unreachable now, or no dial has reached it yet), so sweeping could retire
                 // chunk-wide pending evidence for a fragment a missing server still holds. All
                 // evidence is preserved for the next whole-fleet pass.
                 eprintln!(
@@ -1012,5 +1137,95 @@ mod tests {
             503,
             "and the next pass reads on from there"
         );
+    }
+
+    /// Answers a dial as its endpoint says. None of them is held to the timeout it is given: a name
+    /// lookup is not, since the gRPC client's connect timeout does not cover it.
+    struct Scripted {
+        store: Arc<dyn ChunkStore>,
+        /// The endpoint of every dial begun, in order.
+        begun: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Scripted {
+        fn begun(&self, endpoint: &str) -> usize {
+            let begun = self.begun.lock().unwrap();
+            begun.iter().filter(|dialed| *dialed == endpoint).count()
+        }
+    }
+
+    #[async_trait]
+    impl DServerConnector for Scripted {
+        async fn connect(
+            &self,
+            endpoint: &str,
+            _timeout: Duration,
+        ) -> Result<Arc<dyn ChunkStore>, BoxError> {
+            self.begun.lock().unwrap().push(endpoint.to_owned());
+            match endpoint {
+                "up" => {}
+                "never" => std::future::pending().await,
+                "slow" => tokio::time::sleep(Duration::from_secs(5)).await,
+                // Down when the first dial reaches it, and up by the second.
+                "back" if self.begun(endpoint) == 1 => {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    return Err("refused".into());
+                }
+                "back" => {}
+                _ => return Err("refused".into()),
+            }
+            Ok(Arc::clone(&self.store))
+        }
+    }
+
+    /// Three passes over five absent servers, with a timeout of two seconds. Each pass waits for all
+    /// of them together for that long at most, and each server stays in exactly one list. A dial
+    /// that outlasts the wait goes on in the next pass and is the only one its server has, so one
+    /// that takes five seconds connects, and one that never ends costs one dial and not one a pass.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_outlasting_its_pass_goes_on_in_the_next_and_no_server_is_forgotten() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = wyrd_chunkstore_fs::FsChunkStore::open(dir.path()).expect("open");
+        let connector = Scripted {
+            store: Arc::new(store),
+            begun: Default::default(),
+        };
+        let timeout = Duration::from_secs(2);
+        let mut configured = Vec::new();
+        let mut absent: Vec<AbsentDServer<'_>> = (1..)
+            .zip(["never", "up", "slow", "back", "down"])
+            .map(|(id, endpoint)| AbsentDServer {
+                id,
+                failure_domain: format!("domain-{id}"),
+                endpoint: endpoint.to_owned(),
+                connector: &connector,
+                timeout,
+                unfinished: None,
+            })
+            .collect();
+        for (connected, left) in [
+            (vec![2], vec![1, 3, 4, 5]),
+            // The first dial of 4 fails a second into this pass, and the next one connects.
+            (vec![2, 4], vec![1, 3, 5]),
+            (vec![2, 4, 3], vec![1, 5]),
+        ] {
+            let started = tokio::time::Instant::now();
+            // Without a limit here, dials that no longer end would hang the test instead of failing.
+            tokio::time::timeout(10 * timeout, redial_absent(&mut configured, &mut absent))
+                .await
+                .expect("a pass's dials are given up in time");
+            assert_eq!(started.elapsed().as_secs(), 2, "one timeout for them all");
+            let in_use: Vec<DServerId> = configured.iter().map(|server| server.id).collect();
+            let still: Vec<DServerId> = absent.iter().map(|server| server.id).collect();
+            assert_eq!((in_use, still), (connected, left));
+        }
+        assert!(
+            configured
+                .iter()
+                .all(|server| server.failure_domain == format!("domain-{}", server.id)),
+            "each in its own failure domain"
+        );
+        let begun = ["never", "up", "slow", "back", "down"].map(|server| connector.begun(server));
+        assert_eq!(begun, [1, 1, 1, 2, 3], "only a dial that ended is followed");
     }
 }
