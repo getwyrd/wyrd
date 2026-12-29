@@ -35,18 +35,20 @@
 //! read as `super::response`'s `failed_read` reads every one. A 2xx GET body is not read here:
 //! it streams, as [`super::S3Client::get_object`]'s does ([`Fetched`]).
 //!
-//! A call whose response the SDK never saw (no connection, a deadline before the head, a
-//! request the SDK would not build) has no head to keep, and is the [`S3Error`] it always was,
-//! with one sharpening: a third hook, `read_before_transmit`, the last the SDK runs before it
-//! calls the connector (`aws-smithy-runtime` 1.16.0 `client/orchestrator.rs:468-500`), records
-//! that it got that far, and whether the request is a HEAD (the only hook of the three that sees
-//! the request). A call that failed with no response and never got that far sent
-//! nothing, and is [`S3Error::RequestNotBuilt`] rather than the [`S3Error::NoResponse`] the
-//! SDK's dispatch-failure report reads as (`super::verbs`). The converse does not hold: a
-//! call that got that far may still have sent nothing, for the connector can fail before it
-//! writes a byte (a connection that cannot be opened, an `https` endpoint the plain-HTTP
-//! connector does not speak), and that call stays [`S3Error::NoResponse`], as for the older
-//! verbs.
+//! A call whose response the SDK never saw (no connection, a deadline before the head, a reply
+//! the HTTP parser refused, a request the SDK would not build) has no head to keep, and is the
+//! [`S3Error`] it always was, with one sharpening: a third hook, `read_before_transmit`, the last
+//! the SDK runs before it calls the connector (`aws-smithy-runtime` 1.16.0
+//! `client/orchestrator.rs:468-500`), records that it got that far, and whether the request is a
+//! HEAD (the only hook of the three that sees the request). A call that failed with no response
+//! and never got that far sent nothing, and is [`S3Error::RequestNotBuilt`] rather than the
+//! [`S3Error::NoResponse`] the SDK's dispatch-failure report reads as (`super::verbs`). The
+//! converse does not hold: a call that got that far may still have sent nothing, for the connector
+//! can fail before it writes a byte (a connection that cannot be opened, an `https` endpoint the
+//! plain-HTTP connector does not speak), and that call stays [`S3Error::NoResponse`], as for the
+//! older verbs. Nor do the hooks tell whether the endpoint answered: they run on a parsed response
+//! only, so a reply the parser refused reaches none of them. The connector tells that
+//! (`super::wire`), and the call is [`S3Error::UnusableReply`], never [`S3Error::NoResponse`].
 
 use std::fmt;
 use std::future::poll_fn;
@@ -352,8 +354,11 @@ impl fmt::Debug for Fetched {
 /// result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoResult {
-    /// No answer arrived: the request was not built, no response head arrived, or a deadline
-    /// expired before one did.
+    /// There is no answer to keep. Either none arrived: the request was not built, no response
+    /// head arrived, or a deadline expired before one did. Or one did, and the client could not
+    /// take it as a response, the HTTP parser having refused it for one: that is
+    /// [`S3Error::UnusableReply`], and the text of this error then says that the endpoint
+    /// answered, never that nothing did.
     NoAnswer(S3Error),
     /// An answer arrived and holds no result: any status other than 2xx, or a 2xx whose body
     /// failed or is not one whole document of the kind the verb reads. Kept whole; its
@@ -364,7 +369,7 @@ pub enum NoResult {
 impl fmt::Display for NoResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoAnswer(e) => write!(f, "no answer: {e}"),
+            Self::NoAnswer(e) => write!(f, "{}: {e}", e.got()),
             Self::Answered(answer) => write!(f, "an answer with no result: {answer}"),
         }
     }

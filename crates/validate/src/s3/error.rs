@@ -37,12 +37,19 @@ pub enum S3Error {
         /// reading of the response.
         detail: String,
     },
-    /// No response: the connection could not be made, or was lost before a response head
-    /// arrived.
+    /// No response: the connection could not be made, or was lost before a whole response head
+    /// arrived. Never said of an endpoint that answered with something the client could not take
+    /// as its response, which is [`S3Error::UnusableReply`]. Part of a head, with nothing wrong
+    /// in what arrived, is still no response.
     NoResponse {
         /// What the SDK reported, with its source chain.
         detail: String,
     },
+    /// The endpoint answered, and the client has no response to report from it: the reply is not
+    /// one an HTTP parser reads, or not one to a request the endpoint had been sent whole. Apart
+    /// from [`S3Error::NoResponse`], where nothing answered, and from [`S3Error::Unreadable`],
+    /// where a response head was read and what follows it is wrong.
+    UnusableReply(ReplyFault),
     /// A deadline expired.
     Timeout {
         /// Which deadline.
@@ -59,6 +66,33 @@ pub enum S3Error {
     },
     /// An object body failed or cannot be trusted.
     Body(BodyError),
+}
+
+/// Why the client has no response to report though the endpoint answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplyFault {
+    /// The HTTP parser refused what arrived: a status line or a header that is not one, a head
+    /// too large to hold, framing it cannot follow. No status is claimed for it: none that can
+    /// be trusted was read.
+    Unparsable {
+        /// The parser's own reason.
+        why: String,
+    },
+    /// A whole response head had arrived before the client sent any of its request, so it
+    /// answers something else.
+    BeforeRequest {
+        /// The status in that head.
+        status: u16,
+    },
+    /// A whole response head had arrived, but the connection failed before the client had
+    /// written its whole request, and the client had not read the head by then. Whatever its
+    /// status, the endpoint did not have the request it would answer.
+    RequestCut {
+        /// The status in that head.
+        status: u16,
+        /// How the connection failed.
+        why: String,
+    },
 }
 
 /// The `<Code>` of an S3 error response. The three cases stay apart: a code the server
@@ -158,6 +192,17 @@ pub enum BodyError {
     },
 }
 
+impl S3Error {
+    /// What a call that failed so got from the endpoint, for a text that wraps this error to
+    /// say before it: "no answer" only where the error does not say the endpoint answered.
+    pub(crate) fn got(&self) -> &'static str {
+        match self {
+            Self::UnusableReply(_) => "an unusable reply",
+            _ => "no answer",
+        }
+    }
+}
+
 impl fmt::Display for S3Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -183,6 +228,7 @@ impl fmt::Display for S3Error {
                 write!(f, ": {detail}")
             }
             Self::NoResponse { detail } => write!(f, "no response from the endpoint: {detail}"),
+            Self::UnusableReply(fault) => write!(f, "{fault}"),
             Self::Timeout { phase, limit } => {
                 write!(f, "the {phase} deadline of {limit:?} expired")
             }
@@ -198,6 +244,26 @@ fn write_request_id(f: &mut fmt::Formatter<'_>, request_id: Option<&str>) -> fmt
     match request_id {
         Some(id) => write!(f, ", x-amz-request-id {id}"),
         None => write!(f, ", no x-amz-request-id"),
+    }
+}
+
+impl fmt::Display for ReplyFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unparsable { why } => write!(
+                f,
+                "the endpoint answered, but its reply cannot be read as an HTTP response: {why}"
+            ),
+            Self::BeforeRequest { status } => write!(
+                f,
+                "the endpoint answered HTTP {status} before the client had sent any of its request"
+            ),
+            Self::RequestCut { status, why } => write!(
+                f,
+                "the endpoint answered HTTP {status}, but the connection failed before the \
+                 client had sent its whole request: {why}"
+            ),
+        }
     }
 }
 
@@ -311,9 +377,12 @@ impl std::error::Error for S3Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Body(e) => Some(e),
+            Self::UnusableReply(fault) => Some(fault),
             _ => None,
         }
     }
 }
+
+impl std::error::Error for ReplyFault {}
 
 impl std::error::Error for BodyError {}
