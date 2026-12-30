@@ -31,7 +31,8 @@
 //!           One nobody can read still, or a `reclaiming` one: nothing is committed
 //! ```
 //!
-//! and every pre-mark deletes `vacated:<P_new>` (the settlement record, below).
+//! and every pre-mark deletes `vacated:<P_new>` and `vacated-spare:<P_new>` (the settlement record,
+//! below, under either of its keys).
 //!
 //! **No mark outlives its event on a position the new placement names.** The pre-mark replaces
 //! whatever mark the destination position held — a vacated position's mark from an earlier move
@@ -192,7 +193,7 @@ use wyrd_traits::{
 
 use crate::gc::W_REPOINT_MILLIS;
 pub(crate) use crate::vacated::Held;
-use crate::vacated::{Debt, Unsettled, Vacated};
+use crate::vacated::{end_all_owed, Debt, Unsettled, Vacated};
 
 /// The `orphan:` mark at a destination position, as the choice read it.
 #[derive(Clone)]
@@ -540,8 +541,8 @@ pub(crate) struct PreMarked {
 /// event — a nonce minted here, once per move ([`move_event`]) — FRESH whatever mark was there
 /// before (each destination's mark as the choice read it is the batch's precondition). A
 /// destination the placement already names gets no pre-mark: the batch deletes whatever mark it
-/// holds and writes none (the module doc says why). It also deletes each destination's settlement
-/// record, whatever it holds ([`crate::vacated`]): the pre-mark is the evidence that record stood
+/// holds and writes none (the module doc says why). It also deletes any settlement record at each
+/// destination, whatever it holds ([`crate::vacated`]): the pre-mark is the evidence that record stood
 /// for, and one left standing would hold, and later mark, a position the placement names. `repoint`'s
 /// own preconditions — the root generation and, for a segmented map, the `seg:` record
 /// ([`wyrd_core::metadata::repoint_chunk`]) — pin it too, so a move whose record has already moved
@@ -569,7 +570,7 @@ pub(crate) async fn premark(
             DestinationMark::Absent => batch.require_absent(key.clone()),
             DestinationMark::Stamped(current) => batch.require(key.clone(), current.clone()),
         };
-        let batch = batch.delete(vacated_key(dest.dserver, dest.frag));
+        let batch = end_all_owed(batch, dest.dserver, dest.frag);
         match (&dest.mark, dest.in_place()) {
             (_, false) => batch.put(key, value.clone()),
             // Rebuilt in place: the position stays named, so a mark there is stale — deleted,

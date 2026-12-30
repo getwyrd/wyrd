@@ -2603,11 +2603,13 @@ async fn the_drain_deletes_a_segment(stands: Stands) {
     outcome.left(&key);
 }
 
-/// A mark that cannot be read holds the obligation owing its position, which is named; the
-/// obligations on both sides are drained.
-async fn the_drain_holds_a_mark(stands: Stands) {
+/// A mark that cannot be read holds its own fragment and no obligation: the one owing its position
+/// is drained with the obligations on both sides, every other position it owes is marked, and it
+/// leaves the grace that fragment is owed on record beside the mark.
+async fn the_drain_goes_on_past_a_mark(stands: Stands) {
     let chunks = [0x71, 0x72, 0x73].map(|id| chunk(id, [1, 2, 3]));
-    let key = orphan_key(2, frag(0x72, 1));
+    let damaged = (2, frag(0x72, 1));
+    let key = orphan_key(damaged.0, damaged.1);
     let inodes: [InodeId; 3] = [8, 9, 95];
     let case = Case::damaging(key.clone())
         .rows(
@@ -2618,19 +2620,25 @@ async fn the_drain_holds_a_mark(stands: Stands) {
         .calling([REPAIR, REPAIR]);
     let outcome = case.same_as_undecodable(stands).await;
 
-    outcome.answered(1, Reconciled::Blocked);
-    let owed = inodes.map(|inode| retire_key(RetireMode::Bytes, &generation(inode)));
-    outcome.held_over(&owed[1], "position", &key);
-    for (i, owed) in owed.iter().enumerate() {
-        assert_eq!(outcome.value(owed).is_some(), i == 1, "{}", name(owed));
+    outcome.answered(0, Reconciled::Changed);
+    outcome.answered(1, Reconciled::Satisfied);
+    assert!(outcome.events_of("retire-obligation-held").is_empty());
+    for owed in inodes.map(|inode| retire_key(RetireMode::Bytes, &generation(inode))) {
+        assert_eq!(outcome.value(&owed), None, "{}", name(&owed));
     }
-    for (dserver, frag) in chunks
+    let marked = |(dserver, frag)| outcome.value(&orphan_key(dserver, frag));
+    let other = marked((1, frag(0x72, 0))).expect("the drain's own mark");
+    for at in chunks
         .iter()
         .flat_map(positions)
-        .filter(|(_, f)| f.chunk != 0x72)
+        .filter(|&at| at != damaged)
     {
-        assert!(outcome.value(&orphan_key(dserver, frag)).is_some());
+        assert!(marked(at).is_some(), "{at:?}");
     }
+    assert_eq!(
+        outcome.value(&vacated_key(damaged.0, damaged.1)),
+        Some(other)
+    );
     outcome.left(&key);
 }
 
@@ -2737,7 +2745,7 @@ on_both_stores![
     the_drain_holds_an_obligation,
     the_drain_replaces_its_cursor,
     the_drain_deletes_a_segment,
-    the_drain_holds_a_mark,
+    the_drain_goes_on_past_a_mark,
     the_drain_holds_at_a_record,
     the_drain_keeps_parts_before_unread_segments,
     the_drain_holds_what_an_unread_upload_owes,

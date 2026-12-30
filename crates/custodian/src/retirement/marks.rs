@@ -39,7 +39,8 @@
 //!   (`metadata.rs:154-168`): GC deletes its key blind after destroying the fragment, so a value
 //!   written over it would vanish with it. The step stops there, its cursor at or before the
 //!   position. Where no record the drain keeps names the position, GC finishes the reclaim and
-//!   deletes the key, and a later step takes arm (c) — the step **waits** ([`AWAITING_GC`]). Where
+//!   deletes the key, and a later step takes arm (c) — the step **waits** ([`AWAITING_GC`]), unless
+//!   a settlement record nobody can read keeps GC from it for good ([`super::unmarkable`]). Where
 //!   a `part:` record the drain keeps names it, GC never moves (the staged class outranks the mark,
 //!   `gc.rs:654-668`, and its sweep keeps the key, `gc.rs:887-893`): the step **holds**
 //!   ([`Hold::ReclaimingRetained`]), audited as needing a human. It never deletes the record on
@@ -51,8 +52,14 @@
 //! * **(c)** absent ⇒ written under `require_absent(orphan:<pos>)`.
 //!
 //! A commit that loses a precondition re-reads the obligation and plans again, which re-reads
-//! every mark: a value GC moved to `reclaiming` meanwhile is arm (0), never a retry of (b). A mark
-//! that is none of the three shapes is kept and held on ([`Hold::UnreadableMark`]), as GC keeps it.
+//! every mark: a value GC moved to `reclaiming` meanwhile is arm (0), never a retry of (b).
+//!
+//! **A mark nobody can read** — none of the three shapes, or refused by the store — is kept as it is,
+//! as GC keeps it. Where no record the drain keeps names the position, it holds back its own fragment
+//! and nothing else (#1181): the drain leaves the grace it gives the position on record beside the
+//! mark, and goes on ([`super::unmarkable`]). That record evidences the position as this obligation's
+//! own mark would, and what the rules below say of a marked position holds for it. Where a `part:`
+//! record the drain keeps names it, the step **holds** ([`Hold::UnreadableMark`]).
 //!
 //! # Marks before deletes, in two commits
 //!
@@ -115,7 +122,8 @@
 //! A step reads one `sidx:` row, the records obligation, at most
 //! [`super::ENTRIES_PER_MARKING_STEP`] records (one keyed read each for a part-number set, one page
 //! for `all` or a segment range) and at most [`super::MARKS_PER_STEP`] marks — less one, when it
-//! reads the session record of an untrusted `part:` record — and lists the fleet at most once; its
+//! reads the session record of an untrusted `part:` record, and less [`super::unmarkable::READS`]
+//! for each mark it may not write over — and lists the fleet at most once; its
 //! batch carries at most two operations per mark and two per deleted entry beside its fixed two
 //! ([`super::READS_PER_MARKING_STEP`]).
 
@@ -133,9 +141,10 @@ use wyrd_core::multipart::{
 };
 use wyrd_traits::{ChunkId, DServerId, FragmentId, MetadataStore, Result};
 
+use super::unmarkable::{self, Past};
 use super::{
-    advanced_value, listing_past_step, segment_index, Budget, ByChunk, Held, Hold, Mark, Planned,
-    Step, ENTRIES_PER_MARKING_STEP, LISTED_PER_CHUNK, MARKS_PER_STEP,
+    advanced_value, listing_past_step, segment_index, Budget, ByChunk, Held, Hold, Planned, Step,
+    Write, ENTRIES_PER_MARKING_STEP, LISTED_PER_CHUNK, MARKS_PER_STEP,
 };
 use crate::gc::{checked_page, object_name, staged_placement};
 
@@ -207,14 +216,11 @@ pub(super) async fn plan(
     }
     let Some(work) = work else {
         // `{session}` alone, its owned range empty: nothing else is owed.
-        return Ok(Planned::Step(Step {
-            marks: Vec::new(),
-            deletes: Vec::new(),
-            value: None,
-        }));
+        return Ok(Planned::Step(Step::default()));
     };
     let at = cursor.map(|cursor| (cursor.entry(), cursor.item()));
-    let mut walk = Walk::new(meta, by_chunk, event, stamp, &Budget::for_step(key, prior));
+    let budget = Budget::for_step(key, prior);
+    let mut walk = Walk::new(meta, by_chunk, token, event, stamp, &budget);
     let tail = match (work, token) {
         (RetireComponent::Parts, RetireToken::Session { upload_id, .. }) => {
             walk.may_delete = segments_drained(meta, token).await?;
@@ -354,9 +360,10 @@ enum Stop {
 /// What a run of positions came to ([`Walk::run`]).
 struct Run {
     /// How many of them, from the first, the step covered: read as this obligation's, or queued to
-    /// be marked in its batch.
+    /// be marked in its batch. It ends at the first one the step only claims.
     covered: usize,
-    /// Whether every one covered already carried this obligation's mark before this step.
+    /// Whether every one covered already carried this obligation's mark, or its settlement record,
+    /// before this step.
     evidenced: bool,
 }
 
@@ -367,13 +374,14 @@ struct Walk<'s> {
     /// Whether the obligation's session is `Aborting`, once this step has read its record: an
     /// untrusted `part:` record is retired by chunk id only for such a session.
     aborting: Option<bool>,
+    token: &'s RetireToken,
     event: String,
     stamp: Vec<u8>,
     reads_left: usize,
     ops_left: usize,
     bytes_left: usize,
-    marks: Vec<Mark>,
-    deletes: Vec<Vec<u8>>,
+    /// What the step's batch carries so far, but for where the cursor goes.
+    step: Step,
     /// Whether records may be deleted this step (segments before parts).
     may_delete: bool,
     /// Every entry met so far is finished — its records deleted, or, for a row with none, every
@@ -391,6 +399,7 @@ impl<'s> Walk<'s> {
     fn new(
         meta: &'s dyn MetadataStore,
         by_chunk: &'s ByChunk<'s>,
+        token: &'s RetireToken,
         event: String,
         stamp: Vec<u8>,
         budget: &Budget,
@@ -399,13 +408,13 @@ impl<'s> Walk<'s> {
             meta,
             by_chunk,
             aborting: None,
+            token,
             event,
             stamp,
             reads_left: MARKS_PER_STEP,
             ops_left: budget.ops,
             bytes_left: budget.bytes,
-            marks: Vec::new(),
-            deletes: Vec::new(),
+            step: Step::default(),
             may_delete: true,
             finished_so_far: true,
             first_met: None,
@@ -448,26 +457,66 @@ impl<'s> Walk<'s> {
             covered: 0,
             evidenced: true,
         };
+        let mut claimed = false;
         for &(dserver, frag) in positions {
             let key = orphan_key(dserver, frag);
-            // Reserve the worst case before the read: two operations and a re-stamp's bytes.
-            let cost = 2 * key.len() + MARK_MAX_BYTES + self.stamp.len();
+            // Reserve the worst case before the read: two operations and a re-stamp's bytes, or
+            // those of a settlement record under its longer key.
+            let cost = 2 * (key.len() + unmarkable::KEY_LONGER) + MARK_MAX_BYTES + self.stamp.len();
             if self.reads_left == 0 || self.ops_left < 2 || self.bytes_left < cost {
                 self.stop = Some(Stop::Budget);
                 break;
             }
             self.reads_left -= 1;
-            match read_arm(self.meta, &key, &self.event).await? {
-                Arm::Own => {}
-                Arm::Absent => {
+            let past = match read_arm(self.meta, &key, &self.event).await? {
+                Arm::Reclaiming | Arm::Unreadable(_) if !entry.retained => {
+                    if self.reads_left < unmarkable::READS {
+                        self.stop = Some(Stop::Budget);
+                        break;
+                    }
+                    self.reads_left -= unmarkable::READS;
+                    let at = (dserver, frag);
+                    unmarkable::past(self.meta, at, self.token, &self.event, &self.stamp).await?
+                }
+                arm => Past::Marked(arm),
+            };
+            match past {
+                Past::Marked(Arm::Own) | Past::Answered => {}
+                Past::Marked(Arm::Absent) => {
                     self.mark(key, None, cost);
                     run.evidenced = false;
                 }
-                Arm::Other(read) => {
+                Past::Marked(Arm::Other(read)) => {
                     self.mark(key, Some(read), cost);
                     run.evidenced = false;
                 }
-                Arm::Reclaiming if entry.retained => {
+                Past::Owe(record) => {
+                    self.record(record, cost);
+                    run.evidenced = false;
+                }
+                Past::Claim(record) => {
+                    self.record(record, cost);
+                    self.step.claimed = true;
+                    claimed = true;
+                }
+                Past::AwaitGc(withdrawn) => {
+                    if let Some(claim) = withdrawn {
+                        self.record(claim, cost);
+                    }
+                    self.stop = Some(Stop::AwaitingGc);
+                    break;
+                }
+                Past::Held(detail) => {
+                    self.stop = Some(Stop::Held(Held {
+                        reason: Hold::UnreadableRecords,
+                        detail,
+                        position: Some(key),
+                        record: entry.record.clone(),
+                    }));
+                    break;
+                }
+                // Under a record the drain keeps, from here on.
+                Past::Marked(Arm::Reclaiming) => {
                     let detail = "a `reclaiming` mark over a position a record this drain keeps \
                                   still names: GC never finishes it (the staged class outranks \
                                   it) and the drain never replaces it, so neither moves — needs \
@@ -481,11 +530,7 @@ impl<'s> Walk<'s> {
                     }));
                     break;
                 }
-                Arm::Reclaiming => {
-                    self.stop = Some(Stop::AwaitingGc);
-                    break;
-                }
-                Arm::Unreadable(fault) => {
+                Past::Marked(Arm::Unreadable(fault)) => {
                     self.stop = Some(Stop::Held(Held {
                         reason: Hold::UnreadableMark,
                         detail: format!("the mark cannot be read: {fault}"),
@@ -495,7 +540,11 @@ impl<'s> Walk<'s> {
                     break;
                 }
             }
-            run.covered += 1;
+            // Past a claim the step goes on, so that one commit claims every such position it
+            // reaches, but the cursor stays before the first: a claim answers for nothing.
+            if !claimed {
+                run.covered += 1;
+            }
         }
         Ok(run)
     }
@@ -630,8 +679,15 @@ impl<'s> Walk<'s> {
     fn mark(&mut self, key: Vec<u8>, prior: Option<Vec<u8>>, cost: usize) {
         self.ops_left -= 2;
         self.bytes_left -= cost;
-        let value = self.stamp.clone();
-        self.marks.push(Mark { key, prior, value });
+        let value = Some(self.stamp.clone());
+        self.step.marks.push(Write { key, prior, value });
+    }
+
+    /// Queue a settlement record's write, spending the same.
+    fn record(&mut self, record: Write, cost: usize) {
+        self.ops_left -= 2;
+        self.bytes_left -= cost;
+        self.step.records.push(record);
     }
 
     /// Queue `entry`'s record deletes, if it may go now: every position already carried this
@@ -647,7 +703,7 @@ impl<'s> Walk<'s> {
         if may {
             self.ops_left -= entry.deletes.len();
             self.bytes_left -= bytes;
-            self.deletes.extend(entry.deletes.iter().cloned());
+            self.step.deletes.extend(entry.deletes.iter().cloned());
         }
         may
     }
@@ -689,15 +745,18 @@ impl<'s> Walk<'s> {
             (None, Tail::Ended) => {
                 // Every entry finished and none after them: the obligation goes, in the batch
                 // with the marks that finished a row with no records.
-                return Planned::Step(Step {
-                    marks: self.marks,
-                    deletes: self.deletes,
-                    value: None,
-                });
+                return Planned::Step(self.step);
             }
         };
         let began = at.or(self.first_met.map(|first| (first, 0)));
-        if self.marks.is_empty() && self.deletes.is_empty() && Some(resume) == began {
+        let Step {
+            marks,
+            records,
+            deletes,
+            ..
+        } = &self.step;
+        let idle = marks.is_empty() && records.is_empty() && deletes.is_empty();
+        if idle && Some(resume) == began {
             return match self.stop {
                 Some(Stop::Held(held)) => Planned::Held(held),
                 Some(Stop::AwaitingGc) => Planned::Wait(AWAITING_GC),
@@ -708,9 +767,8 @@ impl<'s> Walk<'s> {
         let cursor = RetireCursor::new(work, resume.0, resume.1);
         match advanced_value(payload, RetireMode::Bytes, cursor) {
             Ok(value) => Planned::Step(Step {
-                marks: self.marks,
-                deletes: self.deletes,
                 value: Some(value),
+                ..self.step
             }),
             Err((reason, detail)) => Planned::Held(Held::of(reason, detail)),
         }
