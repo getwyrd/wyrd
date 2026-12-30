@@ -17,7 +17,8 @@
 //! * **(C′)** The mark guard: a `reclaiming` mark (another event's) on a position no record the
 //!   drain keeps names stays byte-identical, the cursor stops at or before it, real GC passes
 //!   finish it, and the next step marks it afresh and removes the obligation. Then the three arms,
-//!   and a mark that is none of the three shapes: held, never re-stamped.
+//!   and a mark that is none of the three shapes: never re-stamped, and it holds its own fragment
+//!   and nothing else of the obligation.
 //! * **(H)** A `reclaiming` mark over a position a `part:` record the drain keeps names: a typed,
 //!   audited hold every step, GC never moves, nothing changes, no pass fails, and an obligation
 //!   later in the ledger still drains.
@@ -1272,18 +1273,18 @@ async fn c_the_three_arms_skip_restamp_and_write() {
 /// **(C′, a mark of none of the three shapes)** A `{chunks}` obligation over two RS(2,1) chunks
 /// whose first position holds a value the codec refuses: a `reclaiming` mark in a shape this build
 /// does not know (a field it has never seen). It might be GC's commitment to reclaim, so arm (b)
-/// must never write over it. Every pass holds the obligation as `unreadable-mark`, naming that
-/// position: the value and the obligation byte-identical, no other position marked. Past the
-/// late-write deadline and the grace, GC keeps the value and every fragment too (it keeps an
-/// unreadable mark's fragment until a human repairs it).
+/// must never write over it. It holds its own fragment and no other: the drain marks the rest,
+/// finishes the obligation and reports no hold, with the value byte-identical after every pass.
+/// Past the late-write deadline and the grace, GC reclaims every other fragment and keeps the
+/// value and the fragment under it (it keeps an unreadable mark's fragment until a human repairs
+/// it).
 #[tokio::test]
-async fn c_a_mark_of_none_of_the_three_shapes_is_held_and_never_restamped() {
+async fn c_a_mark_of_none_of_the_three_shapes_holds_its_own_fragment_and_is_never_restamped() {
     let rig = Rig::new(3).await;
     let chunks = chunks_from(3_300, 2);
     rig.fleet.store_all(&chunks);
     let all = positions(&chunks);
-    let (key, _) = plant_chunks_obligation(&rig, 24, &chunks).await;
-    let owed = rig.store.value(&key).await.expect("planted");
+    let (key, event) = plant_chunks_obligation(&rig, 24, &chunks).await;
     let at = orphan_key(all[0].0, all[0].1);
     let unknown = Bytes::from_static(
         br#"{"orphaned_at_millis":9400000,"event":"g:80:4","reclaiming":true,"by":"gc-v2"}"#,
@@ -1295,28 +1296,27 @@ async fn c_a_mark_of_none_of_the_three_shapes_is_held_and_never_restamped() {
     rig.store.plant(vec![(at.clone(), unknown.clone())]).await;
 
     for round in 0..2 {
-        let outcome = rig.drain().await.expect("no pass fails");
-        assert_eq!(outcome, Reconciled::Blocked, "round {round}");
-        let holds = rig.audit.holds(&key);
-        assert_eq!(holds.len(), 1, "round {round}: {holds:?}");
-        assert_eq!(holds[0]["hold"], "unreadable-mark");
-        assert_eq!(holds[0]["position"], name(&at));
+        rig.drain().await.expect("no pass fails");
+        assert!(rig.audit.holds(&key).is_empty(), "round {round}");
         assert_eq!(
             rig.store.value(&at).await,
             Some(unknown.clone()),
             "round {round}: the value byte-identical"
         );
-        assert_eq!(
-            rig.store.value(&key).await,
-            Some(owed.clone()),
-            "round {round}: the obligation byte-identical"
-        );
-        for &position in &all[1..] {
-            assert!(rig.mark_at(position).await.is_none(), "{position:?} marked");
-        }
     }
-    let marks = BTreeMap::from([(at, unknown)]);
-    assert_gc_keeps_a_held_obligation(&rig, &key, &all, &marks).await;
+    assert_eq!(rig.store.value(&key).await, None, "the obligation goes");
+    for &position in &all[1..] {
+        let mark = rig.mark_at(position).await.expect("marked");
+        assert_eq!(mark.event(), Some(event.as_str()), "{position:?}");
+    }
+
+    rig.clock.advance(GRACE + LATE_WRITE);
+    for _ in 0..2 {
+        rig.gc().await;
+    }
+    rig.assert_kept(&all[..1]);
+    rig.assert_gone(&all[1..]);
+    assert_eq!(rig.store.value(&at).await, Some(unknown), "never rewritten");
 }
 
 // ─────────────────────────────── (H) ───────────────────────────────

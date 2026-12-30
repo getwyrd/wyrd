@@ -521,9 +521,15 @@ fn parse_position(position: &str) -> Option<(DServerId, FragmentId)> {
 /// **presence** is what holds the fragment, whatever its value: one that does not decode holds it
 /// too, and is left for a human.
 ///
+/// The retirement drain leaves the same record at a position its obligation names whose mark nobody
+/// can read (#1181), stamped at the drain and naming the obligation; until the drain has read the
+/// mark again, the record is a **claim** instead, which says only that the drain is about to
+/// (`crates/custodian/src/vacated.rs`).
+///
 /// Defined here, beside [`ORPHAN_PREFIX`], as part of the same key protocol; the custodian's movers
-/// write it and its garbage collector reads it (`crates/custodian/src/vacated.rs`). No other prefix
-/// is a prefix of it, nor it of another, so no scan of a neighbour returns one.
+/// and its retirement drain write it and its garbage collector reads it
+/// (`crates/custodian/src/vacated.rs`). No other prefix is a prefix of it, nor it of another, so no
+/// scan of a neighbour returns one.
 pub const VACATED_PREFIX: &[u8] = b"vacated:";
 
 /// Key for the settlement record of one vacated position: `vacated:<dserver>:<chunk>:<index>`, the
@@ -537,6 +543,28 @@ pub fn vacated_key(dserver: DServerId, frag: FragmentId) -> Vec<u8> {
 /// record checks that [`vacated_key`] spells the position as the very key it read.
 pub fn parse_vacated_key(key: &[u8]) -> Option<(DServerId, FragmentId)> {
     parse_position(std::str::from_utf8(key).ok()?.strip_prefix("vacated:")?)
+}
+
+/// Key prefix for the **spare** settlement records (#1181): where the retirement drain leaves its
+/// record while the one at the position's [`vacated_key`] cannot be read, which no writer replaces
+/// (ADR-0045 decision 3). The same record, held to the same rules: while either stands, the garbage
+/// collector deletes nothing at the position.
+pub const VACATED_SPARE_PREFIX: &[u8] = b"vacated-spare:";
+
+/// Key for a position's spare settlement record: `vacated-spare:<dserver>:<chunk>:<index>`, the
+/// position spelled as [`orphan_key`] spells it.
+pub fn vacated_spare_key(dserver: DServerId, frag: FragmentId) -> Vec<u8> {
+    format!("vacated-spare:{dserver}:{}:{}", frag.chunk, frag.index).into_bytes()
+}
+
+/// Parse a [`vacated_spare_key`] back into its `(dserver, fragment)`, or `None` if `key` is not
+/// one. Lenient as [`parse_vacated_key`] is, and checked by its reader the same way.
+pub fn parse_vacated_spare_key(key: &[u8]) -> Option<(DServerId, FragmentId)> {
+    parse_position(
+        std::str::from_utf8(key)
+            .ok()?
+            .strip_prefix("vacated-spare:")?,
+    )
 }
 
 /// Key prefix for the **desired-state** ledger: one record per D server an operator has asked
