@@ -163,9 +163,12 @@
 //! and that the owned walk does not drain ([`Hold::OwnedResidue`]), a record whose placement it
 //! cannot trust or cannot read ([`Hold::UntrustedPlacement`], [`Hold::RecordUnreadable`]), an
 //! untrusted record of an `Aborting` session on a pass that does not see the whole fleet
-//! ([`Hold::PartialFleet`]), a mark that is none of the three shapes ([`Hold::UnreadableMark`]),
-//! and a `reclaiming` mark over a position a record the drain keeps still names
-//! ([`Hold::ReclaimingRetained`], which needs a human).
+//! ([`Hold::PartialFleet`]), and, over a position a record the drain keeps still names, a mark
+//! nobody can read ([`Hold::UnreadableMark`]) or a `reclaiming` one ([`Hold::ReclaimingRetained`]),
+//! which both need a human. Over any other position neither holds the obligation: the drain leaves a
+//! mark nobody can read in place, with the grace it gives the position on record beside it, and goes
+//! on ([`unmarkable`]). It is held there only when no such record can be read or written either
+//! ([`Hold::UnreadableRecords`], a human's too).
 //!
 //! # The session leg, first
 //!
@@ -230,6 +233,7 @@
 
 mod marks;
 mod sessions;
+mod unmarkable;
 
 pub use sessions::{owned_scan_key, owned_walk_key, OWNED_SCAN_PREFIX, OWNED_WALK_PREFIX};
 
@@ -322,7 +326,8 @@ pub const MARKS_PER_STEP: usize =
 /// not empty, the session record instead, and nothing after it — one read per entry
 /// ([`ENTRIES_PER_MARKING_STEP`]) and one per position ([`MARKS_PER_STEP`]): 252. A step that
 /// retires an untrusted record by chunk id reads its session record once out of the positions'
-/// share, and lists the fleet at most once (module doc, *Untrusted records*).
+/// share, and lists the fleet at most once (module doc, *Untrusted records*). Out of that share too
+/// come the reads a mark it may not write over costs it ([`unmarkable`]).
 pub const READS_PER_MARKING_STEP: usize = 3 + ENTRIES_PER_MARKING_STEP + MARKS_PER_STEP;
 
 /// The most fragments the fleet's listings may show of one chunk that is retired by chunk id
@@ -415,10 +420,16 @@ pub enum Hold {
     /// read, or counts no session. The session record stays, and so does the ledger: a count
     /// this drain cannot read is not one it may rewrite — needs a human.
     AdmissionLedger,
-    /// An `orphan:` mark the drain met is none of the three shapes
-    /// (`metadata::decode_orphan_mark`), or one the store refuses to return: it is kept
-    /// byte-identical, as GC keeps it, and nothing after it is marked.
+    /// An `orphan:` mark over a position a record the drain keeps still names — a `part:` record, or
+    /// an owned `sidx:` entry — is none of the three shapes (`metadata::decode_orphan_mark`), or one
+    /// the store refuses to return: it is kept byte-identical, as GC keeps it, and nothing after it
+    /// is marked.
     UnreadableMark,
+    /// At a position no record the drain keeps names, neither the mark nor either of the settlement
+    /// records beside it can be read, or the mark is `reclaiming` and neither record can be: there is
+    /// no key left to put the position's grace on record under ([`unmarkable`]). All three are kept
+    /// byte-identical; the drain goes on once a human repairs or clears one of them.
+    UnreadableRecords,
     /// A `reclaiming` mark over a position a record the drain keeps still names — a `part:` record
     /// it deletes only once the position carries its own mark. GC never finishes such a mark (the
     /// staged class outranks it) and the drain never replaces one, so nothing moves without a
@@ -443,6 +454,7 @@ impl Hold {
             Self::ListingPastStep => "listing-past-step",
             Self::AdmissionLedger => "admission-ledger",
             Self::UnreadableMark => "unreadable-mark",
+            Self::UnreadableRecords => "unreadable-settlement-records",
             Self::ReclaimingRetained => "reclaiming-under-retained-record",
         }
     }
@@ -1029,14 +1041,17 @@ async fn visit(
         };
         let (deleted, marked) = (step.deletes.len(), step.marks.len());
         let mut batch = WriteBatch::new().require(key.to_vec(), prior.to_vec());
-        for mark in step.marks {
-            batch = match mark.prior {
+        for write in step.marks.into_iter().chain(step.records) {
+            batch = match write.prior {
                 // Arm (b): the mark the step read, replaced only if it still holds those bytes.
-                Some(read) => batch.require(mark.key.clone(), read),
+                Some(read) => batch.require(write.key.clone(), read),
                 // Arm (c): written only if the position is still unmarked.
-                None => batch.require_absent(mark.key.clone()),
-            }
-            .put(mark.key, mark.value);
+                None => batch.require_absent(write.key.clone()),
+            };
+            batch = match write.value {
+                Some(value) => batch.put(write.key, value),
+                None => batch.delete(write.key),
+            };
         }
         batch.deletes.extend(step.deletes);
         batch = match step.value {
@@ -1047,20 +1062,25 @@ async fn visit(
             Ok(CommitOutcome::Committed) => {
                 pass.changed = true;
                 emit_step(deleted, marked);
-                return Ok(());
+                if !step.claimed {
+                    return Ok(());
+                }
+                // A claim answers for nothing ([`unmarkable`]): the marks under those this step made
+                // are read again now, not a pass later.
             }
             // Another writer moved the obligation, or a mark, between the read and the commit:
             // read the obligation again and plan from what is there now — every mark re-read, so
             // a mark GC moved to `reclaiming` meanwhile is met as one, never re-stamped — or stop
             // if it is gone (its drain finished).
-            Ok(CommitOutcome::Conflict) => match value_at(meta, key).await? {
-                Some(now) => stored = now,
-                None => return Ok(()),
-            },
+            Ok(CommitOutcome::Conflict) => {}
             Err(fault) => {
                 hold(pass, key, Hold::CommitFailed, &fault.to_string());
                 return Ok(());
             }
+        }
+        match value_at(meta, key).await? {
+            Some(now) => stored = now,
+            None => return Ok(()),
         }
     }
 }
@@ -1073,21 +1093,26 @@ enum Planned {
     Wait(&'static str),
 }
 
-/// One planned step: the marks it writes, the records it deletes, and the obligation's next value
-/// — `None` when the step finishes its work and so deletes the obligation too. A records step
-/// writes no mark.
+/// One planned step: the marks it writes, the settlement records it writes or takes away beside marks
+/// it may not write over ([`unmarkable`]), the records it deletes, and the obligation's next value —
+/// `None` when the step finishes its work and so deletes the obligation too. A records step writes
+/// no mark and no settlement record.
+#[derive(Default)]
 struct Step {
-    marks: Vec<Mark>,
+    marks: Vec<Write>,
+    records: Vec<Write>,
+    /// Whether one of `records` is a claim, which a further step answers for.
+    claimed: bool,
     deletes: Vec<Vec<u8>>,
     value: Option<Vec<u8>>,
 }
 
-/// One `orphan:` mark a marking step writes: its key, the bytes it read there (`None` when the
-/// position was unmarked), and the structured mark it puts.
-struct Mark {
+/// One `orphan:` mark or settlement record a marking step writes: its key, the bytes it read there
+/// (`None` when there were none), and what it puts, or `None` to delete it.
+struct Write {
     key: Vec<u8>,
     prior: Option<Vec<u8>>,
-    value: Vec<u8>,
+    value: Option<Vec<u8>>,
 }
 
 /// What a records step can do instead of a [`Step`]: hold the obligation, with the reason and the
@@ -1156,11 +1181,10 @@ async fn plan(
             Err(held) => return Ok(Err(held)),
         },
     };
-    let marks = Vec::new();
     Ok(Ok(Step {
-        marks,
         deletes,
         value,
+        ..Step::default()
     }))
 }
 
