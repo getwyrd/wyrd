@@ -29,11 +29,13 @@
 //! this module is backend- and runtime-agnostic and a run is reproducible from a
 //! seed (ADR-0009).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use bytes::Bytes;
 use wyrd_chunk_format::{encode, EcSchemeType, FragmentHeader};
 use wyrd_traits::{
-    ChunkId, CommitOutcome, DServerId, FragmentId, MetadataStore, PlacementChunkStore, Result,
-    WriteBatch,
+    BoxError, ChunkId, CommitOutcome, DServerId, FragmentId, MetadataStore, PlacementChunkStore,
+    Result, WriteBatch,
 };
 
 use crate::erasure;
@@ -259,10 +261,27 @@ pub async fn write_fragments(chunks: &impl PlacementChunkStore, plan: &WritePlan
 
 /// Phase 2 for **one** chunk: write its fragments as a concurrent fan-out and join on every
 /// one, failing on the first put that fails ([`write_fragments`] runs this for every chunk at
-/// once; the PUT paths run it chunk by chunk).
+/// once; the streaming PUT path runs it chunk by chunk).
 async fn write_chunk_fragments(
     chunks: &impl PlacementChunkStore,
     chunk: &PlannedChunk,
+) -> Result<()> {
+    write_chunk_fragments_unless(chunks, chunk, &AtomicBool::new(false)).await
+}
+
+/// [`write_chunk_fragments`] for a write that may have to stop part-way ([`lease_and_write`]):
+/// once `stopped` is set, no further put begins, and the ones already made are still joined.
+///
+/// Each put asks as it begins, not once for the chunk, because a chunk can be partly begun:
+/// `try_join_all` over more than 30 futures may yield before it has polled them all.
+///
+/// A put that is not begun counts as done here, so that it cannot end the join while others are
+/// still open. `Ok` from a stopped chunk therefore does **not** say it was written: whoever sets
+/// `stopped` must already hold the error the write will answer with.
+async fn write_chunk_fragments_unless(
+    chunks: &impl PlacementChunkStore,
+    chunk: &PlannedChunk,
+    stopped: &AtomicBool,
 ) -> Result<()> {
     let puts = chunk.fragments.iter().map(|(index, fragment)| {
         let id = FragmentId {
@@ -279,7 +298,14 @@ async fn write_chunk_fragments(
             .get(*index as usize)
             .copied()
             .unwrap_or_else(|| DServerId::from(*index));
-        chunks.put_fragment_at(dserver, id, fragment.clone(), None)
+        async move {
+            if stopped.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            chunks
+                .put_fragment_at(dserver, id, fragment.clone(), None)
+                .await
+        }
     });
     futures_util::future::try_join_all(puts).await?;
     Ok(())
@@ -457,18 +483,43 @@ pub const BUFFERED_WRITE_WINDOW: usize = 8;
 ///
 /// `now_fn` is the write's one clock. It is read at each lease, at each completed chunk, and
 /// again after each renewal lands, and the caller commits at its next reading. Returns
-/// [`CommitOutcome::Committed`] once every chunk is leased and written. Returns
-/// [`CommitOutcome::Conflict`] when a renewal found a lease already lapsed or swept, or landed at
-/// or past the earliest lease's expiry. The write stops there: it leases and dispatches no
-/// further chunk, and it waits out the chunks already in flight before it answers. The leases it
-/// took are left for the sweep, and the caller must not commit after a `Conflict`.
+/// [`CommitOutcome::Committed`] once every chunk is leased and written.
 ///
-/// Waiting them out keeps the end of the write where it was before #560: when this returns, no
-/// fragment write it started is still running, as when every chunk completes, and as on the
-/// streaming path, which has nothing in flight between two chunks. Each of those writes was
-/// already sent when the renewal ran, and the wait is bounded as every fragment write's await is,
-/// by the chunk store. A fragment write that fails is returned as its error, at once, as
-/// [`write_fragments`] returns it.
+/// Whichever way the write stops early, it leases no further chunk, it leaves the leases it took
+/// for the sweep, and the caller must not commit. There are three ways:
+///
+/// * **A lease is lost.** A renewal found a lease already lapsed or swept, or landed at or past
+///   the earliest lease's expiry. The write carries the chunks it has already leased through to
+///   the end of their fragment writes, beginning those not begun yet, and then returns
+///   [`CommitOutcome::Conflict`].
+/// * **A metadata call fails**: the lease of a chunk, or a renewal's read or commit. The write
+///   begins no further fragment write, not even the rest of a chunk it has partly written. It
+///   waits for every chunk it had started, and then returns the metadata error. A fragment write
+///   that fails meanwhile neither ends the wait nor replaces that error, so the caller does not
+///   learn of it.
+/// * **A fragment write fails** and no metadata call has, the wait after a lost lease included.
+///   Once its chunk has ended, its error is returned at once, with no wait for any other chunk,
+///   and the calls still open for other fragments are dropped.
+///
+/// A failed fragment write ends its own chunk, and drops the calls still open for the chunk's
+/// other fragments. It does so at once in a chunk of up to 30 fragments. `try_join_all` takes the
+/// answers of a larger chunk in fragment order, so there the chunk ends only when every fragment
+/// numbered below the failed one has answered too.
+///
+/// So when this returns, each call it made to the chunk store has answered, with two exceptions.
+/// One is the third way above. The other is inside a single chunk, after a metadata call failed: a
+/// chunk that a failed fragment write ends drops its open calls, while every other chunk is still
+/// waited for.
+///
+/// This is a promise about the calls, not about the D servers. The writes carry no deadline, so
+/// one whose call was dropped, or ended in a timeout or a transport error, may still land after
+/// this has returned.
+///
+/// Both waits, after a lost lease and after a failed metadata call, last as long as the chunk
+/// store lets a write last. This function sets no limit of its own, so whoever composes it over a
+/// network client must give that client a request timeout, as `wyrd put --endpoints` does, and one
+/// that runs until a write is fully answered: without it, a D server that stays connected and
+/// never finishes an answer keeps this from ever returning.
 pub async fn lease_and_write(
     meta: &impl MetadataStore,
     chunks: &impl PlacementChunkStore,
@@ -480,6 +531,8 @@ pub async fn lease_and_write(
 
     let mut leases = InFlightLeases::new(lease_ttl_millis);
     let mut queued = plan.chunks.iter();
+    // Set when a metadata call has failed: no fragment write begins from then on.
+    let stopped = AtomicBool::new(false);
     // The chunks being written, polled together on this one task (no spawn), so the order they
     // complete in is the backend's, and seed-driven under simulation (ADR-0009).
     let mut writing = FuturesUnordered::new();
@@ -489,8 +542,10 @@ pub async fn lease_and_write(
             let Some(chunk) = queued.next() else {
                 break;
             };
-            leases.lease(meta, chunk.id, now_fn()).await?;
-            writing.push(write_chunk_fragments(chunks, chunk));
+            if let Err(fault) = leases.lease(meta, chunk.id, now_fn()).await {
+                return Err(stop_on_fault(fault, &stopped, writing).await);
+            }
+            writing.push(write_chunk_fragments_unless(chunks, chunk, &stopped));
         }
         let Some(written) = writing.next().await else {
             return Ok(CommitOutcome::Committed);
@@ -498,16 +553,35 @@ pub async fn lease_and_write(
         written?;
         // A chunk completed: the progress point at which the leases are renewed, if due. A
         // refusal, or a renewal that landed too late to count, stops the write before another
-        // chunk is leased or dispatched. The chunks already in flight are waited out rather than
-        // dropped, so none of their writes is still running once the write has answered.
+        // chunk is leased. The chunks already leased are written to their end, not dropped,
+        // unless one of their writes fails.
         let now = now_fn();
-        if leases.renew_if_due(meta, now, &mut now_fn).await? != CommitOutcome::Committed {
+        let renewed = match leases.renew_if_due(meta, now, &mut now_fn).await {
+            Ok(outcome) => outcome,
+            Err(fault) => return Err(stop_on_fault(fault, &stopped, writing).await),
+        };
+        if renewed != CommitOutcome::Committed {
             while let Some(written) = writing.next().await {
                 written?;
             }
             return Ok(CommitOutcome::Conflict);
         }
     }
+}
+
+/// End a buffered data phase whose metadata call failed with `fault` ([`lease_and_write`]): let no
+/// further fragment write begin, wait for every chunk in `writing` to end, and hand `fault` back
+/// as the write's answer. A chunk that fails meanwhile does not cost the others their wait.
+async fn stop_on_fault(
+    fault: BoxError,
+    stopped: &AtomicBool,
+    mut writing: impl futures_util::Stream<Item = Result<()>> + Unpin,
+) -> BoxError {
+    use futures_util::StreamExt;
+
+    stopped.store(true, Ordering::Relaxed);
+    while writing.next().await.is_some() {}
+    fault
 }
 
 /// Write a brand-new object end to end (the four phases in order). `now_fn` is the

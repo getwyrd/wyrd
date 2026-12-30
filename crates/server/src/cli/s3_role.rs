@@ -175,7 +175,7 @@ pub async fn serve_s3_role(
     match endpoints {
         // Cluster front door: the chunk plane is the gRPC fan-out over the configured
         // D servers, so a chunk's fragments cross the wire to real D servers rather than
-        // a local disk — mirrors `cluster_put`'s `connect_fanout` (`cli.rs:1265`).
+        // a local disk — mirrors `cluster_get`'s `connect_fanout`.
         Some(endpoints) => {
             let chunks = connect_fanout(endpoints).await?;
             serve_s3_dispatch(
