@@ -1345,8 +1345,11 @@ each is one JSON value:
    with no second age test, and until then only the record says that a grace is owed.
    While it stands no arm of GC deletes the fragment: the resume arm of the next paragraph and the
    expired-lease arm, which commit nothing before they delete, read the record by its key first,
-   and then the mark. An intent is therefore three operations, not two (`Intent::record`,
-   `INTENT_BATCH`, `crates/custodian/src/gc.rs`), and the committed movers' CAS batch in decision
+   and then the mark. The retirement drain leaves the same record where it owes a mark and nobody
+   can read the one there (#1181), and puts it under a second key, `vacated-spare:<pos>`, where
+   the record under the first cannot be read either; the swap requires both absent. An intent is
+   therefore four operations, not two (`Intent::record`, `INTENT_BATCH`,
+   `crates/custodian/src/gc.rs`), and the committed movers' CAS batch in decision
    2's table carries, for such a position only, 1 put `vacated:<P_old>` under `require_absent` in
    place of the put on `orphan:<P_old>`, whose precondition stays where there are bytes to
    require; a staged part's re-place is withheld over such a mark instead. GC settles the records
