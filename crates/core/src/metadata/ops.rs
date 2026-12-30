@@ -135,8 +135,11 @@ pub struct Unlinked {
 /// * **One retirement obligation**, past that budget and for every segmented map, while the
 ///   orphan-identity cleanup's [`Marker`] is valid: `retire:bytes:g:<inode>:<version>` naming
 ///   the removed map, under `require_absent` and pins on the marker and the restore-fence
-///   record as read. The custodian's drain orphan-marks its fragments in bounded batches, and
-///   grace starts at that drain — later than an inline mark, never earlier (`0016:1098-1104`).
+///   record as read. A flat map whose chunk list is too long for one obligation is written out in
+///   the same batch as `seg:` records, which the obligation then names, so no length the store
+///   holds keeps a flat map from being removed (#1180). The custodian's drain orphan-marks its
+///   fragments in bounded batches, and grace starts at that drain — later than an inline mark,
+///   never earlier (`0016:1098-1104`).
 ///   Before anything is sent the removal proves the obligation names every `seg:` row the
 ///   root's table expects and only placements the drain accepts, or refuses with
 ///   [`UnretirableGeneration`] and writes nothing.
@@ -497,9 +500,10 @@ pub fn ordered_modified(prior: Option<u64>, published: Option<u64>) -> Option<u6
 /// shapes the prior's evidence takes. The guards count toward the batch budget that chooses
 /// between them: one `require` per new chunk can tip a prior whose marks alone would fit. They
 /// count toward the routed batch's budget too: the obligation adds four entries (the marker and
-/// fence pins, its `require_absent` and its put), and a plan whose guards leave less room than
-/// that is refused with [`UnretirableGeneration`] ([`Unretirable::OverBudget`]) and nothing is
-/// written — never sent as a batch past `MAX_BATCH_OPS`.
+/// fence pins, its `require_absent` and its put), and two for each `seg:` record of a prior's
+/// chunk list too long for it. A plan whose guards leave less room than that is refused with
+/// [`UnretirableGeneration`] ([`Unretirable::OverBudget`]) and nothing is written — never sent as
+/// a batch past `MAX_BATCH_OPS`.
 ///
 /// **Shape first, lease second.** A segmented `prior` is judged *before* the leases are
 /// read — refused with [`ChunkMapError::SegmentedMapUnsupported`] when no valid marker is

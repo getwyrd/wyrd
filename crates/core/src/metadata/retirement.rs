@@ -1,9 +1,9 @@
 use super::*;
 use crate::multipart::{
-    decode_fence_generation, RecordError, RetireObligation, RetiredMap, MAX_BATCH_BYTES,
-    MAX_BATCH_OPS, MPUFENCE_KEY, RETIRE_VALUE_CEILING,
+    decode_fence_generation, hex_lower, DigestHasher, RecordError, RetireObligation, RetiredMap,
+    MAX_BATCH_BYTES, MAX_BATCH_OPS, MPUFENCE_KEY, RETIRE_VALUE_CEILING,
 };
-use crate::staged_publication::{batch_bytes, batch_ops};
+use crate::staged_publication::{batch_bytes, batch_ops, segment_rows, PublicationError, Row};
 
 // ---------------------------------------------------------------------------
 // Retiring a removed map: inline marks, or one generation obligation
@@ -18,6 +18,17 @@ use crate::staged_publication::{batch_bytes, batch_ops};
 // Grace then starts at the drain, never earlier than an inline mark would have started it
 // (`0016:1098-1104`).
 //
+// A generation's obligation is one value, installed within [`RETIRE_VALUE_CEILING`] so the drain
+// can always write its position back into it. A flat generation's repeats the chunk list its root
+// carried, and that root may be as long as [`MAX_VALUE_BYTES`], so the two do not always fit
+// together. Where the list is too long the same batch writes it out as `seg:` records under a
+// group of that object's own ([`retired_group`]), and the obligation names that group
+// ([`owed_generation`]): the state a removed segmented object leaves, which the drain already
+// marks record by record. It costs two operations a record, at most twenty records for any root
+// the store holds whatever its scheme or age, a small part of the batch budget, and no mark rides
+// in the batch. A multipart Complete superseding such a prior installs the same thing
+// (`crate::multipart`, `complete`).
+//
 // Two rules decide which, and they are the whole of this module:
 //
 // * **The gate.** The obligation path is taken only while the orphan-identity cleanup's marker
@@ -27,14 +38,15 @@ use crate::staged_publication::{batch_bytes, batch_ops};
 //   between that read and the commit makes the commit lose and remove nothing. With no valid
 //   marker the operation does exactly what it did before the routing existed: inline marks for a
 //   flat map, [`ChunkMapError::SegmentedMapUnsupported`] for a segmented one.
-// * **The proof.** An obligation names the removed map by its chunk list (flat) or its segment
-//   group (segmented). Before the batch removes the root, the operation proves that the drain can
-//   finish what it names, and that it names everything the map named: every `seg:` row the root's
-//   table expects is present (the resolver's own completeness checks, [`resolve_chunk_map`]),
-//   and every chunk's committed placement is one the drain's committed rule accepts — empty or
-//   exactly the fragment count ([`ChunkRef::checked_fragments`]). Otherwise the operation refuses
-//   with [`UnretirableGeneration`] and writes nothing. A multipart Complete superseding a prior
-//   runs the same proof ([`prove_retirable`]).
+// * **The proof.** An obligation names the removed map by its chunk list (flat), or by a segment
+//   group (segmented, or a flat list too long for it, above). Before the batch removes the root,
+//   the operation proves that the drain can finish what it names, and that it names everything the
+//   map named: every `seg:` row the root's table expects is present (the resolver's own
+//   completeness checks, [`resolve_chunk_map`]), and every chunk's committed placement is one the
+//   drain's committed rule accepts — empty or exactly the fragment count
+//   ([`ChunkRef::checked_fragments`]). Otherwise the operation refuses with
+//   [`UnretirableGeneration`] and writes nothing. A multipart Complete superseding a prior runs
+//   the same proof ([`prove_retirable`]).
 //
 // The budget is the whole batch, counted as the staged-publication committer counts every batch
 // it sends: each precondition, put and delete one operation against [`MAX_BATCH_OPS`], and every
@@ -45,10 +57,13 @@ use crate::staged_publication::{batch_bytes, batch_ops};
 // guards leave no room for the obligation's four entries — is refused ([`Unretirable::OverBudget`])
 // rather than sent.
 //
-// deferred: #660 — seeded Tier-0 DST of the routed removal and its gate pin. #1085's brief keeps
-// seeded DST out of scope; the race is driven deterministically at the commit boundary in
+// deferred: #660 — seeded Tier-0 DST of the routed removal and its gate pin, the removal that
+// writes a chunk list out as segment records included. #1085's brief keeps seeded DST out of
+// scope; the race is driven deterministically at the commit boundary in
 // `crates/custodian/tests/retirement_routing.rs` (a restore's fence generation landing between
-// the gate read and the routed commit).
+// the gate read and the routed commit), and the long lists end to end in
+// `crates/custodian/tests/over_ceiling_flat_retirement.rs`, with a drain of one object's
+// obligation landing late, after its inode id was handed out again and the next object removed.
 
 /// Why a removed map cannot be retired through one `retire:bytes:g:` obligation: the obligation
 /// would not name everything the map named, or would name something the custodian's drain cannot
@@ -79,14 +94,11 @@ pub enum Unretirable {
     /// The obligation itself is no record the drain can read: a chunk scheme the coder does not
     /// support ([`RetireObligation`]'s own rule).
     Obligation(RecordError),
-    /// The obligation's value is past [`RETIRE_VALUE_CEILING`]: the drain could never write its
-    /// cursor back into it.
-    ValueOverCeiling {
-        /// The value's length.
-        bytes: usize,
-        /// [`RETIRE_VALUE_CEILING`].
-        limit: usize,
-    },
+    /// A flat map's chunk list too long for one obligation, which cannot be written out as
+    /// `seg:` records either ([`owed_generation`]): a run of its chunks holds no byte, or their
+    /// lengths add up past `u64`. No writer makes such a list, and length alone never causes this:
+    /// a list the store holds whose chunks hold bytes is always written out.
+    ChunkList(PublicationError),
     /// The routed batch — the operation's own entries with the gate's pins and the obligation
     /// added — is past [`MAX_BATCH_OPS`] operations or [`MAX_BATCH_BYTES`] bytes, so it cannot
     /// be one commit. The generation itself is sound: the operation's other entries (a leased
@@ -151,10 +163,10 @@ impl fmt::Display for UnretirableGeneration {
                 f,
                 "its retirement obligation is not a record the drain can read: {fault}"
             )?,
-            Unretirable::ValueOverCeiling { bytes, limit } => write!(
+            Unretirable::ChunkList(fault) => write!(
                 f,
-                "its retirement obligation would be {bytes} bytes, past the {limit}-byte ceiling \
-                 its drain can write a cursor back within"
+                "its chunk list is too long for one retirement obligation and cannot be written \
+                 out as segment records: {fault}"
             )?,
             Unretirable::OverBudget { ops, bytes } => {
                 return write!(
@@ -177,9 +189,8 @@ impl std::error::Error for UnretirableGeneration {
         match &self.reason {
             Unretirable::Segments(fault) => Some(fault),
             Unretirable::Obligation(fault) => Some(fault),
-            Unretirable::Placement { .. }
-            | Unretirable::ValueOverCeiling { .. }
-            | Unretirable::OverBudget { .. } => None,
+            Unretirable::ChunkList(fault) => Some(fault),
+            Unretirable::Placement { .. } | Unretirable::OverBudget { .. } => None,
         }
     }
 }
@@ -246,7 +257,7 @@ pub(super) enum Retirement<'a> {
     Obligation {
         gate: RoutingGate,
         // Boxed: the record and its payload dwarf the other variants.
-        obligation: Box<RetireObligation>,
+        owed: Box<OwedGeneration>,
     },
     /// The root no longer names the generation the caller read: its own CAS on that generation
     /// would lose, so it answers [`CommitOutcome::Conflict`] without sending it.
@@ -263,31 +274,25 @@ pub(super) async fn judge<'a>(
     id: InodeId,
     prior: &'a InodeRecord,
 ) -> Result<Retirement<'a>> {
-    let map = match &prior.chunk_map {
-        ChunkMap::Flat(chunks) => return Ok(Retirement::Flat(chunks)),
-        ChunkMap::Segmented(map) => map,
-    };
+    if let ChunkMap::Flat(chunks) = &prior.chunk_map {
+        return Ok(Retirement::Flat(chunks));
+    }
     let Some(gate) = RoutingGate::read(store).await? else {
         return Err(ChunkMapError::SegmentedMapUnsupported { operation }.into());
     };
     if !prove_retirable(store, operation, id, prior).await? {
         return Ok(Retirement::Moved);
     }
-    let obligation = generation_obligation(
-        operation,
-        id,
-        prior,
-        RetiredMap::Segmented(map.group().clone()),
-    )?;
     Ok(Retirement::Obligation {
         gate,
-        obligation: Box::new(obligation),
+        owed: Box::new(owed_generation(operation, id, prior)?),
     })
 }
 
 /// Add `retirement` of `prior` (inode `id`) to `batch`, the operation's own preconditions and
 /// mutations: inline `orphan:` marks stamped `orphaned_at_millis`, or the gate's pins and the
-/// generation obligation under `require_absent`. `None` when the root moved off the generation
+/// generation obligation under `require_absent`, with the `seg:` records it names when the chunk
+/// list is too long for it ([`owed_generation`]). `None` when the root moved off the generation
 /// ([`Retirement::Moved`]).
 ///
 /// A flat map stays inline when the whole inline batch fits [`MAX_BATCH_OPS`] and
@@ -310,15 +315,8 @@ pub(super) async fn retire(
 ) -> Result<Option<WriteBatch>> {
     let chunks = match retirement {
         Retirement::Moved => return Ok(None),
-        Retirement::Obligation { gate, obligation } => {
-            return Ok(Some(install(
-                operation,
-                id,
-                prior,
-                batch,
-                &gate,
-                &obligation,
-            )?))
+        Retirement::Obligation { gate, owed } => {
+            return Ok(Some(install(operation, id, prior, batch, &gate, &owed)?))
         }
         Retirement::Flat(chunks) => chunks,
     };
@@ -329,16 +327,8 @@ pub(super) async fn retire(
         return Ok(Some(inline_marks(batch, chunks, orphaned_at_millis)));
     };
     proven_placements(operation, id, prior, None, chunks)?;
-    let obligation =
-        generation_obligation(operation, id, prior, RetiredMap::Flat(chunks.to_vec()))?;
-    Ok(Some(install(
-        operation,
-        id,
-        prior,
-        batch,
-        &gate,
-        &obligation,
-    )?))
+    let owed = owed_generation(operation, id, prior)?;
+    Ok(Some(install(operation, id, prior, batch, &gate, &owed)?))
 }
 
 /// **The proof** (module comment): that a `{generation}` obligation retiring `prior` (inode `id`)
@@ -407,25 +397,107 @@ fn proven_placements(
     Ok(())
 }
 
-/// The `retire:bytes:g:<id>:<version>` obligation naming `map`, refused when the drain could not
-/// read it or not write its cursor back into it.
-fn generation_obligation(
+/// What a removal installs to retire one generation: its `retire:bytes:g:<inode>:<version>`
+/// obligation, and the `seg:` records that obligation names when the generation was a flat map too
+/// long for it. No record for any other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwedGeneration {
+    obligation: RetireObligation,
+    rows: Vec<Row>,
+}
+
+impl OwedGeneration {
+    /// `batch` with the obligation and every record it names, each under `require_absent`, so the
+    /// obligation and its records land together or not at all: two operations each.
+    pub(crate) fn installed(&self, batch: WriteBatch) -> WriteBatch {
+        let install = |batch: WriteBatch, key: Vec<u8>, value| {
+            batch.require_absent(key.clone()).put(key, value)
+        };
+        let batch = install(batch, self.obligation.key(), self.obligation.value());
+        self.rows.iter().fold(batch, |batch, row| {
+            install(batch, row.key.clone(), row.value.clone())
+        })
+    }
+}
+
+/// What retiring `prior` (inode `id`) installs, for every operation that removes a generation: the
+/// routed [`unlink`] and superseding commits, and a multipart Complete superseding a prior.
+///
+/// The obligation names the map as the root did: a segmented one by its group, a flat one by its
+/// chunk list. A flat one whose obligation would be past [`RETIRE_VALUE_CEILING`] is still sound:
+/// its root fits the store, and only the room reserved for the drain's position is missing. Its
+/// list is written out as `seg:` records under [`retired_group`] and the obligation names that
+/// group, a few fixed fields however long the list. The drain walks those records as any
+/// segmented generation's: it marks each one's positions, then deletes it, and deletes the
+/// obligation last.
+///
+/// The records hold every chunk as the obligation would have, so a record written before placement
+/// was recorded, which grows by an empty `placement` a chunk when it is encoded again, costs more
+/// records and never a refusal.
+pub(crate) fn owed_generation(
     operation: &'static str,
     id: InodeId,
     prior: &InodeRecord,
-    map: RetiredMap,
-) -> std::result::Result<RetireObligation, UnretirableGeneration> {
-    let obligation = RetireObligation::superseded_generation(id, prior.version, map)
-        .map_err(|fault| refusal(operation, id, prior, Unretirable::Obligation(fault)))?;
-    let bytes = obligation.value().len();
-    if bytes > RETIRE_VALUE_CEILING {
-        let reason = Unretirable::ValueOverCeiling {
-            bytes,
-            limit: RETIRE_VALUE_CEILING,
-        };
-        return Err(refusal(operation, id, prior, reason));
+) -> std::result::Result<OwedGeneration, UnretirableGeneration> {
+    let obligation = |map| {
+        RetireObligation::superseded_generation(id, prior.version, map)
+            .map_err(|fault| refusal(operation, id, prior, Unretirable::Obligation(fault)))
+    };
+    let chunks = match &prior.chunk_map {
+        ChunkMap::Flat(chunks) => chunks,
+        ChunkMap::Segmented(map) => {
+            return Ok(OwedGeneration {
+                obligation: obligation(RetiredMap::Segmented(map.group().clone()))?,
+                rows: Vec::new(),
+            })
+        }
+    };
+    // Built first whatever its length: it is what refuses a scheme the coder does not support.
+    let whole = obligation(RetiredMap::Flat(chunks.clone()))?;
+    let value = whole.value();
+    if value.len() <= RETIRE_VALUE_CEILING {
+        return Ok(OwedGeneration {
+            obligation: whole,
+            rows: Vec::new(),
+        });
     }
-    Ok(obligation)
+    let group = retired_group(&value);
+    let (_, rows) = segment_rows(&group, chunks)
+        .map_err(|fault| refusal(operation, id, prior, Unretirable::ChunkList(fault)))?;
+    Ok(OwedGeneration {
+        obligation: obligation(RetiredMap::Segmented(group))?,
+        rows,
+    })
+}
+
+/// The segment group a removal writes a flat generation's chunk list under: the first 128 bits of
+/// the SHA-256 of `whole`, the value of the obligation that would have named the list itself (its
+/// inode, its version and every chunk with its placement), at epoch 0.
+///
+/// The name needs no nonce from the caller and no `seggrp:` reservation (`0016:499-527`, whose
+/// reason is a group that outlives the session that minted it):
+///
+/// * **It is one object's, not one inode id's.** An id is handed out again once its object is gone
+///   and no obligation of it is outstanding (`crate::inode_alloc`, *Resets*), so a later object can
+///   be retired under the same inode and version, and so under the same obligation key. A drain
+///   that read the first object's obligation can still be in flight then, and all that stops it
+///   from deleting the second's is that the two values differ
+///   (`wyrd_custodian::retirement`, *One step*). The pair (inode, version) alone would make them
+///   equal. Chunk ids are never minted twice (a random epoch for each minter, ADR-0019, #1245), so
+///   the lists differ, and with the digest the short obligation differs wherever the whole one
+///   would.
+/// * **No two removals share it.** Two of one generation meet on the obligation's own key, and two
+///   of different ones have different names. Every record is installed under `require_absent` too,
+///   so a removal that did meet another's records would lose its commit, never write over them.
+/// * **No upload's segments are under it.** A session opens at epoch 0 and writes segments only
+///   behind a fence, which moves it to epoch 1 or later, so no `seg:<nonce>:0:` range is ever a
+///   session's, whatever its nonce.
+fn retired_group(whole: &[u8]) -> SegmentGroup {
+    let mut hasher = DigestHasher::new();
+    hasher.update(whole);
+    let digest = hasher.finish();
+    let nonce = hex_lower(&digest.as_bytes()[..16]);
+    SegmentGroup::new(nonce, 0).expect("sixteen bytes in lowercase hex are a group nonce")
 }
 
 fn refusal(
@@ -505,23 +577,20 @@ fn marks_bytes(chunks: &[ChunkRef], orphaned_at_millis: u64) -> u64 {
         .sum()
 }
 
-/// `batch` with the gate's pins, the obligation's `require_absent` and its put — four entries —
-/// measured whole as the committer measures every batch ([`batch_ops`], [`batch_bytes`]) and
-/// refused ([`Unretirable::OverBudget`]) past [`MAX_BATCH_OPS`] or [`MAX_BATCH_BYTES`]: the
-/// operation's own entries (a leased overwrite's lease guards) may leave no room for the four.
+/// `batch` with the gate's pins and what the generation owes ([`OwedGeneration::installed`]) — four
+/// entries, and two more for each `seg:` record of a list too long for its obligation — measured
+/// whole as the committer measures every batch ([`batch_ops`], [`batch_bytes`]) and refused
+/// ([`Unretirable::OverBudget`]) past [`MAX_BATCH_OPS`] or [`MAX_BATCH_BYTES`]: the operation's
+/// own entries (a leased overwrite's lease guards) may leave no room for them.
 fn install(
     operation: &'static str,
     id: InodeId,
     prior: &InodeRecord,
     batch: WriteBatch,
     gate: &RoutingGate,
-    obligation: &RetireObligation,
+    owed: &OwedGeneration,
 ) -> std::result::Result<WriteBatch, UnretirableGeneration> {
-    let key = obligation.key();
-    let batch = gate
-        .pin(batch)
-        .require_absent(key.clone())
-        .put(key, obligation.value());
+    let batch = owed.installed(gate.pin(batch));
     let (ops, bytes) = (batch_ops(&batch), batch_bytes(&batch));
     if ops > u64::from(MAX_BATCH_OPS) || bytes > MAX_BATCH_BYTES {
         return Err(refusal(
@@ -534,7 +603,8 @@ fn install(
     Ok(batch)
 }
 
-/// The budget counts and edges, the ceiling, and the refusals' fields, on this module's own
-/// helpers; then the routing through [`unlink`] and both superseding commits over a real store.
+/// The budget counts and edges, the ceiling and what a longer list becomes, and the refusals'
+/// fields, on this module's own helpers; then the routing through [`unlink`] and both superseding
+/// commits over a real store.
 #[cfg(test)]
 mod tests;
