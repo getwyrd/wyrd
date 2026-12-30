@@ -50,16 +50,16 @@
 //! never forgets a key.
 //!
 //! **Stopping.** Every answer is judged before the next request is sent. A listing is asked
-//! for one page at a time, and a page whose status is not `200` ends it before the next page
-//! is asked for, as do pages whose entries already disagree with what the run wrote (a key it
-//! never wrote, one of another size, one listed twice), which no later page could undo. A
-//! delete's own answer is judged before any follow-up `HEAD`: if it is fatal, or none arrived,
-//! no `HEAD` follows. Its follow-ups go one key at a time, and the first that does not prove
-//! its key absent is the last. A head that arrived is an answer even when a deadline, or its
-//! connection ending, then cut its body. The run stops at the first exercise that does not
-//! pass: a fatal class (§7) is FAIL; an answer the matrix cannot judge (none arrived, a body
-//! cut short, by a deadline or by its connection, with nothing wrong in what arrived first) is
-//! INCONCLUSIVE.
+//! for one page at a time, and a page whose status is not `200`, or that lists a key sorting
+//! before one an earlier page listed, ends it before the next page is asked for, as do pages
+//! whose entries already disagree with what the run wrote (a key it never wrote, one of another
+//! size, one listed twice), which no later page could undo. A delete's own answer is judged before
+//! any follow-up `HEAD`: if it is fatal, or none arrived, no `HEAD` follows. Its follow-ups go one
+//! key at a time, and the first that does not prove its key absent is the last. A head that
+//! arrived is an answer even when a deadline, or its connection ending, then cut its body. The run
+//! stops at the first exercise that does not pass: a fatal class (§7) is FAIL; an answer the
+//! matrix cannot judge (none arrived, a body cut short, by a deadline or by its connection, with
+//! nothing wrong in what arrived first) is INCONCLUSIVE.
 //! After either, it sends no further request and deletes nothing: every key still recorded is
 //! reported as left in place, the evidence included (`integrity`: "stop, preserve state and the
 //! object"). A run is PASS only when the matrix proves every `required` and `unsupported` row,
@@ -328,7 +328,7 @@ async fn go(plan: Plan) -> Report {
              wrote nothing: the listing of the prefix had {cause}"
         )
     };
-    let page = client.list_objects_v2_page(&prefix, 1, None).await;
+    let page = client.list_objects_v2_page(&prefix, 1, None, None).await;
     let head = match &page {
         Ok((listing, _)) => listing.pages.first(),
         Err(NoResult::Answered(answer)) => Some(&answer.head),
@@ -659,7 +659,7 @@ enum NotAbsent {
 /// Anything but [`ProbeBucket::Absent`] may mean a bucket by that name exists, and the run sends
 /// no bucket probe.
 async fn probe_bucket_absent(client: &S3Client, probe: &str) -> Result<(), NotAbsent> {
-    match probe_bucket_check(probe, client.list_objects_v2_page("", 1, None).await) {
+    match probe_bucket_check(probe, client.list_objects_v2_page("", 1, None, None).await) {
         ProbeBucket::Absent => Ok(()),
         ProbeBucket::Exists(why) => Err(NotAbsent::Unproved(format!(
             "{why}: a bucket by that name may exist, so no bucket probe can be sent. No write \
@@ -774,9 +774,10 @@ impl Endpoint for Wire {
 
     /// One page at a time: each page is looked at before the next is asked for
     /// ([`observe::Pages`]), so a page that already ends the listing (a status other than
-    /// `200`, no listing in it, or entries that already disagree with `expected`: a key not
-    /// written, one of another size, one listed twice) is its answer, no further page is asked
-    /// for, and no later page can lose what it showed.
+    /// `200`, no listing in it, a key that sorts before one an earlier page listed, or entries
+    /// that already disagree with `expected`: a key not written, one of another size, one listed
+    /// twice) is its answer, no further page is asked for, and no later page can lose what it
+    /// showed.
     async fn listing(&self, form: ListForm, prefix: &str, expected: &[Listed]) -> matrix::Answer {
         let mut pages = observe::Pages::new(expected.to_vec());
         let mut from = None;
@@ -784,12 +785,12 @@ impl Endpoint for Wire {
             let page = match form {
                 ListForm::V2 => {
                     self.client
-                        .list_objects_v2_page(prefix, LISTING_PAGE, from.take())
+                        .list_objects_v2_page(prefix, LISTING_PAGE, from.take(), pages.last_key())
                         .await
                 }
                 ListForm::V1 => {
                     self.client
-                        .list_objects_v1_page(prefix, LISTING_PAGE, from.take())
+                        .list_objects_v1_page(prefix, LISTING_PAGE, from.take(), pages.last_key())
                         .await
                 }
             };
@@ -816,7 +817,9 @@ impl Endpoint for Wire {
     async fn probe_bucket(&self, probe: &str) -> ProbeBucket {
         probe_bucket_check(
             probe,
-            self.probe_bucket.list_objects_v2_page("", 1, None).await,
+            self.probe_bucket
+                .list_objects_v2_page("", 1, None, None)
+                .await,
         )
     }
 }
