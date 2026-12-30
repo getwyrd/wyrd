@@ -16,6 +16,10 @@
 //! | flat `{generation}` | a chunk of the list | its fragments | — |
 //! | segmented `{generation}` | a segment index | its `seg:` record's chunks, at the placement read **now** (`0016:2432-2440`) | the `seg:` record |
 //!
+//! A segmented `{generation}` also stands for a **flat** one whose chunk list was too long for one
+//! obligation: the batch that removed it wrote the list out as the `seg:` records of a group of its
+//! own (#1180). The walk is the same: nothing but the obligation names those records either.
+//!
 //! A `session` component (`{session}`, `{session, all}`, `{session, parts}`) owes the session's
 //! owned `sidx:` residue. Walking that range is the session leg's ([`super::sessions`]); this mode
 //! reads one row of it, and while the range is not empty the obligation never goes. For a session
@@ -1102,10 +1106,10 @@ async fn segments(
     }
     Ok(match (next, last) {
         (None, _) => Tail::Ended,
-        // Unreachable from a segment Complete writes: a step reads at most `MARKS_PER_STEP` marks,
-        // and a page of sixteen such segments names thousands of positions, so a step ends inside
-        // the page, its cursor on the first segment it did not finish. Reached only by a group of
-        // segments small enough to finish sixteen in one step.
+        // Unreachable from the segments a Complete, or a removal of a long flat map, writes: a step
+        // reads at most `MARKS_PER_STEP` marks, and a page of sixteen such segments names thousands
+        // of positions, so a step ends inside the page, its cursor on the first segment it did not
+        // finish. Reached only by a group of segments small enough to finish sixteen in one step.
         (Some(_), Some(index)) if index < MAX_SEGMENT_INDEX => Tail::At(index + 1),
         (Some(_), Some(_)) => Tail::Ended,
         (Some(_), None) => Tail::At(start),

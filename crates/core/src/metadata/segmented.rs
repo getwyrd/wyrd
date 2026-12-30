@@ -114,6 +114,11 @@ impl fmt::Display for SegmentNonce {
 /// The identity of one **segment group**: an independent 128-bit nonce minted with the
 /// publishing session, paired with the `Completing` fence **epoch** of the attempt that
 /// wrote the segments (`0016:2352-2380`).
+///
+/// One group is no session's and is never published: the one a removal writes a flat generation's
+/// chunk list under when the list is too long for its retirement obligation. Its nonce is a digest
+/// of that generation and its chunk list, at epoch 0, which no session's segments carry (the module
+/// `retirement`, `retired_group`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct SegmentGroup {
     nonce: SegmentNonce,

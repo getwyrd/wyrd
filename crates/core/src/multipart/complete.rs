@@ -162,6 +162,7 @@
 //! | `require_absent(retire:records:s:<id>:<E+1>)` | `{parts}` naming the **published** parts only (`0016:910-925`) |
 //! | `require_absent(retire:bytes:s:<id>:<E+1>)`, when a frozen part is unnamed | `{parts}` naming the unnamed parts: their bytes, then their records |
 //! | `require_absent(retire:bytes:g:<inode>:<version>)`, when the flip supersedes a prior that names a chunk | `{generation}` naming that prior by its chunk list, or by its segment group |
+//! | `require_absent(seg:<group>:0:<index>)` for each, when that prior is a flat one whose chunk list is too long for the obligation | the list as `seg:` records, under a group of that generation's own, which the obligation then names (`metadata::owed_generation`) |
 //!
 //! A zero-byte prior names no chunk, so superseding it installs no obligation: one naming an
 //! empty list would not decode. The root's `etag` is the multipart ETag, its content type the
@@ -324,8 +325,8 @@ use super::{
     complete_answer, complete_fingerprint, decode_part_record, decode_part_summary,
     decode_session_record, mpu_key, multipart_etag, parse_psum_key, part_key, psum_range,
     CompleteAnswer, CompleteOutcome, Completion, Digest, InvalidPart, MultipartEtag, PartNumber,
-    PartNumberSet, PartSummary, Publication, RecordError, Refusal, RetireObligation, RetiredMap,
-    SessionRecord, SessionState, UploadId, MAX_COMPLETE_ATTEMPTS, RETIRE_VALUE_CEILING, R_PUBLISH,
+    PartNumberSet, PartSummary, Publication, RecordError, Refusal, RetireObligation, SessionRecord,
+    SessionState, UploadId, MAX_COMPLETE_ATTEMPTS, RETIRE_VALUE_CEILING, R_PUBLISH,
 };
 use crate::metadata::{
     self, ChunkMap, ChunkRef, DirentRecord, InodeId, InodeRecord, ObjectMeta, SegmentGroup,
@@ -715,9 +716,10 @@ pub enum Stop {
     /// is not a record that decodes.
     Target(BoxError),
     /// The publish target's prior cannot be retired: a `seg:` record its table names is missing
-    /// or damaged, or a chunk's placement is one the retirement drain cannot mark from, so the
-    /// `{generation}` obligation the flip would install would not name everything the prior
-    /// named. A damaged record, never a request to answer.
+    /// or damaged, a chunk's placement is one the retirement drain cannot mark from, or a chunk
+    /// list too long for one obligation holds a run of chunks of no bytes, so the `{generation}`
+    /// obligation the flip would install would not name everything the prior named. A damaged
+    /// record, never a request to answer.
     Unretirable(metadata::UnretirableGeneration),
     /// The staged-publication committer refused the publication (a value over the ceiling, a
     /// batch over its envelope, a version with no successor, more segments than one root may
@@ -858,9 +860,11 @@ impl std::error::Error for CompleteError {
 // at the fence's and the release's commit points, an overwrite, a bucket delete, a refused flip
 // and applied, held and unread unknown flip outcomes at the flip's, lost flips, a bucket delete,
 // a refused flip and an unknown segment-batch outcome behind landed segment batches, and two
-// Completes racing byte-identical fences, through a store wrapper; and
+// Completes racing byte-identical fences, through a store wrapper;
 // `crates/core/tests/multipart_complete_value_ceiling.rs` lands a part between the check before
-// the fence and the fence, over a store that refuses a value past the ceiling.
+// the fence and the fence, over a store that refuses a value past the ceiling; and
+// `crates/custodian/tests/over_ceiling_flat_retirement.rs` drives a flip that writes a long prior's
+// chunk list out as segment records through the drain and GC.
 
 /// **`CompleteMultipartUpload`'s fence phase**: fence the session `upload_id` names
 /// (`0016:661`), validate `request` against the part set the fence froze, and either hand the
@@ -1906,7 +1910,7 @@ impl FlipPlan {
                 let version = prior.version.checked_add(1).ok_or(Stop::Publication(
                     PublicationError::VersionOverflow { inode: *id },
                 ))?;
-                let superseded = superseded(*id, prior).map_err(Stop::Record)?;
+                let superseded = superseded(*id, prior)?;
                 (
                     RootTarget::Supersede { id: *id, prior },
                     *id,
@@ -1929,8 +1933,7 @@ impl FlipPlan {
             .completed(completion)
             .ok_or(Stop::EpochExhausted)?;
         let session_key = mpu_key(&fence.upload_id);
-        let obligations: Vec<&RetireObligation> =
-            fence.retired.obligations().chain(&superseded).collect();
+        let obligations: Vec<&RetireObligation> = fence.retired.obligations().collect();
         let mut contribution = WriteBatch::new().require(session_key.clone(), self.ready.clone());
         // ADR-0046 §4 and §5: the bucket is the one validated behind the fence, byte for byte and
         // creation for creation, with no delete holding it, pinned through the one bucket
@@ -1943,6 +1946,9 @@ impl FlipPlan {
         contribution = contribution.put(session_key, completed.clone());
         for obligation in &obligations {
             contribution = contribution.put(obligation.key(), obligation.value());
+        }
+        if let Some(owed) = &superseded {
+            contribution = owed.installed(contribution);
         }
         Ok(Flip {
             root,
@@ -1999,15 +2005,21 @@ async fn read_target(
     Ok(Target::Bound { id, prior })
 }
 
-/// The `{generation}` obligation superseding `prior` (inode `id`) owes: none for a prior that names
-/// no chunk, since an obligation naming an empty list would not decode (`0016:663`, `:910-925`).
-fn superseded(id: InodeId, prior: &InodeRecord) -> Result<Option<RetireObligation>, RecordError> {
-    let map = match &prior.chunk_map {
-        ChunkMap::Flat(chunks) if chunks.is_empty() => return Ok(None),
-        ChunkMap::Flat(chunks) => RetiredMap::Flat(chunks.clone()),
-        ChunkMap::Segmented(map) => RetiredMap::Segmented(map.group().clone()),
-    };
-    RetireObligation::superseded_generation(id, prior.version, map).map(Some)
+/// What superseding `prior` (inode `id`) owes: its `{generation}` obligation, with the `seg:`
+/// records that obligation names when `prior` is a flat map too long for it, as a delete or an
+/// overwrite installs them ([`metadata::owed_generation`]). None for a prior that names no chunk,
+/// since an obligation naming an empty list would not decode (`0016:663`, `:910-925`).
+fn superseded(id: InodeId, prior: &InodeRecord) -> Result<Option<metadata::OwedGeneration>, Stop> {
+    if matches!(&prior.chunk_map, ChunkMap::Flat(chunks) if chunks.is_empty()) {
+        return Ok(None);
+    }
+    match metadata::owed_generation("complete", id, prior) {
+        Ok(owed) => Ok(Some(owed)),
+        Err(refused) => Err(match refused.reason {
+            metadata::Unretirable::Obligation(fault) => Stop::Record(fault),
+            _ => Stop::Unretirable(refused),
+        }),
+    }
 }
 
 /// One commit of this Complete whose outcome the store could not report.

@@ -49,7 +49,7 @@ pub use stored_value::{
     StoredValue,
 };
 
-pub(crate) use retirement::prove_retirable;
+pub(crate) use retirement::{owed_generation, prove_retirable, OwedGeneration};
 pub(crate) use stored_value::refusal_of;
 
 /// An inode identifier.
@@ -705,6 +705,9 @@ mod overwrite_modified_rule;
 
 /// The write side of the value ceiling (#1282): every commit of a whole inode record refuses one no
 /// store could read back, as the typed [`InodeOverCeiling`] and with nothing written, and one of
-/// exactly the ceiling is published, read and deleted.
+/// exactly the ceiling is published, read and deleted. That delete meets no orphan-identity marker,
+/// so it marks inline; under a valid one, where the chunk list is too long for one retirement
+/// obligation, `crates/custodian/tests/over_ceiling_flat_retirement.rs` drives every removal of
+/// such a record to its last fragment (#1180).
 #[cfg(test)]
 mod inode_ceiling;
