@@ -23,9 +23,11 @@
 //! * A success the SDK cannot read is unreadable, with the SDK's diagnostic in the detail. A
 //!   `204` that carries body framing (a `Transfer-Encoding`, or a `Content-Length` other than
 //!   `0`) is refused on every operation: HTTP gives a `204` no body whatever its headers say,
-//!   so whatever the endpoint sent after the head is not part of the response. So is a `304`
-//!   with a `Transfer-Encoding` to a PUT or a DELETE, and a PUT or DELETE success that carries
-//!   a body, which S3 never sends.
+//!   so whatever the endpoint sent after the head is not part of the response. The plain GET
+//!   refuses it for its status, as it refuses every `204` (#972); a ranged or conditional GET
+//!   takes a `204`, and refuses it for its framing. So is a `304` with a `Transfer-Encoding`
+//!   to a PUT or a DELETE, and a PUT or DELETE success that carries a body, which S3 never
+//!   sends.
 //! * The byte budget: an `<Error>` document of exactly the budget is read, field by field,
 //!   with a `Content-Length` and chunked; one byte more is unreadable either way. An error
 //!   body sent chunked with no `Content-Length`, an otherwise valid `<Error>` whose
@@ -85,6 +87,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
+use wyrd_validate::s3::Fetched;
 use wyrd_validate::{
     resolve_config, BodyError, Deadlines, ErrorCode, PutSource, ResolvedConfig, S3Client, S3Error,
 };
@@ -118,6 +121,8 @@ const OVER_BUDGET: &str = "-byte budget for a body it buffers";
 const BODY_ON_SUCCESS: &str = "which an S3 PUT or DELETE success never has";
 /// The client's report of bytes after the end of a response its framing marks.
 const AFTER_THE_END: &str = "after the end of the response";
+/// The client's report of a `204` to the plain GET of one object.
+const A_204_IS_NO_OBJECT: &str = "the endpoint answered HTTP 204 to a GET of a whole object";
 /// The client's report of a GET object followed by bytes after its end.
 const OBJECT_OVERRUN: &str = "the body ended where its framing says";
 /// The SDK's report of a GET body that does not match the response's `x-amz-checksum-*`
@@ -1548,9 +1553,52 @@ async fn a_success_the_sdk_cannot_read_is_unreadable_with_its_diagnostic() {
     verdicts.finish();
 }
 
+/// What a GET that takes any 2xx, a ranged one or (`ranged` false) a conditional one, reports
+/// of `script`'s 2xx: its status, its request id, and beside them the bytes of its body or why
+/// the client does not read it.
+async fn reported_get(
+    ranged: bool,
+    case: &str,
+    script: Script,
+) -> (u16, Option<String>, Result<Vec<u8>, S3Error>) {
+    let mut endpoint = Endpoint::start(script);
+    let client = client(endpoint.addr);
+    let reported = timeout(STALL, async {
+        let fetched = if ranged {
+            client.get_object_range(KEY, 0, 4).await
+        } else {
+            client.get_object_if_none_match(KEY, "\"a-tag\"").await
+        };
+        let Ok(Fetched::Object { head, body }) = fetched else {
+            panic!("{case}, ranged {ranged}: a 2xx is an object, not {fetched:?}");
+        };
+        let bytes = async {
+            let mut body = body.map_err(S3Error::Body)?;
+            let mut bytes = Vec::new();
+            while let Some(piece) = body.next_piece().await? {
+                bytes.extend_from_slice(&piece);
+            }
+            Ok(bytes)
+        }
+        .await;
+        (head.status, head.request_id().map(str::to_string), bytes)
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{case}, ranged {ranged}: no outcome within {STALL:?}"));
+    drop(client);
+    let served = endpoint.served().await;
+    assert!(served.is_some(), "{case}, ranged {ranged}: never finished");
+    reported
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_204_with_body_framing_is_refused() {
     let mut verdicts = Verdicts::default();
+    // The plain GET refuses every `204` for its status, whatever its framing (#972).
+    let to_a_plain_get = || Expect::Unreadable {
+        status: 204,
+        detail_has: Some(A_204_IS_NO_OBJECT),
+    };
     // HTTP gives a `204` no body whatever its headers say (RFC 9112 §6.3), and forbids it
     // either framing header (RFC 9112 §6.1, RFC 9110 §8.6). A server that sends one meant a
     // body the client never reads: the bytes after the head are not part of the response.
@@ -1576,9 +1624,7 @@ async fn a_204_with_body_framing_is_refused() {
                 body.clone(),
             );
             let expect = match op {
-                Op::Get => Expect::BodyError {
-                    object: sent.clone(),
-                },
+                Op::Get => to_a_plain_get(),
                 Op::Put | Op::Delete => Expect::Unreadable {
                     status: 204,
                     detail_has: None,
@@ -1586,34 +1632,51 @@ async fn a_204_with_body_framing_is_refused() {
             };
             run(&mut verdicts, case, op, script, &request_id, &expect).await;
         }
-    }
-    // Guards. A `204` with `Content-Length: 0` is the empty response it says it is, on every
-    // operation.
-    on_every_operation(
-        &mut verdicts,
-        "204-content-length-0",
-        |rid| Script::exact(head("204 No Content", rid, &[length(0)]), ""),
-        &Expect::Accepted { object: Vec::new() },
-    )
-    .await;
-    // A `204` with no framing header is a PUT's or a DELETE's success. A GET object that
-    // declares no length stays a body error, as for any other success status.
-    for op in OPS {
-        let request_id = format!("853-204-no-framing-{}", op.method());
-        let script = Script::exact(head("204 No Content", &request_id, &[]), "");
-        let expect = match op {
-            Op::Get => Expect::BodyError { object: Vec::new() },
-            Op::Put | Op::Delete => Expect::Accepted { object: Vec::new() },
+        // The GETs that take a `204` refuse this one for its framing, the header as sent. Either
+        // header marks an end on any other 2xx, so only the `204` beside it refuses it.
+        let sent_as = |name: &str| (header.0 == name).then(|| header.1.clone());
+        let refusal = BodyError::Framing {
+            transfer_encoding: sent_as("Transfer-Encoding"),
+            content_length: sent_as("Content-Length"),
         };
-        run(
-            &mut verdicts,
+        for ranged in [true, false] {
+            let request_id = format!("853-{case}-ranged-{ranged}");
+            let script = Script::exact(
+                head("204 No Content", &request_id, std::slice::from_ref(header)),
+                body.clone(),
+            );
+            let reported = reported_get(ranged, case, script).await;
+            let refused = Err(S3Error::Body(refusal.clone()));
+            assert_eq!(reported, (204, Some(request_id), refused), "{case}");
+        }
+    }
+    // Guards. A `204` with `Content-Length: 0` is the empty response it says it is, and one with
+    // no framing header has no body: each is a PUT's or a DELETE's success. To a GET that takes
+    // a `204` the first is an empty body, and the second declares no length to read one by.
+    for (case, headers, to_a_reported_get) in [
+        ("204-content-length-0", vec![length(0)], Ok(Vec::new())),
+        (
             "204-no-framing",
-            op,
-            script,
-            &request_id,
-            &expect,
-        )
-        .await;
+            Vec::new(),
+            Err(S3Error::Body(BodyError::LengthUndeclared)),
+        ),
+    ] {
+        for op in OPS {
+            let request_id = format!("853-{case}-{}", op.method());
+            let script = Script::exact(head("204 No Content", &request_id, &headers), "");
+            let expect = match op {
+                Op::Get => to_a_plain_get(),
+                Op::Put | Op::Delete => Expect::Accepted { object: Vec::new() },
+            };
+            run(&mut verdicts, case, op, script, &request_id, &expect).await;
+        }
+        for ranged in [true, false] {
+            let request_id = format!("853-{case}-ranged-{ranged}");
+            let script = Script::exact(head("204 No Content", &request_id, &headers), "");
+            let reported = reported_get(ranged, case, script).await;
+            let expected = (204, Some(request_id), to_a_reported_get.clone());
+            assert_eq!(reported, expected, "{case}");
+        }
     }
     verdicts.finish();
 }
