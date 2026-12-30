@@ -61,8 +61,8 @@ pub use custodian_role::{
 };
 pub use s3_role::{serve_s3, serve_s3_role};
 pub use store::{
-    alloc_inode, cluster_store_get, cluster_store_put, connect_fanout, open_cluster_meta,
-    parse_endpoints, seed_next_inode_floor, GrpcFanout,
+    alloc_inode, cluster_put_object, cluster_store_get, cluster_store_put, connect_fanout,
+    open_cluster_meta, parse_endpoints, seed_next_inode_floor, GrpcFanout, PUT_REQUEST_TIMEOUT,
 };
 
 use args::*;
