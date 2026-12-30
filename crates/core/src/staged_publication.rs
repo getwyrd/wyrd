@@ -568,9 +568,10 @@ async fn segment_phase(
 }
 
 /// One planned segment record.
-struct Row {
-    key: Vec<u8>,
-    value: Bytes,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Row {
+    pub(crate) key: Vec<u8>,
+    pub(crate) value: Bytes,
 }
 
 /// One planned segment-write batch: rows `start..end` plus the caller's contribution.
@@ -681,6 +682,25 @@ fn plan(
             ))?;
         return Ok((ChunkMap::Flat(chunks.to_vec()), size, Vec::new()));
     }
+    let (refs, rows) = segment_rows(group, chunks)?;
+    let map = SegmentedMap::new(group.clone(), refs).map_err(PublicationError::Shape)?;
+    // The size is the table's own span, so the root meets its decode invariant by
+    // construction.
+    let size = map.span();
+    Ok((ChunkMap::Segmented(map), size, rows))
+}
+
+/// `chunks`, in order, as the `seg:` records of `group`, each with the entry a root's segment
+/// table has for it.
+///
+/// The one place a chunk list becomes segment records: a publication's plan ([`plan`]), and the
+/// rows a removal writes for a flat generation whose own obligation would be too long
+/// (`crate::metadata`'s `retirement`), so the retirement drain meets one shape of record whichever
+/// wrote it.
+pub(crate) fn segment_rows(
+    group: &SegmentGroup,
+    chunks: &[ChunkRef],
+) -> std::result::Result<(Vec<SegmentRef>, Vec<Row>), PublicationError> {
     let spans = split_segments(chunks)?;
     let mut refs = Vec::with_capacity(spans.len());
     let mut rows = Vec::with_capacity(spans.len());
@@ -704,11 +724,7 @@ fn plan(
                 ChunkMapError::SegmentSpanOverflow { index },
             ))?;
     }
-    let map = SegmentedMap::new(group.clone(), refs).map_err(PublicationError::Shape)?;
-    // The size is the table's own span, so the root meets its decode invariant by
-    // construction.
-    let size = map.span();
-    Ok((ChunkMap::Segmented(map), size, rows))
+    Ok((refs, rows))
 }
 
 /// Split the chunk list into segments by **encoded bytes** against [`SEGMENT_VALUE_BUDGET`]
