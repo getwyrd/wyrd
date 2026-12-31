@@ -19,8 +19,9 @@
 //! fails closed, as does one whose renewal lands at or past the earliest lease's expiry.
 //!
 //! A crash before step 3 leaves leased garbage; a crash between 3 and 4 leaves
-//! ledger entries. [`sweep_expired_leases`], the test-invoked stand-in for the
-//! custodian GC, deletes the ledger entries of both once their leases expire,
+//! ledger entries, and a step 4 that answers an error may ([`release_published`]).
+//! [`sweep_expired_leases`], the test-invoked stand-in for the
+//! custodian GC, deletes the ledger entries of all three once their leases expire,
 //! except an entry GC has revoked, which it leaves to GC; it deletes no
 //! fragment. The steps are exposed individually so a test can stop after any
 //! phase to model a crash.
@@ -440,10 +441,66 @@ pub async fn commit_named_overwrite(
     .await
 }
 
-/// Phase 4 — Release: delete the pending-ledger entries for a committed write.
+/// Phase 4 — Release: delete the pending-ledger entries for a committed write. It answers the
+/// store's error; a write that must answer its client goes through [`release_published`] instead.
 pub async fn release(meta: &impl MetadataStore, plan: &WritePlan) -> Result<()> {
     metadata::sweep_pending(meta, &plan.chunk_ids()).await?;
     Ok(())
+}
+
+/// Phase 4 — Release, for a write whose publishing commit has answered
+/// [`CommitOutcome::Committed`]: [`release`], with an error reported and never answered (#1288).
+///
+/// The publishing commit is the one step that makes the write exist, so nothing after it may turn
+/// the write's answer into a failure: a client told that its write failed may send it again, over
+/// a later one. So this answers nothing, and its caller answers success. It does wait for the
+/// store to answer, for as long as the store lets a commit take. A publishing commit that answers
+/// an error never gets here: that error is the write's answer, also when the store does not know
+/// the outcome and the object may exist.
+///
+/// An error is reported as one warning that names `key`, the name the object was written under,
+/// how many entries the commit was to remove, the error, and the causes under it, which are often
+/// where a store's transport error says what went wrong. It says that the entries **may** have been
+/// left, not that they were: after a [`CommitUnknownResult`](wyrd_traits::CommitUnknownResult)
+/// the store may have removed them all the same. The removal is not tried again here.
+///
+/// # What becomes of an entry left behind
+///
+/// It is the entry a crash between the two commits leaves. Reads, overwrites and deletes of the
+/// object do not look at it, and once an overwrite or a delete drops the chunk, GC reclaims its
+/// fragments under their grace records whether or not the entry is there. The entry itself:
+///
+/// * In a default deployment nothing removes it, not even once the chunk's fragments are gone.
+/// * Where the custodian runs with `--gc-expired-pending`, GC revokes it once its lease has
+///   expired, and deletes it in the pass that reclaims the last of the chunk's fragments that no
+///   object names. The object may be long gone by then, or still there: a repair or an evacuation
+///   that moves a fragment of the chunk may leave such a copy at the old position. An entry whose
+///   chunk has no such fragment stays.
+/// * While it stands, such a GC pass that overlaps a move of one of the chunk's fragments can
+///   delete the moved fragment although the object names it (#1314).
+/// * A post-restore pass takes it for a write still in flight. It leaves any fragment of the chunk
+///   that no object names without a grace record, so by default GC never reclaims that fragment.
+pub async fn release_published(meta: &impl MetadataStore, plan: &WritePlan, key: &str) {
+    // An empty object leased no chunk: there is nothing to remove, so nothing to report either.
+    if plan.chunks.is_empty() {
+        return;
+    }
+    if let Err(error) = release(meta, plan).await {
+        let causes: Vec<_> = std::iter::successors(error.source(), |cause| cause.source())
+            .map(ToString::to_string)
+            .collect();
+        // deferred: #1301 — removing the entries this leaves behind.
+        tracing::warn!(
+            target: "wyrd.write",
+            action = "pending-release-unconfirmed",
+            key,
+            entries_attempted = plan.chunks.len(),
+            error = %error,
+            cause_chain = causes.join(": "),
+            "the object is published and its write answers success, but the commit that removes \
+             the write's pending-ledger entries answered an error: they may have been left behind",
+        );
+    }
 }
 
 /// How many chunks a buffered PUT's data phase writes at once ([`lease_and_write`]).
@@ -596,7 +653,9 @@ async fn stop_on_fault(
 /// more without completing a chunk, or whose renewal lands at or past the earliest
 /// lease's expiry, stops there and answers [`CommitOutcome::Conflict`] without
 /// committing. The ledger is released only on a winning commit; a losing commit leaves
-/// leased garbage for the sweep.
+/// leased garbage for the sweep. Once the commit has answered
+/// [`CommitOutcome::Committed`], so does this function, whatever becomes of that release
+/// ([`release_published`]).
 ///
 /// **The bucket.** A `name` under the bucket root names a bucket by its first segment
 /// ([`metadata::bucket_of`]), and the create carries that bucket's precondition in its own
@@ -640,7 +699,8 @@ pub async fn write_new_object(
     )
     .await?;
     if outcome == CommitOutcome::Committed {
-        release(meta, &plan).await?;
+        // The object is published: from here on nothing may answer a failure (#1288).
+        release_published(meta, &plan, name).await;
     }
     Ok(outcome)
 }
@@ -712,7 +772,8 @@ pub async fn write_new_object_placed(
     )
     .await?;
     if outcome == CommitOutcome::Committed {
-        release(meta, &plan).await?;
+        // The object is published: from here on nothing may answer a failure (#1288).
+        release_published(meta, &plan, name).await;
     }
     Ok(outcome)
 }
@@ -909,7 +970,8 @@ async fn lease_write_chunk(
 ///
 /// The returned [`WritePlan`] carries the committed chunk **map** (no fragment bytes)
 /// and total size, so the caller drives phase 3 (commit) with the existing
-/// [`commit_create`] / [`commit_overwrite`] and phase 4 ([`release`]) exactly as the
+/// [`commit_create`] / [`commit_overwrite`] and, once that has answered
+/// [`CommitOutcome::Committed`], phase 4 with [`release_published`], exactly as the
 /// buffered path does — the data written here is **leased garbage** until that commit,
 /// so a caller that aborts (e.g. a payload-hash mismatch) never publishes it; the
 /// sweep reclaims it. `next_id` mints the chunk ids and `source` yields the body
@@ -1020,10 +1082,10 @@ const _: () = assert!(SWEEP_BATCH >= 1);
 /// entry and still commits their reclaim. The skip is then reported, never passed off as success:
 /// a call that no store error ended returns [`WriteError::UnreadablePendingEntries`], naming each
 /// skipped key and carrying the chunk ids the sweep did reclaim. That is ADR-0045 decision 3 for a
-/// maintenance sweep — classify, skip and surface the record, never act on it — through the one
-/// channel this module has, its result (it has no `tracing` seam), so what reaches a human is
-/// whatever the caller does with that error. Aborting on the first such row instead would leave one
-/// misfiled record stalling the reclaim of every expired lease beside it, in any scan order.
+/// maintenance sweep — classify, skip and surface the record, never act on it — through its
+/// result alone. This sweep logs nothing, so what reaches a human is whatever the caller does with
+/// that error. Aborting on the first such row instead would leave one misfiled record stalling the
+/// reclaim of every expired lease beside it, in any scan order.
 pub async fn sweep_expired_leases(
     meta: &impl MetadataStore,
     now_millis: u64,

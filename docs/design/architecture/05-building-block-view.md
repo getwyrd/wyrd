@@ -306,7 +306,7 @@ the L4 mechanics it touches:
 1. **Intent** — client registers chunk IDs in the pending-chunk ledger with a lease. The chunks exist nowhere in the namespace. Each chunk is leased as its data is dispatched, and the leases are renewed as the data path completes chunks, so a slow write that keeps progressing does not lose them mid-write (§6.1).
 2. **Data path** — client erasure-codes and writes fragments directly to D servers, which verify checksums. Failures here are harmless garbage.
 3. **Commit** — one atomic metadata mutation writes the chunk map + sets state `COMMITTED` + bumps the version, conditional on the prior version. **This is the atomicity.** Concurrent writers conflict here; exactly one wins.
-4. **Release** — delete the ledger entries. Crash between 3 and 4 leaves the ledger to a custodian sweep; crash before 3 leaves leased garbage for GC.
+4. **Release** — delete the ledger entries. Once 3 has answered that it committed, the write has succeeded, so an error here is reported and does not change its answer. Crash between 3 and 4 leaves the entries in the ledger, and an error in 4 may (§6.1 says what becomes of them); crash before 3 leaves leased garbage for GC.
 
 Readers never consult the ledger; they see the old version or the new one, never a hybrid.
 
