@@ -23,11 +23,13 @@ pub enum S3Error {
         /// The `x-amz-request-id` response header, read from that header itself.
         request_id: Option<String>,
     },
-    /// A response arrived but cannot be read as S3: a success the SDK could not deserialize,
-    /// an error response whose body is not one whole S3 `<Error>` document, a response whose
-    /// framing cannot mark where its body ends, bytes after the end its framing marks, a PUT
-    /// or DELETE success that carries a body, or a body the client buffers that runs past
-    /// [`super::BUFFERED_BODY_BUDGET`].
+    /// A response arrived but cannot be read as S3's answer to the request: a success the SDK
+    /// could not deserialize, a 2xx other than `200` to [`super::S3Client::get_object`] (which
+    /// sends no `Range`, so S3 answers it with `200`; a `206` carries part of an object, and is
+    /// never reported as one), an error response whose body is not one whole S3 `<Error>`
+    /// document, a response whose framing cannot mark where its body ends, bytes after the end
+    /// its framing marks, a PUT or DELETE success that carries a body, or a body the client
+    /// buffers that runs past [`super::BUFFERED_BODY_BUDGET`].
     Unreadable {
         /// The response's HTTP status.
         status: u16,
@@ -48,7 +50,7 @@ pub enum S3Error {
     /// The endpoint answered, and the client has no response to report from it: the reply is not
     /// one an HTTP parser reads, or not one to a request the endpoint had been sent whole. Apart
     /// from [`S3Error::NoResponse`], where nothing answered, and from [`S3Error::Unreadable`],
-    /// where a response head was read and what follows it is wrong.
+    /// where a response head was read and the response is not S3's answer to the request.
     UnusableReply(ReplyFault),
     /// A deadline expired.
     Timeout {
@@ -181,11 +183,13 @@ pub enum BodyError {
     LengthUndeclared,
     /// GET: the response's framing cannot mark where the object ends, so its body is not read:
     /// a `Transfer-Encoding` other than exactly `chunked`, a `Content-Length` that is not one
-    /// decimal length, or a `204` that frames a body. The two header values as sent, joined
-    /// when repeated. Not a `Content-Length` beside a `Transfer-Encoding`, though RFC 9112
-    /// §6.2 forbids sending both and §6.3 says to handle such a message as an error: hyper
-    /// drops the `Content-Length` from the head, so the response is framed by its
-    /// `Transfer-Encoding` alone, which §6.3 has override it (deferred: #1165).
+    /// decimal length, or, on a ranged or conditional GET, a `204` that frames a body
+    /// ([`super::S3Client::get_object`] refuses every `204` for its status, as
+    /// [`S3Error::Unreadable`]). The two header values as sent, joined when repeated. Not a
+    /// `Content-Length` beside a `Transfer-Encoding`, though RFC 9112 §6.2 forbids sending both
+    /// and §6.3 says to handle such a message as an error: hyper drops the `Content-Length`
+    /// from the head, so the response is framed by its `Transfer-Encoding` alone, which §6.3
+    /// has override it (deferred: #1165).
     Framing {
         transfer_encoding: Option<String>,
         content_length: Option<String>,
