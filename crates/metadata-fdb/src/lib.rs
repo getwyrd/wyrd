@@ -132,10 +132,7 @@
 //! ci` green; the dedicated `xtask fdb-conformance` job turns it on and drives the shared
 //! suite against the throwaway `deploy/fdb-single-node` cluster.
 
-// NOT `forbid`: booting FoundationDB's client network thread is an `unsafe fn` in the
-// `foundationdb` crate (there is no safe alternative — `api::NetworkBuilder::boot` is
-// `unsafe` too), so exactly one `unsafe` block exists in this crate, in `store`. `deny`
-// keeps every other line unsafe-free while letting that one site opt in explicitly.
+// The crate has no `unsafe` block since `foundationdb` 0.12 made booting the network safe.
 #![deny(unsafe_code)]
 
 /// Classification of an FDB commit error into the trait's `CommitOutcome` partition — the
@@ -1083,9 +1080,7 @@ mod store {
     /// — a dozen and growing — in one test process. So the network is booted once, lazily,
     /// behind a `OnceLock`, and every `FdbMetadataStore` in the process shares it.
     ///
-    /// The guard is deliberately never dropped: a `static` is not dropped at process exit,
-    /// and `NetworkAutoStop::drop` stops the run loop — which must not happen while any
-    /// `Database` is still alive. Process teardown stops the thread.
+    /// The guard does nothing when dropped: the library stops the network at process exit.
     static NETWORK: OnceLock<NetworkAutoStop> = OnceLock::new();
 
     /// Boot the FDB client network thread exactly once per process.
@@ -1113,20 +1108,10 @@ mod store {
                     ),
                 None => builder,
             };
-            // SAFETY: `NetworkBuilder::boot` selects the API version, starts the client run
-            // loop on a dedicated thread, and returns the guard that stops it. Its two
-            // documented requirements are (1) it is called at most once per process and (2)
-            // the returned guard outlives every `Database`. `OnceLock::get_or_init` gives
-            // (1) — the initializer runs exactly once, even under the repeated `make_store`
-            // calls of the conformance suite — and storing the guard in a `static` that is
-            // never dropped gives (2). There is no safe alternative in the `foundationdb`
-            // crate: `api::NetworkBuilder::boot` is `unsafe` as well — the same requirement
-            // `foundationdb::boot()` carried before this function inlined its body to reach
-            // the builder's `set_option`.
-            #[allow(unsafe_code)]
-            unsafe {
-                builder.boot().expect("fdb network running")
-            }
+            // Starts the client run loop on a dedicated thread; the library stops it at process
+            // exit. `OnceLock::get_or_init` boots it once, under the repeated `make_store`
+            // calls of the conformance suite.
+            builder.boot().expect("fdb network running")
         })
     }
 
@@ -1387,7 +1372,7 @@ mod store {
         /// either way they terminate.
         fn trx(&self) -> Result<Transaction> {
             let trx = self.db.create_trx()?;
-            trx.set_option(TransactionOption::Timeout(self.timeout_ms))?;
+            trx.set_option(TransactionOption::Timeout(self.timeout_ms.into()))?;
             Ok(trx)
         }
 
