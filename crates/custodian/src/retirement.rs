@@ -148,9 +148,16 @@
 //! under the group's range that is not one of its segments; and a step whose commit failed. A
 //! store fault reading the ledger, or a segment page, still fails the pass, as in every leg.
 //!
-//! An obligation installed by this build fits: every installer is held to
+//! An obligation installed by this build is within
 //! [`wyrd_core::multipart::RETIRE_VALUE_CEILING`], which leaves the cursor's room under
-//! [`MAX_VALUE_BYTES`]. The ceiling hold is the backstop for one installed without that room.
+//! [`MAX_VALUE_BYTES`], with one exception below. A removed flat generation whose chunk list is too
+//! long for that is owed by a segment group instead, its list written out as the group's `seg:`
+//! records in the batch that removed it (#1180), and drained as any segmented generation is.
+//!
+//! The exception is a multipart part's `{chunks}` list, whose length its installer does not
+//! measure. The cap on a part's chunks is sized for RS(6,3), so the list fits under that scheme and
+//! can be too long under one with many more fragments a chunk. The ceiling hold is the backstop for
+//! such a list, and for an obligation an earlier build installed without the room.
 //!
 //! A marking step adds its own holds ([`marks`]): a session whose owned `sidx:` range is not empty
 //! and that the owned walk does not drain ([`Hold::OwnedResidue`]), a record whose placement it

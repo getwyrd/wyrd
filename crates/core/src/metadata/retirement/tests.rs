@@ -2,7 +2,8 @@
 //!
 //! First this module's own helpers: the budget is counted as the batch is built, at its exact
 //! edges, for the inline batch and the routed one; the obligation's value ceiling at its exact
-//! edge; and each refusal's fields, text and source.
+//! edge, and the segment records a longer chunk list becomes, for the longest roots the store
+//! holds; and each refusal's fields, text and source.
 //!
 //! Then the routing through the public operations — [`unlink`] and both superseding commits —
 //! over a real (in-memory redb) store that records every batch sent: which states of the
@@ -44,40 +45,60 @@ fn flat(count: u64) -> InodeRecord {
     }
 }
 
-/// An obligation whose value would leave no room under the value ceiling for the drain's
-/// cursor is refused, never installed: the drain could not write its progress back into it.
-#[test]
-fn an_obligation_past_the_cursor_ceiling_is_refused() {
-    let prior = flat(2_000);
-    let ChunkMap::Flat(chunks) = &prior.chunk_map else {
-        unreachable!("a flat map");
+/// `count` references to chunk 1, one byte each: the shortest reference there is, and as a record
+/// written before placement was recorded spells it, the one that grows most when encoded again.
+fn shortest(count: usize) -> Vec<ChunkRef> {
+    let chunk = ChunkRef {
+        id: 1,
+        scheme: EcScheme::None,
+        len: 1,
+        placement: Vec::new(),
     };
-    let refused = generation_obligation("unlink", 3, &prior, RetiredMap::Flat(chunks.clone()))
-        .expect_err("past the ceiling");
-    match refused.reason {
-        Unretirable::ValueOverCeiling { bytes, limit } => {
-            assert_eq!(limit, RETIRE_VALUE_CEILING);
-            assert!(bytes > limit, "{bytes}");
-        }
-        other => panic!("expected ValueOverCeiling, got {other:?}"),
-    }
-    assert_eq!((refused.inode, refused.version), (3, 7));
-    assert!(refused.to_string().contains("ceiling"), "{refused}");
-
-    let fits = flat(2);
-    let ChunkMap::Flat(chunks) = &fits.chunk_map else {
-        unreachable!("a flat map");
-    };
-    let obligation =
-        generation_obligation("unlink", 3, &fits, RetiredMap::Flat(chunks.clone())).unwrap();
-    assert!(obligation.value().len() <= RETIRE_VALUE_CEILING);
+    vec![chunk; count]
 }
 
-/// The ceiling is exact: an obligation whose value is [`RETIRE_VALUE_CEILING`] bytes is
-/// built, and one byte more is refused, naming both sizes.
+/// `chunks` as the committed root of version `version`, `modified` set as every writer sets it.
+fn root_of(chunks: Vec<ChunkRef>, version: u64) -> InodeRecord {
+    InodeRecord {
+        size: checked_chunk_bytes(&chunks).unwrap(),
+        version,
+        ..committed(ChunkMap::Flat(chunks), 0)
+    }
+}
+
+/// The segment group the obligation of `owed` names.
+fn group_of(owed: &OwedGeneration) -> SegmentGroup {
+    match named(owed) {
+        RetiredMap::Segmented(group) => group,
+        RetiredMap::Flat(chunks) => panic!("a list of {} chunks, not a group", chunks.len()),
+    }
+}
+
+/// The chunks the records of `owed` name, in order, each record checked on the way: its key is the
+/// next of the group its obligation names, and its value decodes, and is one the drain can read.
+fn spilled(owed: &OwedGeneration) -> Vec<ChunkRef> {
+    let group = group_of(owed);
+    let whole = |(index, row): (usize, &Row)| {
+        assert_eq!(row.key, seg_key(&group, index as u32).unwrap());
+        assert!(row.value.len() <= MAX_VALUE_BYTES);
+        decode::<SegmentRecord>(&row.value).unwrap().into_chunks()
+    };
+    owed.rows.iter().enumerate().flat_map(whole).collect()
+}
+
+/// The map the obligation of `owed` names, read back through the decoder the drain uses.
+fn named(owed: &OwedGeneration) -> RetiredMap {
+    let value = owed.obligation.value();
+    assert!(value.len() <= RETIRE_VALUE_CEILING, "{} bytes", value.len());
+    let (_, _, payload) = decode_retire_obligation(&owed.obligation.key(), &value).unwrap();
+    payload.generation().expect("a generation").map().clone()
+}
+
+/// The ceiling is exact: a chunk list whose obligation is [`RETIRE_VALUE_CEILING`] bytes is named by
+/// the obligation itself, and one byte longer it is written out as `seg:` records, every chunk once
+/// and in order, under a group of its own, which the obligation names instead.
 #[test]
 fn the_cursor_ceiling_edge_is_exact() {
-    let prior = flat(1);
     let chunk = |id: ChunkId| ChunkRef {
         id,
         scheme: EcScheme::ReedSolomon { k: 6, m: 3 },
@@ -104,32 +125,152 @@ fn the_cursor_ceiling_edge_is_exact() {
     }
     assert_eq!(bytes(&chunks), RETIRE_VALUE_CEILING);
 
-    let at = generation_obligation("unlink", 3, &prior, RetiredMap::Flat(chunks.clone()))
-        .expect("exactly at the ceiling");
-    assert_eq!(at.value().len(), RETIRE_VALUE_CEILING);
+    let at = owed_generation("unlink", 3, &root_of(chunks.clone(), 7)).unwrap();
+    assert_eq!(at.obligation.value().len(), RETIRE_VALUE_CEILING);
+    assert_eq!(named(&at), RetiredMap::Flat(chunks.clone()));
+    assert!(at.rows.is_empty(), "named by the obligation alone");
 
     let last = chunks.last_mut().unwrap();
     assert_eq!(last.id, 1, "an id with a digit to spare");
     last.id = 10;
-    let refused = generation_obligation("unlink", 3, &prior, RetiredMap::Flat(chunks))
-        .expect_err("one byte past the ceiling");
-    assert_eq!(
-        refused.reason,
-        Unretirable::ValueOverCeiling {
-            bytes: RETIRE_VALUE_CEILING + 1,
-            limit: RETIRE_VALUE_CEILING,
+    let past = owed_generation("unlink", 3, &root_of(chunks.clone(), 7)).unwrap();
+    assert!(!past.rows.is_empty());
+    assert_eq!(spilled(&past), chunks, "every chunk, in order");
+}
+
+/// The group a removal writes a chunk list under is one object's alone. Two objects retired under
+/// one inode and version, as an inode id handed out again allows, have the same obligation key, so
+/// it is the obligation's value that must tell them apart: a drain still in flight for the first
+/// deletes the obligation only if the value is the one it read. One chunk id, or one placement, is
+/// enough to tell. The same removal tried again names the same group, and no upload's segments
+/// carry its epoch.
+#[test]
+fn a_retired_groups_name_is_one_objects_alone() {
+    let owed = |inode, version, chunks: &[ChunkRef]| {
+        owed_generation("unlink", inode, &root_of(chunks.to_vec(), version)).unwrap()
+    };
+    let list = flat(1_100).chunk_map.as_flat().unwrap().to_vec();
+    let first = owed(3, 7, &list);
+    assert_eq!(group_of(&first).epoch(), 0);
+    assert_eq!(owed(3, 7, &list), first, "the same removal again");
+
+    let (mut other, mut moved) = (list.clone(), list.clone());
+    other[1_099].id = 2_000;
+    moved[1_099].placement.swap(0, 1);
+    for (case, chunks) in [("another chunk", other), ("another placement", moved)] {
+        let next = owed(3, 7, &chunks);
+        assert_eq!(next.obligation.key(), first.obligation.key(), "{case}");
+        assert_ne!(next.obligation.value(), first.obligation.value(), "{case}");
+        assert_ne!(group_of(&next), group_of(&first), "{case}");
+    }
+    // One list retired under other generations: no record of the one is a record of the other.
+    for (inode, version) in [(3, 8), (4, 7), (37, 7)] {
+        let next = group_of(&owed(inode, version, &list));
+        assert_ne!(next, group_of(&first), "inode {inode} version {version}");
+    }
+}
+
+/// The cost of the longest chunk lists the store can hold stays a small part of the batch budget,
+/// whatever their scheme and age: at most twenty records, two operations each. The most records
+/// come of the most references, which is the shortest one stored as a record written before
+/// placement was recorded spells it; encoded again, that list alone is half as long again as the
+/// store's ceiling. Measured as stored, not as encoded again.
+#[test]
+fn the_longest_storable_roots_cost_at_most_twenty_records() {
+    // Stored without the field, as `#[serde(default)]` reads it.
+    let legacy = |chunks: Vec<ChunkRef>| {
+        let text = String::from_utf8(encode(&root_of(chunks, 1)).to_vec()).unwrap();
+        text.replace(",\"placement\":[]", "")
+    };
+    let as_stored = |chunks: Vec<ChunkRef>| {
+        let encoded = encode(&root_of(chunks, 1)).to_vec();
+        String::from_utf8(encoded).unwrap()
+    };
+    let of = |scheme: EcScheme, placed: bool, count: usize| -> Vec<ChunkRef> {
+        let mut chunk = shortest(1).remove(0);
+        chunk.scheme = scheme;
+        if placed {
+            chunk.placement = (0..u64::from(chunk.fragment_count())).collect();
         }
+        vec![chunk; count]
+    };
+    let wide = EcScheme::ReedSolomon { k: 255, m: 255 };
+    type Spelling<'a> = &'a dyn Fn(Vec<ChunkRef>) -> String;
+    let cases: [(&str, EcScheme, bool, Spelling<'_>, usize); 4] = [
+        ("legacy, one fragment", EcScheme::None, false, &legacy, 20),
+        ("legacy, RS(6,3)", RS63, false, &legacy, 12),
+        ("placed, RS(6,3)", RS63, true, &as_stored, 8),
+        ("placed, RS(255,255)", wide, true, &as_stored, 3),
+    ];
+    for (case, scheme, placed, spell, records) in cases {
+        let (one, two) = (
+            spell(of(scheme, placed, 1)).len(),
+            spell(of(scheme, placed, 2)).len(),
+        );
+        let count = 1 + (MAX_VALUE_BYTES - one) / (two - one);
+        // No reference more fits; the bytes left over are spent on longer ids, a digit each.
+        let mut chunks = of(scheme, placed, count);
+        let mut spare = MAX_VALUE_BYTES - spell(chunks.clone()).len();
+        for chunk in &mut chunks {
+            let digits = spare.min(38);
+            chunk.id = 10_u128.pow(digits as u32);
+            spare -= digits;
+        }
+        let stored = spell(chunks);
+        assert_eq!(stored.len(), MAX_VALUE_BYTES, "{case}: as long as can be");
+
+        // The longest names of a generation, so its obligation is at its longest too.
+        let mut prior: InodeRecord = decode(stored.as_bytes()).unwrap();
+        prior.version = u64::MAX;
+        let owed = owed_generation("unlink", u64::MAX, &prior).unwrap();
+        let chunks = prior.chunk_map.as_flat().unwrap();
+        assert_eq!(spilled(&owed), chunks, "{case}");
+        assert_eq!(owed.rows.len(), records, "{case}: {count} chunks");
+
+        let batch = owed.installed(WriteBatch::new());
+        assert_eq!(batch_ops(&batch), 2 + 2 * records as u64, "{case}");
+        assert!(batch_bytes(&batch) < 200_000, "{case}");
+        let mutated: BTreeSet<_> = batch.puts.iter().map(|(key, _)| key.clone()).collect();
+        let pinned: BTreeSet<_> = batch.preconditions.iter().map(|p| p.key.clone()).collect();
+        assert_eq!(mutated.len(), batch.puts.len(), "{case}: no key put twice");
+        assert_eq!(mutated, pinned, "{case}");
+        assert!(batch.preconditions.iter().all(|p| p.expected.is_none()));
+    }
+}
+
+/// A list too long for its obligation that no segment record can hold — a run of chunks of no
+/// bytes, which no writer makes — is refused as damage, the fault kept as the refusal's source.
+#[test]
+fn a_long_list_of_chunks_of_no_bytes_is_refused_as_damage() {
+    let mut chunks = shortest(3_000);
+    for chunk in &mut chunks {
+        chunk.len = 0;
+    }
+    let refused = owed_generation("unlink", 3, &root_of(chunks.clone(), 7))
+        .expect_err("a record that would hold no byte");
+    let Unretirable::ChunkList(fault) = &refused.reason else {
+        panic!("expected ChunkList, got {:?}", refused.reason);
+    };
+    assert_eq!(
+        std::error::Error::source(&refused).and_then(|s| s.downcast_ref::<PublicationError>()),
+        Some(fault)
     );
-    assert!(std::error::Error::source(&refused).is_none());
+    let text = refused.to_string();
+    assert!(
+        text.contains("too long for one retirement obligation"),
+        "{text}"
+    );
+    // A short list of them needs no record, and is retired as it always was.
+    chunks.truncate(100);
+    assert!(owed_generation("unlink", 3, &root_of(chunks, 7)).is_ok());
 }
 
 /// An obligation its own codec refuses to build is refused as [`Unretirable::Obligation`],
 /// the codec's fault kept as the refusal's source.
 #[test]
 fn an_obligation_its_codec_refuses_keeps_the_fault_as_its_source() {
-    let prior = flat(1);
-    let refused = generation_obligation("unlink", 3, &prior, RetiredMap::Flat(Vec::new()))
-        .expect_err("an obligation that owes nothing");
+    let refused =
+        owed_generation("unlink", 3, &flat(0)).expect_err("an obligation that owes nothing");
     let fault = RecordError::RetireObligationOwesNothing {
         component: "generation.chunks",
     };
@@ -218,11 +359,7 @@ fn the_inline_budget_edge_is_exact() {
 #[test]
 fn a_routed_batch_is_refused_past_either_budget() {
     let prior = flat(1);
-    let ChunkMap::Flat(chunks) = &prior.chunk_map else {
-        unreachable!("a flat map");
-    };
-    let obligation =
-        generation_obligation("unlink", 3, &prior, RetiredMap::Flat(chunks.clone())).unwrap();
+    let owed = owed_generation("unlink", 3, &prior).unwrap();
     let gate = RoutingGate {
         marker: Bytes::from_static(b"marker"),
         fence: None,
@@ -235,7 +372,7 @@ fn a_routed_batch_is_refused_past_either_budget() {
             )
         })
     };
-    let routed = |batch| install("op", 3, &prior, batch, &gate, &obligation);
+    let routed = |batch| install("op", 3, &prior, batch, &gate, &owed);
 
     let room = u64::from(MAX_BATCH_OPS) - 4;
     let sent = routed(guards(room)).expect("exactly at the operation budget");

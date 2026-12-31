@@ -337,13 +337,14 @@ pub enum RecordError {
     /// A `generation` payload naming **both** reclamation sources — an inline `chunks` list and a
     /// `segments` group — when a generation has exactly one ([`RetiredMap`]).
     ///
-    /// The obligation mirrors the committed map it retires, and that map is the two-arm
-    /// [`crate::metadata::ChunkMap`] (`metadata.rs:1014`): a flat root's chunks are inline and a
-    /// segmented root's live in the `seg:` range its group names, with no inline list beside them.
-    /// `0016`'s two spellings of the row (`:355` `chunks, segments?`; `:2417` `chunks?, segments`)
-    /// are those two cases, not a union. A payload carrying both would leave the drain
-    /// (#656–#659) to invent a meaning for a value no writer installs — orphan-mark the inline
-    /// list *and* walk a segment range, for a generation only one of them ever described.
+    /// Either source names every chunk of the generation on its own, and no writer installs both:
+    /// a flat root's chunks go into the obligation as its inline list, and a segmented root's stay
+    /// in the `seg:` range its group names. A flat root's list too long for one obligation is
+    /// written out to such a range **instead** (#1180), never beside it. `0016`'s two spellings of
+    /// the row (`:355` `chunks, segments?`; `:2417` `chunks?, segments`) are the two sources, not a
+    /// union. A payload carrying both would leave the drain (#656–#659) to invent a meaning for a
+    /// value no writer installs — orphan-mark the inline list *and* walk a segment range, for a
+    /// generation only one of them ever described.
     RetireGenerationBothSources {
         /// The inode the generation names.
         inode: InodeId,
@@ -688,7 +689,7 @@ impl fmt::Display for RecordError {
             Self::RetireGenerationBothSources { inode, version } => write!(
                 f,
                 "the retired generation for inode {inode} version {version} names both an inline \
-                 chunk list and a segment group: a published map is one or the other"
+                 chunk list and a segment group: a generation is owed by one or the other"
             ),
             Self::RetireSegmentEpochMismatch {
                 key_epoch,
