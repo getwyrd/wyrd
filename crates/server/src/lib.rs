@@ -375,7 +375,9 @@ where
 
     /// Phase 3–4 (commit + release) shared by the buffered and streaming PUT paths:
     /// resolve the key, CAS the new chunk map onto the prior inode (overwrite) or
-    /// create it, and release the ledger on a winning commit. A concurrent writer
+    /// create it, and release the ledger on a winning commit. Once the commit has answered
+    /// [`CommitOutcome::Committed`], this answers success whatever becomes of that release
+    /// ([`write::release_published`], #1288). A concurrent writer
     /// loses with [`GatewayError::Conflict`] rather than corrupting the object. An overwrite
     /// also requires the key's dirent as it was read ([`write::commit_named_overwrite`]), so a
     /// key deleted, or its id issued to another object, since the lookup loses with
@@ -477,7 +479,8 @@ where
         };
         match outcome {
             CommitOutcome::Committed => {
-                write::release(&*self.meta, plan).await?;
+                // The object is published: from here on nothing may answer a failure (#1288).
+                write::release_published(&*self.meta, plan, key).await;
                 Ok(stored)
             }
             CommitOutcome::Conflict => self.lost_write(bucket).await,
