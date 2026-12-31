@@ -19,4 +19,4 @@ sequenceDiagram
     Note over M: THIS is the commit point — the file now exists
     M-->>C: committed (or conflict → retry)
     C->>L: 4. Release ledger entries
-    Note over C,M: Crash before 3 → leased garbage (GC). Crash 3→4 → custodian sweep.
+    Note over C,M: Crash before 3 → leased garbage (GC). Crash 3→4, or an error in 4 → the file exists, its ledger entries may stay (section 6.1).
