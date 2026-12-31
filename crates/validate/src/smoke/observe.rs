@@ -302,6 +302,13 @@ impl Pages {
         }
     }
 
+    /// The last key the pages so far have listed, if any, which the client holds the next page
+    /// to: a page that lists a key sorting before it is refused as no page of this listing, so
+    /// [`Pages::add`] takes it as a page with no listing in it.
+    pub(super) fn last_key(&self) -> Option<&str> {
+        self.entries.last().map(|entry| entry.key.as_str())
+    }
+
     /// One more page, as the client read it with what the next page would continue from. The
     /// listing goes on only from a `200` page that names a continuation and whose entries, with
     /// every earlier page's, still agree with what it should name ([`Pages::disagrees`]). Any

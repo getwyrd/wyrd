@@ -346,7 +346,12 @@ impl S3Client {
                     sent,
                     &taken,
                     Version::V2,
-                    (prefix, page_size, token.as_deref()),
+                    (
+                        prefix,
+                        page_size,
+                        token.as_deref(),
+                        last_key(&listing).as_deref(),
+                    ),
                     &mut listing,
                 )
                 .await
@@ -364,7 +369,9 @@ impl S3Client {
     /// One `ListObjectsV2` page of the keys under `prefix`, at most `max_keys` of them, from
     /// `continuation` (the first page when `None`), never followed: the page's entries and head
     /// as a [`Listing`] of that page alone, and the `<NextContinuationToken>` it names when it
-    /// says more keys follow. Read as each page of [`S3Client::list_objects_v2`] is. One
+    /// says more keys follow. Read as each page of [`S3Client::list_objects_v2`] is, `after`
+    /// being the last key the listing's earlier pages listed (`None` when they listed none),
+    /// which the caller holds: a page with a key that sorts before it is refused. One
     /// request, whatever the endpoint answers, so the caller sees each page before it asks for
     /// the next: `smoke` (#939) asks one before it writes anything, where one key or one more
     /// page is already the answer, and follows its listings page by page.
@@ -373,6 +380,7 @@ impl S3Client {
         prefix: &str,
         max_keys: u16,
         continuation: Option<String>,
+        after: Option<&str>,
     ) -> Result<(Listing, Option<String>), NoResult> {
         if let Some(cause) = listing_too_long(&self.bucket, prefix, continuation.as_deref()) {
             return Err(cause);
@@ -395,7 +403,7 @@ impl S3Client {
                 sent,
                 &taken,
                 Version::V2,
-                (prefix, max_keys, continuation.as_deref()),
+                (prefix, max_keys, continuation.as_deref(), after),
                 &mut listing,
             )
             .await?;
@@ -405,12 +413,13 @@ impl S3Client {
     /// One `ListObjects` (version 1) page, as [`S3Client::list_objects_v2_page`] is one
     /// `ListObjectsV2` page: from `marker` (the first page when `None`), with what the next
     /// page continues from when this one is truncated, read as each page of
-    /// [`S3Client::list_objects_v1`] is.
+    /// [`S3Client::list_objects_v1`] is, and with no key before `after`.
     pub(crate) async fn list_objects_v1_page(
         &self,
         prefix: &str,
         max_keys: u16,
         marker: Option<String>,
+        after: Option<&str>,
     ) -> Result<(Listing, Option<String>), NoResult> {
         if let Some(cause) = listing_too_long(&self.bucket, prefix, marker.as_deref()) {
             return Err(cause);
@@ -433,7 +442,7 @@ impl S3Client {
                 sent,
                 &taken,
                 Version::V1,
-                (prefix, max_keys, marker.as_deref()),
+                (prefix, max_keys, marker.as_deref(), after),
                 &mut listing,
             )
             .await?;
@@ -471,7 +480,12 @@ impl S3Client {
                     sent,
                     &taken,
                     Version::V1,
-                    (prefix, page_size, marker.as_deref()),
+                    (
+                        prefix,
+                        page_size,
+                        marker.as_deref(),
+                        last_key(&listing).as_deref(),
+                    ),
                     &mut listing,
                 )
                 .await
@@ -733,7 +747,7 @@ impl S3Client {
         sent: Result<O, SdkError<E, HttpResponse>>,
         taken: &Taken,
         version: Version,
-        (prefix, max_keys, from): (&str, u16, Option<&str>),
+        (prefix, max_keys, from, after): (&str, u16, Option<&str>, Option<&str>),
         listing: &mut Listing,
     ) -> Result<Option<String>, NoResult>
     where
@@ -742,10 +756,12 @@ impl S3Client {
         let captured = self.captured(sent, taken).map_err(NoResult::NoAnswer)?;
         let (head, body) = self.read(captured).await;
         // A page is read, then held to what was asked (`Page::answering`): the bucket, the
-        // prefix, the cursor, and at most `max-keys` keys.
+        // prefix, the cursor, at most `max-keys` keys, and none that sorts before `after`, the
+        // last key of the pages before it.
         let read = |body: &Bytes| {
-            listing_page(body, version)
-                .and_then(|page| page.answering(&self.bucket, prefix, max_keys, from, version))
+            listing_page(body, version).and_then(|page| {
+                page.answering(&self.bucket, prefix, max_keys, from, after, version)
+            })
         };
         match settle(&head, body, read) {
             Ok(page) => {
@@ -756,6 +772,12 @@ impl S3Client {
             Err(outcome) => Err(NoResult::Answered(Answer { head, outcome })),
         }
     }
+}
+
+/// The last key `listing` has listed so far, if any: its greatest, since each page is refused
+/// unless it keeps the order (`Page::answering`).
+fn last_key(listing: &Listing) -> Option<String> {
+    listing.entries.last().map(|entry| entry.key.clone())
 }
 
 /// A request the SDK's builders refused, before anything was sent.

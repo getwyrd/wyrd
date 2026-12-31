@@ -201,20 +201,21 @@ impl Page {
     /// most `max_keys` (0 only when 0 was asked), and list no more rows than either; echo no
     /// `<StartAfter>` or `<Delimiter>`; echo exactly `from` as its version's cursor
     /// (`<ContinuationToken>`, or `<Marker>`, empty or absent for none) and none of the other
-    /// version's; list its keys in ascending byte order, and, a version 1 page asked
-    /// from a marker, only keys after it; and, a version 2 page, count in `<KeyCount>` exactly
-    /// the rows it lists. A page
-    /// of another scope (a cached or misrouted answer: another bucket, prefix or cursor, a
-    /// `max-keys=0` not asked) is no evidence about the one asked, and one whose count disagrees
-    /// with its rows is missing some: either is refused, so an empty page is taken as proof that
-    /// the asked scope holds nothing only when it says it is that scope's first page and holds
-    /// no row.
+    /// version's; list its keys in ascending byte order, none of them before `after` (the last key
+    /// the listing's earlier pages listed, `None` when they listed none), and, a version 1 page
+    /// asked from a marker, only keys after it; and, a version 2 page, count in `<KeyCount>`
+    /// exactly the rows it lists. A page of another scope (a cached or misrouted answer: another
+    /// bucket, prefix or cursor, a `max-keys=0` not asked) is no evidence about the one asked, and
+    /// one whose count disagrees with its rows is missing some: either is refused, so an empty
+    /// page is taken as proof that the asked scope holds nothing only when it says it is that
+    /// scope's first page and holds no row.
     pub(super) fn answering(
         self,
         bucket: &str,
         prefix: &str,
         max_keys: u16,
         from: Option<&str>,
+        after: Option<&str>,
         version: Version,
     ) -> Result<Self, String> {
         match self.name.as_deref() {
@@ -320,6 +321,18 @@ impl Page {
                     "the listing page lists {:?}, not after the <Marker> {marker:?} it was asked \
                      from",
                     entry.key
+                ));
+            }
+        }
+        // The order runs across the whole listing, however it is cut into pages. This page's keys
+        // ascend, so its first is its least. The last key listed again here keeps the order, so
+        // it is a key listed twice: the caller's to judge, as above.
+        if let (Some(after), Some(first)) = (after, self.entries.first()) {
+            if first.key.as_bytes() < after.as_bytes() {
+                return Err(format!(
+                    "the listing page lists {:?} after an earlier page listed {after:?}, not in \
+                     ascending order",
+                    first.key
                 ));
             }
         }

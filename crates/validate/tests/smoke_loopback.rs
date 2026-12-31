@@ -34,7 +34,10 @@
 //!   is never asked for; a later page answered 203 is `protocol`; a first page that already
 //!   lists a key never written (`ListObjectsV2` and v1 alike), a key twice or a key with another
 //!   size, or a later page that lists again a key an earlier one did, is `oracle`, and the page
-//!   after it, which would be cut off, is never asked for; a listing whose pages never end is
+//!   after it, which would be cut off, is never asked for; a later page that sorts before the
+//!   page it follows (`ListObjectsV2` and v1 alike), or that lists again a key from before that
+//!   page's last, is `protocol`, naming the order, and the page after it is never asked for; a
+//!   listing whose pages never end is
 //!   INCONCLUSIVE after the client's page limit. A body the client reads itself (a whole GET's,
 //!   of the empty object and of one with bytes; a 206's; a page of either listing), framed
 //!   chunked with `zz` where a chunk-size line is due, is `protocol` on its row: bytes that
@@ -2389,6 +2392,131 @@ async fn b_a_key_listed_again_on_a_later_page_is_oracle_before_the_page_after_it
         "{case}: the run asked for the page after the second"
     );
     assert_still_there_and_listed(&ran, &record, &gateway, &put_keys(&record, run_id), case).await;
+}
+
+/// One run in which the sweep's `operation` listing is answered by the relay: page 1 lists
+/// `pages[0]`, page 2 `pages[1]`, each a key under the run prefix (`s1/<size>`) with the size the
+/// run wrote it at, and each saying more keys follow; page 3, were it asked for, would be cut
+/// off. Page 2 starts with a key that sorts before page 1's last, so it is no page of an S3
+/// listing: `protocol` on that listing's row, naming the order and both keys, and page 3 is
+/// never asked for. Every entry is one the run wrote, so nothing but the order between the pages
+/// (and, where page 2 lists a key again, that) is wrong.
+async fn listing_pages_out_of_order(
+    operation: Operation,
+    run_id: &'static str,
+    pages: [&'static [u64]; 2],
+    case: &str,
+) {
+    // What page 2 is asked from: a version 1 marker too, so it sorts before every key listed.
+    let second_from = run_id;
+    const MORE: &str = "wyrd-test-more";
+    let gateway = start_gateway(BUILD, run_id).await;
+    let page = move |sizes: &[u64], from: &str, next: &str| {
+        let entries: String = sizes
+            .iter()
+            .map(|size| {
+                format!("<Contents><Key>{run_id}/s1/{size}</Key><Size>{size}</Size></Contents>")
+            })
+            .collect();
+        let cursors = match operation {
+            Operation::ListObjectsV2 => {
+                let echo = if from.is_empty() {
+                    String::new()
+                } else {
+                    format!("<ContinuationToken>{from}</ContinuationToken>")
+                };
+                format!(
+                    "<KeyCount>{}</KeyCount>{echo}\
+                     <NextContinuationToken>{next}</NextContinuationToken>",
+                    sizes.len()
+                )
+            }
+            _ => format!("<Marker>{from}</Marker><NextMarker>{next}</NextMarker>"),
+        };
+        let body = format!(
+            "{XML_DECL}<ListBucketResult xmlns=\"{S3_NS}\"><Name>{BUCKET}</Name>\
+             <Prefix>{run_id}/</Prefix><MaxKeys>2</MaxKeys><IsTruncated>true</IsTruncated>\
+             {cursors}{entries}</ListBucketResult>"
+        );
+        let headers = [("Content-Type", "application/xml")];
+        Act::Answer(answer("200 OK", &headers, body.as_bytes()))
+    };
+    let policy: Policy = Arc::new(move |request: &Request| {
+        if !sweep_listing(request, operation) {
+            return Act::Forward(Edit::None);
+        }
+        match request.param(continues_with(operation)) {
+            None => page(pages[0], "", second_from),
+            Some(from) if from == second_from => page(pages[1], from, MORE),
+            Some(_) => Act::Answer(cut_listing_page()),
+        }
+    });
+    let relay = Relay::start(gateway.addr, policy).await;
+    let ran = smoke(&relay, run_id, &[], &[]).await;
+    ran.expect_code(EXIT_FAIL, case);
+    let line = ran
+        .stdout
+        .lines()
+        .find(|line| line.contains(&format!("fatal: protocol on {operation:?}: ")))
+        .unwrap_or_else(|| panic!("{case}: no protocol failure:\n{}", ran.both()));
+    let last = pages[0].last().expect("page 1 lists a key");
+    for needle in [
+        "not in ascending order".to_string(),
+        format!("{run_id}/s1/{}", pages[1][0]),
+        format!("{run_id}/s1/{last}"),
+    ] {
+        assert!(line.contains(&needle), "{case}: no {needle:?} in {line:?}");
+    }
+    let record = relay.exchanges();
+    let second = position(&record, "the page after the first", |e| {
+        sweep_listing(&e.request, operation)
+            && e.request.param(continues_with(operation)) == Some(second_from)
+    });
+    assert_last(&record, second, case);
+    let written = put_keys(&record, run_id);
+    for size in pages.iter().copied().flatten() {
+        let key = format!("{run_id}/s1/{size}");
+        assert!(
+            written.contains(&key) && put_body(&record, &key).len() as u64 == *size,
+            "{case}: the run did not write {key:?} at the size listed"
+        );
+    }
+    assert_still_there_and_listed(&ran, &record, &gateway, &written, case).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b_a_list_objects_v2_page_sorting_before_the_one_before_it_is_protocol() {
+    let case = "(B) ListObjectsV2 page 2 sorts before page 1";
+    let pages: [&[u64]; 2] = [&[4096, 65536], &[0, 1]];
+    listing_pages_out_of_order(
+        Operation::ListObjectsV2,
+        "smoke-b-list-order-v2",
+        pages,
+        case,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b_a_list_objects_v1_page_sorting_before_the_one_before_it_is_protocol() {
+    let case = "(B) ListObjects page 2 sorts before page 1";
+    let pages: [&[u64]; 2] = [&[4096, 65536], &[0, 1]];
+    listing_pages_out_of_order(Operation::ListObjects, "smoke-b-list-order-v1", pages, case).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b_a_key_listed_again_out_of_order_on_a_later_page_is_protocol() {
+    // `s1/0` again after `s1/1`: listed twice, which is `oracle` where the order holds, and out
+    // of order, which is judged first.
+    let case = "(B) ListObjectsV2 page 2 lists a key again, out of order";
+    let pages: [&[u64]; 2] = [&[0, 1], &[0]];
+    listing_pages_out_of_order(
+        Operation::ListObjectsV2,
+        "smoke-b-list-order-again",
+        pages,
+        case,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
