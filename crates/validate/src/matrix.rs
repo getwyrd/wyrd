@@ -8,14 +8,15 @@
 //!
 //! The invariant: **the verdict never claims more than the answers prove, and never less.**
 //! Every exercise of every row goes through one ladder, [`classify`]: an exercise of another
-//! row shows nothing about this one; an exercise whose own request got no response head has no
-//! verdict; otherwise every check the row's evidence names runs on everything that arrived, and
-//! the first one to fail, in message order, makes the result fatal. Only when none failed does
-//! something that merely leaves the row unproved (a body cut off, a row the tool does not check)
-//! make it unsettled. So an `unsupported` operation that succeeds in any part is
-//! `unexpected-support`, an answer that is not the row's defined one is fatal (a 5xx included),
-//! and a cut never hides a wrong status or byte that already arrived. A run with any row
-//! unproved, or none proved, is INCONCLUSIVE, never PASS.
+//! row shows nothing about this one; an exercise whose own request got no response has no
+//! verdict, whether nothing answered it or a reply came that is no response; otherwise every
+//! check the row's evidence names runs on everything that arrived, and the first one to fail, in
+//! message order, makes the result fatal. Only when none failed does something that merely
+//! leaves the row unproved (a body cut off, a row the tool does not check) make it unsettled.
+//! So an `unsupported` operation that succeeds in any part is `unexpected-support`, an answer
+//! that is not the row's defined one is fatal (a 5xx included), and a cut never hides a wrong
+//! status or byte that already arrived. A run with any row unproved, or none proved, is
+//! INCONCLUSIVE, never PASS.
 //!
 //! A `required` row reads a closed table of facts: the defined status, the headers the table
 //! names, the body or document, and the follow-up `HEAD`s of a delete. An exercise whose recorded
@@ -542,6 +543,13 @@ pub enum Answer {
     NoAnswer {
         why: String,
     },
+    /// The endpoint answered, with nothing the client can take as the response: a reply the HTTP
+    /// parser refused, for one. It has no status to judge, so it is judged as
+    /// [`Answer::NoAnswer`] is, and kept apart from it so that no reason says nothing answered.
+    /// `why` says that the endpoint did.
+    UnusableReply {
+        why: String,
+    },
     Response(Response),
 }
 
@@ -807,6 +815,11 @@ pub enum RowResult {
     NoAnswer {
         why: String,
     },
+    /// No verdict: the exercise's own request got a reply that is no response
+    /// ([`Answer::UnusableReply`]).
+    UnusableReply {
+        why: String,
+    },
     /// Nothing proved the answer wrong, and something left the row unproved: a body cut off,
     /// an exercise of another row, an exercise its row has no check for.
     Unsettled {
@@ -888,8 +901,8 @@ impl Evidence {
 /// Judge one exercise of `row`, by the one ladder every row goes through:
 ///
 /// 1. an exercise of another row shows nothing about this one: unsettled;
-/// 2. the exercise's own request got no response head: no verdict (its follow-ups are not
-///    judged);
+/// 2. the exercise's own request got no response head, or a reply that is no response: no
+///    verdict (its follow-ups are not judged);
 /// 3. every check the row's evidence names runs on everything that arrived, and if any
 ///    failed the result is fatal, with the class of the first to fail in message order;
 /// 4. unsettled, only when nothing failed and something left the row unproved;
@@ -903,6 +916,7 @@ pub fn classify(row: &Row, exercise: &Exercise) -> RowResult {
     }
     let response = match exercise.answer() {
         Answer::NoAnswer { why } => return RowResult::NoAnswer { why: why.clone() },
+        Answer::UnusableReply { why } => return RowResult::UnusableReply { why: why.clone() },
         Answer::Response(response) => response,
     };
     let mut evidence = Evidence::default();
@@ -1417,6 +1431,11 @@ fn follow_up(requested: bool, key: &str, answer: &Answer) -> Vec<Finding> {
                 "the follow-up HEAD of {key:?} got no answer: {why}"
             ))];
         }
+        Answer::UnusableReply { why } => {
+            return vec![Finding::Unproved(format!(
+                "the follow-up HEAD of {key:?} got an unusable reply: {why}"
+            ))];
+        }
     };
     let got = response.status;
     let mut findings = Vec::new();
@@ -1498,6 +1517,7 @@ pub struct Fatal {
 pub enum Unproved {
     NotExercised,
     NoAnswer { why: String },
+    UnusableReply { why: String },
     Unsettled { why: String },
     Undeclared,
 }
@@ -1550,6 +1570,7 @@ pub fn verdict(profile: &Profile, exercises: &[Exercise]) -> RunVerdict {
             _ if !row.must_prove() => {}
             RowResult::Pass => {}
             RowResult::NoAnswer { why } => note(operation, Unproved::NoAnswer { why }),
+            RowResult::UnusableReply { why } => note(operation, Unproved::UnusableReply { why }),
             RowResult::Unsettled { why } => note(operation, Unproved::Unsettled { why }),
             // Only a `supported, not checked` row gives this; on any other it is still no pass.
             RowResult::NotChecked { issue } => note(
