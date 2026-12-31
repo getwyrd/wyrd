@@ -245,8 +245,8 @@ fn runs(scope: Option<&PartScope>) -> Vec<(u32, u32)> {
 // are mutually exclusive forces a writer to install two records where the protocol installs one —
 // two keys where `require_absent` and the session's own emptiness gate expect one
 // (`0016:369-380`). A generation's two sources are the one exclusive choice in the record, for the
-// opposite reason: they mirror the two-arm committed map, and only one of them ever described a
-// published generation (`a_generation_naming_both_sources_is_rejected`).
+// opposite reason: either one names all of the generation's bytes, and no writer installs both
+// (`a_generation_naming_both_sources_is_rejected`).
 // ===========================================================================
 
 /// `retire:bytes:` + a suffix-free `s:` token, `{session, all}` — the reaper's `Open` teardown
@@ -344,7 +344,8 @@ fn bytes_generation_with_chunks_decodes() {
 
 /// `retire:bytes:` + a `g:` token, `{generation: {inode, version, segments}}` — a superseded or
 /// deleted **segmented** generation, named by its `seg:` key range rather than by frozen
-/// placements (`0016:2417-2425`).
+/// placements (`0016:2417-2425`), or a flat one whose chunk list is too long for the row above,
+/// named by the `seg:` range its removal wrote the list to (#1180).
 #[test]
 fn bytes_generation_with_segments_decodes() {
     let value = generation_value(INODE, VERSION, &format!(",\"segments\":{}", seg_json(2)));
@@ -425,11 +426,11 @@ fn records_parts_and_seg_decodes() {
 // check fails exactly one test.
 // ===========================================================================
 
-/// **R1, the exclusive half** — a generation naming **both** reclamation sources is refused. The
-/// obligation mirrors the committed map it retires, and that map is the two-arm
-/// `metadata::ChunkMap` (`Flat | Segmented`, `metadata.rs:1014`): a segmented root carries no
-/// inline chunk list, so a flat generation retires by its copied `chunks` and a segmented one by
-/// its `segments` group, re-read at drain time. `0016` spells the row two ways (`:355`
+/// **R1, the exclusive half** — a generation naming **both** reclamation sources is refused. Either
+/// one names every chunk of the generation on its own: a flat generation retires by its copied
+/// `chunks`, and a segmented one by its `segments` group, re-read at drain time. A flat one whose
+/// chunk list is too long for one obligation retires by a group too, whose records hold the list
+/// instead of the obligation, never beside it (#1180). `0016` spells the row two ways (`:355`
 /// `chunks, segments?`; `:2417` `chunks?, segments`) — **those are the two cases, not a union**
 /// (settled 2026-09-11; the erratum rides the PR description, not an edit to the proposal).
 ///
