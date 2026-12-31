@@ -29,7 +29,7 @@ use wyrd_traits::BoxError;
 /// The store's own error, unchanged, unless it is the refusal above; or an error naming the
 /// walk (`walk`), the page (`prefix` and `after`, rendered with the injective
 /// [`slice::escape_ascii`]) and the clause it breaks.
-pub(crate) async fn checked_page(
+pub async fn checked_page(
     store: &(impl MetadataStore + ?Sized),
     prefix: &[u8],
     walk: &str,

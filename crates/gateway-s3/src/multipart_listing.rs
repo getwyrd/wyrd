@@ -4,9 +4,9 @@
 //! rules.
 //!
 //! The seam answers a listing **whole** and sorted (`MultipartGateway`: "Listings are
-//! complete"), and the page is computed here over that one sorted view, as
-//! [`list_objects`](crate::listing::list_objects) pages the answer of
-//! [`ContainerGateway::list_container`](wyrd_gateway_core::ContainerGateway::list_container). A
+//! complete"), and the page is computed here over that one sorted view, unlike ListObjects,
+//! whose seam answers one page at a time
+//! ([`ContainerGateway::list_container`](wyrd_gateway_core::ContainerGateway::list_container)). A
 //! page is the first entries the request's filter keeps past its resume point, at most its page
 //! size, and `IsTruncated` says whether a kept entry is left after them ([`page`]). So a
 //! truncated page always names where the next one resumes, and the next page starts strictly

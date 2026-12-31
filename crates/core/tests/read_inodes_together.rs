@@ -6,7 +6,8 @@
 //!
 //! * the calls: one for each window of the cap, none for no ids, and no `get`;
 //! * the answer is by position, for ids in any order, with `None` where an id holds nothing;
-//! * a record that does not decode fails the read;
+//! * a record that does not decode, or that the store refuses as too large, is its own id's error,
+//!   and the others are answered from the same call;
 //! * an answer of the wrong length is refused, never paired with the wrong ids.
 //!
 //! The store is a test double: an in-memory map that counts its calls and can be told to leave
@@ -22,7 +23,9 @@ use bytes::Bytes;
 use pollster::block_on;
 use wyrd_core::metadata::{self, InodeId, InodeRecord, InodeState};
 use wyrd_core::read;
-use wyrd_traits::{CommitOutcome, MetadataStore, Result, ScanPage, WriteBatch, GET_MANY_CAP};
+use wyrd_traits::{
+    CommitOutcome, MetadataStore, Result, ScanPage, WriteBatch, GET_MANY_CAP, MAX_VALUE_BYTES,
+};
 
 #[derive(Default)]
 struct Counting {
@@ -46,11 +49,12 @@ impl MetadataStore for Counting {
         wyrd_traits::get_many_admits(keys.len())?;
         self.get_manys.lock().unwrap().push(keys.len());
         let rows = self.rows.lock().unwrap();
-        let answer = keys.iter().map(|key| rows.get(*key).cloned());
+        let found = keys.iter().map(|key| rows.get(*key).cloned());
+        let answer = wyrd_traits::admit_many(keys, found, |value| value)?;
         Ok(if self.leaves_absent_keys_out {
-            answer.filter(Option::is_some).collect()
+            answer.into_iter().filter(Option::is_some).collect()
         } else {
-            answer.collect()
+            answer
         })
     }
 
@@ -107,6 +111,15 @@ fn holding(ids: impl IntoIterator<Item = InodeId>) -> Counting {
     store
 }
 
+/// What `read_inodes` answers for `ids`, every record of which decodes.
+fn read_all(store: &Counting, ids: &[InodeId]) -> Vec<Option<InodeRecord>> {
+    block_on(read::read_inodes(store, ids))
+        .expect("the read succeeds")
+        .into_iter()
+        .collect::<Result<_>>()
+        .expect("every record decodes")
+}
+
 /// More ids than two windows hold, every seventh with no record: three calls (two full
 /// windows and the rest), no `get`, and each id answered with its own record or `None`.
 #[test]
@@ -116,7 +129,7 @@ fn many_ids_are_read_in_one_call_per_window_and_answered_by_position() {
     let absent = |id: InodeId| id.is_multiple_of(7);
     let store = holding(ids.iter().copied().filter(|&id| !absent(id)));
 
-    let read = block_on(read::read_inodes(&store, &ids)).expect("the read succeeds");
+    let read = read_all(&store, &ids);
 
     assert_eq!(
         *store.get_manys.lock().unwrap(),
@@ -138,7 +151,7 @@ fn ids_in_any_order_are_answered_in_the_order_asked() {
     let store = holding([3, 5, 9]);
     let ids = [9, 4, 3, 9, 5];
 
-    let read = block_on(read::read_inodes(&store, &ids)).expect("the read succeeds");
+    let read = read_all(&store, &ids);
 
     let sizes: Vec<Option<u64>> = read
         .iter()
@@ -153,31 +166,66 @@ fn ids_in_any_order_are_answered_in_the_order_asked() {
 fn no_ids_send_the_store_nothing() {
     let store = holding([1]);
 
-    let read = block_on(read::read_inodes(&store, &[])).expect("the read succeeds");
+    let read = read_all(&store, &[]);
 
     assert!(read.is_empty());
     assert!(store.get_manys.lock().unwrap().is_empty(), "no get_many");
     assert_eq!(*store.gets.lock().unwrap(), 0, "no get");
 }
 
-/// A record that does not decode fails the whole read, as it fails a read of that one id: it is
-/// never answered as an absent record, which a caller would take for a name with nothing under
-/// it.
+/// A record that does not decode is an error for its own id, as it is for a read of that one id: it
+/// is never answered as an absent record, which a caller would take for a name with nothing under
+/// it. The records beside it are answered.
 #[test]
-fn a_record_that_does_not_decode_fails_the_read() {
+fn a_record_that_does_not_decode_is_its_own_ids_error() {
     let store = holding([1, 2, 3]);
     store.rows.lock().unwrap().insert(
         metadata::inode_key(2),
         Bytes::from_static(b"not an inode record"),
     );
 
-    let read = block_on(read::read_inodes(&store, &[1, 2, 3]));
+    let read = block_on(read::read_inodes(&store, &[1, 2, 3])).expect("the read succeeds");
 
-    assert!(read.is_err(), "the read fails: {read:?}");
+    let [first, damaged, third] = &read[..] else {
+        panic!("one answer for each id: {read:?}");
+    };
+    assert_eq!(first.as_ref().unwrap(), &Some(record_of(1)));
+    assert!(damaged.is_err(), "id 2 is an error: {damaged:?}");
+    assert_eq!(third.as_ref().unwrap(), &Some(record_of(3)));
     assert!(
         block_on(read::read_inode(&store, 2)).is_err(),
         "as a read of that id alone does"
     );
+}
+
+/// A record the store refuses as too large is an error for its own id too. The refusal carries the
+/// records read beside it, so they are answered by position from it, an absent one as absent, and
+/// the store is asked for nothing twice.
+#[test]
+fn a_record_the_store_refuses_is_its_own_ids_error_and_no_other_is_read_again() {
+    let (refused, absent) = ([2, 1_002], 4);
+    let ids: Vec<InodeId> = (1..=1_005).chain([3]).collect();
+    let store = holding((1..=1_005).filter(|&id| id != absent));
+    for id in refused {
+        let oversized = Bytes::from(vec![b'x'; MAX_VALUE_BYTES + 1]);
+        let mut rows = store.rows.lock().unwrap();
+        rows.insert(metadata::inode_key(id), oversized);
+    }
+
+    let read = block_on(read::read_inodes(&store, &ids)).expect("the read succeeds");
+
+    assert_eq!(read.len(), ids.len());
+    for (&id, record) in ids.iter().zip(&read) {
+        if refused.contains(&id) {
+            let why = record.as_ref().expect_err("a refused record").to_string();
+            assert!(why.contains("over the 100000-byte value ceiling"), "{why}");
+        } else {
+            let expected = (id != absent).then(|| record_of(id));
+            assert_eq!(record.as_ref().unwrap(), &expected, "id {id}");
+        }
+    }
+    assert_eq!(*store.get_manys.lock().unwrap(), [1_000, 6]);
+    assert_eq!(*store.gets.lock().unwrap(), 0, "no get");
 }
 
 /// A store that leaves absent keys out answers fewer entries than it was asked for. Paired from

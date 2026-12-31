@@ -1,17 +1,19 @@
-//! Seeded Tier-0 coverage of the object listing's record read (#1328, ADR-0051) under madsim
-//! (ADR-0009): the production `Gateway::list_container`, racing writers.
+//! Seeded Tier-0 coverage of the object listing (#1328, ADR-0051) under madsim (ADR-0009): the
+//! production `Gateway::list_container`, racing writers.
 //!
-//! A listing scans a bucket's names and then reads every object's record, in one
-//! `MetadataStore::get_many` for each 1,000 names, pairing the answer with the names by
-//! position. Each run keeps a few objects that never change beside a few that their writers put,
-//! overwrite and delete, while listers list the bucket. Every metadata call sleeps a seeded
-//! interval, so a delete lands between a listing's scan and its read of the records: the name is
-//! in the scan and its record is absent from the read.
+//! A listing page reads a window of a bucket's names and then those objects' records, in one
+//! `MetadataStore::get_many`, pairing the answer with the names by position. Each run keeps a few
+//! objects that never change beside a few that their writers put, overwrite and delete, while
+//! listers walk the bucket, each walk in pages of one, two or three keys or in one page. Every
+//! metadata call sleeps a seeded interval, so a delete lands between a window's names and its
+//! read of the records (the name is there and its record is absent from the read), and writes
+//! land between the pages of one walk.
 //!
-//! The property: a listing is in key order, lists every object that never changed with its own
-//! size, and lists a churned key either not at all or with the size and ETag of one generation
-//! of **that key**. An absent record in the middle of the read never moves another key's record
-//! into its place.
+//! The property, of the pages of a walk taken together: they are in key order, no key twice, list
+//! every object that never changed once, with its own size, and list a churned key either not at
+//! all or with the size and ETag of one generation of **that key**. An absent record in the middle
+//! of a read never moves another key's record into its place, and no page boundary loses or
+//! repeats a key.
 //!
 //! Two demonstrated-red twins run the same seeds through listers whose store breaks the
 //! `get_many` contract (the writers keep a sound one). One answers out of position: the listing
@@ -36,7 +38,10 @@ use bytes::Bytes;
 use rand::{Rng, SeedableRng};
 use wyrd_chunkstore_fs::FsChunkStore;
 use wyrd_coordination_mem::MemCoordination;
-use wyrd_gateway_core::{ContainerGateway, ContentHash, ListedObject, ObjectGateway};
+use wyrd_gateway_core::{
+    ContainerGateway, ContentHash, ListedObject, ListingEntry, ListingRequest, ObjectGateway,
+    ResumePoint,
+};
 use wyrd_metadata_redb::RedbMetadataStore;
 use wyrd_server::Gateway;
 use wyrd_traits::{CommitOutcome, MetadataStore, Result, ScanPage, WriteBatch};
@@ -50,6 +55,9 @@ const CHURNED: [&str; 3] = ["a", "e", "g"];
 /// Generations each churned key goes through.
 const ROUNDS: u64 = 6;
 const LISTERS: u64 = 2;
+/// The page sizes a walk is made in: more than one page for the first three, all of the bucket in
+/// one for the last.
+const PAGE_SIZES: [usize; 4] = [1, 2, 3, 1_000];
 /// The most one metadata call sleeps, and the most a writer or lister pauses between two
 /// steps, in milliseconds.
 const JITTER_MS: u64 = 5;
@@ -99,9 +107,13 @@ struct Tally {
     stable_missing: u64,
     churned_listed: u64,
     churned_left_out: u64,
-    /// Reads of records that found one absent under a name the scan had returned: a delete
+    /// Reads of records that found one absent under a name the page of names had: a delete
     /// landed between a listing's two reads.
     absent_at_the_read: u64,
+    /// Puts and deletes that have been answered.
+    writes: u64,
+    /// Walks that had a put or delete answered between their first page and their last.
+    written_between_pages: u64,
     /// Every size a churned key was listed with.
     generations: BTreeSet<u64>,
     /// Every `(key, size, ETag)` listed.
@@ -119,6 +131,8 @@ impl Tally {
         self.churned_listed += other.churned_listed;
         self.churned_left_out += other.churned_left_out;
         self.absent_at_the_read += other.absent_at_the_read;
+        self.writes += other.writes;
+        self.written_between_pages += other.written_between_pages;
         self.generations.extend(&other.generations);
     }
 }
@@ -242,7 +256,9 @@ async fn put(gateway: &Writing, key: &str, size: u64, tally: &Shared) {
         )
         .await
         .unwrap_or_else(|err| panic!("put {key} ({size} bytes): {err}"));
-    tally.lock().unwrap().etags.insert(size, etag);
+    let mut tally = tally.lock().unwrap();
+    tally.etags.insert(size, etag);
+    tally.writes += 1;
 }
 
 /// The writer of churned key `index`: each round it puts a new generation, then, two rounds in
@@ -263,11 +279,43 @@ async fn churn(gateway: Arc<Writing>, index: usize, seed: u64, tally: Shared) {
                 removed,
                 "{key} was there to delete: only this task writes it"
             );
+            tally.lock().unwrap().writes += 1;
         }
     }
 }
 
-/// Judge one listing against what its keys can hold.
+/// The pages of the bucket at `size` keys each, from the first to the last, each asked for after
+/// the last key of the one before: their objects, in the order listed.
+async fn walk(gateway: &Listing, size: usize, tally: &Shared) -> Result<Vec<ListedObject>> {
+    let mut listed: Vec<ListedObject> = Vec::new();
+    let mut written = None;
+    loop {
+        let after = listed.last().map(|object| object.key.clone());
+        let request = ListingRequest {
+            after: after.as_deref().map(ResumePoint::Name),
+            limit: size,
+            ..Default::default()
+        };
+        let page = gateway.list_container(BUCKET, request).await?;
+        let page = page.expect("the bucket exists");
+        assert!(
+            page.entries.len() == size || (page.entries.len() < size && !page.more),
+            "a page is full unless it is the last: {page:?} at {size} keys"
+        );
+        listed.extend(page.entries.into_iter().map(|entry| match entry {
+            ListingEntry::Object(object) => object,
+            ListingEntry::Group(name) => panic!("nothing was rolled up, and yet {name}"),
+        }));
+        let mut tally = tally.lock().unwrap();
+        let first = *written.get_or_insert(tally.writes);
+        if !page.more {
+            tally.written_between_pages += u64::from(tally.writes > first);
+            return Ok(listed);
+        }
+    }
+}
+
+/// Judge one listing, the pages of a walk together, against what its keys can hold.
 fn judge(listed: &[ListedObject], tally: &mut Tally) {
     tally.listings += 1;
     assert!(
@@ -307,16 +355,14 @@ fn judge(listed: &[ListedObject], tally: &mut Tally) {
     }
 }
 
-/// A lister: listings of the bucket until the writers are done, each judged.
+/// A lister: walks of the bucket until the writers are done, each at a seeded page size and judged.
 async fn list(gateway: Arc<Listing>, salt: u64, seed: u64, tally: Shared, done: Arc<AtomicBool>) {
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed ^ (0x715 + salt));
     while !done.load(Ordering::SeqCst) {
         madsim::time::sleep(Duration::from_millis(rng.next_u64() % PAUSE_MS)).await;
-        match gateway.list_container(BUCKET).await {
-            Ok(listed) => judge(
-                &listed.expect("the bucket exists"),
-                &mut tally.lock().unwrap(),
-            ),
+        let size = PAGE_SIZES[(rng.next_u64() % PAGE_SIZES.len() as u64) as usize];
+        match walk(&gateway, size, &tally).await {
+            Ok(listed) => judge(&listed, &mut tally.lock().unwrap()),
             // The length check of `metadata::values_at`: the only refusal a listing may meet.
             Err(refused) if refused.to_string().contains("refused rather than paired") => {
                 tally.lock().unwrap().refused += 1;
@@ -425,10 +471,11 @@ async fn a_listing_racing_writers_lists_each_key_with_its_own_object() {
 }
 
 /// **Not vacuous**, over a fixed sweep. The sound runs hold the property on every seed and
-/// reach what it is about: a delete landing between a listing's scan and its read of the
-/// records, churned keys both listed and left out, and several generations of them. On the same
-/// seeds a store answering out of position gets keys listed with other keys' objects, and a
-/// store leaving absent keys out gets its listings refused and nothing mispaired.
+/// reach what it is about: a delete landing between a listing's names and its read of their
+/// records, writes landing between the pages of a walk, churned keys both listed and left out, and
+/// several generations of them. On the same seeds a store answering out of position gets keys
+/// listed with other keys' objects, and a store leaving absent keys out gets its listings refused
+/// and nothing mispaired.
 #[test]
 fn the_listing_race_reaches_its_window_and_both_broken_stores_show() {
     let mut sound = Tally::default();
@@ -449,8 +496,12 @@ fn the_listing_race_reaches_its_window_and_both_broken_stores_show() {
     }
     assert!(
         sound.absent_at_the_read > 0,
-        "no delete landed between a listing's scan and its read of the records in {SEEDS} seeds \
+        "no delete landed between a listing's names and its read of the records in {SEEDS} seeds \
          ({sound:?})"
+    );
+    assert!(
+        sound.written_between_pages > 0,
+        "no write landed between the pages of a walk in {SEEDS} seeds ({sound:?})"
     );
     assert!(
         sound.churned_listed > 0 && sound.churned_left_out > 0,

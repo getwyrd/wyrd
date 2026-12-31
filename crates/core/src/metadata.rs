@@ -40,13 +40,14 @@ pub use identity_marker::{Marker, MARKER_KEY};
 pub use inode::*;
 pub use ops::*;
 pub use orphan::*;
+pub use paging::checked_page;
 pub use pending::*;
 pub use resolve::*;
 pub use retirement::{Unretirable, UnretirableGeneration};
 pub use segmented::*;
 pub use stored_value::{
-    page_under, refused_rows, rows_under, value_at, values_at, RefusedValue, StoredRows,
-    StoredValue,
+    page_under, refused_rows, rows_under, stored_values_at, value_at, values_at, RefusedValue,
+    StoredRows, StoredValue,
 };
 
 pub(crate) use retirement::{owed_generation, prove_retirable, OwedGeneration};

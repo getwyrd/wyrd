@@ -10,6 +10,8 @@
 //! Public because the custodian's readers follow the same rule over the same namespaces
 //! (`wyrd-custodian`): one merge of a refused page and one wording of a refusal, not two.
 
+use std::collections::BTreeSet;
+
 use wyrd_traits::{BoxError, OversizedValue, ValueCeilingExceeded, GET_MANY_CAP};
 
 use super::*;
@@ -173,6 +175,51 @@ pub async fn values_at(
     Ok(values)
 }
 
+/// [`values_at`], with a value the store refused in its key's place, as [`value_at`] answers one.
+///
+/// A refused read carries the other rows it found, so nothing is read twice, and a key it names in
+/// neither list holds nothing: the clause of [`MetadataStore::get_many`] on a refusal, which the
+/// conformance suite holds every store to.
+///
+/// # Errors
+///
+/// As [`values_at`], except for a refusal of the keys asked. One that no `get_many` of them raises
+/// is the store's own error: it names another key, or one key twice, or carries a cursor. What it
+/// leaves out is then not known to be absent, and to answer it as absent would lose a row without
+/// a word.
+pub async fn stored_values_at(
+    store: &(impl MetadataStore + ?Sized),
+    keys: &[Vec<u8>],
+    what: &str,
+) -> Result<Vec<Option<StoredValue>>> {
+    let mut values = Vec::with_capacity(keys.len());
+    for window in keys.chunks(GET_MANY_CAP) {
+        match values_at(store, window, what).await {
+            Ok(found) => values.extend(found.into_iter().map(|value| value.map(StoredValue::Read))),
+            Err(fault) if !refuses_only(&fault, window) => return Err(fault),
+            Err(fault) => {
+                let (rows, _) = with_refused(fault)?;
+                let found: BTreeMap<Vec<u8>, StoredValue> = rows.into_iter().collect();
+                // A key asked twice is answered twice.
+                values.extend(window.iter().map(|key| found.get(key).cloned()));
+            }
+        }
+    }
+    Ok(values)
+}
+
+/// Whether `fault` is a refusal that a `get_many` of `keys` may raise: every key it names, refused
+/// or read, is one of them and is named once, and it has no cursor.
+fn refuses_only(fault: &BoxError, keys: &[Vec<u8>]) -> bool {
+    let Some(refusal) = fault.downcast_ref::<ValueCeilingExceeded>() else {
+        return false;
+    };
+    let mut asked: BTreeSet<&Vec<u8>> = keys.iter().collect();
+    let refused = refusal.oversized.iter().map(|row| &row.key);
+    let read = refusal.admissible.iter().map(|(key, _)| key);
+    refusal.next.is_none() && refused.chain(read).all(|key| asked.remove(key))
+}
+
 /// What `fault`, raised by a `get` of `key`, says of the value there, if it is that value's
 /// refusal.
 pub(crate) fn refusal_of(fault: &BoxError, key: &[u8]) -> Option<RefusedValue> {
@@ -238,9 +285,9 @@ fn all_read(rows: Vec<(Vec<u8>, Bytes)>) -> StoredRows {
         .collect()
 }
 
-/// The rows a refused `scan` or `scan_page` met, admissible and oversized merged by key, and its
-/// cursor. The merge keeps each list's own order, so a list that is out of order or repeats a key
-/// still is after it, where [`super::paging::checked_page`] refuses it.
+/// The rows a refused `scan`, `scan_page` or `get_many` met, admissible and oversized merged by
+/// key, and its cursor. The merge keeps each list's own order, so a list that is out of order or
+/// repeats a key still is after it, where [`super::paging::checked_page`] refuses it.
 fn with_refused(fault: BoxError) -> Result<(StoredRows, Option<Vec<u8>>)> {
     let refusal = fault.downcast::<ValueCeilingExceeded>()?;
     if refusal.oversized.is_empty() {
@@ -367,6 +414,49 @@ mod tests {
             raising(&["p:1", "q:1"], &["p:2"], None),
         ] {
             let fault = pollster::block_on(rows_under(&store, b"p:")).unwrap_err();
+            assert_eq!(
+                fault.downcast_ref::<ValueCeilingExceeded>(),
+                Some(&store.0),
+                "unchanged"
+            );
+        }
+    }
+
+    /// A refused read of several keys answers each of them: the rows it carries, the refused ones in
+    /// their keys' places, and nothing under a key it names in neither list. One that no read of
+    /// those keys raises is the store's own error: it names another key in either list, one key
+    /// twice, no refused key, or a cursor.
+    #[test]
+    fn a_refused_read_of_several_keys_answers_each_of_them() {
+        let read = |store: &Raising, keys: &[&str]| {
+            let keys: Vec<Vec<u8>> = keys.iter().map(|key| key.as_bytes().to_vec()).collect();
+            pollster::block_on(stored_values_at(store, &keys, "test keys"))
+        };
+        let small = Some(StoredValue::Read(Bytes::from_static(b"small")));
+        let refused = Some(StoredValue::Refused(RefusedValue {
+            bytes: 11,
+            ceiling: 10,
+        }));
+
+        let store = raising(&["p:1", "p:4"], &["p:2"], None);
+        let found = read(&store, &["p:4", "p:2", "p:3", "p:1", "p:2"]).unwrap();
+        assert_eq!(
+            found,
+            [refused.clone(), small.clone(), None, refused, small]
+        );
+
+        for store in [
+            raising(&["q:1"], &["p:1"], None),
+            raising(&["p:1", "q:1"], &["p:2"], None),
+            raising(&["p:1"], &["q:1"], None),
+            raising(&["p:1"], &["p:2", "q:1"], None),
+            raising(&["p:1"], &["p:1"], None),
+            raising(&["p:1", "p:1"], &["p:2"], None),
+            raising(&["p:1"], &["p:2", "p:2"], None),
+            raising(&["p:1"], &[], Some("p:1")),
+            raising(&[], &["p:1"], None),
+        ] {
+            let fault = read(&store, &["p:1", "p:2"]).unwrap_err();
             assert_eq!(
                 fault.downcast_ref::<ValueCeilingExceeded>(),
                 Some(&store.0),

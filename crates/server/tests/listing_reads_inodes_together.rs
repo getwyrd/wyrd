@@ -1,20 +1,19 @@
 //! **A listing reads its objects' records together** (issue #1328, ADR-0051).
 //!
-//! `Gateway::list_container` scans a bucket's names and then needs each object's record for its
-//! size, ETag and modified time. It reads them with one `MetadataStore::get_many` for each 1,000
-//! objects (`read::read_inodes`), where it made one `get` per object. These tests pin, through
-//! the production gateway:
+//! `Gateway::list_container` reads a window of a bucket's names and then needs each object's
+//! record for its size, ETag and modified time. It reads them with one `MetadataStore::get_many`
+//! for each window (`read::read_inodes`), where it made one `get` per object. These tests pin,
+//! through the production gateway:
 //!
-//! * the calls: one scan, one multi-key read, no `get` per object, and no multi-key read for an
-//!   empty bucket; a bucket of more names than one read may ask for is read a window at a
-//!   time;
+//! * the calls: one page of names, one multi-key read, no `get` per object, and no multi-key read
+//!   for an empty bucket; a page of more names than one read may ask for is read a window at a
+//!   time, and the bucket is never scanned whole;
 //! * each key is listed with its own object's metadata, including when a name in the middle has
 //!   no record under it or one that is not published: that name is left out, as before, and
 //!   the names after it do not move up into its place;
 //! * a store answer that cannot be paired with the names fails the listing.
 //!
-//! What this does not change: every request still scans the whole bucket. Paging the scan is
-//! the rest of #1328.
+//! How much of a bucket a page reads is `listing_page_reads_are_bounded.rs`.
 
 #![forbid(unsafe_code)]
 
@@ -24,7 +23,7 @@ use bytes::Bytes;
 use wyrd_chunkstore_fs::FsChunkStore;
 use wyrd_coordination_mem::MemCoordination;
 use wyrd_core::metadata::{self, DirentRecord, InodeRecord, InodeState};
-use wyrd_gateway_core::{ContainerGateway, ListedObject};
+use wyrd_gateway_core::{ContainerGateway, ListedObject, ListingEntry, ListingRequest};
 use wyrd_metadata_redb::RedbMetadataStore;
 use wyrd_server::Gateway;
 use wyrd_traits::{CommitOutcome, MetadataStore, Result, ScanPage, WriteBatch, GET_MANY_CAP};
@@ -43,7 +42,10 @@ const OBJECTS: [(&str, &[u8]); 5] = [
 #[derive(Default)]
 struct Calls {
     gets: Vec<Vec<u8>>,
+    /// Whole-namespace scans.
     scans: usize,
+    /// How many names each `scan_page` returned, in call order.
+    pages: Vec<usize>,
     /// How many keys each `get_many` asked for, in call order.
     get_manys: Vec<usize>,
 }
@@ -85,7 +87,9 @@ impl MetadataStore for Counting {
         after: Option<&[u8]>,
         limit: usize,
     ) -> Result<ScanPage> {
-        self.inner.scan_page(prefix, after, limit).await
+        let page = self.inner.scan_page(prefix, after, limit).await?;
+        self.calls.lock().unwrap().pages.push(page.0.len());
+        Ok(page)
     }
 
     async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
@@ -128,12 +132,20 @@ impl World {
         }
     }
 
+    /// The whole bucket, as one page with room for all of it.
     async fn list(&self) -> Result<Vec<ListedObject>> {
-        Ok(self
-            .gateway
-            .list_container(BUCKET)
-            .await?
-            .expect("the bucket exists"))
+        let request = ListingRequest {
+            limit: usize::MAX,
+            ..Default::default()
+        };
+        let page = self.gateway.list_container(BUCKET, request).await?;
+        let page = page.expect("the bucket exists");
+        assert!(!page.more, "nothing follows a page of the whole bucket");
+        let objects = page.entries.into_iter().map(|entry| match entry {
+            ListingEntry::Object(object) => object,
+            ListingEntry::Group(name) => panic!("nothing was rolled up, and yet {name}"),
+        });
+        Ok(objects.collect())
     }
 
     /// The key of the record `key`'s name binds.
@@ -189,7 +201,7 @@ fn sizes(listed: &[ListedObject]) -> Vec<(&str, u64)> {
         .collect()
 }
 
-/// **The calls.** One scan of the names, one read of all five records, and no `get` of any
+/// **The calls.** One page of the names, one read of all five records, and no `get` of any
 /// record: the only `get` left is the bucket's own row.
 #[tokio::test]
 async fn a_listing_reads_every_record_in_one_call() {
@@ -207,7 +219,7 @@ async fn a_listing_reads_every_record_in_one_call() {
         "and its ETag: {listed:?}"
     );
     let calls = world.meta.calls.lock().unwrap();
-    assert_eq!(calls.scans, 1, "one scan of the names");
+    assert_eq!((calls.scans, &calls.pages[..]), (0, &[5][..]), "one page");
     assert_eq!(calls.get_manys, [5], "one read of the five records");
     assert_eq!(
         calls.gets,
@@ -216,7 +228,7 @@ async fn a_listing_reads_every_record_in_one_call() {
     );
 }
 
-/// **More names than one read may ask for.** The records are read a window at a time, in key
+/// **More names than one read may ask for.** Names and records are read a window at a time, in key
 /// order, and every key is listed with its own object's size. The names and records are written
 /// straight to the store: two full windows and three more.
 #[tokio::test]
@@ -254,12 +266,13 @@ async fn a_listing_of_more_names_than_the_cap_reads_a_window_at_a_time() {
         );
     }
     let calls = world.meta.calls.lock().unwrap();
-    assert_eq!(calls.scans, 1, "one scan of the names");
+    assert_eq!(calls.scans, 0, "no scan of the whole bucket");
     assert_eq!(
-        calls.get_manys,
+        calls.pages,
         [GET_MANY_CAP, GET_MANY_CAP, 3],
-        "one read of records for each window of the cap"
+        "one page of names for each window of the cap"
     );
+    assert_eq!(calls.get_manys, calls.pages, "and one read of its records");
 }
 
 /// An empty bucket has no records to read, so the store is not asked for any.
@@ -271,7 +284,7 @@ async fn a_listing_of_an_empty_bucket_reads_no_records() {
 
     assert!(listed.is_empty());
     let calls = world.meta.calls.lock().unwrap();
-    assert_eq!(calls.scans, 1, "one scan of the names");
+    assert_eq!((calls.scans, &calls.pages[..]), (0, &[0][..]), "one page");
     assert!(calls.get_manys.is_empty(), "no read of records");
 }
 
