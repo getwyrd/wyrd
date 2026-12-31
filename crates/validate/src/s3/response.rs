@@ -16,8 +16,12 @@
 //!   the PUT or DELETE of one object at nothing, since S3 sends neither with a body (a
 //!   `CopyObject` is a PUT whose success carries a `<CopyObjectResult>`; it is a probe, read
 //!   as the last paragraph says, not guarded here);
-//! * for a GET success, which streams, records the framing for the caller to enforce piece by
-//!   piece ([`super::ObjectBody`]), and leaves the body uncapped.
+//! * for a GET success, which streams, refuses any status but `200`: the one GET guarded here
+//!   sends no `Range`, S3 answers it with `200`, and a `206` answers a range request (RFC 9110
+//!   §15.3.7), so it carries part of an object and is never the object. For a `200` it records
+//!   the framing for the caller to enforce piece by piece ([`super::ObjectBody`]), and leaves
+//!   the body uncapped. The ranged and conditional GETs are not guarded here: they report the
+//!   status beside the body, as the last paragraph says.
 //!
 //! The buffered body of an error response is then read by [`error_document`], strictly, by the
 //! rules [`whole_document`] holds every document the client reads to.
@@ -209,6 +213,9 @@ enum Refusal {
     /// A PUT or DELETE success carried a body, which S3 never sends with one; `received`
     /// counts the first piece of it.
     BodyOnSuccess { received: u64 },
+    /// A 2xx other than `200` answered a GET that asked for the whole object: whatever it
+    /// carries, S3 does not say it is that object.
+    NotTheObject { status: u16 },
 }
 
 impl fmt::Display for Refusal {
@@ -231,6 +238,11 @@ impl fmt::Display for Refusal {
                 f,
                 "the success carries a body, which an S3 PUT or DELETE success never has \
                  ({received} bytes received when the client stopped reading)"
+            ),
+            Self::NotTheObject { status } => write!(
+                f,
+                "the endpoint answered HTTP {status} to a GET of a whole object, which S3 \
+                 answers with 200, so nothing it carries is reported as the object"
             ),
         }
     }
@@ -329,7 +341,8 @@ impl ResponseGuard {
         }
     }
 
-    /// For a GET: a success streams, and its framing is recorded in the returned slot.
+    /// For a GET that sends no `Range`: a `200` streams, and its framing is recorded in the
+    /// returned slot. Any other 2xx is refused ([`Refusal::NotTheObject`]).
     pub(super) fn streaming_success() -> (Self, Arc<OnceLock<Framing>>) {
         let slot = Arc::new(OnceLock::new());
         let guard = Self {
@@ -356,8 +369,14 @@ impl Intercept for ResponseGuard {
         let success = response.status().is_success();
         let framing = Framing::of(response, get);
         // The SDK's own rule for which GET responses stream: a success status
-        // (`aws-sdk-s3` 1.152.0 `operation/get_object.rs:338-341`).
+        // (`aws-sdk-s3` 1.152.0 `operation/get_object.rs:338-341`). Which of them is the object
+        // is this client's to say: only a `200`. The status is judged before the framing, so
+        // another 2xx is refused as what it is however it is framed.
         if let Some(slot) = self.streamed.as_ref().filter(|_| success) {
+            let status = response.status().as_u16();
+            if status != 200 {
+                return Err(Refusal::NotTheObject { status }.into());
+            }
             // One response per call (retries are off), so the slot is empty here.
             let _ = slot.set(framing);
             return Ok(());

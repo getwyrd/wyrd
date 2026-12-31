@@ -81,7 +81,19 @@ fn plan(id: ChunkId) -> WritePlan {
 
 /// Create `name` under the root as `inode`, through the production write path's metadata phases.
 async fn create(meta: &RedbMetadataStore, name: &str, inode: InodeId, chunk: ChunkId) {
-    let plan = plan(chunk);
+    create_on(meta, name, inode, chunk, [0, 1, 2]).await;
+}
+
+/// [`create`], with the chunk's fragments on `servers`, in index order.
+async fn create_on(
+    meta: &RedbMetadataStore,
+    name: &str,
+    inode: InodeId,
+    chunk: ChunkId,
+    servers: [DServerId; 3],
+) {
+    let mut plan = plan(chunk);
+    plan.chunks[0].placement = servers.to_vec();
     intent(meta, &plan, NOW + 60_000).await.unwrap();
     let landed = commit_create(meta, None, 0, name, inode, &plan, NOW)
         .await
@@ -585,67 +597,123 @@ const K3_WINDOW: usize = 16;
 /// The backend's page cap in K3: every class reading is several pages.
 const K3_CAP: usize = 8;
 /// The stale ledger K3 starts from.
-const K3_LEDGER: u64 = 40;
+const K3_LEDGER: usize = 40;
 /// Marks one pass's writers add: an inline delete and an overwrite, three positions each.
 const K3_ADDED: usize = 6;
+/// The documented bound on passes to the marker, `⌈L / (W − a)⌉ + 1`.
+const K3_BOUND: usize = K3_LEDGER.div_ceil(K3_WINDOW - K3_ADDED) + 1;
+/// The bound if the marks added during the lap cost nothing, `⌈L / W⌉ + 1`: too few passes for a
+/// lap whose writers keep marking ahead of it.
+const K3_BOUND_WITHOUT_ADDED: usize = K3_LEDGER.div_ceil(K3_WINDOW) + 1;
+
+/// The servers of the two chunks whose marks round `round` adds. A ledger key sorts as text by its
+/// server first, so each round's three servers sort after the stale marks' (`0` to `2`) and after
+/// every earlier round's: `30, 31, 32`, then `40, 41, 42`, up to `70, 71, 72`. The walk cannot have
+/// passed any of them before the round's marks land. An object no round touches stays on
+/// `0, 1, 2`.
+fn k3_servers(round: u64) -> [DServerId; 3] {
+    if (1..=K3_BOUND as u64).contains(&round) {
+        let first = 10 * (round + 2);
+        [first, first + 1, first + 2]
+    } else {
+        [0, 1, 2]
+    }
+}
+
+/// Every key of the orphan ledger, in the walk's order.
+async fn ledger_keys(meta: &dyn MetadataStore) -> Vec<Vec<u8>> {
+    let mut keys = Vec::new();
+    let mut after = None;
+    loop {
+        let (page, next) = meta
+            .scan_page(ORPHAN_PREFIX, after.as_deref(), K3_CAP)
+            .await
+            .unwrap();
+        keys.extend(page.into_iter().map(|(key, _)| key));
+        if next.is_none() {
+            return keys;
+        }
+        after = next;
+    }
+}
 
 /// Passes to the marker over a namespace of `objects` committed objects and a ledger of
-/// [`K3_LEDGER`] stale marks, an inline delete and an overwrite landing before every pass.
+/// [`K3_LEDGER`] stale marks, an inline delete and an overwrite landing before every pass — all
+/// [`K3_ADDED`] of their marks ahead of the lap's stored position, checked on every pass.
 async fn passes_to_the_marker(objects: u64) -> usize {
     let meta = capped(K3_CAP);
     for n in 0..objects {
-        create(
+        create_on(
             &meta,
             &format!("kept-{n}"),
             1_000 + n,
             1_000_000 + u128::from(n),
+            k3_servers(n),
         )
         .await;
     }
     for n in 0..20 {
-        create(
+        create_on(
             &meta,
             &format!("doomed-{n}"),
             5_000 + n,
             5_000_000 + u128::from(n),
+            k3_servers(n),
         )
         .await;
     }
-    for n in 0..K3_LEDGER {
+    for n in 0..K3_LEDGER as u64 {
         let chunk = 9_000_000 + u128::from(n);
         put(&meta, mark_key(at(n % 3, chunk, (n % 3) as u16)), legacy(1)).await;
     }
-    let bound = (K3_LEDGER as usize).div_ceil(K3_WINDOW - K3_ADDED) + 1;
-    for passes in 1..=bound {
+    for passes in 1..=K3_BOUND {
         let n = passes as u64;
+        let before = ledger_keys(&meta).await;
         let unlinked = metadata::unlink(&meta, None, 0, &format!("doomed-{n}"), NOW)
             .await
             .unwrap()
             .expect("the object existed");
         assert_eq!(unlinked.outcome, CommitOutcome::Committed);
         overwrite(&meta, 1_000 + n, 2_000_000 + u128::from(n)).await;
+        // Where this pass's window starts: after the stored position, or at the ledger's head.
+        let position = lap(&meta)
+            .await
+            .and_then(|lap| lap.after)
+            .map_or_else(|| ORPHAN_PREFIX.to_vec(), mark_key);
+        let ahead = ledger_keys(&meta)
+            .await
+            .into_iter()
+            .filter(|key| !before.contains(key) && *key > position)
+            .count();
+        assert_eq!(
+            ahead, K3_ADDED,
+            "marks added ahead of the lap before pass {passes} over {objects} objects"
+        );
         let done = pass(&meta, K3_WINDOW).await;
         assert_ne!(done.outcome, Reconciled::Blocked, "{:?}", done.diagnostics);
         if done.certified {
             return passes;
         }
     }
-    panic!("no marker within {bound} passes over {objects} objects")
+    panic!("no marker within {K3_BOUND} passes over {objects} objects")
 }
 
 /// (K3) The lap finishes in at most `⌈L / (W − a)⌉ + 1` passes — here `⌈40 / 10⌉ + 1 = 5` — with
 /// committed inodes past the backend's page cap, a ledger longer than one window, and an inline
-/// delete and an overwrite adding marks before every pass; and in the **same** number of passes
-/// over a namespace four times the size.
+/// delete and an overwrite adding all their marks ahead of the lap before every pass; and in the
+/// **same** number of passes over a namespace with four times the committed objects. Those marks
+/// cost the lap a pass: it does not finish within `⌈L / W⌉ + 1 = 4`, the bound that ignores them.
 #[tokio::test]
 async fn k3_the_lap_ends_in_bounded_passes_whatever_the_namespace() {
     let small = passes_to_the_marker(12).await;
     let large = passes_to_the_marker(48).await;
-    assert!(small <= 5, "{small} passes");
-    assert!(
-        small >= 3,
-        "the ledger spans several windows: {small} passes"
-    );
+    for passes in [small, large] {
+        assert!(passes <= K3_BOUND, "{passes} passes");
+        assert!(
+            passes > K3_BOUND_WITHOUT_ADDED,
+            "the marks added ahead of the lap cost it no pass: {passes} passes"
+        );
+    }
     assert_eq!(small, large, "the namespace's size costs no pass");
 }
 

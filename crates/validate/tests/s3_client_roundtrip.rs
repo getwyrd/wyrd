@@ -1386,8 +1386,9 @@ async fn a_trickled_body_expires_at_the_whole_body_deadline() {
     let len = 8 * GATEWAY_CHUNK as u64;
     put_generated(&client_direct(&gateway), "trickled", len).await;
 
-    // A byte every 200 ms never trips a 500 ms idle deadline, and the 1.75 MiB left would take
-    // the relay days; only the 2 s whole-body deadline can end the read.
+    // A byte every 200 ms never trips a 3 s idle deadline, and the 1.75 MiB left would take
+    // the relay days; only the 5 s whole-body deadline can end the read. The idle deadline is
+    // many intervals long so that a busy runner stalling the relay does not trip it.
     let trickle_at = GATEWAY_CHUNK as u64;
     let every = Duration::from_millis(200);
     let relay = Relay::start(
@@ -1399,8 +1400,8 @@ async fn a_trickled_body_expires_at_the_whole_body_deadline() {
     )
     .await;
     let limits = Deadlines {
-        body_idle: Duration::from_millis(500),
-        body: Duration::from_secs(2),
+        body_idle: Duration::from_secs(3),
+        body: Duration::from_secs(5),
         ..deadlines()
     };
     let client = S3Client::with_deadlines(&resolved(relay.addr, SECRET_KEY), limits);

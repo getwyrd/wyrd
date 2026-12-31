@@ -23,7 +23,8 @@
 //!   revived.
 //! * **(E)** unknown intent outcomes, settled by a re-read, including a held intent that lands
 //!   between two of the reads, and a store read or commit that fails while an intent is in doubt;
-//!   **(E′)** the intent's own session fence against a real Abort.
+//!   **(E′)** the intent's own session fence against a real Abort, and a real Abort just after a
+//!   held intent landed, seen by staging or not.
 //! * **(F)** every loop ends after exactly its stated number of commits.
 //! * **(G)** the per-part chunk bound. **(H)** a request that cannot be honoured, refused alike
 //!   by `stage_part` and `reserve_slot`.
@@ -4136,6 +4137,82 @@ async fn e_prime_2_a_held_intent_then_an_abort_stops_with_nothing_in_doubt() {
         assert_eq!(rig.store.release_held().await, CommitOutcome::Conflict);
         assert!(owned(&rig.store.inner, &rig.upload).await.is_empty());
         assert!(rig.log.puts().is_empty());
+    })
+    .await;
+}
+
+/// Stage a body of one chunk whose intent is held with an unknown outcome. Right after staging's
+/// first read of `key`, that intent lands and then a real Abort runs. Checks what holds whichever
+/// read `key` names: one intent was sent, it landed, its entry is still durable when staging
+/// returns, and the session is `Aborting`.
+async fn stage_with_a_landing_then_an_abort_after_reading(
+    rig: &mut Rig,
+    key: &[u8],
+) -> Result<StageOutcome, StageError> {
+    rig.store
+        .script(Kind::Intent, vec![Act::Hold { advance: 0 }], None);
+    let landing_then_abort = vec![Then::ReleaseHeld, Then::Abort(rig.upload.clone())];
+    rig.store.after_read(key, 0, landing_then_abort);
+    let outcome = rig
+        .stage(|_| {}, stream_of(vec![Bytes::from(body_bytes(CHUNK))]))
+        .await;
+    let intents = rig.log.commits(Kind::Intent);
+    assert_eq!(intents.len(), 1, "one intent, not re-sent");
+    let in_flight = Answer::Unknown {
+        may_still_commit: true,
+    };
+    assert_eq!(intents[0].answer, in_flight);
+    assert_eq!(rig.store.held_count(), 0, "the held intent was released");
+    let (entry, value) = intent_put(&intents[0].batch);
+    assert_eq!(
+        rig.store.inner.get(&entry).await.unwrap(),
+        Some(value),
+        "the entry is durable when staging returns"
+    );
+    assert!(matches!(rig.state().await, SessionState::Aborting {}));
+    outcome
+}
+
+/// **E′3.** Chunk 1's held intent lands, and then a real Abort runs, right after the intent's
+/// first entry read found nothing. The slot read that follows sees the landed batch, so the chunk
+/// is adopted without a look at the session: staging does not see the Abort, writes every fragment
+/// of the chunk and answers `Staged`. The fragments are safe, as after an Abort that follows a
+/// plain `Committed`: the durable entry names each of them for the reaper.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e_prime_3_an_abort_after_a_held_intent_the_slot_read_finds_is_not_seen() {
+    within(async {
+        let mut rig = Rig::new().await;
+        let entry = sidx_key(&rig.upload, part(), 1);
+        let outcome = stage_with_a_landing_then_an_abort_after_reading(&mut rig, &entry).await;
+        let attempt = staged(outcome);
+        assert_eq!(attempt.chunks().len(), 1);
+        assert!(
+            (0..FRAGMENTS).all(|index| rig
+                .fleet
+                .stored_on(FragmentId { chunk: 1, index })
+                .is_some()),
+            "every fragment of the chunk is written"
+        );
+        assert_fragments_evidenced(&rig).await;
+    })
+    .await;
+}
+
+/// **E′4.** As E′3, but the landing and the Abort come one read later, right after the slot read.
+/// That read's answer is from before the landing, so staging reads the session next and finds it
+/// moved. It reads the entry again, finds that the batch landed, and still answers `NoSuchUpload`:
+/// no fragment is written, and the entry stays for the reaper. In E′2 the intent never lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e_prime_4_an_abort_after_a_held_intent_the_slot_read_misses_refuses_the_chunk() {
+    within(async {
+        let mut rig = Rig::new().await;
+        let slot = slot_key(&rig.upload, SlotIndex::new(0).unwrap());
+        let outcome = stage_with_a_landing_then_an_abort_after_reading(&mut rig, &slot).await;
+        assert!(
+            matches!(outcome, Ok(StageOutcome::Refused(Refusal::NoSuchUpload))),
+            "{outcome:?}"
+        );
+        assert!(rig.log.puts().is_empty(), "no fragment is written");
     })
     .await;
 }

@@ -27,8 +27,10 @@
 //!   body ends is refused: a transfer coding other than exactly `chunked`, a `204` that frames
 //!   a body, a `Transfer-Encoding` on a `304` to anything but a GET or a HEAD, or neither
 //!   header on a GET object. So are bytes after the end the framing marks, a success of the
-//!   PUT or DELETE of one object that carries a body, and a success the SDK cannot read, with
-//!   the SDK's diagnostic kept. One framing a sender must not send is not reported: a
+//!   PUT or DELETE of one object that carries a body, a 2xx other than `200` to
+//!   [`S3Client::get_object`] (it sends no `Range`, and S3 answers it with `200`: a `206`
+//!   carries part of an object, a `204` nothing), and a success the SDK cannot read, with the
+//!   SDK's diagnostic kept. One framing a sender must not send is not reported: a
 //!   `Content-Length` beside a `Transfer-Encoding` (RFC 9112 §6.2). RFC 9112 §6.3 has the
 //!   `Transfer-Encoding` override the `Content-Length`, and says such a message "ought to be
 //!   handled as an error"; hyper (from 1.13) drops the `Content-Length` from the head before
@@ -368,6 +370,10 @@ impl S3Client {
 
     /// GET `key`. The returned body is read piece by piece with
     /// [`ObjectBody::next_piece`]; nothing is read ahead of the caller.
+    ///
+    /// The request sends no `Range`, and S3 answers it with `200`, so only a `200` is the
+    /// object. Any other 2xx is [`S3Error::Unreadable`] with that status, its body not read: a
+    /// `206` answers a range request (RFC 9110 §15.3.7) and carries part of an object.
     pub async fn get_object(&self, key: &str) -> Result<ObjectBody, S3Error> {
         let (guard, framing) = ResponseGuard::streaming_success();
         let output = self
@@ -482,8 +488,8 @@ impl S3Client {
             // Everything else is classified by whether a response arrived: a dispatch failure
             // has none, though the endpoint may have answered, which the connector then says
             // (`ReplyFault`); a response that was refused or could not be read (`ResponseError`:
-            // the response guard's framing and budget refusals, a body that failed mid-read)
-            // has one. `SdkError` is non-exhaustive, so a future variant lands here too.
+            // the response guard's status, framing and budget refusals, a body that failed
+            // mid-read) has one. `SdkError` is non-exhaustive, so a future variant lands here too.
             _ => match err.raw_response() {
                 Some(raw) => S3Error::Unreadable {
                     status: raw.status().as_u16(),
