@@ -224,21 +224,20 @@ fn cluster_put(
 ) -> Result<ExitCode, BoxError> {
     let runtime = tokio_runtime()?;
     runtime.block_on(async {
-        let fanout = connect_fanout(endpoints).await?;
         let outcome = match backend {
             MetadataBackend::Redb => {
-                let meta = open_cluster_meta(data_dir)?;
-                cluster_store_put(&meta, &fanout, key, data, chunk_size, durability).await?
+                let meta = async { open_cluster_meta(data_dir) };
+                cluster_put_object(endpoints, meta, key, data, chunk_size, durability).await?
             }
             #[cfg(feature = "tikv")]
             MetadataBackend::Tikv => {
-                let meta = open_tikv_meta().await?;
-                cluster_store_put(&meta, &fanout, key, data, chunk_size, durability).await?
+                let meta = open_tikv_meta();
+                cluster_put_object(endpoints, meta, key, data, chunk_size, durability).await?
             }
             #[cfg(feature = "fdb")]
             MetadataBackend::Fdb => {
-                let meta = open_fdb_meta().await?;
-                cluster_store_put(&meta, &fanout, key, data, chunk_size, durability).await?
+                let meta = open_fdb_meta();
+                cluster_put_object(endpoints, meta, key, data, chunk_size, durability).await?
             }
         };
         match outcome {

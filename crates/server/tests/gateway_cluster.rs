@@ -21,16 +21,39 @@
 //! the cluster path through the persisted `meta:next_inode` allocator (and
 //! random-epoch chunk ids, ADR-0019), exactly as the local-disk path does, is what makes
 //! both objects survive and round-trip byte-identically.
+//!
+//! The other tests are PUTs over this composition whose metadata fails while a D server has gone
+//! silent (issue #1274): they still answer, once their open writes have timed out.
 
 #![forbid(unsafe_code)]
 
+use std::convert::Infallible;
+use std::future::pending;
+use std::pin::{pin, Pin};
+use std::process::ExitCode;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use http_body::Frame;
+use tokio::sync::watch;
 use tokio_stream::wrappers::TcpListenerStream;
+use tonic::body::Body;
+use tonic::codegen::{http, BoxFuture, Service};
+use tonic::server::NamedService;
 use tonic::transport::Server;
 use wyrd_chunkstore_fs::FsChunkStore;
 use wyrd_chunkstore_grpc::{ChunkStoreServer, ChunkStoreService};
-use wyrd_server::cli::{cluster_store_get, cluster_store_put, connect_fanout, open_cluster_meta};
+use wyrd_core::metadata::EcScheme;
+use wyrd_core::write::BUFFERED_WRITE_WINDOW;
+use wyrd_metadata_redb::RedbMetadataStore;
+use wyrd_server::cli::{
+    cluster_put_object, cluster_store_get, cluster_store_put, connect_fanout, open_cluster_meta,
+    run, PUT_REQUEST_TIMEOUT,
+};
 use wyrd_server::DEFAULT_DURABILITY;
-use wyrd_traits::CommitOutcome;
+use wyrd_traits::{CommitOutcome, MetadataStore, Result, ScanPage, WriteBatch};
 
 /// Stand up one D-server service over a fresh `FsChunkStore`, bound to an
 /// ephemeral loopback port, and return its dialable endpoint. The listener is
@@ -40,8 +63,21 @@ use wyrd_traits::CommitOutcome;
 async fn spawn_dserver() -> (String, tempfile::TempDir, tokio::task::JoinHandle<()>) {
     let dir = tempfile::tempdir().expect("temp dir");
     let store = FsChunkStore::open(dir.path()).expect("open store");
-    let service = ChunkStoreService::new(store);
+    let (endpoint, server) = serve(ChunkStoreServer::new(ChunkStoreService::new(store))).await;
+    (endpoint, dir, server)
+}
 
+/// Serve `dserver` on an ephemeral loopback port; its dialable endpoint and its task.
+async fn serve<S>(dserver: S) -> (String, tokio::task::JoinHandle<()>)
+where
+    S: Service<http::Request<Body>, Response = http::Response<Body>, Error = Infallible>
+        + NamedService
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    S::Future: Send + 'static,
+{
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind loopback");
@@ -49,13 +85,13 @@ async fn spawn_dserver() -> (String, tempfile::TempDir, tokio::task::JoinHandle<
 
     let server = tokio::spawn(async move {
         Server::builder()
-            .add_service(ChunkStoreServer::new(service))
+            .add_service(dserver)
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await
             .expect("serve");
     });
 
-    (format!("http://{addr}"), dir, server)
+    (format!("http://{addr}"), server)
 }
 
 /// A deterministic payload that spans several chunks at the test's chunk size,
@@ -91,28 +127,29 @@ async fn cluster_gateway_round_trips_distinct_objects_across_separate_compositio
     let one = payload(7, 40 * 1024 + 777);
     let two = payload(200, 33 * 1024 + 13);
 
-    // Composition A: a FRESH gateway composition over the data dir stores the
-    // first object, then is dropped (releasing the redb file lock) — modelling a
-    // first `wyrd put --endpoints …` *process*.
-    {
-        let meta = open_cluster_meta(data_dir_path).expect("open meta A");
-        let fanout = connect_fanout(&endpoints).await.expect("connect fanout A");
-        let outcome = cluster_store_put(
-            &meta,
-            &fanout,
-            "obj/one",
-            &one,
-            chunk_size,
-            DEFAULT_DURABILITY,
-        )
+    // Composition A: the command itself, `wyrd put --endpoints …`, stores the first object over
+    // the data dir and releases the redb file lock as it ends. On a blocking thread, since the
+    // command builds its own runtime and the D servers need this one.
+    let input = tempfile::NamedTempFile::new().expect("input file");
+    std::fs::write(input.path(), &one).expect("write the input file");
+    let argv = [
+        "wyrd",
+        "put",
+        input.path().to_str().unwrap(),
+        "--key",
+        "obj/one",
+        "--data-dir",
+        data_dir_path,
+        "--chunk-size",
+        &chunk_size.to_string(),
+        "--endpoints",
+        &endpoints.join(","),
+    ]
+    .map(String::from);
+    let exit = tokio::task::spawn_blocking(move || run(argv.into_iter()))
         .await
-        .expect("PUT obj/one fans fragments out over gRPC");
-        assert_eq!(
-            outcome,
-            CommitOutcome::Committed,
-            "first object must commit"
-        );
-    }
+        .expect("the command does not panic");
+    assert_eq!(exit, ExitCode::SUCCESS, "first object must commit");
 
     // Composition B: a SECOND fresh composition over the SAME data dir stores a
     // DISTINCT key. With a per-process id counter this PUT would re-allocate inode
@@ -168,4 +205,239 @@ async fn cluster_gateway_round_trips_distinct_objects_across_separate_compositio
     for server in servers {
         server.abort();
     }
+}
+
+/// Where a D server that has gone silent leaves the fragment writes it holds.
+#[derive(Clone, Copy)]
+enum Silence {
+    /// It never begins to answer.
+    NoAnswer,
+    /// It begins to answer and never ends: the response headers, and nothing after them.
+    HalfAnswer,
+}
+
+/// A D server that answers one fragment write of a PUT's window and is silent on the others,
+/// though its connection stays up: a paused node, or one a partition has cut off.
+///
+/// It gives that answer last, once it has gone silent on every other write. So a client that has
+/// read it has also received every response header there is to receive: the frames of one
+/// connection arrive in the order they were sent.
+#[derive(Clone)]
+struct Silent<S> {
+    dserver: S,
+    silence: Silence,
+    /// How many writes it has received.
+    received: watch::Sender<usize>,
+    /// How many of them it has gone silent on.
+    silenced: watch::Sender<usize>,
+}
+
+impl<S> Service<http::Request<Body>> for Silent<S>
+where
+    S: Service<http::Request<Body>, Response = http::Response<Body>>,
+    S::Error: Send,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = BoxFuture<S::Response, S::Error>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), S::Error>> {
+        self.dserver.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        let answer = self.dserver.call(request);
+        let silence = self.silence;
+        let received = self.received.clone();
+        let silenced = self.silenced.clone();
+        Box::pin(async move {
+            let answer = answer.await?;
+            let mut nth = 0;
+            received.send_modify(|received| {
+                *received += 1;
+                nth = *received;
+            });
+            if nth == 1 {
+                let mut silenced = silenced.subscribe();
+                let others = silenced.wait_for(|&n| n == BUFFERED_WRITE_WINDOW - 1).await;
+                others.expect("the service holds the sender");
+                return Ok(answer);
+            }
+            match silence {
+                Silence::NoAnswer => {
+                    silenced.send_modify(|silenced| *silenced += 1);
+                    pending().await
+                }
+                Silence::HalfAnswer => {
+                    let body = NeverEnds {
+                        headers_sent: Some(silenced),
+                    };
+                    Ok(answer.map(|_| Body::new(body)))
+                }
+            }
+        })
+    }
+}
+
+impl<S: NamedService> NamedService for Silent<S> {
+    const NAME: &'static str = S::NAME;
+}
+
+/// A response body that never yields a frame and never ends. The server asks it for its first
+/// frame once it has queued the response headers, and that is when it counts itself.
+struct NeverEnds {
+    headers_sent: Option<watch::Sender<usize>>,
+}
+
+impl http_body::Body for NeverEnds {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Bytes>, Infallible>>> {
+        if let Some(silenced) = self.headers_sent.take() {
+            silenced.send_modify(|silenced| *silenced += 1);
+        }
+        Poll::Pending
+    }
+}
+
+const LEASE_ERROR: &str = "injected metadata fault";
+
+/// A metadata store that fails the lease of the first chunk past the PUT's window.
+struct FailsALease {
+    inner: RedbMetadataStore,
+    /// How many chunks the PUT has asked it to lease.
+    leases: watch::Sender<usize>,
+}
+
+#[async_trait]
+impl MetadataStore for FailsALease {
+    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        self.inner.get(key).await
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        self.inner.get_many(keys).await
+    }
+
+    async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+        self.inner.scan(prefix).await
+    }
+
+    async fn scan_page(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<ScanPage> {
+        self.inner.scan_page(prefix, after, limit).await
+    }
+
+    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+        if batch
+            .puts
+            .iter()
+            .any(|(key, _)| key.starts_with(b"pending:"))
+        {
+            self.leases.send_modify(|leases| *leases += 1);
+            if *self.leases.borrow() > BUFFERED_WRITE_WINDOW {
+                return Err(LEASE_ERROR.into());
+            }
+        }
+        self.inner.commit(batch).await
+    }
+}
+
+/// Issue #1274: the metadata fails in the middle of a PUT while its D server has gone silent. The
+/// PUT waits for the writes it has open, and they end when the client's request timeout does, so
+/// it still answers: the metadata error, not the timeouts, and nothing is published. Without a
+/// timeout that covers the silence it never answers.
+///
+/// It drives [`cluster_put_object`], which is what `wyrd put --endpoints` runs, over real gRPC to a
+/// [`Silent`] D server. The lease that fails is the one the PUT asks for once it has read the D
+/// server's one full answer. From then on the D server sends nothing more, and only then is the
+/// clock paused: tokio advances a paused clock to the next timer once nothing else can run, and it
+/// does not wait for bytes that are still in a socket.
+async fn a_put_beside_a_silent_dserver_answers_its_metadata_error(silence: Silence) {
+    let (received, writes) = watch::channel(0);
+    let dserver_dir = tempfile::tempdir().expect("temp dir");
+    let store = FsChunkStore::open(dserver_dir.path()).expect("open store");
+    let (endpoint, server) = serve(Silent {
+        dserver: ChunkStoreServer::new(ChunkStoreService::new(store)),
+        silence,
+        received,
+        silenced: watch::Sender::new(0),
+    })
+    .await;
+    let endpoints = [endpoint];
+
+    let (leases, mut leased) = watch::channel(0);
+    let data_dir = tempfile::tempdir().expect("data dir");
+    let data_dir_path = data_dir.path().to_str().unwrap();
+    let open_meta = async {
+        Ok(FailsALease {
+            inner: open_cluster_meta(data_dir_path)?,
+            leases,
+        })
+    };
+
+    let chunk_size = 1024;
+    let data = payload(3, 2 * BUFFERED_WRITE_WINDOW * chunk_size);
+    let mut put = pin!(cluster_put_object(
+        &endpoints,
+        open_meta,
+        "obj/failed",
+        &data,
+        chunk_size,
+        EcScheme::None,
+    ));
+    tokio::select! {
+        biased;
+        lease_failed = leased.wait_for(|&n| n > BUFFERED_WRITE_WINDOW) => {
+            lease_failed.expect("the PUT holds the metadata store");
+        }
+        answer = &mut put => panic!("the PUT answered with its writes still open: {answer:?}"),
+    }
+
+    tokio::time::pause();
+    let answer = tokio::time::timeout(PUT_REQUEST_TIMEOUT + Duration::from_secs(1), put)
+        .await
+        .expect("the PUT answers once its open writes have timed out");
+    assert_eq!(
+        answer.expect_err("the PUT fails").to_string(),
+        LEASE_ERROR,
+        "the PUT answers the metadata error, not the timeouts it waited for"
+    );
+    assert_eq!(
+        *writes.borrow(),
+        BUFFERED_WRITE_WINDOW,
+        "no write began after the metadata call failed"
+    );
+    let meta = open_cluster_meta(data_dir_path).expect("reopen meta");
+    let fanout = connect_fanout(&endpoints).await.expect("connect fanout");
+    assert!(
+        cluster_store_get(&meta, &fanout, "obj/failed")
+            .await
+            .expect("a miss is Ok(None)")
+            .is_none(),
+        "the failed PUT published nothing"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_put_answers_its_metadata_error_when_the_dserver_never_answers() {
+    a_put_beside_a_silent_dserver_answers_its_metadata_error(Silence::NoAnswer).await;
+}
+
+/// The channel's own timer stops at the response headers, which the client has by the time the clock
+/// is paused. So only the limit on the whole write can end this one.
+#[tokio::test]
+async fn a_put_answers_its_metadata_error_when_the_dserver_never_ends_its_answer() {
+    a_put_beside_a_silent_dserver_answers_its_metadata_error(Silence::HalfAnswer).await;
 }

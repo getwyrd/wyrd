@@ -287,6 +287,9 @@ fn broken_listing(detail: String) -> BoxError {
 /// write paths) without external locking.
 pub struct GrpcChunkStore {
     client: ChunkStoreClient<Channel>,
+    /// How long one fragment write may take, to the end of the D server's answer. Set by
+    /// [`Self::connect_with_timeout`].
+    put_timeout: Option<Duration>,
     listing_budget: Duration,
 }
 
@@ -316,6 +319,13 @@ impl GrpcChunkStore {
     /// custodian reconstruction path driven by the Tier-1 consistency scenario — observes
     /// an *alive-but-unreachable* node and aborts the repair before commit rather than
     /// stalling.
+    ///
+    /// The channel's timer stops when the response headers arrive (`ResponseFuture::poll` in
+    /// tonic's `transport/service/grpc_timeout.rs`), so it does not cover a server that starts an
+    /// answer and never ends it. A [`put_fragment`](ChunkStore::put_fragment) is therefore held to
+    /// `timeout` as a whole, and fails with the same class (#1274). A listing has its own budget
+    /// ([`Self::with_listing_budget`]). The other calls are held to `timeout` only until their
+    /// answer begins.
     pub async fn connect_with_timeout(
         endpoint: impl Into<String>,
         timeout: Duration,
@@ -327,7 +337,10 @@ impl GrpcChunkStore {
             .connect()
             .await
             .map_err(dial_error)?;
-        Ok(Self::new(channel))
+        Ok(Self {
+            put_timeout: Some(timeout),
+            ..Self::new(channel)
+        })
     }
 
     /// Wrap an already-built channel — the seam a host uses to inject a
@@ -335,6 +348,7 @@ impl GrpcChunkStore {
     pub fn new(channel: Channel) -> Self {
         Self {
             client: ChunkStoreClient::new(channel),
+            put_timeout: None,
             listing_budget: DEFAULT_LISTING_BUDGET,
         }
     }
@@ -419,14 +433,12 @@ impl ChunkStore for GrpcChunkStore {
     /// publication has completed, so an `Ok(())` from this method means the D server
     /// published the fragment strictly before its deadline. This is the half of
     /// `W_write` a caller cannot provide for itself (proposal 0016 `:1557-1564`).
-    /// The caller-side half — a bounded, fail-closed await — is the
-    /// channel's own request timeout, wired at composition by
-    /// [`GrpcChunkStore::connect_with_timeout`] (`crates/server/src/cli.rs:1441`); a
-    /// second per-call bound here was reviewed and rejected as a duplicate
-    /// (`results/issue_508/review-rejected.md:10`), and cancelling the await *at* the
-    /// deadline would additionally destroy the verdict this field exists to deliver —
-    /// the server's definite "not applied", which a client-side timeout can never
-    /// distinguish from "may still land".
+    /// The caller-side half — a bounded, fail-closed await — is the request timeout wired at
+    /// composition by [`GrpcChunkStore::connect_with_timeout`]. It is applied here, around the
+    /// whole call, because the channel's own timer stops at the response headers (#1274). It is
+    /// a length of time, not the deadline: cancelling the await *at* the deadline would destroy
+    /// the verdict this field exists to deliver — the server's definite "not applied", which a
+    /// client-side timeout can never distinguish from "may still land".
     ///
     /// **Mixed-version caveat:** an old D server ignores the field, so a new client
     /// talking to one degrades to today's unenforced behaviour rather than failing. There
@@ -444,10 +456,17 @@ impl ChunkStore for GrpcChunkStore {
             fragment: fragment.to_vec(),
             deadline_millis,
         };
-        client
-            .put_fragment(Request::new(request))
-            .await
-            .map_err(|status| classify_put_status(id, status, deadline_millis))?;
+        let put = client.put_fragment(Request::new(request));
+        let answered = match self.put_timeout {
+            Some(limit) => timeout(limit, put).await.unwrap_or_else(|_| {
+                // The status an expired channel timeout is given, so both read the same.
+                Err(Status::cancelled(format!(
+                    "the write was not fully answered within {limit:?}"
+                )))
+            }),
+            None => put.await,
+        };
+        answered.map_err(|status| classify_put_status(id, status, deadline_millis))?;
         Ok(())
     }
 
@@ -612,6 +631,34 @@ mod tests {
                 "{code:?} on a deadline-carrying request is a deadline outcome"
             );
         }
+    }
+
+    /// [`GrpcChunkStore::connect_with_timeout`] holds a write to a limit of its own, whatever the
+    /// channel's timer covers (#1274). To show it, the store is given a channel that has no timer.
+    /// The peer accepts the connection and never says a word. The class is the one an expired
+    /// channel timeout has.
+    #[tokio::test]
+    async fn a_write_that_is_not_answered_in_time_fails_as_transient() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", silent.local_addr().unwrap());
+        let limit = Duration::from_millis(50);
+        let untimed = GrpcChunkStore::connect(endpoint.clone()).await.unwrap();
+        let store = GrpcChunkStore {
+            client: untimed.client,
+            ..GrpcChunkStore::connect_with_timeout(endpoint, limit)
+                .await
+                .unwrap()
+        };
+        let put = store.put_fragment(fid(1, 0), Bytes::new(), None);
+        let failed = timeout(Duration::from_secs(30), put)
+            .await
+            .expect("the write ends at its limit")
+            .expect_err("nothing answered it");
+        assert_eq!(
+            wyrd_traits::classify(failed.as_ref()),
+            ErrorClass::Transient,
+            "{failed}"
+        );
     }
 
     // ---- Listing in pieces (issue #1327) ----
