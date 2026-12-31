@@ -592,7 +592,7 @@ fn fixed_width_key_byte_order_matches_numeric_order() {
 
 #[test]
 fn no_key_prefix_is_a_prefix_of_another() {
-    let prefixes: [&[u8]; 19] = [
+    let prefixes: [&[u8]; 20] = [
         MPU_PREFIX,
         SLOT_PREFIX,
         PART_PREFIX,
@@ -609,6 +609,7 @@ fn no_key_prefix_is_a_prefix_of_another() {
         b"bucket-fence-epoch:", // metadata.rs (bucket_fence_epoch_key, #1224)
         metadata::ORPHAN_PREFIX,
         metadata::VACATED_PREFIX,
+        metadata::VACATED_SPARE_PREFIX,
         metadata::SEG_PREFIX,
         metadata::SEGGRP_PREFIX,
         b"desired:dserver:", // custodian/src/desired_state.rs:33
@@ -914,8 +915,8 @@ fn pinned_format_constants_hold() {
     assert!(SlotIndex::new(MAX_SLOT_INDEX + 1).is_err());
 }
 
-/// A settlement record's key names the position its `orphan:` key names, spelled the same way, and
-/// each parses back under its own prefix only.
+/// A settlement record's two keys name the position its `orphan:` key names, spelled the same way,
+/// and each parses back under its own prefix only.
 #[test]
 fn a_vacated_key_names_the_position_its_orphan_key_names() {
     for (dserver, chunk, index) in [
@@ -924,8 +925,9 @@ fn a_vacated_key_names_the_position_its_orphan_key_names() {
         (u64::MAX, u128::MAX, u16::MAX),
     ] {
         let frag = FragmentId { chunk, index };
-        let (vacated, orphan) = (
+        let (vacated, spare, orphan) = (
             metadata::vacated_key(dserver, frag),
+            metadata::vacated_spare_key(dserver, frag),
             metadata::orphan_key(dserver, frag),
         );
         let position = |key: &[u8], prefix: &[u8]| key.strip_prefix(prefix).map(<[u8]>::to_vec);
@@ -933,10 +935,23 @@ fn a_vacated_key_names_the_position_its_orphan_key_names() {
             position(&vacated, metadata::VACATED_PREFIX),
             position(&orphan, metadata::ORPHAN_PREFIX)
         );
-        assert_eq!(metadata::parse_vacated_key(&vacated), Some((dserver, frag)));
-        assert_eq!(metadata::parse_orphan_key(&orphan), Some((dserver, frag)));
-        assert_eq!(metadata::parse_vacated_key(&orphan), None);
-        assert_eq!(metadata::parse_orphan_key(&vacated), None);
+        assert_eq!(
+            position(&spare, metadata::VACATED_SPARE_PREFIX),
+            position(&orphan, metadata::ORPHAN_PREFIX)
+        );
+        let named = Some((dserver, frag));
+        assert_eq!(metadata::parse_vacated_key(&vacated), named);
+        assert_eq!(metadata::parse_vacated_spare_key(&spare), named);
+        assert_eq!(metadata::parse_orphan_key(&orphan), named);
+        for other in [&orphan, &spare] {
+            assert_eq!(metadata::parse_vacated_key(other), None);
+        }
+        for other in [&orphan, &vacated] {
+            assert_eq!(metadata::parse_vacated_spare_key(other), None);
+        }
+        for other in [&vacated, &spare] {
+            assert_eq!(metadata::parse_orphan_key(other), None);
+        }
     }
     for damaged in [
         &b"vacated:"[..],
@@ -945,5 +960,7 @@ fn a_vacated_key_names_the_position_its_orphan_key_names() {
         b"vacated:1:2:\xff",
     ] {
         assert_eq!(metadata::parse_vacated_key(damaged), None);
+        let spare = [b"vacated-spare:", &damaged[b"vacated:".len()..]].concat();
+        assert_eq!(metadata::parse_vacated_spare_key(&spare), None);
     }
 }

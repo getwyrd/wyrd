@@ -77,12 +77,13 @@ use wyrd_traits::{
 /// **W**, the production batch (`gc::CLEANUP_BATCH`): the most key deletes one cleanup commit
 /// carries, and the byte bound every commit of a pass keeps.
 const W: usize = 1_000;
-/// **IW**, the production intent batch (`gc::INTENT_BATCH`, a third of
-/// `multipart::MAX_BATCH_OPS`): the most intents one recording commit carries — each two
-/// preconditions, on the mark and on the absence of the position's settlement record (#1311), plus a
-/// put, three sequential operations on the networked backends, so the bound is the transaction's
-/// operation budget, not its byte budget (PR #821 review). Pinned by literal.
-const IW: usize = 166;
+/// **IW**, the production intent batch (`gc::INTENT_BATCH`, a quarter of
+/// `multipart::MAX_BATCH_OPS`): the most intents one recording commit carries — each three
+/// preconditions, on the mark and on the absence of a settlement record under either of the
+/// position's two keys for one (#1311, #1181), plus a put, four sequential operations on the
+/// networked backends, so the bound is the transaction's operation budget, not its byte budget (PR
+/// #821 review). Pinned by literal.
+const IW: usize = 125;
 
 /// The double's cap on one `scan` answer and one `scan_page` page, as `gc_ledger_walk.rs` lowers
 /// it. Every ledger here fits one page.
