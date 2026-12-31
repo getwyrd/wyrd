@@ -1057,6 +1057,7 @@ async fn reap_until_ended(served: &Served, upload_id: &str, now_millis: u64) {
                 &leader,
                 served.store.inner.as_ref(),
                 &servers,
+                Vec::new(),
                 servers.len(),
                 ExpiredPendingPolicy::Defer,
                 Duration::from_millis(10),

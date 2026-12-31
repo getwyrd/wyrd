@@ -1163,6 +1163,7 @@ async fn run_loop_survives_a_dead_dserver_and_keeps_running() {
             &custodian,
             &meta,
             &servers,
+            Vec::new(),
             servers.len(),
             ExpiredPendingPolicy::Defer,
             Duration::from_millis(10),
@@ -1231,6 +1232,7 @@ async fn run_loop_logs_and_continues_on_a_store_fault() {
             &custodian,
             &meta,
             &servers,
+            Vec::new(),
             servers.len(),
             ExpiredPendingPolicy::Defer,
             Duration::from_millis(10),
@@ -1292,6 +1294,7 @@ async fn run_loop_stops_when_fenced() {
             &deposed,
             &meta,
             &servers,
+            Vec::new(),
             servers.len(),
             ExpiredPendingPolicy::Defer,
             Duration::from_millis(10),
@@ -1403,6 +1406,7 @@ async fn gauge_rises_then_returns_to_zero_through_the_redb_backend_open_path() {
         &zone,
         &custodian,
         &servers,
+        Vec::new(),
         servers.len(),
         ExpiredPendingPolicy::Defer,
         one_pass,
@@ -1430,6 +1434,7 @@ async fn gauge_rises_then_returns_to_zero_through_the_redb_backend_open_path() {
         &zone2,
         &custodian2,
         &servers,
+        Vec::new(),
         servers.len(),
         ExpiredPendingPolicy::Defer,
         one_pass,
@@ -1466,8 +1471,8 @@ async fn gauge_rises_then_returns_to_zero_through_the_redb_backend_open_path() {
 /// Here endpoint `e1` (the killed D-server, domain B) is **down at startup** — the
 /// [`FakeConnector`] returns `Err` for it, injected THROUGH the connector (not below it, and
 /// with no network). `connect_fleet` must (a) reject nothing — topology is aligned — and
-/// (b) **start degraded**: skip `e1`, returning the reachable subset `{0,2,3}` rather than
-/// propagating its `Err`. The role then repairs *around* the startup-down peer: the
+/// (b) **start degraded**: return the reachable subset `{0,2,3}`, with `e1` beside it as absent,
+/// rather than propagating its `Err`. The role then repairs *around* the startup-down peer: the
 /// under-replicated gauge returns to **0** through a custodian that came up mid-incident.
 #[tokio::test]
 async fn connect_fleet_starts_degraded_around_a_startup_down_peer_and_repairs() {
@@ -1518,7 +1523,7 @@ async fn connect_fleet_starts_degraded_around_a_startup_down_peer_and_repairs() 
     ];
 
     // The EXACT production seam: same `connect_fleet`, same `require_aligned_topology` guard.
-    let servers = connect_fleet(
+    let (servers, absent) = connect_fleet(
         &connector,
         &endpoints,
         &ids,
@@ -1531,7 +1536,12 @@ async fn connect_fleet_starts_degraded_around_a_startup_down_peer_and_repairs() 
     assert_eq!(
         servers.iter().map(|d| d.id).collect::<Vec<_>>(),
         vec![0, 2, 3],
-        "the startup-unreachable peer e1 is skipped; the role comes up on the reachable subset"
+        "the startup-unreachable peer e1 is not among them; the role comes up on the reachable subset"
+    );
+    assert_eq!(
+        absent.len(),
+        1,
+        "e1 is handed over as absent, not forgotten"
     );
     assert_eq!(
         servers
@@ -1559,7 +1569,8 @@ async fn connect_fleet_starts_degraded_around_a_startup_down_peer_and_repairs() 
             &custodian,
             &meta,
             &servers,
-            // The OPERATOR wired 4 endpoints; `connect_fleet` dropped the startup-down peer, so
+            absent,
+            // The OPERATOR wired 4 endpoints; the startup-down peer is in `absent`, so
             // `servers` holds only 3. GC gates on the operator fleet size (4), so it correctly
             // DEFERS here — a startup-partial fleet must not sweep chunk-wide evidence (#554).
             endpoints.len(),
