@@ -287,9 +287,9 @@ pub struct StageRequest<'a> {
     /// (ADR-0010). At least 1.
     pub write_window_millis: u64,
     /// The most chunks one part may register ([`super::MAX_PART_CHUNKS`] at the shipped
-    /// profile). A body longer than that stops staging at the bound. No more than a renewal batch
-    /// within [`MAX_BATCH_OPS`] can carry: `3 + 2 × max_part_chunks` operations (the module doc's
-    /// *Renewal*).
+    /// profile). A body longer than that stops staging at the bound. At least 1, and no more than
+    /// a renewal batch within [`MAX_BATCH_OPS`] can carry: `3 + 2 × max_part_chunks` operations
+    /// (the module doc's *Renewal*).
     pub max_part_chunks: u32,
     /// How long one body read may stay pending, from the instant it began. A read the body has
     /// not answered with a non-empty piece by then stops staging ([`Stop::BodyIdle`]). Each
@@ -324,6 +324,10 @@ impl StageRequest<'_> {
             (
                 self.body_idle_millis == 0,
                 "body_idle_millis is 0, so no body read could ever be waited for",
+            ),
+            (
+                self.max_part_chunks == 0,
+                "max_part_chunks is 0, so no chunk could ever be staged",
             ),
             (
                 renewal_batch_ops(self.max_part_chunks) > u64::from(MAX_BATCH_OPS),
@@ -1480,16 +1484,26 @@ async fn read_own_slot(
 /// renewal, for the whole request, a body read or a fragment write pending included (the module
 /// doc's *Renewal*).
 ///
-/// A request that cannot be honoured (a zero `chunk_size`, `write_window_millis` or
-/// `body_idle_millis`, a `lease_ttl_millis` below 2, a `max_inflight_parts` of 0 or wider than
-/// the `slot:` key grammar, or a `max_part_chunks` whose renewal would pass `MAX_BATCH_OPS`) is
-/// [`Stop::InvalidRequest`] with nothing read or written; the check is the one [`reserve_slot`]
-/// runs. A placement that cannot be met even before staging (too few non-draining failure domains
-/// for the scheme) is [`Stop::Placement`] with nothing written; an `Open` session is never
-/// refused [`Refusal::NoSuchUpload`] for it. A session that leaves `Open` while the part stages is
-/// answered [`Refusal::NoSuchUpload`], and what was staged stays for the reaper (F11a). If a
-/// renewal finds it so while a chunk's fragment write is still unsettled, the answer is
-/// [`Stop::WriteEffectUnknown`] instead (the module doc's *Renewal*).
+/// A request that cannot be honoured (a zero `chunk_size`, `write_window_millis`,
+/// `body_idle_millis` or `max_part_chunks`, a `lease_ttl_millis` below 2, a `max_inflight_parts`
+/// of 0 or wider than the `slot:` key grammar, or a `max_part_chunks` whose renewal would pass
+/// `MAX_BATCH_OPS`) is [`Stop::InvalidRequest`] with nothing read or written; the check is the one
+/// [`reserve_slot`] runs. A placement that cannot be met even before staging (too few non-draining
+/// failure domains for the scheme) is [`Stop::Placement`] with nothing written; an `Open` session
+/// is never refused [`Refusal::NoSuchUpload`] for it.
+///
+/// A session that staging **finds** gone from `Open` is answered [`Refusal::NoSuchUpload`], and
+/// what was staged stays for the reaper (F11a). If a renewal finds it so while a chunk's fragment
+/// write is still unsettled, the answer is [`Stop::WriteEffectUnknown`] instead (the module doc's
+/// *Renewal*).
+///
+/// An Abort that staging does not find before it finishes can still end in
+/// [`StageOutcome::Staged`]. A chunk whose intent landed is written without another look at the
+/// session, unless staging found it moved while it settled that intent. The next intent or
+/// renewal would find the Abort, and a renewal can run until staging returns, but none has to
+/// follow: staging makes no last check of its own before it answers. What was staged then stays
+/// for the reaper too: each chunk's owned entry was durable before its fragments were written, and
+/// names them.
 ///
 /// # Termination
 ///
@@ -2414,8 +2428,13 @@ impl<'r> Stager<'r> {
                     .iter()
                     .position(|intent| holds(again.as_ref(), &intent.owned.bytes))
                 {
-                    // Under a session no longer `Open` this is the refusal, and no fragment of
-                    // the chunk is written.
+                    // This batch landed, and the session was read after it and found moved. If
+                    // it is no longer `Open`, this is the refusal: no fragment of the chunk is
+                    // written, and the entry stays for the reaper. Only this path refuses a batch
+                    // that landed. The others (the store's `Committed`, and the entry and slot
+                    // reads above) adopt it with no look at the session, so there an Abort after
+                    // the landing goes unseen and the fragments are written. That is safe: the
+                    // entry was durable first, and names them for the reaper.
                     self.footprint.moved_on(moved, &mut doubt)?;
                     return Ok(self.adopt(sent.swap_remove(at)));
                 }
