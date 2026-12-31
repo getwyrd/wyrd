@@ -65,13 +65,40 @@
 //! **Two actors settle it.** The move that wrote it tries at once ([`crate::premark`], `settle`).
 //! Whatever it leaves, because it stopped, or could not tell that it landed, or nobody could read
 //! the mark still, every GC pass finishes ([`settle_all`]).
+//!
+//! # The retirement drain's record
+//!
+//! The drain writes the same record at a position its obligation names whose mark nobody can read
+//! (#1181, `crate::retirement`'s `unmarkable` module, which says how), so that the obligation can go
+//! with the mark still there. Only GC settles that one. Four things differ from a move's:
+//!
+//! - **It names its obligation**, as every mark of the drain does: it is structured, its event the
+//!   obligation's token, its stamp the drain's. A move's is legacy.
+//! - **It waits for no obligation.** The wait above is for a stamp older than the removal, and this
+//!   one is the removal's own grace. Its own obligation may still be present; the mark settling
+//!   leaves is then the one the drain would have written, which it finds as its own. Were it to wait
+//!   for others, an obligation held for good would keep the fragment for good.
+//! - **It is claimed first.** GC may take a readable mark at an owed position for its reclaim up to
+//!   the instant a record stands there, and a drain that read a mark nobody could read may write long
+//!   after an operator has replaced it. So the drain first writes a **claim** ([`Record::Claim`]):
+//!   while it stands GC licenses no delete there, as under any record. It states no grace. Only once
+//!   the drain has read the mark again under it, and found it as unreadable as before, does the
+//!   record replace the claim. A claim is the drain's for as long as its obligation is present; one
+//!   left after that is spent, and GC deletes it.
+//! - **It may stand under the spare key** ([`SLOTS`]), when the record under the first cannot be
+//!   read: that one is left byte for byte, and goes on holding the fragment until a human repairs it.
+//!
+//! The drain never returns to a position it has answered for. So its record is that position's one
+//! evidence from then on, as a move's is of the position it vacated: if it is damaged later, it holds
+//! the fragment as any record does, and a human who clears it leaves the fragment to its mark alone.
 
 use bytes::Bytes;
 use wyrd_core::metadata::{
-    decode_orphan_mark, encode_orphan_mark, orphan_key, parse_vacated_key, vacated_key, value_at,
-    OrphanMark, StoredValue, VACATED_PREFIX,
+    decode_orphan_mark, encode_orphan_mark, orphan_key, parse_vacated_key, parse_vacated_spare_key,
+    vacated_key, vacated_spare_key, value_at, OrphanMark, StoredValue, VACATED_PREFIX,
+    VACATED_SPARE_PREFIX,
 };
-use wyrd_core::multipart::RecordError;
+use wyrd_core::multipart::{parse_retire_key, RecordError, RetireMode};
 use wyrd_traits::{CommitOutcome, DServerId, FragmentId, MetadataStore, Result, WriteBatch};
 
 use crate::gc::{checked_page, object_name, ReferenceSet, StagedSet};
@@ -81,6 +108,33 @@ use crate::gc::{checked_page, object_name, ReferenceSet, StagedSet};
 /// that the walk never holds every record at once (proposal 0016 decision 4.2's rule for
 /// retirement obligations, `0016:1236-1242`).
 const PAGE: usize = 512;
+
+/// One of the keys a position's settlement record may stand under.
+pub(crate) struct Slot {
+    prefix: &'static [u8],
+    /// How [`checked_page`] names a walk of the prefix.
+    walk: &'static str,
+    pub(crate) key: fn(DServerId, FragmentId) -> Vec<u8>,
+    parse: fn(&[u8]) -> Option<(DServerId, FragmentId)>,
+}
+
+/// Every key a position's settlement record may stand under, in the order a writer takes them and a
+/// reader looks. A move writes only the first; the drain takes the second when the record under the
+/// first cannot be read. A record under either holds the fragment.
+pub(crate) const SLOTS: [Slot; 2] = [
+    Slot {
+        prefix: VACATED_PREFIX,
+        walk: "settlement-record",
+        key: vacated_key,
+        parse: parse_vacated_key,
+    },
+    Slot {
+        prefix: VACATED_SPARE_PREFIX,
+        walk: "spare-settlement-record",
+        key: vacated_spare_key,
+        parse: parse_vacated_spare_key,
+    },
+];
 
 /// The `orphan:` mark at a vacated position, as one read met it.
 pub(crate) enum Vacated {
@@ -141,6 +195,8 @@ pub(crate) enum Unsettled {
 pub(crate) struct Debt {
     pub(crate) dserver: DServerId,
     pub(crate) frag: FragmentId,
+    /// The key it stands under, one of [`SLOTS`]'.
+    record: Vec<u8>,
     /// The record's exact bytes, which every commit that settles it requires.
     value: Bytes,
     owed: OrphanMark,
@@ -152,24 +208,10 @@ impl Debt {
         Self {
             dserver,
             frag,
+            record: vacated_key(dserver, frag),
             value: encode_orphan_mark(&owed),
             owed,
         }
-    }
-
-    /// The debt the record `stored` at a position's key states, or why it states none.
-    fn read(
-        dserver: DServerId,
-        frag: FragmentId,
-        stored: &StoredValue,
-    ) -> std::result::Result<Self, String> {
-        let (value, owed) = stored.decoded_with_bytes(decode_owed)?;
-        Ok(Self {
-            dserver,
-            frag,
-            value: value.clone(),
-            owed,
-        })
     }
 
     /// Add this debt's record to `adopt`, the commit that vacates its position, over `standing`,
@@ -178,7 +220,7 @@ impl Debt {
     /// Nothing should be: the placement still names the position, and whatever last placed the
     /// fragment there deleted the record. Only a custodian older than the record would not have,
     /// and none may have run here (the module doc). One left all the same is replaced under its
-    /// exact bytes, since the grace owed now is counted from this move; one that states no debt is
+    /// exact bytes, since the grace owed now is counted from this move; one that cannot be read is
     /// never rewritten: it holds the fragment as it stands,
     /// and `Err` says why it could not be read. Either way `adopt` requires what is there, so a
     /// position is never vacated over a record that has gone meanwhile. One the store refuses to
@@ -188,12 +230,12 @@ impl Debt {
         adopt: WriteBatch,
         standing: Option<Bytes>,
     ) -> (WriteBatch, std::result::Result<(), String>) {
-        let key = vacated_key(self.dserver, self.frag);
+        let key = self.record.clone();
         let Some(standing) = standing else {
             let adopt = adopt.require_absent(key.clone());
             return (adopt.put(key, self.value.clone()), Ok(()));
         };
-        let states = decode_owed(&standing);
+        let states = Record::decode(&standing);
         let adopt = adopt.require(key.clone(), standing);
         match states {
             Ok(_) => (adopt.put(key, self.value.clone()), Ok(())),
@@ -241,16 +283,15 @@ impl Debt {
             Vacated::Undecodable { fault, .. } => return Err(Unsettled::Undecodable(fault)),
             Vacated::Refused(refused) => return Err(Unsettled::Refused(refused)),
         };
-        let record = vacated_key(self.dserver, self.frag);
         Ok(batch
-            .require(record.clone(), self.value.clone())
-            .delete(record))
+            .require(self.record.clone(), self.value.clone())
+            .delete(self.record.clone()))
     }
 
     /// Whether this very record still stands. The read is bounded as every custodian read is, by
     /// the `MetadataStore` implementation's own network bound (#508/#636).
     pub(crate) async fn stands(&self, meta: &dyn MetadataStore) -> Result<bool> {
-        let now = value_at(meta, &vacated_key(self.dserver, self.frag)).await?;
+        let now = value_at(meta, &self.record).await?;
         Ok(now.is_some_and(|now| now.is(&self.value)))
     }
 }
@@ -291,29 +332,86 @@ impl Held {
     }
 }
 
-/// The mark a record's `value` carries: a legacy or structured one. No move owes a `reclaiming`
-/// mark, GC's own decision, so a record that holds one states no debt.
-fn decode_owed(value: &[u8]) -> std::result::Result<OrphanMark, RecordError> {
-    let owed = decode_orphan_mark(value)?;
-    if owed.is_reclaiming() {
-        return Err(RecordError::MalformedRecordValue {
-            namespace: "vacated:",
-            detail: "it carries a `reclaiming` mark, which no move owes".to_owned(),
-        });
+/// What a settlement record says.
+pub(crate) enum Record {
+    /// The mark owed at the position: a legacy or structured one.
+    Owed(OrphanMark),
+    /// The retirement drain of the obligation at this key is about to owe one there, and owes
+    /// nothing yet (the module doc).
+    Claim(Vec<u8>),
+}
+
+/// A claim is this, its obligation's `retire:bytes:` key, and [`CLAIM_CLOSE`].
+const CLAIM_OPEN: &[u8] = br#"{"claimed_by":""#;
+const CLAIM_CLOSE: &[u8] = br#""}"#;
+
+impl Record {
+    /// The value of a claim by the drain of `obligation`, a `retire:bytes:` key.
+    pub(crate) fn claim(obligation: &[u8]) -> Vec<u8> {
+        [CLAIM_OPEN, obligation, CLAIM_CLOSE].concat()
     }
-    Ok(owed)
+
+    /// What `value` says. No writer owes a `reclaiming` mark, GC's own decision, so a record that
+    /// holds one says nothing; nor does a claim by anything but a key the one grammar spells, so
+    /// what decodes is exactly what was written.
+    pub(crate) fn decode(value: &[u8]) -> std::result::Result<Self, RecordError> {
+        let malformed = |detail: &str| RecordError::MalformedRecordValue {
+            namespace: "vacated:",
+            detail: detail.to_owned(),
+        };
+        if let Some(claimed) = value.strip_prefix(CLAIM_OPEN) {
+            let obligation = claimed.strip_suffix(CLAIM_CLOSE).unwrap_or(claimed);
+            return match parse_retire_key(obligation) {
+                Ok((RetireMode::Bytes, _)) if Self::claim(obligation) == value => {
+                    Ok(Self::Claim(obligation.to_vec()))
+                }
+                _ => Err(malformed("it is a claim that names no obligation")),
+            };
+        }
+        let owed = decode_orphan_mark(value)?;
+        if owed.is_reclaiming() {
+            return Err(malformed(
+                "it carries a `reclaiming` mark, which no move owes",
+            ));
+        }
+        Ok(Self::Owed(owed))
+    }
 }
 
 /// Whether any settlement record stands at `frag`'s position on `dserver`. Its presence is the
 /// whole answer, so one that does not decode, or that the store refuses to return, stands all the
-/// same. One keyed read, bounded as [`Debt::stands`]'s is.
+/// same. One keyed read for each of [`SLOTS`], bounded as [`Debt::stands`]'s is.
 pub(crate) async fn owed_at(
     meta: &dyn MetadataStore,
     dserver: DServerId,
     frag: FragmentId,
 ) -> Result<bool> {
-    let record = value_at(meta, &vacated_key(dserver, frag)).await?;
-    Ok(record.is_some())
+    for slot in &SLOTS {
+        if value_at(meta, &(slot.key)(dserver, frag)).await?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `batch`, but that it lands only while no settlement record stands at `frag`'s position on
+/// `dserver`.
+pub(crate) fn require_none_owed(
+    batch: WriteBatch,
+    dserver: DServerId,
+    frag: FragmentId,
+) -> WriteBatch {
+    SLOTS.iter().fold(batch, |batch, slot| {
+        batch.require_absent((slot.key)(dserver, frag))
+    })
+}
+
+/// `batch`, and with it nothing is owed at `frag`'s position on `dserver` any more, whatever stood
+/// there: a mover's pre-mark, which is fresh evidence (the module doc).
+pub(crate) fn end_all_owed(batch: WriteBatch, dserver: DServerId, frag: FragmentId) -> WriteBatch {
+    SLOTS
+        .iter()
+        .fold(batch, |batch, slot| batch.delete((slot.key)(dserver, frag)))
 }
 
 /// What one walk of the settlement records came to ([`settle_all`]).
@@ -323,16 +421,20 @@ pub(crate) struct Settled {
     pub(crate) any: bool,
     /// Whether it left one that a later pass may settle: its position is protected by this pass's
     /// reading of the reference classes, or may be named by a retirement still owed, or holds a
-    /// `reclaiming` mark inside the fragment's grace, or the record or the mark changed under it.
+    /// `reclaiming` mark inside the fragment's grace, or the record or the mark changed under it, or
+    /// it is a claim of a drain still under way.
     /// One under a mark nobody can read waits for a human instead, as that mark does, and is not
     /// counted.
     pub(crate) waiting: bool,
+    /// Whether any retirement obligation is present, once a record has asked.
+    retirement_owed: Option<bool>,
 }
 
-/// Settle every record a move left (the module doc), page by page, in key order. GC's own leg: it
-/// runs once `referenced` and `staged` have been read, and then the pass's window of the `orphan:`
-/// ledger. The marks written here are stamped at their moves and so may be past their grace already;
-/// that window holds none of them, so the pass that writes one reclaims nothing under it.
+/// Settle every record a move or a drain left (the module doc), one of [`SLOTS`] after the other,
+/// page by page, in key order. GC's own leg: it runs once `referenced` and `staged` have been read,
+/// and then the pass's window of the `orphan:` ledger. The marks written here are stamped at their
+/// moves and drains, and so may be past their grace already; that window holds none of them, so the
+/// pass that writes one reclaims nothing under it.
 ///
 /// **A mark is never written on a position a placement names.** The records are read after both
 /// classes. If a class names the position, or cannot say because it is incomplete, the record is
@@ -353,7 +455,8 @@ pub(crate) struct Settled {
 /// wait ends with the last of them (`crate::retirement`). A record under a `reclaiming` mark does
 /// not wait for that: the drain of a position so marked waits for GC to finish that reclaim, which
 /// GC does not do while the record stands, so the two would wait for each other for good, and
-/// settling writes no mark there.
+/// settling writes no mark there. Nor does the drain's own record, whose stamp is the removal's own
+/// grace (the module doc).
 ///
 /// **What that one waits for is the fragment's grace**, which another writer's `reclaiming` mark does
 /// not end (the module doc). It is judged at `now_millis`, the pass's own time, with the window the
@@ -373,19 +476,56 @@ pub(crate) async fn settle_all(
     grace_window_millis: u64,
 ) -> Result<Settled> {
     let mut settled = Settled::default();
-    let mut retirement_owed: Option<bool> = None;
+    for slot in &SLOTS {
+        let window = (now_millis, grace_window_millis);
+        settle_slot(meta, slot, referenced, staged, window, &mut settled).await?;
+    }
+    Ok(settled)
+}
+
+/// [`settle_all`] over the records under one of [`SLOTS`]; `now_millis` and `grace_window_millis`
+/// are `window`.
+async fn settle_slot(
+    meta: &dyn MetadataStore,
+    slot: &Slot,
+    referenced: &ReferenceSet,
+    staged: &StagedSet,
+    (now_millis, grace_window_millis): (u64, u64),
+    settled: &mut Settled,
+) -> Result<()> {
     let mut after: Option<Vec<u8>> = None;
     loop {
-        let walk = "settlement-record";
-        let (page, next) = checked_page(meta, VACATED_PREFIX, walk, after.as_deref(), PAGE).await?;
+        let (page, next) =
+            checked_page(meta, slot.prefix, slot.walk, after.as_deref(), PAGE).await?;
         for (key, stored) in &page {
-            let position = parse_vacated_key(key).filter(|&(d, f)| vacated_key(d, f) == *key);
+            let position = (slot.parse)(key).filter(|&(d, f)| (slot.key)(d, f) == *key);
             let Some((dserver, frag)) = position else {
                 emit_malformed_key(&object_name(key));
                 continue;
             };
-            let debt = match Debt::read(dserver, frag, stored) {
-                Ok(debt) => debt,
+            let debt = match stored.decoded_with_bytes(Record::decode) {
+                Ok((value, Record::Owed(owed))) => Debt {
+                    dserver,
+                    frag,
+                    record: key.clone(),
+                    value: value.clone(),
+                    owed,
+                },
+                Ok((claim, Record::Claim(obligation))) => {
+                    // The drain's, until its obligation goes. The drain has then answered for the
+                    // position otherwise, and never returns to it: a token is never reused.
+                    let spent = value_at(meta, &obligation).await?.is_none();
+                    let drop = WriteBatch::new()
+                        .require(key.clone(), claim.clone())
+                        .delete(key.clone());
+                    if spent && meta.commit(drop).await? == CommitOutcome::Committed {
+                        settled.any = true;
+                    } else {
+                        settled.waiting = true;
+                        emit_waiting(dserver, frag, "draining-retirement");
+                    }
+                    continue;
+                }
                 Err(fault) => {
                     emit_unreadable_record(&object_name(key), &fault);
                     continue;
@@ -410,11 +550,14 @@ pub(crate) async fn settle_all(
                 (Some(reason), _) => Some(reason),
                 (None, None) => Some("within-grace"),
                 (None, Some(batch)) => {
+                    let drains = debt.owed.retire_token().is_some();
                     let retiring = !reclaiming
-                        && match retirement_owed {
+                        && !drains
+                        && match settled.retirement_owed {
                             Some(owed) => owed,
                             None => {
-                                *retirement_owed.insert(crate::gc::retirement_owed(meta).await?)
+                                let owed = crate::gc::retirement_owed(meta).await?;
+                                *settled.retirement_owed.insert(owed)
                             }
                         };
                     if retiring {
@@ -440,14 +583,14 @@ pub(crate) async fn settle_all(
         }
         match (next, page.into_iter().last()) {
             (Some(_), Some((last, _))) => after = Some(last),
-            _ => return Ok(settled),
+            _ => return Ok(()),
         }
     }
 }
 
 /// Emit a record GC settled on the durability-plane seam (ADR-0011 / ADR-0012), once its commit has
-/// landed: the vacated position holds a mark at least as young as the move, or a `reclaiming` one and
-/// the fragment's grace is over.
+/// landed: the position holds a mark at least as young as the move, or the drain, that left the
+/// record, or a `reclaiming` one and the fragment's grace is over.
 fn emit_settled(dserver: DServerId, frag: FragmentId) {
     tracing::info!(monotonic_counter.gc_vacated_marks_settled = 1_u64);
     tracing::info!(
@@ -456,14 +599,16 @@ fn emit_settled(dserver: DServerId, frag: FragmentId) {
         dserver,
         chunk = %wyrd_traits::chunk_hex(frag.chunk),
         index = frag.index,
-        "gc settled the mark of a position a move vacated and could not mark: the fragment there keeps its whole grace, counted from the move",
+        "gc settled the mark of a position a move or a removal left and could not mark: the fragment there keeps its whole grace, counted from then",
     );
 }
 
 /// Emit a record GC left for a later pass on the same seam: a class protects its position (the
 /// class's own reason), another writer put a `reclaiming` mark there inside the fragment's grace
 /// (`within-grace`), a removal that may name it has not finished marking what it left
-/// (`retirement-owed`), or the record or the mark changed after the pass read it (`mark-changed`).
+/// (`retirement-owed`), the record is the claim of a removal's drain under way
+/// (`draining-retirement`), or the record or the mark changed after the pass read it
+/// (`mark-changed`).
 fn emit_waiting(dserver: DServerId, frag: FragmentId, reason: &str) {
     tracing::info!(
         target: "wyrd.custodian.gc.audit",
@@ -487,7 +632,7 @@ fn emit_unreadable_mark(mark: &str, frag: FragmentId, fault: &str) {
         chunk = %wyrd_traits::chunk_hex(frag.chunk),
         mark = %mark,
         fault = %fault,
-        "gc cannot read the orphan mark at a position a move vacated; the mark is left in place and the bytes there are kept until it is repaired or cleared, and for no less than their grace, counted from the move — NEEDS-HUMAN",
+        "gc cannot read the orphan mark at a position a move or a removal left; the mark is left in place and the bytes there are kept until it is repaired or cleared, and for no less than their grace, counted from then — NEEDS-HUMAN",
     );
 }
 
@@ -501,12 +646,12 @@ fn emit_unreadable_record(record: &str, fault: &str) {
         action = "unreadable-vacated-record",
         record = %record,
         fault = %fault,
-        "gc cannot read the settlement record at a position a move vacated; the record is left in place and the bytes at the position are kept until it is repaired or cleared — NEEDS-HUMAN",
+        "gc cannot read the settlement record at a position a move or a removal left; the record is left in place and the bytes at the position are kept until it is repaired or cleared — NEEDS-HUMAN",
     );
 }
 
-/// Emit a key under `vacated:` that no writer spells on the same seam: it names no position, holds
-/// nothing, and is left in place for a human.
+/// Emit a key under one of [`SLOTS`] that no writer spells on the same seam: it names no position,
+/// holds nothing, and is left in place for a human.
 fn emit_malformed_key(key: &str) {
     tracing::warn!(monotonic_counter.gc_malformed_vacated_keys = 1_u64);
     tracing::warn!(
@@ -898,6 +1043,72 @@ mod tests {
             store.land(adopt).await;
             let left = if replaced { stamped(NOW) } else { standing };
             assert_eq!(store.value(&record(CHUNK)).await, Some(left));
+        }
+    }
+
+    /// A claim names a `retire:bytes:` obligation, spelled as the one writer spells it. Nothing else
+    /// is one: it says nothing, as any value but a mark that is owed does.
+    #[test]
+    fn a_record_states_a_debt_or_a_claim_or_nothing() {
+        let session = format!("retire:bytes:s:{}:1", "a1".repeat(16));
+        for obligation in ["retire:bytes:g:7:1", &session] {
+            let claim = Record::claim(obligation.as_bytes());
+            assert!(matches!(
+                Record::decode(&claim),
+                Ok(Record::Claim(by)) if by == obligation.as_bytes()
+            ));
+        }
+        assert!(matches!(
+            Record::decode(&stamped(NOW)),
+            Ok(Record::Owed(owed)) if owed.orphaned_at_millis() == NOW
+        ));
+        let decided = encode_orphan_mark(&OrphanMark::legacy(NOW).into_reclaiming());
+        for says_nothing in [
+            &decided[..],
+            b"",
+            br#"{"claimed_by":""#,
+            br#"{"claimed_by":""}"#,
+            br#"{"claimed_by":"retire:bytes:g:7:1""#,
+            br#"{"claimed_by":"retire:bytes:g:7:1"} "#,
+            br#"{"claimed_by":"retire:bytes:g:07:1"}"#,
+            br#"{"claimed_by":"retire:records:g:7:1"}"#,
+            br#"{"claimed_by":"orphan:1:2:3"}"#,
+        ] {
+            assert!(Record::decode(says_nothing).is_err(), "{says_nothing:?}");
+        }
+    }
+
+    /// Under either key, a drain's record is settled whatever obligation is present, with the stamp
+    /// it carries and under its obligation's name; its claim stands, and writes nothing, for as long
+    /// as its obligation does, and is deleted after that.
+    #[tokio::test]
+    async fn a_drains_record_waits_for_no_removal_and_its_claim_for_its_own() {
+        const CHUNK: ChunkId = 0x51;
+        let obligation = b"retire:bytes:g:7:1".to_vec();
+        let owed = (obligation.clone(), Bytes::from("whatever it owes"));
+        let debt = OrphanMark::structured(NOW, "g:7:1").unwrap();
+        for slot in &SLOTS {
+            let record = (slot.key)(DISK, frag(CHUNK));
+
+            let debt = encode_orphan_mark(&debt);
+            let store = Store::holding([(record.clone(), debt.clone()), owed.clone()]).await;
+            let settled = store.settle_at(NOW + 1).await;
+            assert!(settled.any && !settled.waiting);
+            assert_eq!(store.value(&record).await, None);
+            assert_eq!(store.value(&mark(CHUNK)).await, Some(debt));
+
+            let claim = Bytes::from(Record::claim(&obligation));
+            let store = Store::holding([(record.clone(), claim.clone()), owed.clone()]).await;
+            let settled = store.settle_at(NOW + 10 * GRACE).await;
+            assert!(settled.waiting && !settled.any);
+            assert_eq!(store.value(&record).await, Some(claim));
+            store
+                .land(WriteBatch::new().delete(obligation.clone()))
+                .await;
+            let settled = store.settle_at(NOW).await;
+            assert!(settled.any && !settled.waiting);
+            assert_eq!(store.value(&record).await, None);
+            assert_eq!(store.value(&mark(CHUNK)).await, None, "it stated no grace");
         }
     }
 }
