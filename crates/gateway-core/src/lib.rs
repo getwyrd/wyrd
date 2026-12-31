@@ -238,9 +238,9 @@ fn slice_object_stream(inner: ObjectStream, offset: u64, len: u64) -> ObjectStre
 
 /// One object in a container listing (issue #507): the object's key **relative to the
 /// container** (the container segment already stripped) plus the wire-relevant metadata a
-/// listing row carries. The S3 wire layer groups these by delimiter, applies the combined
-/// `max-keys` slice, and renders `<Contents>`; this type names **no** S3 vocabulary
-/// (buckets, delimiters, tokens) — those stay in the S3 crate (ADR-0010, ADR-0046 dec. 6).
+/// listing row carries. The S3 wire layer renders it as `<Contents>`; this type names **no** S3
+/// vocabulary (buckets, delimiters, tokens) — those stay in the S3 crate (ADR-0010, ADR-0046
+/// dec. 6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedObject {
     /// The object key, relative to the container (the container segment stripped).
@@ -254,6 +254,61 @@ pub struct ListedObject {
     /// Content-publication time (epoch millis); the wire layer renders it as an ISO-8601
     /// `<LastModified>`. `None` when unrecorded.
     pub modified: Option<u64>,
+}
+
+/// What one page of a container listing asks for ([`ContainerGateway::list_container`], #1328).
+///
+/// Names are relative to the container and compare as raw bytes. The names under
+/// [`prefix`](Self::prefix) are listed in that order, as objects or, with a
+/// [`separator`](Self::separator), rolled up into groups; an object and a group are one entry
+/// each.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ListingRequest<'a> {
+    /// List only the names that start with this. Empty for every name.
+    pub prefix: &'a str,
+    /// Roll up the names that hold this text past the prefix. Such a name's **group** is the name
+    /// up to and including the first place it occurs there, and every name of one group is
+    /// listed as one entry. Never empty; `None` rolls up nothing.
+    pub separator: Option<&'a str>,
+    /// List only the entries past this point. `None` for a listing from its start.
+    pub after: Option<ResumePoint<'a>>,
+    /// The most entries the page may hold. With 0 the page is empty and no name is read: the
+    /// answer says only whether the container exists.
+    pub limit: usize,
+}
+
+/// Where a page of a container listing resumes ([`ListingRequest::after`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumePoint<'a> {
+    /// The entries that sort strictly after this name, whether or not anything has it. A group is
+    /// compared by the group itself, so a name inside a group of the request, or naming it, is past
+    /// the whole group.
+    Name(&'a str),
+    /// The entries that sort after **every** name that starts with this: what follows a
+    /// [`ListingEntry::Group`]. It holds whatever the request's prefix and separator are, so a
+    /// walk that stops rolling up is not listed the names of a group it already has. No name says
+    /// this: whatever text follows the group, a name of the group may sort after it.
+    Group(&'a str),
+}
+
+/// One page of a container listing: the answer to a [`ListingRequest`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListingPage {
+    /// The page's entries, in order. Fewer than the request's limit only when nothing follows.
+    pub entries: Vec<ListingEntry>,
+    /// Whether an entry follows these. Exact: a name that cannot be listed never makes it `true`.
+    /// `entries` is never empty then, and the next page is asked for after the last of them: after
+    /// an object's [`ResumePoint::Name`], or a group's [`ResumePoint::Group`].
+    pub more: bool,
+}
+
+/// One entry of a [`ListingPage`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListingEntry {
+    /// An object.
+    Object(ListedObject),
+    /// A group of names ([`ListingRequest::separator`]) that holds an object at least.
+    Group(String),
 }
 
 /// One container in [`ContainerGateway::list_containers`]'s answer: its name and its creation
@@ -704,8 +759,8 @@ pub trait ContainerGateway: Send + Sync + 'static {
     /// Every container there is, **complete** and sorted by name, each with its creation time
     /// (#1222, ADR-0046 decision 4: one scan of the container records plus a deterministic
     /// sort). The set is exactly the set of container records: no object and no multipart
-    /// session is ever one. Like [`list_container`](Self::list_container), the answer is one
-    /// materialized, `SCAN_CAP`-bounded [`Vec`], and a scan past the cap is `Err`, never a
+    /// session is ever one. Unlike [`list_container`](Self::list_container)'s pages, the answer is
+    /// one materialized, `SCAN_CAP`-bounded [`Vec`], and a scan past the cap is `Err`, never a
     /// silently truncated list; any paging is the wire layer's, over this one sorted view.
     ///
     /// The default answers no containers, as [`head_container`](Self::head_container)'s default
@@ -714,31 +769,38 @@ pub trait ContainerGateway: Send + Sync + 'static {
         std::future::ready(Ok(Vec::new()))
     }
 
-    /// List `container`'s **complete**, lexicographically-sorted object set — each key
-    /// (relative to the container) with its size/etag/modified — as one materialized,
-    /// `SCAN_CAP`-bounded [`Vec`] (issue #507, ADR-0046). Grouping (`delimiter`), the
-    /// combined `max-keys` slice, and pagination all happen in ONE place — the wire layer —
-    /// over this single sorted view, so `max-keys` (which counts `Contents` + `CommonPrefixes`
-    /// combined) and cross-page common-prefix dedup stay correct (ADR-0046 seam decision).
+    /// One page of `container`'s listing (#507, #1328, ADR-0046): what `request` asks for, each
+    /// object with its size, etag and modified time. [`ListingPage::more`] says how the next page is
+    /// asked for.
     ///
     /// `None` when `container` has **no record** — the wire layer maps that to S3's
-    /// `NoSuchBucket`. `Some(vec![])` is an existing but empty container, which lists as an
+    /// `NoSuchBucket`. An existing but empty container answers an empty page, which lists as an
     /// empty `200`, not a `404`: the existence read (ADR-0046 decision 4) is the implementer's,
     /// so this seam names no bucket vocabulary and a non-container gateway simply has none.
     ///
-    /// The dirent scan itself adds no new cost class over an ordinary `scan`: it is already
-    /// materialized and `SCAN_CAP`-bounded, and a scan past the cap surfaces as `Err` (the
-    /// complete-or-`Err` contract) rather than a silently truncated listing.
+    /// **What a page reads.** A page costs what it returns and what it steps over, never what the
+    /// container holds, so a container of any size is listed page by page. The implementer reads
+    /// names from the resume point on, and only names under the prefix. It reads a bounded number
+    /// of names for each entry of the page and for the one entry past it that decides
+    /// [`more`](ListingPage::more), and passes over the rest of a group once the group is listed.
     ///
-    /// **Bounded Alpha debt (explicit, not hidden):** the real implementation resolves each
-    /// dirent's size/etag/modified with one *sequential* inode point-read, and — because the
-    /// wire layer pages over the whole sorted view — the scan + N inode reads + sort re-run
-    /// for **every** page of a paginated listing (`≤SCAN_CAP` reads/page). On an in-memory
-    /// backend this is cheap; on a networked metadata backend it is up to N serial round-trips
-    /// per page. Batching the inode reads and/or caching the sorted view across a listing's
-    /// pages is deferred (tracked with the streaming-`scan` evolution, ADR-0046 consequences)
-    /// — acceptable at Alpha under the `SCAN_CAP` ceiling, called out here so it is a known
-    /// bound, not a surprise.
+    /// The exception is a name that **cannot be listed**: one with no object record, or whose
+    /// record is not published. Only the record shows that, so such a name is read, left out and
+    /// counted for nothing, and what a page reads grows with how many of them there are before its
+    /// answer is settled. The implementer reads them a bounded window at a time and holds one window
+    /// at most. It also bounds the time the whole page may take, and a page not settled by then is an
+    /// `Err`: never a short page, nor one that guesses [`more`](ListingPage::more).
+    ///
+    /// **Damage counts where the walk meets it.** An entry or a record that cannot be read fails the
+    /// page that needs it to settle its answer, and is never skipped or answered as an absent name.
+    /// So does a published object whose name is not text, on the page that would list it by that
+    /// name. A page that does not need it does not fail: one of another prefix, one that ends
+    /// before it, or one that lists its group by an earlier name or resumes past the group. So a
+    /// listing that succeeds does not show that the rest of the container is sound.
+    ///
+    /// **Pages are read at different times**, and so may be the parts of one page. An object that
+    /// is there, and unchanged, throughout a walk of the pages is listed exactly once; one written
+    /// or removed meanwhile may or may not be.
     ///
     /// A default of `Ok(None)` (no such container) keeps a gateway that has no container
     /// concept — and the wire crate's own object-focused test doubles — free of a bespoke
@@ -746,8 +808,9 @@ pub trait ContainerGateway: Send + Sync + 'static {
     fn list_container(
         &self,
         container: &str,
-    ) -> impl Future<Output = Result<Option<Vec<ListedObject>>>> + Send {
-        let _ = container;
+        request: ListingRequest<'_>,
+    ) -> impl Future<Output = Result<Option<ListingPage>>> + Send {
+        let _ = (container, request);
         std::future::ready(Ok(None))
     }
 }
@@ -1037,7 +1100,7 @@ impl NamedParts {
 /// out-of-range number in the list is the one carried. A Complete that names no part never
 /// reaches the seam: [`NamedParts`] cannot be empty.
 ///
-/// **Listings are complete.** As with [`ContainerGateway::list_container`], the listing verbs
+/// **Listings are complete.** As with [`ContainerGateway::list_containers`], the listing verbs
 /// return the whole set and the wire layer paginates.
 ///
 /// Every method has a default body answering [`MultipartRefusal::NotImplemented`], so a

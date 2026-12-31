@@ -64,9 +64,10 @@ use tokio::task::JoinHandle;
 use wyrd_chunkstore_fs::FsChunkStore;
 use wyrd_coordination_mem::MemCoordination;
 use wyrd_gateway_core::{
-    ContainerGateway, ContentHash, ListedObject, MultipartAbortAnswer, MultipartCompleteAnswer,
-    MultipartCreateAnswer, MultipartGateway, MultipartListPartsAnswer, MultipartListUploadsAnswer,
-    MultipartRefusal, MultipartUploadPartAnswer, NamedParts, ObjectGateway, ObjectMeta, ObjectRead,
+    ContainerGateway, ContentHash, ListingPage, ListingRequest, MultipartAbortAnswer,
+    MultipartCompleteAnswer, MultipartCreateAnswer, MultipartGateway, MultipartListPartsAnswer,
+    MultipartListUploadsAnswer, MultipartRefusal, MultipartUploadPartAnswer, NamedParts,
+    ObjectGateway, ObjectMeta, ObjectRead,
 };
 use wyrd_gateway_s3::sigv4::{format_amz_date, sign, Credentials};
 use wyrd_gateway_s3::{S3Config, S3Gateway};
@@ -423,7 +424,11 @@ impl MultipartGateway for Sentinel {
 }
 
 impl ContainerGateway for Sentinel {
-    async fn list_container(&self, _container: &str) -> Result<Option<Vec<ListedObject>>> {
+    async fn list_container(
+        &self,
+        _container: &str,
+        _request: ListingRequest<'_>,
+    ) -> Result<Option<ListingPage>> {
         let _ = self.other();
         Ok(None)
     }

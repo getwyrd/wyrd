@@ -521,6 +521,15 @@ struct StoredMetaGateway {
     modified: Option<u64>,
     /// What a listing of any bucket returns (the bucket exists; empty by default).
     listed: Vec<ListedObject>,
+    /// An entry that ends the listing's page, with more after it. `None` for a last page.
+    more_after: Option<ListingEntry>,
+    /// Every listing request the wire made of the seam, as [`asking`] writes it.
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+/// `request` as text, to be kept past the call it was made in.
+fn asking(request: &ListingRequest<'_>) -> String {
+    format!("{request:?}")
 }
 
 impl StoredMetaGateway {
@@ -532,6 +541,8 @@ impl StoredMetaGateway {
             etag: Some("0badc0de0badc0de".to_string()),
             modified: Some(1_700_000_000_000),
             listed: Vec::new(),
+            more_after: None,
+            asked: std::sync::Mutex::default(),
         }
     }
 }
@@ -540,8 +551,14 @@ impl ContainerGateway for StoredMetaGateway {
     async fn list_container(
         &self,
         _container: &str,
-    ) -> wyrd_traits::Result<Option<Vec<ListedObject>>> {
-        Ok(Some(self.listed.clone()))
+        request: ListingRequest<'_>,
+    ) -> wyrd_traits::Result<Option<ListingPage>> {
+        self.asked.lock().unwrap().push(asking(&request));
+        let entries = self.listed.iter().cloned().map(ListingEntry::Object);
+        Ok(Some(ListingPage {
+            entries: entries.chain(self.more_after.clone()).collect(),
+            more: self.more_after.is_some(),
+        }))
     }
 }
 
@@ -827,6 +844,81 @@ async fn a_listing_shows_a_future_stored_time_as_its_own_date_and_a_past_one_as_
             body.contains("<Key>behind</Key><LastModified>2023-11-14T22:13:20.000Z</LastModified>"),
             "GET /bucket?{query}: the past stored time is listed as stored: {body}"
         );
+    }
+}
+
+/// The document `GET /bucket?{query}` answers, and the one listing request it made of the seam.
+/// `query` is written in the order it is signed in.
+async fn listing(gateway: &Arc<StoredMetaGateway>, query: &str) -> (String, String) {
+    let response =
+        signed_request_through_router(Arc::clone(gateway), "GET", "/bucket", query, &[], b"").await;
+    assert_eq!(response.status(), StatusCode::OK, "GET /bucket?{query}");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let body = String::from_utf8(body.to_vec()).expect("UTF-8 listing");
+    let asked = std::mem::take(&mut *gateway.asked.lock().unwrap());
+    let [asked] = &asked[..] else {
+        panic!("GET /bucket?{query} asks the seam once: {asked:?}");
+    };
+    (body, asked.clone())
+}
+
+/// A listing asks the seam for the one page its query names, and a page that more follows names
+/// the way on: after its last key, or past everything under its last common prefix, which only the
+/// v2 token can say (#1328). The v1 marker is the last entry itself, and an empty one is none.
+#[tokio::test]
+async fn a_listing_asks_for_one_page_and_resumes_after_its_last_entry() {
+    let key = ListingEntry::Object(ListedObject {
+        key: "a/1".to_string(),
+        size: 3,
+        etag: None,
+        modified: None,
+    });
+    let prefix = ListingEntry::Group("a/".to_string());
+    let encoded = |value: &str| value.replace('/', "%2F").replace('=', "%3D");
+    for (last, name, resumed) in [
+        (key, "a/1", ResumePoint::Name("a/1")),
+        (prefix, "a/", ResumePoint::Group("a/")),
+    ] {
+        let gateway = Arc::new(StoredMetaGateway {
+            more_after: Some(last),
+            ..StoredMetaGateway::new()
+        });
+
+        let page_after = |after| {
+            asking(&ListingRequest {
+                prefix: "a",
+                separator: None,
+                after,
+                limit: 7,
+            })
+        };
+        let v2 = "list-type=2&max-keys=7&prefix=a";
+        let (body, asked) = listing(&gateway, v2).await;
+        assert_eq!(asked, page_after(None));
+        let (_, token) = body
+            .split_once("<NextContinuationToken>")
+            .unwrap_or_else(|| panic!("a truncated page has a token: {body}"));
+        let token = encoded(token.split_once('<').expect("the element is closed").0);
+        let (_, asked) = listing(&gateway, &format!("continuation-token={token}&{v2}")).await;
+        assert_eq!(asked, page_after(Some(resumed)));
+
+        let page_after = |after| {
+            asking(&ListingRequest {
+                prefix: "",
+                separator: Some("/"),
+                after,
+                limit: 1_000,
+            })
+        };
+        let v1 = "delimiter=%2F&marker=";
+        let (body, asked) = listing(&gateway, v1).await;
+        assert_eq!(asked, page_after(None), "an empty marker is none");
+        let marker = format!("<NextMarker>{name}</NextMarker>");
+        assert!(body.contains(&marker), "{marker} in {body}");
+        let (_, asked) = listing(&gateway, &format!("{v1}{}", encoded(name))).await;
+        assert_eq!(asked, page_after(Some(ResumePoint::Name(name))));
     }
 }
 

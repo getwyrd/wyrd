@@ -18,11 +18,14 @@
 use bytes::Bytes;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use wyrd_chunk_format::decode;
-use wyrd_traits::{ChunkId, DServerId, FragmentId, MetadataStore, PlacementChunkStore, Result};
+use wyrd_traits::{
+    BoxError, ChunkId, DServerId, FragmentId, MetadataStore, PlacementChunkStore, Result,
+};
 
 use crate::erasure;
 use crate::metadata::{
     self, ChunkMapError, ChunkRef, DirentRecord, EcScheme, InodeId, InodeRecord, InodeState,
+    StoredValue,
 };
 use crate::repair;
 
@@ -59,12 +62,16 @@ pub async fn read_inode(
 }
 
 /// Read the inode record at each of `ids`, in the order of `ids`: `None` where the id holds no
-/// record. One multi-key read for each 1,000 ids ([`metadata::values_at`], ADR-0051), where a
-/// caller reading many records made one [`read_inode`] per id.
+/// record. One multi-key read for each 1,000 ids ([`metadata::stored_values_at`], ADR-0051), where
+/// a caller reading many records made one [`read_inode`] per id.
 ///
 /// Every record asked for is returned decoded, each with its whole chunk map, so the answer is
 /// as large as the records are. A caller walking more ids than it wants to hold at once asks a
 /// window at a time and drops each answer before the next (the object listing does).
+///
+/// A record that cannot be read, because it does not decode or the store refuses it as too large,
+/// is **its own id's error**, never `None`, and the others are answered beside it from the same
+/// read. So a caller that needs only some of the records fails only on one of those.
 ///
 /// The records of one such read are from one read version, and those of two reads from two. The
 /// ids come from somewhere else again (a scan of names), so, like [`read_inode`], this says what
@@ -72,18 +79,19 @@ pub async fn read_inode(
 ///
 /// # Errors
 ///
-/// The store's error; a record that does not decode, which fails the whole read as it fails
-/// [`read_inode`]; or an answer that cannot be paired with the ids ([`metadata::values_at`]).
+/// The store's error, or an answer that cannot be paired with the ids
+/// ([`metadata::stored_values_at`]).
 pub async fn read_inodes(
     meta: &impl MetadataStore,
     ids: &[InodeId],
-) -> Result<Vec<Option<InodeRecord>>> {
+) -> Result<Vec<Result<Option<InodeRecord>>>> {
     let keys: Vec<Vec<u8>> = ids.iter().map(|&id| metadata::inode_key(id)).collect();
-    metadata::values_at(meta, &keys, "inode keys")
-        .await?
-        .iter()
-        .map(|found| found.as_deref().map(metadata::decode).transpose())
-        .collect()
+    let found = metadata::stored_values_at(meta, &keys, "inode keys").await?;
+    let record = |value: Option<StoredValue>| {
+        let decoded = value.map(|value| value.decoded(metadata::decode));
+        decoded.transpose().map_err(BoxError::from)
+    };
+    Ok(found.into_iter().map(record).collect())
 }
 
 /// Reassemble an object's bytes from a specific inode snapshot. Reading from an

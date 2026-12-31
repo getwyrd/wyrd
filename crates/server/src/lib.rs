@@ -21,6 +21,7 @@ pub mod cli;
 pub mod consistency_observable;
 pub mod consistency_workload;
 mod container_delete;
+mod container_listing;
 pub mod custodian;
 #[cfg(not(madsim))]
 pub mod dserver;
@@ -44,7 +45,6 @@ use wyrd_core::multipart::{
 use wyrd_core::{read, write};
 use wyrd_traits::{
     ChunkId, CommitOutcome, Coordination, MetadataStore, PlacementChunkStore, Result, WriteBatch,
-    GET_MANY_CAP,
 };
 
 // The client-facing gateway seam this crate composes concretes behind (ADR-0010). The S3
@@ -52,7 +52,7 @@ use wyrd_traits::{
 pub use wyrd_gateway_core::GatewayError;
 use wyrd_gateway_core::{
     resolve_byte_range, ByteRange, ContainerCreateAnswer, ContainerDeleteAnswer, ContainerGateway,
-    ContentHash, Generation, ListedContainer, ListedObject, MultipartAbortAnswer,
+    ContentHash, Generation, ListedContainer, ListingPage, ListingRequest, MultipartAbortAnswer,
     MultipartCompleteAnswer, MultipartCreateAnswer, MultipartGateway, MultipartListPartsAnswer,
     MultipartListUploadsAnswer, MultipartUploadPartAnswer, NamedParts, ObjectGateway, ObjectMeta,
     ObjectRead, PublishedObject, RangeOutcome, RangeRead,
@@ -1244,9 +1244,9 @@ where
         row_exists(&*self.meta, &metadata::bucket_key(container)).await
     }
 
-    /// LIST the containers (#1222, ADR-0046 decision 4): one scan of the `bucket:` prefix — the
-    /// `SCAN_CAP`-bounded, complete-or-`Err` `scan` [`list_container`](Self::list_container)
-    /// makes — each record decoded, then a sort by name, since `scan`'s order is unspecified.
+    /// LIST the containers (#1222, ADR-0046 decision 4): one scan of the `bucket:` prefix —
+    /// `SCAN_CAP`-bounded and complete, or `Err` — each record decoded, then a sort by name, since
+    /// `scan`'s order is unspecified.
     /// The prefix is the record key's own (`bucket_key("")`): no object (a `dirent:`), no
     /// multipart session and no other record shares it, so the answer is exactly the set of
     /// bucket records, each once.
@@ -1279,75 +1279,29 @@ where
         Ok(listed)
     }
 
-    /// LIST a container's objects (issue #507, ADR-0046): the bucket-existence read, the
-    /// per-bucket dirent scan, and one multi-key read of the objects' records for each 1,000
-    /// names (#1328, ADR-0051), returned as the container's **complete**, lexicographically
-    /// sorted key set. The wire layer computes `prefix`/`delimiter`/`max-keys`/pagination over
-    /// this one sorted view (the seam names no S3 vocabulary — ADR-0010, ADR-0046 decision 6).
-    async fn list_container(&self, container: &str) -> Result<Option<Vec<ListedObject>>> {
-        // ADR-0046 decision 4: listing consults the bucket record (a plain read) FIRST, so an
-        // absent bucket answers `NoSuchBucket` rather than an empty listing. CreateBucket
-        // writes the marker (`create_container`, #1221). A present-but-empty bucket falls
-        // through to an empty `Vec` (a `200` empty listing, not a `404`).
-        if !row_exists(&*self.meta, &metadata::bucket_key(container)).await? {
-            return Ok(None);
-        }
-        // The per-bucket dirent prefix of the flat `{bucket}/{key}` encoding: an object PUT
-        // stores its key as the dirent name `{bucket}/{key}` under `ROOT`
-        // (`gateway-s3` composes `object_key = "{bucket}/{key}"`), so the dirents for this
-        // bucket are exactly those under `dirent:{ROOT}/{bucket}/`. The trailing `/` fences
-        // bucket `foo` off from `foobar` — a prefix without it would spill across buckets.
-        let scan_prefix = metadata::dirent_key(ROOT, &format!("{container}/"));
-        let dirents = self.meta.scan(&scan_prefix).await?;
-        let mut names = Vec::with_capacity(dirents.len());
-        for (raw_key, value) in &dirents {
-            // The object key relative to the container = the dirent key with the
-            // `dirent:{ROOT}/{bucket}/` prefix stripped.
-            let Some(rel) = raw_key.strip_prefix(scan_prefix.as_slice()) else {
-                continue;
-            };
-            let dirent: metadata::DirentRecord = metadata::decode(value)?;
-            names.push((String::from_utf8_lossy(rel).into_owned(), dirent.inode));
-        }
-        // Resolve the inodes for size/etag/modified: one multi-key read for each
-        // `GET_MANY_CAP` objects (`read::read_inodes`, ADR-0051), where this made one read per
-        // object (#1328). The answer is positional, so `inodes[i]` is what `ids[i]` held, a
-        // missing record included. Each window's records are turned into listing entries and
-        // dropped before the next window is read: a record carries its object's whole chunk
-        // map, and a listing must not hold a bucket's worth of them at once. These reads are by
-        // id with the name not held over them, unlike the GET path's (#1246) — deferred: #1244.
-        let mut listed = Vec::with_capacity(names.len());
-        let mut names = names.into_iter();
-        loop {
-            let window: Vec<(String, metadata::InodeId)> =
-                names.by_ref().take(GET_MANY_CAP).collect();
-            if window.is_empty() {
-                break;
+    /// LIST one page of a container's objects (#507, #1328, ADR-0046): the bucket-existence read,
+    /// then a walk of the container's names from the page's resume point to the name that settles
+    /// it, a bounded window at a time and all within one time bound (`container_listing`'s module
+    /// doc). The seam names no S3 vocabulary (ADR-0010, ADR-0046 decision 6): the wire layer maps
+    /// its listing parameters onto the request and renders the page.
+    async fn list_container(
+        &self,
+        container: &str,
+        request: ListingRequest<'_>,
+    ) -> Result<Option<ListingPage>> {
+        container_listing::within_bound(container, async {
+            // ADR-0046 decision 4: listing consults the bucket record (a plain read) FIRST, so an
+            // absent bucket answers `NoSuchBucket` rather than an empty listing. CreateBucket
+            // writes the marker (`create_container`, #1221). A present-but-empty bucket falls
+            // through to an empty page (a `200` empty listing, not a `404`).
+            if !row_exists(&*self.meta, &metadata::bucket_key(container)).await? {
+                return Ok(None);
             }
-            let ids: Vec<metadata::InodeId> = window.iter().map(|(_, id)| *id).collect();
-            let inodes = read::read_inodes(&*self.meta, &ids).await?;
-            for ((key, _), inode) in window.into_iter().zip(inodes) {
-                // A dirent whose inode is missing (a torn write) or still `Pending` (an
-                // in-flight streaming write not yet committed) is not a listable object — skip
-                // it, matching the GET path's "only committed content is readable" semantics.
-                let Some(inode) = inode else {
-                    continue;
-                };
-                if inode.state != metadata::InodeState::Committed {
-                    continue;
-                }
-                listed.push(ListedObject {
-                    key,
-                    size: inode.size,
-                    etag: inode.etag,
-                    modified: inode.modified,
-                });
-            }
-        }
-        // `scan` order is unspecified (trait contract); the wire layer's grouping and
-        // pagination require one deterministic order, so sort lexicographically by key here.
-        listed.sort_by(|a, b| a.key.cmp(&b.key));
-        Ok(Some(listed))
+            container_listing::page(&*self.meta, container, request)
+                .await
+                .map(Some)
+        })
+        .await
     }
 }
 
@@ -1630,6 +1584,7 @@ fn now_millis() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wyrd_gateway_core::ListingEntry;
 
     /// `:32` `<<` — the gateway's default chunk size is 1 MiB; `>>` collapses it to 0.
     #[test]
@@ -2254,7 +2209,11 @@ mod tests {
     /// nothing.
     #[test]
     fn a_bucket_whose_record_the_store_refuses_still_exists() {
-        pollster::block_on(async {
+        // A listing is bounded in time, so it needs a runtime with a timer.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build();
+        runtime.unwrap().block_on(async {
             let gateway = slow_gateway_over(
                 Refusing::holding([]),
                 Duration::ZERO,
@@ -2269,10 +2228,16 @@ mod tests {
             let created = gateway.meta.get(&creation).await.unwrap();
 
             assert!(gateway.head_container("b").await.unwrap());
-            let listed = gateway.list_container("b").await.unwrap();
+            let request = ListingRequest {
+                limit: 1,
+                ..Default::default()
+            };
+            let listed = gateway.list_container("b", request).await.unwrap();
             let listed = listed.expect("the bucket exists");
-            let names: Vec<_> = listed.iter().map(|object| object.key.as_str()).collect();
-            assert_eq!(names, ["k"]);
+            let [ListingEntry::Object(object)] = &listed.entries[..] else {
+                panic!("one object is listed: {listed:?}");
+            };
+            assert_eq!((object.key.as_str(), listed.more), ("k", false));
             let object = gateway.head_object("b/k").await.unwrap();
             assert_eq!(object.expect("the object is served").size, 6);
             assert_eq!(

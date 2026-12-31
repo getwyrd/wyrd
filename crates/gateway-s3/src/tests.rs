@@ -6,8 +6,8 @@ use super::*;
 use axum::body::Body;
 use axum::http::StatusCode;
 use wyrd_gateway_core::{
-    ByteRange, ContentHash, GatewayError, ListedObject, ObjectMeta, ObjectRead, ObjectStream,
-    RangeOutcome, RangeRead,
+    ByteRange, ContentHash, GatewayError, ListedObject, ListingEntry, ListingPage, ListingRequest,
+    ObjectMeta, ObjectRead, ObjectStream, RangeOutcome, RangeRead, ResumePoint,
 };
 use wyrd_traits::BoxError;
 

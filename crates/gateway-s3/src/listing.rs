@@ -1,7 +1,10 @@
 use axum::body::Body;
 use axum::http::StatusCode;
 use axum::response::Response;
-use wyrd_gateway_core::{ContainerGateway, ListedObject, MultipartGateway, ObjectGateway};
+use wyrd_gateway_core::{
+    ContainerGateway, ListedObject, ListingEntry, ListingPage, ListingRequest, MultipartGateway,
+    ObjectGateway, ResumePoint,
+};
 
 use crate::dates::{civil_from_days, date_header, epoch_secs_now, shown_modified};
 use crate::error::{error_response, gateway_error_response, xml_escape};
@@ -45,156 +48,64 @@ pub(crate) fn iso8601(epoch_millis: u64) -> Option<String> {
     ))
 }
 
-/// One computed listing page: the `<Contents>` rows, the `<CommonPrefixes>` (delimiter
-/// rollups), whether the listing was truncated at `max-keys`, and TWO resume points that
-/// coincide except at a delimiter rollup:
+/// One listing page as the wire shows it: the `<Contents>` rows, the `<CommonPrefixes>` (delimiter
+/// rollups), whether the listing was truncated at `max-keys` (which counts both together), and,
+/// when it was, TWO resume points, which differ only when the page ends with a rollup:
 ///
-/// * `next_key` — the last underlying object key **consumed** (raw). This is the v2
-///   continuation token's payload: because a common-prefix rollup is emitted for a WHOLE
-///   contiguous group at once, resuming strictly after that group's last raw key skips the
-///   entire rollup and can never re-emit it on the next page (ADR-0046 codex finding).
+/// * `next_token` — v2's `<NextContinuationToken>` ([`continuation_token`]): past everything the
+///   page consumed. After a rollup that is every key of the group, so the token never lists one of
+///   them again, even to a client that changes `prefix` or drops `delimiter` between two pages.
 /// * `next_marker` — the last item **returned**: the common prefix when the last entry was a
 ///   delimiter rollup, else the last content key. This is v1's `<NextMarker>` — AWS emits the
-///   rollup's prefix (`a/`), not its last raw key (`a/2`), and a client that stores and
-///   resends that prefix as `marker` must skip the whole group, not re-receive it (issue #507
-///   adversary). [`compute_page`]'s resume filter handles a marker naming a common prefix.
-struct ListPage<'a> {
-    contents: Vec<&'a ListedObject>,
+///   rollup's prefix (`a/`), and a client that stores and resends that prefix as `marker` must
+///   skip the whole group, not re-receive it (issue #507 adversary). The seam's resume rule does
+///   that: a name in a group, or naming it, is past the group ([`ResumePoint::Name`]).
+///
+/// That one rule is AWS's for both listing forms: "`CommonPrefixes` is filtered out from results
+/// if it is not lexicographically greater than the `StartAfter` value" (ListObjectsV2,
+/// `delimiter`) and "… than the key-marker" (ListObjects). It covers every resume mechanism: a
+/// client resume inside a group (`start-after=a/1`) or naming it (`start-after=a/`), a
+/// server-issued `NextMarker`, and a token issued before #1328, which held the group's last key.
+struct ListPage {
+    contents: Vec<ListedObject>,
     common_prefixes: Vec<String>,
     is_truncated: bool,
-    next_key: Option<String>,
+    next_token: Option<String>,
     next_marker: Option<String>,
 }
 
-/// Compute one listing page over the container's complete, already-sorted key set —
-/// `prefix` filter, `delimiter` common-prefix rollups, the **combined** `max-keys` slice
-/// (`Contents` + `CommonPrefixes` counted together), and the resume point. Pure over its
-/// inputs so the wire behaviour is exercised by the SDK-driven integration test end to end.
-fn compute_page<'a>(
-    objects: &'a [ListedObject],
-    prefix: &str,
-    delimiter: Option<&str>,
-    resume_after: Option<&str>,
-    max_keys: usize,
-) -> ListPage<'a> {
-    // S3: `max-keys=0` is a valid request for zero keys — it returns an empty, **non-truncated**
-    // page (`KeyCount=0`, `IsTruncated=false`, no continuation token). A truncated page MUST
-    // always carry a resume point; a zero budget has none, so flagging it truncated would wedge
-    // a conforming paginator that re-sends while `IsTruncated` with no token to advance
-    // (issue #507 adversary). Handle it before the loop so the budget check never trips at 0.
-    if max_keys == 0 {
-        return ListPage {
-            contents: Vec::new(),
-            common_prefixes: Vec::new(),
-            is_truncated: false,
-            next_key: None,
-            next_marker: None,
-        };
-    }
-
-    // `objects` arrives lexicographically sorted from the seam; keep that order (filtering only
-    // by `prefix`). The resume skip is applied per emitted item/group INSIDE the loop rather
-    // than as a pre-filter on raw keys, because a rollup is filtered on the COMMON PREFIX
-    // itself, not on its surviving raw keys (see the group rule below) — a pre-filter of
-    // `key > "a/"` would keep `a/1`, `a/2` and re-emit the `a/` rollup (issue #507 adversary).
-    let filtered: Vec<&ListedObject> = objects
-        .iter()
-        .filter(|o| o.key.starts_with(prefix))
-        .collect();
-
-    let mut contents = Vec::new();
-    let mut common_prefixes = Vec::new();
-    let mut count = 0usize;
-    let mut next_key = None;
-    let mut next_marker = None;
-    let mut is_truncated = false;
-
-    let mut i = 0;
-    while i < filtered.len() {
-        let obj = filtered[i];
-        let rest = &obj.key[prefix.len()..];
-        if let Some(delim) = delimiter {
-            if let Some(idx) = rest.find(delim) {
-                // Common prefix = everything up to and including the first delimiter after
-                // `prefix`. All keys sharing it are contiguous (sorted).
-                let cp = format!("{}{}", prefix, &rest[..idx + delim.len()]);
-                // Delimit the group's extent [group_start, group_end) and its last raw key.
-                let mut group_end = i;
-                while group_end < filtered.len() && filtered[group_end].key.starts_with(&cp) {
-                    group_end += 1;
-                }
-                let last_raw = filtered[group_end - 1].key.as_str();
-                // A rollup survives the resume point iff the COMMON PREFIX itself is strictly
-                // after it — AWS documents this rule verbatim for both listing forms:
-                // "`CommonPrefixes` is filtered out from results if it is not lexicographically
-                // greater than the `StartAfter` value" (ListObjectsV2, `delimiter`) and "… than
-                // the key-marker" (ListObjects). One comparison covers every resume mechanism:
-                // a client resume landing INSIDE the group (`start-after=a/1`) or naming the
-                // prefix (`start-after=a/`) drops the `a/` rollup (`"a/" ≤ "a/1"`), the
-                // server-issued v1 `NextMarker` naming the prefix collapses it the same way,
-                // and the server-issued v2 `continuation-token` — always the group's LAST raw
-                // key, because a rollup consumes its whole group below — likewise satisfies
-                // `cp ≤ resume` exactly when the group was consumed. (Supersedes the
-                // iteration-4 Delta 2 raw-keyspace-before-rollup reading, which contradicted
-                // the documented rule.)
-                let survives = match resume_after {
-                    Some(r) => cp.as_str() > r,
-                    None => true,
-                };
-                if !survives {
-                    i = group_end;
-                    continue;
-                }
-                // Budget checked only for an item we would actually emit: entering here with the
-                // budget spent means a genuine unlisted entry remains, so the page is truncated.
-                if count >= max_keys {
-                    is_truncated = true;
-                    break;
-                }
-                // Emit the group as ONE combined-count entry: the rollup is the last RETURNED
-                // item (`next_marker`, v1 `NextMarker`); the group's last raw key is the last
-                // CONSUMED key (`next_key`, the v2 token payload). The token payload stays the
-                // last raw key even when a client resume landed inside the group, so the NEXT
-                // page's v2 token (`>= last_raw`) collapses the whole group via `group_consumed`.
-                common_prefixes.push(cp.clone());
-                count += 1;
-                next_marker = Some(cp.clone());
-                next_key = Some(last_raw.to_string());
-                i = group_end;
-                continue;
+impl ListPage {
+    /// The page the seam answered, for the wire.
+    fn of(page: ListingPage) -> Self {
+        let last = page.entries.last().filter(|_| page.more);
+        let next_token = last.map(continuation_token);
+        let next_marker = last.map(|last| match last {
+            ListingEntry::Object(object) => object.key.clone(),
+            ListingEntry::Group(prefix) => prefix.clone(),
+        });
+        let mut contents = Vec::new();
+        let mut common_prefixes = Vec::new();
+        for entry in page.entries {
+            match entry {
+                ListingEntry::Object(object) => contents.push(object),
+                ListingEntry::Group(prefix) => common_prefixes.push(prefix),
             }
         }
-        // A plain content key already consumed by the resume point is skipped (not counted).
-        if resume_after.is_some_and(|r| obj.key.as_str() <= r) {
-            i += 1;
-            continue;
+        Self {
+            contents,
+            common_prefixes,
+            is_truncated: page.more,
+            next_token,
+            next_marker,
         }
-        if count >= max_keys {
-            is_truncated = true;
-            break;
-        }
-        contents.push(obj);
-        count += 1;
-        // A content row is both the last consumed key and the last returned item.
-        next_key = Some(obj.key.clone());
-        next_marker = Some(obj.key.clone());
-        i += 1;
-    }
-
-    ListPage {
-        contents,
-        common_prefixes,
-        is_truncated,
-        next_key: if is_truncated { next_key } else { None },
-        next_marker: if is_truncated { next_marker } else { None },
     }
 }
 
 /// Handle a bucket-scoped listing GET — ListObjectsV2 (`?list-type=2`) or the v1 shim
-/// (bare / `marker`). Parses the S3 query vocabulary, drives the neutral
-/// [`ContainerGateway::list_container`] seam, then computes grouping, the combined `max-keys`
-/// slice, and pagination wire-side (ADR-0046 seam decision) before emitting a
-/// `<ListBucketResult>` by string building (no XML dependency — a human-gated decision).
+/// (bare / `marker`). Parses the S3 query vocabulary, asks the neutral
+/// [`ContainerGateway::list_container`] seam for the one page it names (#1328), and emits a
+/// `<ListBucketResult>` by string building (no XML dependency — a human-gated decision). What the
+/// page reads, and when a damaged record fails it, is the seam's doc.
 pub(crate) async fn list_objects<G>(
     state: &AppState<G>,
     request_id: RequestId,
@@ -260,9 +171,9 @@ where
         },
     };
 
-    // The resume point. v2: the OPAQUE base64 `continuation-token` decodes to the last key of
-    // the previous page; an undecodable token is a 400, never a silent restart. v1: the raw
-    // `marker` IS a key, used verbatim.
+    // The resume point. v2: the OPAQUE base64 `continuation-token` says where the previous page
+    // ended; one that does not decode is a 400, never a silent restart. v1: the raw `marker` IS a
+    // key, used verbatim.
     let request_token = if is_v2 {
         query_param(query, "continuation-token")
     } else {
@@ -280,10 +191,11 @@ where
     } else {
         None
     };
-    let resume_after: Option<String> = if is_v2 {
-        match &request_token {
-            Some(tok) => match decode_continuation_token(tok) {
-                Some(key) => Some(key),
+    let token_payload = request_token.as_deref().map(crate::checksum::base64_decode);
+    let resume_after = if is_v2 {
+        match &token_payload {
+            Some(payload) => match payload.as_deref().and_then(token_resume_point) {
+                Some(point) => Some(point),
                 None => {
                     return error_response(
                         request_id,
@@ -301,14 +213,24 @@ where
             // as the resume point (AWS semantics — the stock paginator resends `StartAfter`
             // alongside every token, so this is the NORMAL flow, not an edge; a `max(token,
             // start-after)` blend would be wrong).
-            None => request_start_after.clone(),
+            None => request_start_after.as_deref().map(ResumePoint::Name),
         }
     } else {
-        request_marker.clone().filter(|m| !m.is_empty())
+        let marker = request_marker.as_deref().filter(|m| !m.is_empty());
+        marker.map(ResumePoint::Name)
     };
-    // Drive the neutral seam: the complete, sorted key set — or `None` (no bucket record).
-    let objects = match state.gateway.list_container(bucket).await {
-        Ok(Some(objects)) => objects,
+    // Drive the neutral seam: one page — or `None` (no bucket record). `max-keys=0` is a valid
+    // request for zero keys. Its page is empty and **not** truncated, since a truncated page MUST
+    // carry a resume point and an empty one has none: a conforming paginator would re-send for
+    // ever (issue #507 adversary). The seam answers a limit of zero that way.
+    let request = ListingRequest {
+        prefix: &prefix,
+        separator: delimiter.as_deref(),
+        after: resume_after,
+        limit: max_keys,
+    };
+    let page = match state.gateway.list_container(bucket, request).await {
+        Ok(Some(page)) => ListPage::of(page),
         Ok(None) => {
             return error_response(
                 request_id,
@@ -320,17 +242,8 @@ where
         Err(err) => return gateway_error_response(request_id, &err),
     };
 
-    let page = compute_page(
-        &objects,
-        &prefix,
-        delimiter.as_deref(),
-        resume_after.as_deref(),
-        max_keys,
-    );
-
-    // One clock reading for this response (#768), taken after paging so only the rows this page
-    // emits are capped at it — not every object in the bucket. Each emitted row shows its stored
-    // time capped at this reading, as HEAD and GET do, so the listing and HEAD keep agreeing
+    // One clock reading for this response (#768), taken once the page is read. Each row shows its
+    // stored time capped at this reading, as HEAD and GET do, so the listing and HEAD keep agreeing
     // (#767) while a file carries a future stored time; the listing's `Date` is rendered from the
     // same reading below.
     let now_secs = epoch_secs_now();
@@ -366,17 +279,32 @@ where
     response
 }
 
-/// Decode an opaque ListObjectsV2 continuation token back to the resume key: standard base64
-/// of the key's UTF-8 bytes. `None` when the token is not well-formed base64 or not UTF-8 —
-/// the caller answers `400 InvalidArgument` (never a silent restart from the top).
-fn decode_continuation_token(token: &str) -> Option<String> {
-    let bytes = crate::checksum::base64_decode(token)?;
-    String::from_utf8(bytes).ok()
+/// Ends the payload of a continuation token that resumes past a common prefix. No UTF-8 text holds
+/// this byte, so such a payload is never a key's.
+const PAST_THE_GROUP: u8 = 0xFF;
+
+/// The opaque ListObjectsV2 continuation token of a page that ends with `last`: standard base64 of
+/// the key, or of the common prefix and [`PAST_THE_GROUP`].
+fn continuation_token(last: &ListingEntry) -> String {
+    match last {
+        ListingEntry::Object(object) => crate::checksum::base64_encode(object.key.as_bytes()),
+        ListingEntry::Group(prefix) => {
+            crate::checksum::base64_encode(&[prefix.as_bytes(), &[PAST_THE_GROUP]].concat())
+        }
+    }
 }
 
-/// Encode a resume key as an opaque continuation token — standard base64 of its UTF-8 bytes.
-fn encode_continuation_token(key: &str) -> String {
-    crate::checksum::base64_encode(key.as_bytes())
+/// Where the token of this decoded `payload` resumes: the inverse of [`continuation_token`]. A
+/// token issued before #1328 always held a key, and resumes after that key as it did.
+///
+/// `None` for a payload no page was given, which is not text or names an empty prefix — the caller
+/// answers `400 InvalidArgument` (never a silent restart from the top).
+fn token_resume_point(payload: &[u8]) -> Option<ResumePoint<'_>> {
+    match payload.strip_suffix(&[PAST_THE_GROUP]) {
+        Some([]) => None,
+        Some(prefix) => std::str::from_utf8(prefix).ok().map(ResumePoint::Group),
+        None => std::str::from_utf8(payload).ok().map(ResumePoint::Name),
+    }
 }
 
 /// Percent-encode a listing value for `encoding-type=url` (issue #507 Delta 1). RENDER-TIME
@@ -448,9 +376,8 @@ pub(crate) fn project_value(s: &str, encode: bool) -> String {
 /// `<LastModified>` is the **shown** time ([`shown_modified`], #768): the stored time capped at
 /// `now_secs`, the response's one clock reading, so a row never shows a time later than the
 /// listing's `Date`, and a stored time past year 9999 is shown as that reading, not omitted as
-/// unrenderable. The cap is applied here, per emitted row, so a listing pays for the rows it
-/// returns and not for every object in the bucket. `None` (a clock that could not be read) caps
-/// nothing: the stored time is rendered as stored.
+/// unrenderable. The cap is applied here, per emitted row. `None` (a clock that could not be read)
+/// caps nothing: the stored time is rendered as stored.
 pub(crate) fn render_contents(
     out: &mut String,
     obj: &ListedObject,
@@ -508,7 +435,7 @@ fn render_list_v2(
     view: &ListView<'_>,
     request_token: Option<&str>,
     start_after: Option<&str>,
-    page: &ListPage<'_>,
+    page: &ListPage,
     now_secs: Option<u64>,
 ) -> String {
     let encode = view.encode;
@@ -544,10 +471,10 @@ fn render_list_v2(
             xml_escape(tok)
         ));
     }
-    if let Some(next) = &page.next_key {
+    if let Some(next) = &page.next_token {
         out.push_str(&format!(
             "<NextContinuationToken>{}</NextContinuationToken>",
-            xml_escape(&encode_continuation_token(next))
+            xml_escape(next)
         ));
     }
     // Echo `<StartAfter>` when the request carried it (URL-encoded under `encoding-type=url`).
@@ -574,7 +501,7 @@ fn render_list_v2(
 fn render_list_v1(
     view: &ListView<'_>,
     request_marker: &str,
-    page: &ListPage<'_>,
+    page: &ListPage,
     now_secs: Option<u64>,
 ) -> String {
     let encode = view.encode;
@@ -609,9 +536,9 @@ fn render_list_v1(
     // client resumes from the last `<Key>` of `<Contents>` itself. Emitting it unconditionally
     // is a non-AWS superset that a conforming client ignores — match AWS and gate on delimiter
     // (issue #507 conformance nit). The value is the last RETURNED item (`next_marker`): for a
-    // delimiter rollup that is the common prefix (`a/`), NOT the group's last raw key (`a/2`) —
-    // a client that stores `a/` and resends it as `marker` must skip the whole group, which
-    // `compute_page`'s resume filter (a rollup survives only when `cp > marker`) guarantees.
+    // delimiter rollup that is the common prefix (`a/`), NOT a key of the group (`a/2`) — a
+    // client that stores `a/` and resends it as `marker` must skip the whole group, which the
+    // seam's resume rule guarantees ([`ListPage`]).
     // Under `encoding-type=url` the marker echo is URL-encoded (Delta 1).
     if let Some(next) = &page.next_marker {
         if view.delimiter.is_some() {
