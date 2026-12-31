@@ -36,7 +36,8 @@ pub use access_keys::{resolve, CredentialError, CredentialSource, Credentials};
 pub use args::{parse, usage, ArgError, Args, FLAGS, OPTIONAL_FLAGS, SCENARIOS, TUNING_FLAGS};
 pub use payload::{OutOfRange, Payload, Pieces, BLOCK_BYTES, PIECE_BYTES};
 pub use s3::{
-    BodyError, Deadlines, ErrorCode, ObjectBody, Phase, PutOutcome, PutSource, S3Client, S3Error,
+    BodyError, Deadlines, ErrorCode, ObjectBody, Phase, PutOutcome, PutSource, ReplyFault,
+    S3Client, S3Error,
 };
 pub use sizes::{
     Boundary, Setting, SizeClass, Source, Tuning, TuningError, TuningFlags, CHUNK_REF_BYTES,
@@ -60,8 +61,8 @@ pub const EXIT_USAGE: u8 = 2;
 /// INCONCLUSIVE — non-zero, never a pass — so a CI job or script reading only the status never
 /// takes it as a green validation. A run that cannot start (a `--workers` count `smoke` does
 /// not run, no release to select a profile by, a probe bucket that may exist) ends here before
-/// any write; one that stops on an answer it cannot judge (no answer at all, a body cut short)
-/// ends here having left what it wrote in place.
+/// any write; one that stops on an answer it cannot judge (no answer at all, a reply that is not
+/// HTTP, a body cut short) ends here having left what it wrote in place.
 pub const EXIT_INCONCLUSIVE: u8 = 3;
 /// Exit status for a run whose answers proved a failure: one of proposal 0017 §7's fatal
 /// classes (`integrity`, `oracle`, `unexpected-support`, `protocol`). The run stops at it and

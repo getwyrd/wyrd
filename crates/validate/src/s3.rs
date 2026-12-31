@@ -14,7 +14,8 @@
 //! * a typed error, [`S3Error`], whose every fact is the server's or the client's own
 //!   measurement — in particular the request id is read from the `x-amz-request-id` header
 //!   itself, because the SDK's generic accessor prefers `x-amzn-requestid` when both are
-//!   present;
+//!   present, and "no response" is said only when none arrived: a reply the HTTP parser refuses
+//!   is [`S3Error::UnusableReply`], with the parser's reason;
 //! * a strict reading of every response: one that is not a whole, well-formed, correctly
 //!   framed S3 response is never reported as one — not as a clean S3 error, not as a
 //!   success, not as a shorter object — save one that carries a `Content-Length` beside a
@@ -101,11 +102,11 @@ pub use body::{ObjectBody, PutSource};
 pub use document::{
     DeleteResult, DeleteRow, KeyError, ListEntry, Listing, ListingError, MAX_LISTING_PAGES,
 };
-pub use error::{BodyError, ErrorCode, Phase, S3Error};
+pub use error::{BodyError, ErrorCode, Phase, ReplyFault, S3Error};
 pub use response::BUFFERED_BODY_BUDGET;
 pub use verbs::Probe;
 
-use body::Upload;
+use body::{source_of, Upload};
 pub(crate) use response::BodyCut;
 use response::{error_document, Framing, ResponseGuard};
 use wire::WireClient;
@@ -434,7 +435,8 @@ impl S3Client {
             },
             // The connector's only timeout is the connect deadline (`with_deadlines`). Every
             // other dispatch failure (a refused or reset connection, a scheme the plain-HTTP
-            // connector cannot speak) has no response and falls through to the last arm.
+            // connector cannot speak, a reply that is not HTTP) has no response and falls through
+            // to the last arm.
             SdkError::DispatchFailure(failure) if failure.is_timeout() => S3Error::Timeout {
                 phase: Phase::Connect,
                 limit: self.deadlines.connect,
@@ -478,7 +480,8 @@ impl S3Client {
                 }
             }
             // Everything else is classified by whether a response arrived: a dispatch failure
-            // has none; a response that was refused or could not be read (`ResponseError`:
+            // has none, though the endpoint may have answered, which the connector then says
+            // (`ReplyFault`); a response that was refused or could not be read (`ResponseError`:
             // the response guard's framing and budget refusals, a body that failed mid-read)
             // has one. `SdkError` is non-exhaustive, so a future variant lands here too.
             _ => match err.raw_response() {
@@ -487,7 +490,10 @@ impl S3Client {
                     request_id: request_id(raw),
                     detail,
                 },
-                None => S3Error::NoResponse { detail },
+                None => match source_of::<ReplyFault>(&err) {
+                    Some(fault) => S3Error::UnusableReply(fault.clone()),
+                    None => S3Error::NoResponse { detail },
+                },
             },
         }
     }
