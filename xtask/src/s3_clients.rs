@@ -125,9 +125,19 @@ pub(crate) fn refuse_existing_project(
     Err(format!(
         "compose project `{project}` already has {containers} container(s) and {volumes} \
          volume(s), and this run would remove them when it ends. If they are a killed run's \
-         leftovers, remove them with `docker compose -p {project} down -v --remove-orphans`; \
-         otherwise name another project with {PROJECT_ENV}"
+         leftovers, remove them with `{}`; otherwise name another project with {PROJECT_ENV}",
+        teardown_by_hand(project)
     ))
+}
+
+/// The command, run from the workspace root, that removes a run's stack and its volumes. It
+/// names both compose files: with no container left, compose finds a project's volumes only
+/// through them.
+fn teardown_by_hand(project: &str) -> String {
+    format!(
+        "docker compose -p {project} -f {COMPOSE_FILE} -f {GATE_OVERRIDE_FILE} down -v \
+         --remove-orphans"
+    )
 }
 
 /// The tag of the client image a run builds.
@@ -198,8 +208,8 @@ pub fn run() -> Result<(), String> {
                     let down = ["down", "-v", "--remove-orphans"];
                     if let Err(e) = compose_cmd(&project, &compose, &down) {
                         eprintln!(
-                            "warning: teardown failed ({e}); remove the stack by hand: \
-                             `docker compose -p {project} down -v --remove-orphans`"
+                            "warning: teardown failed ({e}); remove the stack by hand: `{}`",
+                            teardown_by_hand(&project)
                         );
                     }
                 },

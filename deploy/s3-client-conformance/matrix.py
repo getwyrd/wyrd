@@ -913,10 +913,14 @@ def _(tmp):
         DURABLE_KEY,
         str(out),
     )
-    # `aws s3 cp` reports a 503 in its transfer client's own words, with no S3 error code, so
-    # the code is asserted on `s3api` above. Here: it fails, and it leaves no file.
+    # `aws s3 cp` reports a 503 in its transfer client's own words, with no S3 error code: the
+    # pinned aws-cli says AWS_ERROR_S3_SLOW_DOWN. It fails for that reason, and leaves no file.
     done = aws("s3", "cp", f"s3://{B_DURABLE}/{DURABLE_KEY}", str(out), expect_ok=False)
     check(done.returncode != 0, "`aws s3 cp` of an unrecoverable object succeeded")
+    check(
+        "AWS_ERROR_S3_SLOW_DOWN" in done.stderr or "(ServiceUnavailable)" in done.stderr,
+        f"`aws s3 cp` failed, but not on a 503: {done.stderr.strip()[-600:]}",
+    )
     check(not out.exists(), "a failed download left a file behind")
 
 
