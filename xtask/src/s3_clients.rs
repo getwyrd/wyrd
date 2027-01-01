@@ -38,7 +38,7 @@ const CLIENTS_CONTEXT: &str = "deploy/s3-client-conformance";
 /// teardown (`down -v`) touches nothing a hand-started stack or another task owns.
 const DEFAULT_PROJECT: &str = "wyrd-s3-client-conformance";
 /// Overrides [`DEFAULT_PROJECT`], for a host where that name is taken. A project that already
-/// has containers is refused ([`refuse_existing_project`]).
+/// has containers or volumes is refused ([`refuse_existing_project`]).
 const PROJECT_ENV: &str = "WYRD_S3_CLIENTS_PROJECT";
 /// The network the compose file declares; compose names it `<project>_cluster`.
 const NETWORK: &str = "cluster";
@@ -107,20 +107,26 @@ pub(crate) fn project_name(raw: Option<String>) -> Result<String, String> {
     }
 }
 
-/// Refuse to run in a compose project that already has containers, given the output of
-/// `docker compose ps --all --quiet` for it ([`existing_containers`]). The run ends with
-/// `down -v`, which would destroy that stack's containers and volumes; the project name alone
-/// does not say the stack is this task's to remove.
-pub(crate) fn refuse_existing_project(project: &str, container_ids: &str) -> Result<(), String> {
-    let count = container_ids.split_whitespace().count();
-    if count == 0 {
+/// Refuse to run in a compose project that already has containers or volumes, given the ids
+/// of its containers ([`existing_containers`]) and the names of its volumes
+/// ([`existing_volumes`]), one per line. The run ends with `down -v`, which would destroy that
+/// stack's containers and its data, and a stack stopped with a plain `down` still has its
+/// volumes; the project name alone does not say the stack is this task's to remove.
+pub(crate) fn refuse_existing_project(
+    project: &str,
+    container_ids: &str,
+    volume_names: &str,
+) -> Result<(), String> {
+    let containers = container_ids.split_whitespace().count();
+    let volumes = volume_names.split_whitespace().count();
+    if containers == 0 && volumes == 0 {
         return Ok(());
     }
     Err(format!(
-        "compose project `{project}` already has {count} container(s), and this run would \
-         remove them and their volumes when it ends. If they are a killed run's leftovers, \
-         remove them with `docker compose -p {project} down -v --remove-orphans`; otherwise \
-         name another project with {PROJECT_ENV}"
+        "compose project `{project}` already has {containers} container(s) and {volumes} \
+         volume(s), and this run would remove them when it ends. If they are a killed run's \
+         leftovers, remove them with `docker compose -p {project} down -v --remove-orphans`; \
+         otherwise name another project with {PROJECT_ENV}"
     ))
 }
 
@@ -172,10 +178,14 @@ pub fn run() -> Result<(), String> {
     let compose = crate::workspace_root().join(COMPOSE_FILE);
     let compose = compose.to_string_lossy().to_string();
 
-    // A run tears down only what it brought up. A project that already has containers is
-    // somebody's stack (a hand-started one, or a killed run's leftovers): refuse it, never
-    // remove it.
-    refuse_existing_project(&project, &existing_containers(&project, &compose)?)?;
+    // A run tears down only what it brought up. A project that already has containers or
+    // volumes is somebody's stack (a hand-started one, perhaps stopped, or a killed run's
+    // leftovers): refuse it, never remove it.
+    refuse_existing_project(
+        &project,
+        &existing_containers(&project, &compose)?,
+        &existing_volumes(&project)?,
+    )?;
     finalize_panic_safe(
         || run_against_stack(&project, &compose),
         |result| {
@@ -313,8 +323,20 @@ fn capture_logs(project: &str, compose: &str) {
 fn existing_containers(project: &str, compose: &str) -> Result<String, String> {
     let mut args = compose_base_args(project, compose);
     args.extend_from_slice(&["ps", "--all", "--quiet"]);
+    docker_stdout(&args)
+}
+
+/// The names of every volume compose created for `project`, found by the label compose puts on
+/// them, so a stack stopped without `-v` is seen too.
+fn existing_volumes(project: &str) -> Result<String, String> {
+    let label = format!("label=com.docker.compose.project={project}");
+    docker_stdout(&["volume", "ls", "--quiet", "--filter", &label])
+}
+
+/// The standard output of `docker …`, or the command's failure.
+fn docker_stdout(args: &[&str]) -> Result<String, String> {
     let out = Command::new("docker")
-        .args(&args)
+        .args(args)
         .current_dir(crate::workspace_root())
         .output()
         .map_err(|e| format!("failed to spawn docker: {e}"))?;
@@ -508,11 +530,20 @@ mod tests {
 
     #[test]
     fn a_project_that_already_has_containers_is_refused_never_removed() {
-        assert!(refuse_existing_project("p", "").is_ok());
-        assert!(refuse_existing_project("p", "\n").is_ok());
-        let refused = refuse_existing_project("p", "3f2a\n9c1b\n").unwrap_err();
-        assert!(refused.contains("already has 2 container(s)"), "{refused}");
+        assert!(refuse_existing_project("p", "", "").is_ok());
+        assert!(refuse_existing_project("p", "\n", "\n").is_ok());
+        let refused = refuse_existing_project("p", "3f2a\n9c1b\n", "").unwrap_err();
+        assert!(
+            refused.contains("2 container(s) and 0 volume(s)"),
+            "{refused}"
+        );
         assert!(refused.contains(PROJECT_ENV), "{refused}");
+        // A stack stopped with a plain `down` has no container left, and still has its data.
+        let stopped = refuse_existing_project("p", "", "p_fdb0-data\n").unwrap_err();
+        assert!(
+            stopped.contains("0 container(s) and 1 volume(s)"),
+            "{stopped}"
+        );
     }
 
     #[test]

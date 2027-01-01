@@ -487,9 +487,10 @@ def _(tmp):
 @case("main", "awscli/rm-recursive")
 def _(tmp):
     check(keys_under(B_CLI, "list/"), "nothing under list/ to remove")
+    others = [key for key in keys_under(B_CLI) if not key.startswith("list/")]
+    check(others, "no key outside list/ to tell a prefix removal from an emptied bucket")
     aws("s3", "rm", f"s3://{B_CLI}/list/", "--recursive")
-    equal(keys_under(B_CLI, "list/"), [], "keys under list/ after rm --recursive")
-    check(keys_under(B_CLI), "rm --recursive of one prefix emptied the bucket")
+    equal(keys_under(B_CLI), others, "keys after rm --recursive of list/")
 
 
 @case("main", "awscli/bucket-delete")
@@ -857,7 +858,15 @@ def _(tmp):
         status == 404 and "<Code>NoSuchUpload</Code>" in text,
         f"want 404 NoSuchUpload, got {status} {text[:200]!r}",
     )
-    equal(get_bytes(B_RAW, RAW_KEY), RAW_BODY, "the object after the refused request")
+    # And with the encoded key alone, which is no operation's key set: refused as ill-formed.
+    status, text = signed_raw(
+        "PUT", f"{path}?partNumber=1", f"{path}?part%4Eumber=1", b"replacement"
+    )
+    check(
+        status == 400 and "<Code>InvalidArgument</Code>" in text,
+        f"want 400 InvalidArgument, got {status} {text[:200]!r}",
+    )
+    equal(get_bytes(B_RAW, RAW_KEY), RAW_BODY, "the object after the refused requests")
 
 
 # ---------------------------------------------------------------------------------------------
