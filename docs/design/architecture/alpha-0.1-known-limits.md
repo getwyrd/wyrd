@@ -25,11 +25,18 @@ is in its *honest scope statement*. This page is only the list of hard edges.
 
 ## Availability
 
-- **One unreachable D server stops all writes.** A PUT needs every one of its `n` fragment
-  writes acknowledged. Restarting or losing one D server of a nine-server RS(6,3) fleet therefore
-  makes the store read-only until that server is back. Reads continue, and repair still
-  tolerates `m` lost fragments.
+- **One unreachable D server stops every write of object data.** A PUT or a part upload needs
+  every one of its `n` fragment writes acknowledged. Restarting or losing one D server of a
+  nine-server RS(6,3) fleet therefore fails them all until that server is back. What writes no
+  fragment still works: a delete, and a PUT of an empty object. A gateway that is already
+  running keeps serving reads, and repair still tolerates `m` lost fragments.
   ([#1331](https://github.com/getwyrd/wyrd/issues/1331))
+- **A gateway does not start while a D server in its `--endpoints` list is unreachable.** It
+  dials every endpoint at startup and exits if one dial fails, so a gateway restarted during
+  such an outage serves nothing, reads included, though enough fragments survive. Do not
+  restart a gateway while a D server is down. (Part of
+  [#1331](https://github.com/getwyrd/wyrd/issues/1331)'s outage behaviour; it has no issue of
+  its own yet.)
 
 ## Scale
 
@@ -62,10 +69,12 @@ is in its *honest scope statement*. This page is only the list of hard edges.
 
 ## S3 listing
 
-- **A listing with a delimiter over many large groups can answer `500`.** One page has 60
-  seconds to be built, and with a delimiter each group of 32 or more keys costs two metadata
-  calls. A bucket with very many such groups under one prefix can exceed that on a slow metadata
-  store, and a retry does the same. Ask for a smaller `max-keys`.
+- **A listing page that takes more than 60 seconds answers `500`.** Two shapes of bucket can
+  reach that on a slow metadata store, and a retry does the same. With a delimiter, each group
+  of 32 or more keys costs two metadata calls, so very many such groups under one prefix add
+  up: ask for a smaller `max-keys`. And a very long run of names with no published object is
+  read and skipped whatever `max-keys` says: only a `prefix`
+  or `start-after` beyond the run gets past it.
   ([#1426](https://github.com/getwyrd/wyrd/issues/1426))
 
 ## No longer limits
@@ -76,8 +85,8 @@ Two limits named when this list was first drawn up were fixed before the first c
   ([#1327](https://github.com/getwyrd/wyrd/issues/1327)). What is left of it is the unmeasured
   limit under *Scale* above.
 - Every ListObjects page reading the whole bucket, and a bucket past 2^20 keys not listing at
-  all ([#1328](https://github.com/getwyrd/wyrd/issues/1328)). A page now reads only what it
-  returns. What is left of it is the delimiter case under *S3 listing* above.
+  all ([#1328](https://github.com/getwyrd/wyrd/issues/1328)). A page now reads what it needs,
+  not the bucket. What is left of it is the 60-second limit under *S3 listing* above.
 
 ## For the release notes
 
@@ -93,10 +102,12 @@ Known limits
 this release. A failure that matches one is not a new defect: name the
 issue when you report it.
 
-- One unreachable D server stops all writes. A PUT needs all n fragment
-  writes acknowledged, so restarting or losing one D server of a
-  nine-server RS(6,3) fleet makes the store read-only until it is back.
-  Reads continue. (#1331)
+- One unreachable D server stops every write of object data. A PUT or a
+  part upload needs all n fragment writes acknowledged, so restarting or
+  losing one D server of a nine-server RS(6,3) fleet fails them until it
+  is back. Deletes still work, and a running gateway keeps serving
+  reads. A gateway does not start while one of its D servers is
+  unreachable, so do not restart one during such an outage. (#1331)
 - About one million objects per deployment. Past 2^20 inode records the
   custodian's GC, reconstruction, rebalance, backfill and post-restore
   passes fail on every run. Nothing is deleted wrongly, but lost
@@ -109,9 +120,11 @@ issue when you report it.
 - How many fragments one D server can hold before garbage collection
   can no longer list it is not measured. The earlier limit of about
   175,000 fragments is gone. (#1364)
-- A ListObjects request with a delimiter over very many groups of 32 or
-  more keys can answer 500 after 60 seconds. A smaller max-keys gets
-  through. (#1426)
+- A ListObjects page that takes more than 60 seconds answers 500. A
+  delimiter over very many groups of 32 or more keys can reach that (a
+  smaller max-keys gets through), and so can a long run of names with
+  no published object (only a prefix or start-after beyond it does).
+  (#1426)
 
 The same list, with more detail:
 https://getwyrd.dev/architecture/alpha-0.1-known-limits.html
