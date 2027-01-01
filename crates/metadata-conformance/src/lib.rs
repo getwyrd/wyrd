@@ -21,7 +21,7 @@ use bytes::Bytes;
 use wyrd_traits::{
     classify, BoxError, CommitOutcome, CommitUnknownResult, ErrorClass, GetManyCapExceeded,
     MetadataStore, OversizedValue, ScanCapExceeded, ScanPage, ValueCeilingExceeded, WriteBatch,
-    ZeroPageLimit, GET_MANY_CAP, MAX_VALUE_BYTES,
+    ZeroPageLimit, GET_MANY_CAP, MAX_VALUE_BYTES, SCAN_PAGE_BYTES,
 };
 
 /// `commit` lands every put atomically and `get` reads them back; a missing key
@@ -321,7 +321,9 @@ const LAP_BUDGET: usize = 64;
 /// * `next` is the last key returned, or `None`; never `Some` on an **empty**
 ///   page, and never a cursor that failed to advance past `after`. Both are
 ///   successful non-terminal answers carrying no progress, which is exactly the
-///   shape that makes a drain loop forever.
+///   shape that makes a drain loop forever;
+/// * the page's keys and values weigh no more than [`SCAN_PAGE_BYTES`], unless it
+///   is a single row (contract clause 7, #674).
 async fn checked_page(
     store: &impl MetadataStore,
     prefix: &[u8],
@@ -334,7 +336,24 @@ async fn checked_page(
         .unwrap_or_else(|e| panic!("scan_page({prefix:?}, {after:?}, {limit}) failed: {e}"));
     let keys: Vec<&[u8]> = items.iter().map(|(key, _)| key.as_slice()).collect();
     assert_page_shape(&keys, next.as_deref(), prefix, after, limit);
+    let weight = page_weight(&items);
+    assert!(
+        items.len() <= 1 || weight <= SCAN_PAGE_BYTES,
+        "a page must end before the row that takes it past the byte budget of \
+         {SCAN_PAGE_BYTES} bytes: scan_page({prefix:?}, {after:?}, {limit}) returned {} rows \
+         weighing {weight} bytes — a page bounded in rows alone is as large as its `limit` \
+         of values just under the ceiling makes it (#674)",
+        items.len()
+    );
     (items, next)
+}
+
+/// What a page weighs against [`SCAN_PAGE_BYTES`]: every key and every value it returned.
+fn page_weight(items: &[(Vec<u8>, Bytes)]) -> usize {
+    items
+        .iter()
+        .map(|(key, value)| key.len() + value.len())
+        .sum()
 }
 
 /// The assertions of [`checked_page`], on the keys of one page in the order they came back.
@@ -1872,6 +1891,77 @@ pub async fn contract_reads_refuse_an_oversized_value(store: &impl MetadataStore
     assert!(walked == rows, "{whole} scan_page");
 }
 
+/// **Clause 7 — a `scan_page` page is bounded in bytes as well as in rows**, and the bound costs a
+/// walk nothing but pages.
+///
+/// The population is two rows more than [`SCAN_PAGE_BYTES`] holds, every value exactly at the
+/// ceiling, so each is admissible and one page of them all would pass the budget. Asked for all
+/// of them at once, and for `usize::MAX`, a store answers a page inside the budget (asserted on
+/// every page this suite reads) that is **not terminal**: it carries its last key, and the walk
+/// resumed from it returns every row exactly once, byte for byte. A small `limit` still binds
+/// under the budget.
+///
+/// What is not asserted is where inside the budget a page ends: the contract bounds a page from
+/// above. Nor that a page's first row is always returned whatever it weighs: no admissible row
+/// outweighs the budget, so the seam's own unit tests hold that.
+///
+/// PROVISIONAL(#674): as [`contract_reads_refuse_an_oversized_value`].
+pub async fn contract_scan_page_bounds_a_page_in_bytes(store: &impl MetadataStore) {
+    const PREFIX: &[u8] = b"bytes:";
+    let key = |i: usize| format!("bytes:{i:03}").into_bytes();
+    let fit = SCAN_PAGE_BYTES / (key(0).len() + MAX_VALUE_BYTES);
+    let rows = fit + 2;
+    let mut expected: Vec<(Vec<u8>, Bytes)> = Vec::with_capacity(rows);
+    for i in 0..rows {
+        // Each value differs, so a row returned under another's key shows. One row a batch: a
+        // batch of them all would pass a backend's own transaction limit.
+        let mut value = patterned(MAX_VALUE_BYTES).to_vec();
+        value[0] = u8::try_from(i % 251).unwrap();
+        let value = Bytes::from(value);
+        let outcome = store
+            .commit(WriteBatch::new().put(key(i), value.clone()))
+            .await
+            .unwrap_or_else(|fault| panic!("a value at the ceiling is admissible; got: {fault}"));
+        assert_eq!(outcome, CommitOutcome::Committed);
+        expected.push((key(i), value));
+    }
+    // Compared here and not in an `assert_eq!`, whose message would print megabytes of values.
+    let same = |got: &[(Vec<u8>, Bytes)], want: &[(Vec<u8>, Bytes)]| got == want;
+
+    for limit in [rows, usize::MAX] {
+        let (page, next) = checked_page(store, PREFIX, None, limit).await;
+        assert!(
+            !page.is_empty() && page.len() <= fit,
+            "a page of rows at the value ceiling must end inside the byte budget and still make \
+             progress: {fit} fit, {} came back for a limit of {limit}",
+            page.len()
+        );
+        assert!(
+            same(&page, &expected[..page.len()]),
+            "a page cut at its byte budget is the first rows of the prefix, in order"
+        );
+        assert_eq!(
+            next.as_deref(),
+            page.last().map(|(key, _)| key.as_slice()),
+            "a page cut at its byte budget is NOT terminal: {} of {rows} rows came back, so \
+             `next` must be the last key returned. A `None` here tells the caller the prefix is \
+             exhausted, and the rows behind the cut are never read (#674)",
+            page.len()
+        );
+        assert!(
+            same(&walk(store, PREFIX, limit, LAP_BUDGET).await, &expected),
+            "a walk over pages cut at the byte budget returns every row exactly once, byte for \
+             byte (limit {limit})"
+        );
+    }
+
+    // The row bound still binds under the byte budget (`checked_page` holds each page to it).
+    assert!(
+        same(&walk(store, PREFIX, 3, LAP_BUDGET).await, &expected),
+        "a walk of small pages over the same rows returns every row exactly once"
+    );
+}
+
 /// **Clause 6 against clause 5 — an oversized row counts towards the scan cap, and a breach of the
 /// cap outranks the refusal.** Asserted against a store whose effective cap the driver has lowered
 /// to `cap`, as in [`contract_scan_page_escapes_the_scan_cap`].
@@ -2220,6 +2310,7 @@ where
     contract_scan_page_no_skip_for_stable_keys(&make_store("scan_page_no_skip").await).await;
     contract_scan_page_limit_bounds_the_page(&make_store("scan_page_limit").await).await;
     contract_reads_refuse_an_oversized_value(&make_store("value_ceiling").await).await;
+    contract_scan_page_bounds_a_page_in_bytes(&make_store("scan_page_bytes").await).await;
     contract_get_many_is_positional(&make_store("get_many_positional").await).await;
     contract_get_many_reads_after_commit(&make_store("get_many_current").await).await;
     contract_get_many_is_one_cut(&make_store("get_many_one_cut").await).await;

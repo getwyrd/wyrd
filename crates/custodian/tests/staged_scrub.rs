@@ -97,7 +97,7 @@ use wyrd_custodian::{
     reconcile_step, Custodian, FencedZone, ReconcileError, Reconciled, ScrubContext,
 };
 use wyrd_traits::{
-    page_cursor, page_limit, page_start, BoxError, ChunkId, ChunkStore, CommitOutcome, DServerId,
+    page_limit, page_of, page_start, BoxError, ChunkId, ChunkStore, CommitOutcome, DServerId,
     FragmentId, Health, MetadataStore, PageStart, Result, ScanPage, WriteBatch, SCAN_CAP,
 };
 
@@ -295,16 +295,16 @@ impl MetadataStore for Meta {
                 return Ok((Vec::new(), None));
             }
         };
-        let items: Vec<(Vec<u8>, Bytes)> = self
-            .kv
-            .lock()
-            .unwrap()
-            .range::<[u8], _>((lower, Bound::Unbounded))
-            .take_while(|(key, _)| key.starts_with(prefix))
-            .take(limit)
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        let next = page_cursor(&items, limit);
+        // Row bound, byte budget and cursor are the seam's (`page_of`).
+        let (items, next) = page_of(
+            self.kv
+                .lock()
+                .unwrap()
+                .range::<[u8], _>((lower, Bound::Unbounded))
+                .take_while(|(key, _)| key.starts_with(prefix))
+                .map(|(key, value)| (key.clone(), value.clone())),
+            limit,
+        );
         self.completed(prefix);
         Ok((items, next))
     }
