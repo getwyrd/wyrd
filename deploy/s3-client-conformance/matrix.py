@@ -654,6 +654,7 @@ def _(tmp):
         Bucket=B_BOTO, Delete={"Objects": [{"Key": keys[3]}], "Quiet": True}
     )
     check(not quiet.get("Deleted"), f"a quiet delete listed its keys: {quiet.get('Deleted')}")
+    check(not quiet.get("Errors"), f"a quiet delete reported errors: {quiet.get('Errors')}")
     equal(keys_under(B_BOTO, "bulk/"), keys[4:], "keys left")
 
 

@@ -178,6 +178,8 @@ pub fn run() -> Result<(), String> {
     let compose = crate::workspace_root().join(COMPOSE_FILE);
     let compose = compose.to_string_lossy().to_string();
 
+    // Held until this function returns, teardown included.
+    let _reservation = reserve_project(&project)?;
     // A run tears down only what it brought up. A project that already has containers or
     // volumes is somebody's stack (a hand-started one, perhaps stopped, or a killed run's
     // leftovers): refuse it, never remove it.
@@ -326,11 +328,35 @@ fn existing_containers(project: &str, compose: &str) -> Result<String, String> {
     docker_stdout(&args)
 }
 
-/// The names of every volume compose created for `project`, found by the label compose puts on
-/// them, so a stack stopped without `-v` is seen too.
+/// The names of every volume whose name holds `<project>_`, the prefix compose gives a
+/// project's volumes, so a stack stopped without `-v` is seen too. Matched by name, not by
+/// compose's label: `up` adopts a volume of the right name whoever made it, and `down -v`
+/// then deletes it. The match is loose on purpose, since a volume too many only refuses a run.
 fn existing_volumes(project: &str) -> Result<String, String> {
-    let label = format!("label=com.docker.compose.project={project}");
-    docker_stdout(&["volume", "ls", "--quiet", "--filter", &label])
+    let name = format!("name={project}_");
+    docker_stdout(&["volume", "ls", "--quiet", "--filter", &name])
+}
+
+/// Take the host-wide lock of `project` for as long as the returned file lives, so that two
+/// runs never share a stack: each would pass the empty-project check before the other creates
+/// a container, and then tear the other's stack down. The operating system drops the lock
+/// when the process ends, however it ends, so a killed run leaves none behind.
+fn reserve_project(project: &str) -> Result<std::fs::File, String> {
+    let path = std::env::temp_dir().join(format!("wyrd-s3-client-conformance-{project}.lock"));
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("could not open {}: {e}", path.display()))?;
+    file.try_lock().map_err(|e| {
+        format!(
+            "another s3-client-conformance run holds compose project `{project}` ({}: {e}); \
+             wait for it, or name another project with {PROJECT_ENV}",
+            path.display()
+        )
+    })?;
+    Ok(file)
 }
 
 /// The standard output of `docker …`, or the command's failure.
@@ -543,6 +569,22 @@ mod tests {
         assert!(
             stopped.contains("0 container(s) and 1 volume(s)"),
             "{stopped}"
+        );
+    }
+
+    #[test]
+    fn a_project_is_reserved_by_one_run_at_a_time() {
+        let project = format!("xtask-test-{}", std::process::id());
+        let held = reserve_project(&project).expect("the first run reserves the project");
+        let refused = reserve_project(&project).unwrap_err();
+        assert!(
+            refused.contains("another s3-client-conformance run"),
+            "{refused}"
+        );
+        drop(held);
+        reserve_project(&project).expect("free again once the first run is over");
+        let _ = std::fs::remove_file(
+            std::env::temp_dir().join(format!("wyrd-s3-client-conformance-{project}.lock")),
         );
     }
 
