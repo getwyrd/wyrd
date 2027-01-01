@@ -256,9 +256,10 @@ pub(crate) fn apply_object_headers(
 /// It runs only once the preconditions have passed, so a `304`/`412` still reads no chunk. The
 /// one piece held here is at most one chunk, as the stream's own bound already allows.
 ///
-/// The read is held to [`FIRST_PIECE_BUDGET`]. Nothing below bounds it: the gateway dials its D
-/// servers with no request timeout, so a chunk with fewer than `k` answers and one D server that
-/// never answers would otherwise keep the client waiting with no status line at all. Past the
+/// The read is held to [`FIRST_PIECE_BUDGET`]. The gateway dials its D servers with no request
+/// timeout, so a chunk with fewer than `k` answers and one D server that never answers would
+/// otherwise keep the client waiting, with no status line, for as long as the implementer gives
+/// a fragment read. Past the
 /// budget the stream is dropped and the answer is the same retryable `503`
 /// ([`FirstPieceTimedOut`]). The implementer finishes the chunk read it has in hand, so what that
 /// read found out about its fragments is not lost, and reads no further chunk.

@@ -17,6 +17,7 @@
 #![cfg_attr(madsim, allow(dead_code))]
 
 #[cfg(not(madsim))]
+mod bounded_reads;
 pub mod cli;
 pub mod consistency_observable;
 pub mod consistency_workload;
@@ -33,6 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use bounded_reads::BoundedReads;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
@@ -927,11 +929,16 @@ where
                     for (index, chunk) in chunk_map.iter().enumerate() {
                         // Read to its end even if the receiver has gone meanwhile: the read
                         // records a repair obligation for a fragment it found corrupt only
-                        // once it is over, and a cancelled read would lose that finding. The
-                        // closed channel is noticed at the send below.
-                        let piece = read::read_chunk_verified(&*this.meta, &*this.chunks, chunk)
-                            .await
-                            .map_err(|err| unreadable_chunk(&key, index, err));
+                        // once it is over, and a cancelled read would lose that finding. It does
+                        // end: each fragment read is bounded ([`BoundedReads`]). The closed
+                        // channel is noticed at the send below.
+                        let piece = read::read_chunk_verified(
+                            &*this.meta,
+                            &BoundedReads(&*this.chunks),
+                            chunk,
+                        )
+                        .await
+                        .map_err(|err| unreadable_chunk(&key, index, err));
                         let is_err = piece.is_err();
                         if tx.send(piece).await.is_err() || is_err {
                             break;
@@ -1034,19 +1041,23 @@ where
                 async move {
                     for (index, (chunk, skip, take)) in covering.iter().enumerate() {
                         // Read to its end, as the whole-object read is.
-                        let piece = read::read_chunk_verified(&*this.meta, &*this.chunks, chunk)
-                            .await
-                            .map_err(|err| unreadable_chunk(&key, index, err))
-                            .map(|bytes| {
-                                // Trim the covered sub-span out of the chunk. Clamp defensively
-                                // so a chunk that read back shorter than its logical length can
-                                // never panic the slice — it degrades to a short body the wire
-                                // layer's declared span length then flags as a truncation
-                                // (issue #364).
-                                let hi = skip.saturating_add(*take).min(bytes.len());
-                                let lo = (*skip).min(hi);
-                                bytes.slice(lo..hi)
-                            });
+                        let piece = read::read_chunk_verified(
+                            &*this.meta,
+                            &BoundedReads(&*this.chunks),
+                            chunk,
+                        )
+                        .await
+                        .map_err(|err| unreadable_chunk(&key, index, err))
+                        .map(|bytes| {
+                            // Trim the covered sub-span out of the chunk. Clamp defensively
+                            // so a chunk that read back shorter than its logical length can
+                            // never panic the slice — it degrades to a short body the wire
+                            // layer's declared span length then flags as a truncation
+                            // (issue #364).
+                            let hi = skip.saturating_add(*take).min(bytes.len());
+                            let lo = (*skip).min(hi);
+                            bytes.slice(lo..hi)
+                        });
                         let is_err = piece.is_err();
                         if tx.send(piece).await.is_err() || is_err {
                             break;
