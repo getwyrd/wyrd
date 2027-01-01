@@ -1,7 +1,7 @@
 ---
 created: 24.12.2026 05:00
 type: proposal
-status: draft
+status: accepted
 author: Eduard Ralph
 tracking-issue: "#1308"
 tags:
@@ -17,10 +17,12 @@ tags:
 > [pdca-harness](https://github.com/eduralph/pdca-harness#releases) uses, with the changes a
 > storage system needs. 0.1 Alpha is the first release to follow it.
 >
-> **What this does not settle.** How artifacts are signed (ADR-0030, still Proposed), what the
+> **What this does not settle.** How artifacts are signed (ADR-0030), what the
 > endurance run must show (proposal 0017), release dates, or a support period for old versions.
 
 ## Motivation
+
+This section describes the repository before the proposal.
 
 Wyrd has no tag, no release branch and no written release process. The maintainer has decided that
 0.1 Alpha is the first tagged release and that it starts with a release candidate
@@ -56,6 +58,9 @@ gives a tested pattern to start from.
   version right: the final tag shares a commit with the last candidate, and `git describe` prefers
   an annotated tag to a lightweight one. A lightweight `v0.1.0` beside an annotated `v0.1.0-rc.1`
   would build a final release that calls itself `0.1.0-rc.1`.
+- **Builds of `main` report the next version with `-dev`** once a release branch is cut, such as
+  `0.2.0-dev` plus the commit, so none of them can be taken for a candidate or a release
+  (maintainer decision, 2027-01-01).
 - A published tag is never moved or reused. A bad candidate is followed by the next one, a bad
   release by a patch.
 
@@ -140,12 +145,16 @@ finds no profile for the final release. The `0.1.0` profile has to be in the las
 4. The release rehearsal in [#876](https://github.com/getwyrd/wyrd/issues/876) has been run.
 5. ADR-0030 is ratified ([#382](https://github.com/getwyrd/wyrd/issues/382)).
 
+**Before `main` takes its first change for the version after 0.1:** its builds report that version
+with `-dev` ([#1475](https://github.com/getwyrd/wyrd/issues/1475)).
+
 **In every 0.1.0 tag message:** a "Known limits" section
 ([#1340](https://github.com/getwyrd/wyrd/issues/1340)). Its text is kept, ready to paste, in
 [0.1 Alpha — known limits](../../architecture/alpha-0.1-known-limits.md), and is checked against
 the open issues when the tag is made.
 
-**Before the last candidate of 0.1.0:** the `0.1.0` capability profile in `wyrd-validate`.
+**Before the last candidate of 0.1.0:** the `0.1.0` capability profile in `wyrd-validate`
+([#1474](https://github.com/getwyrd/wyrd/issues/1474)).
 
 **Before `v0.1.0`:** the endurance verdict is committed
 ([#1305](https://github.com/getwyrd/wyrd/issues/1305)). It is committed on `main`, because a commit
@@ -188,8 +197,4 @@ minor version interoperate freely, because they change neither the format nor a 
 
 ## Open questions
 
-1. **What should `main` report after a release?** Its builds take their version from the nearest
-   tag they can reach. After the cut that is `0.1.0-rc.1`, and it stays so if the final tag sits on
-   a cherry-pick that is not in `main`'s history. New work on `main` would then still select the
-   `pre-0.1` profile, which proposal 0017 wants to stop changing at `0.1.0`.
-2. **Which version is M8**, the arc's Step-2 release point? This does not need an answer for 0.1.
+1. **Which version is M8**, the arc's Step-2 release point? This does not need an answer for 0.1.

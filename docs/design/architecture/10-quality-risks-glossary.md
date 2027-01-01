@@ -69,6 +69,8 @@ These belong in CI as load/fault tests where feasible (Q1–Q3, Q5–Q7) and in 
 | Home zone | The authoritative zone for a file; where its writes linearize. |
 | Pending-chunk ledger | The GC table tracking leased, not-yet-committed chunks so failed writes become collectable garbage. |
 | DST | Deterministic simulation testing: running the whole system in a simulated world where every bug reproduces from a seed. |
+| Release candidate | A build tagged `vX.Y.0-rc.N` on `release/X.Y` and tested as the release is meant to ship. The release is tagged on the last candidate's commit (proposal 0018). |
+| Release branch | `release/X.Y`, cut from `main` at the first candidate. It takes cherry-picked fixes and release documentation only. |
 | EC | Erasure coding (Reed-Solomon). RS(k,m): *k* data + *m* parity fragments. |
 | Wyrd | The project, and the name for the system's total woven state: committed + in-flight + owed, seen as one consistent whole. *The Norns weave the Wyrd.* See ADR-0017. |
 | Urth | The Norn of "what has become"; names the durable committed record (metadata store + on-disk truth). |

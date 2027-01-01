@@ -194,6 +194,24 @@ Notes and current limits:
   `tikv-multi-replica/`) remain for the retained fallback (#443). See ADR-0043 for
   which test class uses which.
 
+## Releases
+
+No version has been released yet. 0.1 Alpha will be the first, and it starts with a release
+candidate.
+
+- **Tags.** `vX.Y.0-rc.N` is a candidate, `vX.Y.0` a release and `vX.Y.Z` a patch release. Each
+  tag is annotated, carries its release notes, and is never moved. Pushing one builds, signs and
+  publishes the artifacts.
+- **Branches.** `release/X.Y` is cut from `main` at the first candidate, and `main` moves on. A fix
+  lands on `main` first and is then cherry-picked to the release branch in its own pull request.
+- **From candidate to release.** The final tag goes on the commit of the last candidate, once the
+  tests of that commit are complete. A candidate that breaks a core promise (data loss, wrong data,
+  a broken consistency guarantee, a security defect) is followed by another one.
+- **Data written by a candidate is test data.** No later version promises to read it.
+
+The full rules and the reasons for them are in
+[proposal 0018](docs/design/proposals/accepted/0018-release-strategy.md).
+
 ## Security
 
 Wyrd is pre-release software and carries no security promise yet, but we still

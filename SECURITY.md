@@ -37,6 +37,13 @@ We will acknowledge your report and keep you informed as we investigate. Please
 give us a reasonable opportunity to address the issue before any public
 disclosure.
 
+## Supported versions
+
+No version has been released yet. Report problems against `main`. From 0.1 Alpha on, the newest
+minor version receives security fixes as patch releases, until the next minor version ships
+([proposal 0018](docs/design/proposals/accepted/0018-release-strategy.md)). An older one gets none.
+A release candidate is for testing: a security fix for it comes in the next candidate.
+
 ## Scope
 
 Until the format and protocol are stamped stable (the `chunk-format` spec is
