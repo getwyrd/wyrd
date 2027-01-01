@@ -4,9 +4,10 @@
 //!
 //! # The body is the request
 //!
-//! The part list decides which bytes become the object, so it is held to the request's signature
-//! before it is read as XML, in a match on the payload mode with no default arm, so no mode added
-//! later can skip the check ([`signed_body`]):
+//! The part list decides which bytes become the object. The request's SigV4 signature always
+//! covers the method, the key, the upload id and the signed headers; whether it also covers the
+//! part list is the client's choice of payload mode, answered in a match with no default arm, so
+//! no mode added later is served without a decision ([`complete_body`]):
 //!
 //! * a signed payload digest must be the digest of the bytes delivered (`400
 //!   XAmzContentSHA256Mismatch` otherwise);
@@ -14,10 +15,47 @@
 //!   de-framed and verified chunk by chunk by the decoder a streaming PUT uses, its declared
 //!   trailer checksum and its declared de-framed length included, and refused as there (`403
 //!   SignatureDoesNotMatch`, `400 BadDigest`, `400 InvalidRequest`);
-//! * nothing authenticates `UNSIGNED-PAYLOAD` or `STREAMING-UNSIGNED-PAYLOAD-TRAILER` (an
-//!   unsigned checksum proves no sender), so either is refused `400 InvalidRequest` before a
-//!   byte of the body is read. Real S3 accepts both; this front door does not, as DeleteObjects
-//!   does not, because a swapped list would publish another object.
+//! * `UNSIGNED-PAYLOAD` is **served with the part list outside the signature** (#1459), as AWS
+//!   S3 serves it: it is what stock aws-cli v2 sends on every Complete (its CRT transfer client
+//!   signs no body), so refusing it refuses that client's every upload over 8 MiB. See *What an
+//!   unsigned part list costs* below;
+//! * `STREAMING-UNSIGNED-PAYLOAD-TRAILER` is refused `400 InvalidRequest` before a byte of the
+//!   body is read. No stock client sends a Complete that way (aws-cli 2.44.8 sends
+//!   `UNSIGNED-PAYLOAD`, boto3 1.45.8 a signed digest), so nothing is lost by keeping it out.
+//!
+//! DeleteObjects keeps the stricter rule (an unsigned body is refused there): both stock clients
+//! sign that body.
+//!
+//! ## What an unsigned part list costs
+//!
+//! Under `UNSIGNED-PAYLOAD` nothing ties the part list to the holder of the secret key: its
+//! integrity rests on the transport. On a plaintext path (no TLS between the client and this
+//! front door, or between a TLS terminator and it), a party that can alter the request in
+//! flight, or that reads its headers and sends them again with a body of its own while the
+//! signature is still fresh, chooses the list. The signature still fixes the key and the upload
+//! id, so what that party chooses is bounded by what core checks of any list
+//! (`wyrd_core::multipart`, Complete's validation):
+//!
+//! * every named part must be one this upload holds now, under the ETag named, and a part's
+//!   ETag is the SHA-256 core computed over the bytes it stored for it. So the list cannot
+//!   publish bytes that were never uploaded to this upload as one of its current parts, nor
+//!   another upload's parts;
+//! * the part numbers must be strictly ascending, so parts can be neither reordered nor
+//!   repeated.
+//!
+//! What is left is **leaving parts out**: the party can publish, under the client's key, an
+//! object made of a subset of the upload's parts (any subset that keeps S3's minimum part
+//! size), and the parts left out are retired with the upload. The object's ETag then differs
+//! from the one the client would compute, and its length from the one it uploaded, but a client
+//! that checks neither is told `200`. A client that signs its Complete body is not exposed.
+//! Recorded in the threat model (`docs/design/architecture/14-threat-model.md`, §14.5 and
+//! §14.8).
+//!
+//! An `x-amz-checksum-*` header on a Complete is not a checksum of this body: in S3's API it
+//! declares the checksum of the *object* the upload publishes. It is not verified here (the
+//! gateway records no such checksum for a multipart object), as it was not before #1459, and
+//! neither is `x-amz-mp-object-size`, which aws-cli sends. Neither stock client sends a
+//! checksum header on a Complete by default.
 //!
 //! The body is read whole under [`MAX_COMPLETE_BODY_BYTES`], counted as it arrives on the wire,
 //! framing included, and refused as it is read once it passes the cap, so an oversize body is
@@ -150,8 +188,8 @@ struct ShortPart {
     size: u64,
 }
 
-/// Complete's arm, past the gates (module doc): the body held to its signature
-/// ([`signed_body`]), read as a part list ([`parse_complete_request`]), held to S3's minimum part
+/// Complete's arm, past the gates (module doc): the body read in its payload mode
+/// ([`complete_body`]), read as a part list ([`parse_complete_request`]), held to S3's minimum part
 /// size ([`short_part`]), then the seam's Complete.
 pub(crate) async fn complete_response<G>(
     state: &AppState<G>,
@@ -168,7 +206,7 @@ where
         key,
         upload_id,
     } = request;
-    let xml = match signed_body(request_id, payload, body).await {
+    let xml = match complete_body(request_id, payload, body).await {
         Ok(xml) => xml,
         Err(refused) => return refused,
     };
@@ -194,9 +232,10 @@ where
     }
 }
 
-/// The body, read whole and held to the request's signature (module doc, *The body is the
-/// request*). `Err` carries the response the request answers.
-async fn signed_body(
+/// The body, read whole and held to the request's signature where its payload mode puts it
+/// under one (module doc, *The body is the request*). `Err` carries the response the request
+/// answers.
+async fn complete_body(
     request_id: RequestId,
     payload: sigv4::PayloadHash,
     body: RequestBody,
@@ -223,11 +262,10 @@ async fn signed_body(
             }
             Ok(xml)
         }
-        sigv4::PayloadHash::Streaming(_) => Err(unauthenticated(
-            request_id,
-            "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
-        )),
-        sigv4::PayloadHash::Unsigned => Err(unauthenticated(request_id, "UNSIGNED-PAYLOAD")),
+        sigv4::PayloadHash::Streaming(_) => Err(unsigned_trailer_stream(request_id)),
+        // The client left the part list outside the signature; it is served as sent, under the
+        // same cap and idle timeout (module doc, *What an unsigned part list costs*).
+        sigv4::PayloadHash::Unsigned => read_capped(request_id, body).await,
     }
 }
 
@@ -263,17 +301,15 @@ fn pieces(framed: Vec<u8>) -> impl Stream<Item = Result<Bytes, BoxError>> + Send
     )
 }
 
-/// The refusal of a Complete body nothing authenticates, sent as `mode`: `400 InvalidRequest`,
+/// The refusal of a Complete sent as `STREAMING-UNSIGNED-PAYLOAD-TRAILER`: `400 InvalidRequest`,
 /// before the body is read (module doc).
-fn unauthenticated(request_id: RequestId, mode: &str) -> Response {
+fn unsigned_trailer_stream(request_id: RequestId) -> Response {
     error_response(
         request_id,
         StatusCode::BAD_REQUEST,
         "InvalidRequest",
-        &format!(
-            "CompleteMultipartUpload's body names the parts it publishes, so it must be signed: \
-             send it with a signed payload digest or as signed aws-chunked, not {mode}"
-        ),
+        "CompleteMultipartUpload is not served as STREAMING-UNSIGNED-PAYLOAD-TRAILER: send its \
+         body with a signed payload digest, as signed aws-chunked, or as UNSIGNED-PAYLOAD",
     )
 }
 
@@ -536,7 +572,7 @@ mod tests {
         }
         assert!(framed.len() > 5 * DECODE_PIECE_BYTES);
         let request_id = crate::request_id::RequestIds::new().mint();
-        let decoded = signed_body(
+        let decoded = complete_body(
             request_id,
             sigv4::PayloadHash::Streaming(ctx),
             RequestBody::of(Body::from(framed)),
