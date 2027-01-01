@@ -242,6 +242,7 @@ async fn emits_gc_actions_on_the_durability_seam() {
         fleet: &fleet,
         grace_window_millis: 10,
         expired_pending: ExpiredPendingPolicy::Reclaim,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     // Wire the backend-agnostic durability seam (ADR-0012) and run GC under it.

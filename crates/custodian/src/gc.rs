@@ -147,8 +147,8 @@ use wyrd_core::metadata::{
 };
 use wyrd_core::multipart::{
     decode_owned_entry, decode_part_record, parse_mpu_key, parse_part_key, parse_sidx_key,
-    part_range, retire_key, sidx_range, PartRecord, RetireMode, MAX_BATCH_OPS, MAX_PART_CHUNKS,
-    MPU_PREFIX, RETIRE_BYTES_PREFIX, U_REF,
+    part_range, retire_key, sidx_range, Budget, PartRecord, RetireMode, MAX_BATCH_OPS,
+    MAX_PART_CHUNKS, MPU_PREFIX, RETIRE_BYTES_PREFIX, U_REF,
 };
 use wyrd_traits::{
     BoxError, ChunkId, ChunkStore, CommitOutcome, CommitUnknownResult, DServerId, FragmentId,
@@ -401,10 +401,11 @@ pub(crate) const ORPHAN_CURSOR_KEY: &[u8] = b"gc:orphan-cursor";
 /// so one page of committed parts holds at most 512 × 158 = 80,896 — within [`U_REF`] (85,952),
 /// one admitted session's worst-case staged footprint (`0016:1469`), the unit the per-pass
 /// reference budget `W_ref` already charges every session. Reading one page therefore never holds
-/// more references than that budget allows a single session, and its raw bytes come to at most
-/// 512 × [`metadata::MAX_VALUE_BYTES`] = 51.2 MB. A session at `MAX_PARTS_PER_SESSION` (10,000
-/// parts) is read in 20 pages; its owned range, at most `MAX_INFLIGHT_PARTS × MAX_PART_CHUNKS` =
-/// 2,528 entries, in 5.
+/// more references than that budget allows a single session, and its raw bytes are held to the
+/// seam's page budget (`wyrd_traits::SCAN_PAGE_BYTES`, 4 MiB), which cuts a page of large values
+/// short of 512 rows. A session at `MAX_PARTS_PER_SESSION` (10,000 parts) is read in 20 pages or
+/// more; its owned range, at most `MAX_INFLIGHT_PARTS × MAX_PART_CHUNKS` = 2,528 entries, in 5 or
+/// more.
 const STAGED_PAGE: usize = 512;
 
 // The derivation above, held at compile time: a retuned page or part cap that breaks it fails the
@@ -440,6 +441,12 @@ pub struct GcContext<'a> {
     /// Whether input (1) — expired pending-lease garbage — may be reclaimed this
     /// pass. See [`ExpiredPendingPolicy`] for why a deployed caller must defer it.
     pub expired_pending: ExpiredPendingPolicy,
+    /// The multipart budget profile this custodian is sized for — compared, whole, with the
+    /// stored `mpuctl` profile before a pass builds its staged reference set
+    /// ([`staged_profile_refusal`], `0016:348`, X99). The same profile the reaper is handed
+    /// ([`crate::reaper::ReaperPolicy::profile`]); [`Budget::shipped`] until a deployment can
+    /// configure another.
+    pub profile: Budget,
 }
 
 /// Policy for GC input (1): the bytes a crashed write fan-out left under an expired
@@ -523,15 +530,26 @@ pub async fn mark_orphaned(
 /// the mark's new value is one this pass never read. So does a pass that lost a lease's
 /// revocation ([`revoke_expired_leases`]), and one whose sweep of a fragment-less mark lost its
 /// precondition to a mark a fresh read then found still present. So does one that left a vacated
-/// position's mark to a later pass, or held a fragment for one. A mark nobody can read is not such
+/// position's mark to a later pass, or held a fragment for one. So does one that held a mark whose
+/// reclamation is due only because the orphan-identity gate is closed (`sweep.gate_held`,
+/// `Sweep::gate_hold`, `crate::orphan_identity`): the mark waits on the cleanup and its grace,
+/// and a later pass judges it. A mark nobody can read is not such
 /// a wait, with or without a settlement record beside it: it is named, and the answer is what it
 /// would be without it. `Satisfied` is therefore "this pass read the ledger to its end, lost no
 /// intent, no revocation and no sweep to a mark still there, left no vacated position's mark it or
-/// a later pass can settle, and reclaimed, swept and settled nothing".
+/// a later pass can settle, held no due mark behind the closed orphan-identity gate, and reclaimed,
+/// swept and settled nothing".
 ///
 /// A store fault ends the pass with its error, after the key deletes it had queued for
 /// fragments already deleted are committed, best effort ([`Cleanup::finish_after_fault`]).
 pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Reconciled> {
+    // The staged-set preflight, before every other read and every write of this pass: a stored
+    // `mpuctl` budget profile this custodian is not sized for refuses the pass whole
+    // ([`staged_profile_refusal`]). Nothing is revoked, reclaimed, swept or settled.
+    if let Some(detail) = staged_profile_refusal(ctx.meta, &ctx.profile).await? {
+        emit_profile_refused(&detail);
+        return Ok(Reconciled::Blocked);
+    }
     // The orphan-identity gate, read once, before anything else this pass reads: whether a mark
     // may be judged by its own event at all. Until a cleanup lap has proved that every mark names
     // the event that last unreferenced its fragment, and one grace window has passed since, a
@@ -1827,6 +1845,30 @@ pub(crate) fn staged_placement(
     }
 }
 
+/// **The staged-set preflight** (`0016:348`, decision 6; X99): why a pass that builds the
+/// [`StagedSet`] must refuse before it reads one staged record — or `None` when it may build it.
+///
+/// The staged reading holds up to `W_ref` chunk-refs in memory, and how many there are is set by
+/// the profile the gateways admitted sessions under, not by this process. So the stored `mpuctl`
+/// profile is compared, whole, with `local` — the profile this custodian is sized for — by the
+/// reaper's own comparison ([`crate::reaper::check_admission_profile`]), and worded by its own
+/// refusal, so the two checks cannot drift. A profile that differs, or a ledger that cannot be
+/// read, refuses: a rolling profile change is then a controlled refusal, never an out-of-memory
+/// fault found mid-pass. **No ledger passes**: absent reads as `{ count: 0 }`, a store that never
+/// admitted a session, so there is no profile to disagree with.
+///
+/// Both passes that gate a delete or a mark on the staged set call it first, before any staged
+/// read and before they write anything: [`reconcile`] answers [`Reconciled::Blocked`], and the
+/// post-restore pass names `mpuctl` in its report (`crate::restore::reconcile_after_restore`).
+/// Each reading's page stays bounded by [`STAGED_PAGE`] either way.
+pub(crate) async fn staged_profile_refusal(
+    meta: &dyn MetadataStore,
+    local: &Budget,
+) -> Result<Option<String>> {
+    let found = crate::reaper::check_admission_profile(meta, local).await?;
+    Ok(crate::reaper::refusal(&found, local))
+}
+
 /// Read the [`StagedSet`]: list the sessions under `mpu:`, then read each one's owned staging
 /// entries (`sidx:<id>:`) and **then** its committed parts (`part:<id>:`).
 ///
@@ -1884,12 +1926,6 @@ pub(crate) async fn staged_fragments_observing(
     meta: &dyn MetadataStore,
     mut observe: impl FnMut(StagedPartRead<'_>),
 ) -> Result<StagedSet> {
-    // deferred: #806 — the `mpuctl` budget-profile preflight (`0016:348`, X99 `0016:2628`): read
-    // the admission record and fail closed with an alarm, before this build, when its stored
-    // profile differs from the custodian's own, so a rolling profile change cannot grow this
-    // reading past the `W_ref` the custodian was sized for. Until then the reading's total size is
-    // bounded only by the profile the gateways admitted sessions under, which this pass does not
-    // check; each page of it stays bounded by `STAGED_PAGE`.
     let mut set = StagedSet::default();
     let mut after: Option<Vec<u8>> = None;
     loop {
@@ -2760,6 +2796,20 @@ fn emit_unresolvable_staged(record: &str, fault: &str) {
         record = %record,
         fault = %fault,
         "gc could not read a staged multipart record; its staged set is incomplete, so gc reclaims NOTHING and certifies NOTHING until this record is repaired — operator signal",
+    );
+}
+
+/// Emit the staged-set preflight's refusal on the durability-plane seam (ADR-0011 / ADR-0012): the
+/// stored `mpuctl` budget profile is not the one this custodian is sized for, or cannot be read, so
+/// the pass built no staged set and reclaimed nothing ([`staged_profile_refusal`]).
+fn emit_profile_refused(detail: &str) {
+    tracing::warn!(monotonic_counter.gc_profile_refusals = 1_u64);
+    tracing::warn!(
+        target: "wyrd.custodian.gc.audit",
+        action = "gc-profile-mismatch",
+        record = "mpuctl",
+        detail = %detail,
+        "gc refused before acting: the mpuctl budget profile is not the one this custodian is sized for, or cannot be established, so it built no staged reference set and reclaims NOTHING until the profiles agree — NEEDS-HUMAN operator signal",
     );
 }
 

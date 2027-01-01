@@ -658,7 +658,23 @@ pub(super) fn restore_verdict(report: &RestoreReport) -> RestoreVerdict {
             report.misplaced.len()
         ));
     }
-    if !report.unresolvable.is_empty() {
+    if let Some(refusal) = &report.profile_refusal {
+        lines.push(format!(
+            // Its own paragraph, never the unreadable-record one below: a mismatched `mpuctl` is
+            // not damaged, and "repair or remove the record" would lose the admission count and
+            // make the next run read the store as fresh.
+            "wyrd custodian: NEEDS-HUMAN — the pass REFUSED before it read or wrote anything \
+             else: {refusal}. The admission ledger (`mpuctl`) stores the multipart budget profile \
+             the store's uploads were admitted under, and this custodian is sized for another, \
+             or cannot read it, so it built no staged reference set: NOTHING was marked ({} \
+             stranded fragment(s) marked, above), NO upload session was fenced and no restore-fence generation was recorded. Do NOT \
+             remove or rewrite `mpuctl`. Run this pass from a custodian configured with the \
+             stored profile (or restore the ledger if it will not decode), then re-run it; \
+             until then this run is NOT a clean bill. The audit log carries it too \
+             (`action=restore-profile-mismatch`).",
+            report.stranded_marked,
+        ));
+    } else if !report.unresolvable.is_empty() {
         lines.push(format!(
             // NAMED HERE, not deferred to a log. The operator's next move is repairing these
             // records, and a CLI-only operator — the one running this command off a runbook,

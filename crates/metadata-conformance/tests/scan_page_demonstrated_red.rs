@@ -59,8 +59,8 @@ use bytes::Bytes;
 use pollster::block_on;
 use wyrd_metadata_conformance as conformance;
 use wyrd_traits::{
-    page_cursor, page_limit, page_start, BoxError, CommitOutcome, MetadataStore, PageStart, Result,
-    ScanCapExceeded, ScanPage, WriteBatch, SCAN_CAP,
+    page_cursor, page_limit, page_of, page_start, BoxError, CommitOutcome, MetadataStore,
+    PageStart, Result, ScanCapExceeded, ScanPage, WriteBatch, SCAN_CAP,
 };
 
 // ---- The correct core every store below shares -----------------------------
@@ -270,11 +270,73 @@ impl MetadataStore for FaithfulPagedStore {
         let Some(lower) = faithful_lower_bound(prefix, after) else {
             return Ok((Vec::new(), None));
         };
+        // Both bounds and the cursor are the seam's: `limit` rows, the byte budget
+        // (clause 7), and `next` from why the page ended.
+        Ok(page_of(self.truth.range_from(lower, prefix), limit))
+    }
+}
+
+// ---- The byte bound (#674, contract clause 7) --------------------------------
+//
+// The faithful store as it was before the clause: a page bounded in ROWS alone, with
+// the cursor derived from the row count. Every #634 clause passes against it (it was
+// this file's faithful store until #674), and a page of values at the ceiling is as
+// large as its `limit` makes it — the exposure the byte bound closes.
+
+#[derive(Default)]
+struct RowBoundedStore {
+    truth: Truth,
+}
+
+#[async_trait]
+impl MetadataStore for RowBoundedStore {
+    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        Ok(self.truth.get(key))
+    }
+
+    async fn get_many(&self, keys: &[&[u8]]) -> Result<Vec<Option<Bytes>>> {
+        wyrd_testkit::test_double_get_many(self, keys).await
+    }
+
+    async fn scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Bytes)>> {
+        self.truth.scan(prefix)
+    }
+
+    async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
+        Ok(self.truth.commit(&batch))
+    }
+
+    async fn scan_page(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<ScanPage> {
+        let limit = page_limit(limit, self.truth.scan_cap, prefix)?;
+        let Some(lower) = faithful_lower_bound(prefix, after) else {
+            return Ok((Vec::new(), None));
+        };
         let mut items = self.truth.range_from(lower, prefix);
         items.truncate(limit);
         let next = page_cursor(&items, limit);
         Ok((items, next))
     }
+}
+
+#[test]
+#[should_panic(expected = "past the byte budget")]
+fn a_row_bounded_store_fails_the_byte_bound_clause() {
+    block_on(conformance::contract_scan_page_bounds_a_page_in_bytes(
+        &RowBoundedStore::default(),
+    ));
+}
+
+#[test]
+fn a_row_bounded_store_passes_the_row_bound_clause() {
+    // The vacuity guard: the defect is invisible to the clause that bounds a page in rows.
+    block_on(conformance::contract_scan_page_limit_bounds_the_page(
+        &RowBoundedStore::default(),
+    ));
 }
 
 #[test]
@@ -289,6 +351,8 @@ fn a_faithful_paged_store_passes_every_new_clause() {
         conformance::contract_scan_page_no_skip_for_stable_keys(&FaithfulPagedStore::default())
             .await;
         conformance::contract_scan_page_limit_bounds_the_page(&FaithfulPagedStore::default()).await;
+        conformance::contract_scan_page_bounds_a_page_in_bytes(&FaithfulPagedStore::default())
+            .await;
         // And the cap-scoped clauses against a second, non-redb implementation: a
         // population its own `scan` refuses whole, walked to completion; and a store
         // whose effective cap is zero, which refuses every page.

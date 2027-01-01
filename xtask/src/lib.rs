@@ -20,6 +20,7 @@ pub mod dist;
 pub mod fdb_doctor;
 pub mod metadata_faults;
 pub mod nemesis;
+pub mod release_tag;
 pub mod repo_guard;
 
 /// Opt the `tikv` feature's type-check into `cargo xtask ci`. Set only by the privileged

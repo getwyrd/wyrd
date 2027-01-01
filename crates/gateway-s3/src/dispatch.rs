@@ -17,7 +17,8 @@ use crate::listing::list_objects;
 use crate::multipart::{multipart_response, MultipartTarget};
 use crate::multipart_body::{RequestBody, RequestBodyError};
 use crate::object::{
-    declared_content_type, empty_response, put_object_response, serve_get, serve_head,
+    declared_content_type, empty_response, get_object_tagging, put_object_response, serve_get,
+    serve_head,
 };
 use crate::request_id::RequestId;
 use crate::routing::{
@@ -473,6 +474,7 @@ where
 /// PUT arm gives it. An ill-formed form keeps its `400` whatever the deployment declares; only a
 /// well-formed multipart request reaches [`multipart_response`], which holds the reaper gate and
 /// reads and checks the body before any seam call. No other answer here reads the body.
+/// GetObjectTagging (#1284) refuses the same alias, as the object GET it stands beside does.
 async fn query_route_response<G>(
     state: &AppState<G>,
     request_id: RequestId,
@@ -481,7 +483,7 @@ async fn query_route_response<G>(
     route: QueryRoute,
 ) -> Response
 where
-    G: ContainerGateway + MultipartGateway,
+    G: ObjectGateway + ContainerGateway + MultipartGateway,
 {
     let bucket = target.bucket();
     match route {
@@ -498,7 +500,9 @@ where
             "the `partNumber` S3 subresource selects one part of an object, and GetObject / \
              HeadObject by part number are not implemented",
         ),
-        QueryRoute::IllFormed(_) | QueryRoute::Multipart(_) if bucket.contains('/') => {
+        QueryRoute::IllFormed(_) | QueryRoute::Multipart(_) | QueryRoute::ObjectTagging
+            if bucket.contains('/') =>
+        {
             invalid_bucket_name(request_id)
         }
         QueryRoute::IllFormed(why) => {
@@ -509,6 +513,19 @@ where
         }
         // `classify_query` answers `Location` for `GET /{bucket}` only: the target is a bucket.
         QueryRoute::Location => get_bucket_location(state, request_id, bucket).await,
+        // And `ObjectTagging` for `GET /{bucket}/{key}` only: the target is an object. On a
+        // bucket it names no operation served, and is refused as the denylist refuses it.
+        QueryRoute::ObjectTagging => match target {
+            MultipartTarget::Object { bucket, key } => {
+                get_object_tagging(state, request_id, &format!("{bucket}/{key}")).await
+            }
+            MultipartTarget::Bucket { .. } => error_response(
+                request_id,
+                StatusCode::NOT_IMPLEMENTED,
+                "NotImplemented",
+                &unsupported_query_message("tagging"),
+            ),
+        },
     }
 }
 
@@ -527,7 +544,10 @@ fn service_route_refusal(request_id: RequestId, route: QueryRoute) -> Response {
         QueryRoute::IllFormed(why) => {
             error_response(request_id, StatusCode::BAD_REQUEST, "InvalidArgument", &why)
         }
-        QueryRoute::PartRead | QueryRoute::Multipart(_) | QueryRoute::Location => error_response(
+        QueryRoute::PartRead
+        | QueryRoute::Multipart(_)
+        | QueryRoute::Location
+        | QueryRoute::ObjectTagging => error_response(
             request_id,
             StatusCode::BAD_REQUEST,
             "InvalidArgument",

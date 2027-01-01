@@ -32,7 +32,7 @@ use wyrd_core::metadata::{
 use wyrd_core::multipart::{mpu_key, part_key, PartNumber, UploadId};
 use wyrd_custodian::{reconcile_after_restore, ExpiredPendingPolicy, GcContext, RestoreReport};
 use wyrd_traits::{
-    page_cursor, page_limit, page_start, BoxError, ChunkId, ChunkStore, CommitOutcome, DServerId,
+    page_limit, page_of, page_start, BoxError, ChunkId, ChunkStore, CommitOutcome, DServerId,
     FragmentId, Health, MetadataStore, PageStart, Result, ScanCapExceeded, ScanPage, WriteBatch,
     SCAN_CAP,
 };
@@ -53,7 +53,7 @@ const RS_2_1: EcScheme = EcScheme::ReedSolomon { k: 2, m: 1 };
 
 /// An in-memory `MetadataStore` over an ordered map. `scan` refuses a result past the seam's cap
 /// and `scan_page` clamps a page to it through the seam's own `page_limit` / `page_start` /
-/// `page_cursor`, as every backend does.
+/// `page_of`, as every backend does.
 #[derive(Default)]
 struct Meta {
     kv: Mutex<BTreeMap<Vec<u8>, Bytes>>,
@@ -127,16 +127,16 @@ impl MetadataStore for Meta {
             PageStart::Prefix => Bound::Included(prefix),
             PageStart::PastPrefix => return Ok((Vec::new(), None)),
         };
-        let items: Vec<(Vec<u8>, Bytes)> = self
-            .kv
-            .lock()
-            .unwrap()
-            .range::<[u8], _>((lower, Bound::Unbounded))
-            .take_while(|(key, _)| key.starts_with(prefix))
-            .take(limit)
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        let next = page_cursor(&items, limit);
+        // Row bound, byte budget and cursor are the seam's (`page_of`).
+        let (items, next) = page_of(
+            self.kv
+                .lock()
+                .unwrap()
+                .range::<[u8], _>((lower, Bound::Unbounded))
+                .take_while(|(key, _)| key.starts_with(prefix))
+                .map(|(key, value)| (key.clone(), value.clone())),
+            limit,
+        );
         Ok((items, next))
     }
 
@@ -212,6 +212,7 @@ async fn restore_pass(meta: &Meta, d: &[Disk; 4]) -> RestoreReport {
         fleet: &fleet,
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Defer,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
     reconcile_after_restore(&ctx, NOW)
         .await
