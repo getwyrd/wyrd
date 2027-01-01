@@ -17,10 +17,18 @@
 //!   a human-only sign-off item (INTEGRATION §4), for a few dozen lines of well-known,
 //!   independently-checkable arithmetic.
 //!
-//! `x-amz-checksum-crc64nvme` is out of scope for this slice (brief #505): a `-TRAILER`
-//! declaration naming it is refused up front by [`ChecksumAlgorithm::from_trailer_name`]
-//! returning `None`, before any body is read — the same "refuse, never half-accept" rule
-//! as an unrecognised streaming sentinel.
+//! # CRC-64/NVME (issue #1458)
+//! `x-amz-checksum-crc64nvme` is what stock aws-cli v2 declares on its high-level transfers
+//! (`aws s3 cp` / `sync` / `mv`), so it is verified like the others. It is kept **in-tree**
+//! for the same reason plain CRC-32 is: the only crate in `Cargo.lock` that computes it,
+//! `crc-fast`, is there through the AWS SDK (the validator and the test clients), is not a
+//! dependency of this crate or of the server, and carries SIMD `unsafe`; the arithmetic is
+//! one 256-entry table built at compile time ([`CRC64_NVME_TABLE`]) and the same XOR loop,
+//! checked against the catalogue's check value.
+//!
+//! Any other `-TRAILER` declaration is refused up front by
+//! [`ChecksumAlgorithm::from_trailer_name`] returning `None`, before any body is read — the
+//! same "refuse, never half-accept" rule as an unrecognised streaming sentinel.
 
 use crate::crypto;
 
@@ -32,24 +40,32 @@ pub enum ChecksumAlgorithm {
     Crc32,
     /// CRC-32C (Castagnoli).
     Crc32c,
+    /// CRC-64/NVME — the stock aws-cli v2 default on `aws s3 cp` / `sync` / `mv` (#1458).
+    Crc64Nvme,
     /// SHA-256.
     Sha256,
 }
 
 impl ChecksumAlgorithm {
     /// Recognise a declared `x-amz-trailer` value as one of the algorithms this gateway
-    /// can verify, case-insensitively. `None` for anything else — including
-    /// `x-amz-checksum-crc64nvme` (out of scope) and any non-checksum trailer name — so
-    /// the caller refuses rather than half-accepts a trailer it cannot validate.
+    /// can verify, case-insensitively. `None` for anything else — a checksum it does not
+    /// compute (`x-amz-checksum-sha1`) or any non-checksum trailer name — so the caller
+    /// refuses rather than half-accepts a trailer it cannot validate.
     pub fn from_trailer_name(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
             "x-amz-checksum-crc32" => Some(ChecksumAlgorithm::Crc32),
             "x-amz-checksum-crc32c" => Some(ChecksumAlgorithm::Crc32c),
+            "x-amz-checksum-crc64nvme" => Some(ChecksumAlgorithm::Crc64Nvme),
             "x-amz-checksum-sha256" => Some(ChecksumAlgorithm::Sha256),
             _ => None,
         }
     }
 }
+
+/// The trailer names [`ChecksumAlgorithm::from_trailer_name`] accepts, for the refusal a
+/// client reads when it declares any other.
+pub const SUPPORTED_TRAILER_NAMES: &str =
+    "x-amz-checksum-crc32, x-amz-checksum-crc32c, x-amz-checksum-crc64nvme, x-amz-checksum-sha256";
 
 /// An incremental checksum over the DECODED (de-framed) object bytes as they stream past —
 /// so the declared trailer value is checked against what was **actually** written, never
@@ -58,6 +74,7 @@ impl ChecksumAlgorithm {
 pub enum RunningChecksum {
     Crc32(u32),
     Crc32c(u32),
+    Crc64Nvme(u64),
     Sha256(crypto::Sha256),
 }
 
@@ -67,6 +84,7 @@ impl RunningChecksum {
         match algorithm {
             ChecksumAlgorithm::Crc32 => RunningChecksum::Crc32(0),
             ChecksumAlgorithm::Crc32c => RunningChecksum::Crc32c(0),
+            ChecksumAlgorithm::Crc64Nvme => RunningChecksum::Crc64Nvme(0),
             ChecksumAlgorithm::Sha256 => RunningChecksum::Sha256(crypto::Sha256::new()),
         }
     }
@@ -76,16 +94,19 @@ impl RunningChecksum {
         match self {
             RunningChecksum::Crc32(crc) => *crc = crc32_ieee_append(*crc, data),
             RunningChecksum::Crc32c(crc) => *crc = crc32c::crc32c_append(*crc, data),
+            RunningChecksum::Crc64Nvme(crc) => *crc = crc64_nvme_append(*crc, data),
             RunningChecksum::Sha256(hasher) => hasher.update(data),
         }
     }
 
     /// The final checksum, as the raw bytes AWS's `x-amz-checksum-*` trailer base64-encodes
-    /// (a big-endian 4-byte CRC for `crc32`/`crc32c`, the 32-byte digest for `sha256`).
+    /// (a big-endian 4-byte CRC for `crc32`/`crc32c`, a big-endian 8-byte CRC for
+    /// `crc64nvme`, the 32-byte digest for `sha256`).
     pub fn finalize(self) -> Vec<u8> {
         match self {
             RunningChecksum::Crc32(crc) => crc.to_be_bytes().to_vec(),
             RunningChecksum::Crc32c(crc) => crc.to_be_bytes().to_vec(),
+            RunningChecksum::Crc64Nvme(crc) => crc.to_be_bytes().to_vec(),
             RunningChecksum::Sha256(hasher) => hasher.finalize().to_vec(),
         }
     }
@@ -137,6 +158,45 @@ fn crc32_ieee_append(crc: u32, data: &[u8]) -> u32 {
     let mut crc = !crc;
     for &byte in data {
         crc = CRC32_IEEE_TABLE[((crc ^ byte as u32) & 0xff) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+/// The CRC-64/NVME polynomial `0xad93d23594c93659`, bit-reflected (the algorithm is
+/// reflected in and out, so the table and the loop work on the reflected form).
+const CRC64_NVME_POLY_REFLECTED: u64 = 0x9a6c_9329_ac4b_c9b5;
+
+/// The CRC-64/NVME lookup table, built at compile time from the polynomial (256 entries of
+/// eight shift-and-XOR steps each), so no literal table can carry a typo. Reproduces the
+/// catalogue check value for `"123456789"` (`0xae8b14860a799888`, pinned in
+/// `tests::crc64_nvme_check_value`).
+const CRC64_NVME_TABLE: [u64; 256] = {
+    let mut table = [0u64; 256];
+    let mut index = 0;
+    while index < 256 {
+        let mut crc = index as u64;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ CRC64_NVME_POLY_REFLECTED
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        table[index] = crc;
+        index += 1;
+    }
+    table
+};
+
+/// CRC-64/NVME (init and xorout all-ones, reflected) of `data`, chained from a previous
+/// `crc` (`0` for a fresh start) — the 64-bit counterpart of [`crc32_ieee_append`], kept
+/// in-tree (see module docs).
+fn crc64_nvme_append(crc: u64, data: &[u8]) -> u64 {
+    let mut crc = !crc;
+    for &byte in data {
+        crc = CRC64_NVME_TABLE[((crc ^ byte as u64) & 0xff) as usize] ^ (crc >> 8);
     }
     !crc
 }
@@ -260,6 +320,70 @@ mod tests {
             let a = crc32_ieee_append(0, &data[..split]);
             let b = crc32_ieee_append(a, &data[split..]);
             assert_eq!(b, whole, "split at {split}");
+        }
+    }
+
+    /// The CRC-64/NVME check value for the canonical `"123456789"` vector, from the CRC
+    /// catalogue (poly `0xad93d23594c93659`, init and xorout all-ones, reflected).
+    #[test]
+    fn crc64_nvme_check_value() {
+        assert_eq!(crc64_nvme_append(0, b"123456789"), 0xae8b_1486_0a79_9888);
+        assert_eq!(crc64_nvme_append(0, b""), 0);
+    }
+
+    /// Captured from `aws s3 cp` of aws-cli 2.44.8 (awscrt 0.38.1) against a recording
+    /// socket: each body and the `x-amz-checksum-crc64nvme` trailer value sent for it. The
+    /// third body is 70,000 bytes of `w`.
+    const CRC64_NVME_CLIENT_VECTORS: &[(&[u8], &str)] = &[
+        (b"123456789", "rosUhgp5mIg="),
+        (b"hello world\n", "D3gOhIHSoh8="),
+        (&[b'w'; 70_000], "HUT3TG6wnIo="),
+    ];
+
+    /// Values a real client computes: `x-amz-checksum-crc64nvme` as stock aws-cli 2.44.8
+    /// (the AWS CRT) sent it for these bodies, base64 of the big-endian CRC.
+    #[test]
+    fn crc64_nvme_matches_values_a_real_client_sent() {
+        for (body, sent) in CRC64_NVME_CLIENT_VECTORS {
+            let mut running = RunningChecksum::new(ChecksumAlgorithm::Crc64Nvme);
+            running.update(body);
+            assert_eq!(
+                base64_encode(&running.finalize()),
+                *sent,
+                "a body of {} bytes",
+                body.len()
+            );
+        }
+    }
+
+    /// The running accumulator agrees with a one-shot call at arbitrary split points, as
+    /// [`crc32_running_matches_split_points`] shows for CRC-32.
+    #[test]
+    fn crc64_nvme_running_matches_split_points() {
+        let data: Vec<u8> = (0..500u32).map(|i| (i * 7 + 3) as u8).collect();
+        let whole = crc64_nvme_append(0, &data);
+        for split in [0usize, 1, 63, 250, 499, 500] {
+            let a = crc64_nvme_append(0, &data[..split]);
+            let b = crc64_nvme_append(a, &data[split..]);
+            assert_eq!(b, whole, "split at {split}");
+        }
+    }
+
+    #[test]
+    fn crc64nvme_is_a_recognised_trailer_name() {
+        assert_eq!(
+            ChecksumAlgorithm::from_trailer_name("X-Amz-Checksum-CRC64NVME"),
+            Some(ChecksumAlgorithm::Crc64Nvme)
+        );
+        assert_eq!(
+            ChecksumAlgorithm::from_trailer_name("x-amz-checksum-sha1"),
+            None
+        );
+        for name in SUPPORTED_TRAILER_NAMES.split(", ") {
+            assert!(
+                ChecksumAlgorithm::from_trailer_name(name).is_some(),
+                "{name}"
+            );
         }
     }
 

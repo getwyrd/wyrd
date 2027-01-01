@@ -18,8 +18,10 @@
 //!   `signed_trailer_put_...` (valid) / `a_forged_trailer_signature_is_refused...` (invalid);
 //! * a tampered declared checksum is refused and the object is never published —
 //!   `a_tampered_trailer_checksum_...`;
-//! * an unrecognised checksum algorithm (`x-amz-checksum-crc64nvme`, out of scope) is
-//!   refused before admission — `an_unrecognised_checksum_algorithm_...`;
+//! * an unrecognised checksum algorithm (`x-amz-checksum-sha1`) is refused before
+//!   admission — `an_unrecognised_checksum_algorithm_...`;
+//! * the `x-amz-checksum-crc64nvme` trailer stock aws-cli v2 declares (#1458) is verified on
+//!   PutObject and UploadPart, in both framings, match and mismatch — `crc64nvme_...`;
 //! * a malformed trailer section — bad base64, an undeclared trailer name, garbage after
 //!   the trailer block — is refused as a 400, never a silent accept; and
 //! * a declared `x-amz-decoded-content-length` mismatch is refused.
@@ -86,6 +88,8 @@ type Backend = Gateway<RedbMetadataStore, FsChunkStore, MemCoordination>;
 enum Algo {
     Crc32,
     Crc32c,
+    /// What stock aws-cli v2 declares on `aws s3 cp` / `sync` / `mv` (#1458).
+    Crc64Nvme,
     Sha256,
 }
 
@@ -106,10 +110,13 @@ fn build_gateway(dir: &std::path::Path) -> Arc<Backend> {
 async fn start_gateway() -> (SocketAddr, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("temp dir");
     let gateway = build_gateway(dir.path());
-    let config = S3Config::new(vec![Credentials {
+    let mut config = S3Config::new(vec![Credentials {
         access_key_id: ACCESS_KEY.to_string(),
         secret_access_key: SECRET_KEY.to_string(),
     }]);
+    // The UploadPart cases (#1458) need the multipart verbs, which answer `503` in a
+    // deployment that does not declare the reaper (#668).
+    config.multipart_reaper_deployed = true;
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let server = S3Gateway::new(Arc::clone(&gateway), config);
@@ -136,13 +143,24 @@ async fn start_gateway() -> (SocketAddr, tempfile::TempDir) {
 }
 
 fn signed_headers(method: &str, path: &str, host: &str, body: &[u8]) -> Vec<(String, String)> {
+    signed_query_headers(method, path, "", host, body)
+}
+
+/// [`signed_headers`] for a request with a query string (the multipart verbs).
+fn signed_query_headers(
+    method: &str,
+    path: &str,
+    query: &str,
+    host: &str,
+    body: &[u8],
+) -> Vec<(String, String)> {
     let creds = Credentials {
         access_key_id: ACCESS_KEY.to_string(),
         secret_access_key: SECRET_KEY.to_string(),
     };
     let amz_date = format_amz_date(SystemTime::now());
     let signed = sign(
-        method, path, "", host, &amz_date, body, &creds, REGION, "s3",
+        method, path, query, host, &amz_date, body, &creds, REGION, "s3",
     );
     vec![
         ("authorization".to_string(), signed.authorization),
@@ -232,6 +250,7 @@ fn trailer_name(algorithm: Algo) -> &'static str {
     match algorithm {
         Algo::Crc32 => "x-amz-checksum-crc32",
         Algo::Crc32c => "x-amz-checksum-crc32c",
+        Algo::Crc64Nvme => "x-amz-checksum-crc64nvme",
         Algo::Sha256 => "x-amz-checksum-sha256",
     }
 }
@@ -269,6 +288,21 @@ fn crc32_reflected(poly: u32, data: &[u8]) -> u32 {
     !crc
 }
 
+/// CRC-64/NVME (reflected poly `0x9A6C9329AC4BC9B5`, init and xorout all-ones), bit-by-bit:
+/// a different implementation shape than the gateway's table-driven one, anchored to the
+/// catalogue check value in `crc_reference_check_values`.
+fn crc64_nvme(data: &[u8]) -> u64 {
+    let mut crc = u64::MAX;
+    for &byte in data {
+        crc ^= u64::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x9A6C_9329_AC4B_C9B5 & mask);
+        }
+    }
+    !crc
+}
+
 /// The base64-encoded `x-amz-checksum-<algo>` trailer value for `data` under `algorithm`.
 /// Each checksum is computed by a test-local, independent implementation (`crc32_ieee` /
 /// `crc32c` bit-by-bit, `wyrd_gateway_s3::crypto::sha256`) — distinct from the gateway's own
@@ -278,6 +312,7 @@ fn checksum_trailer_value(algorithm: Algo, data: &[u8]) -> String {
     let raw: Vec<u8> = match algorithm {
         Algo::Crc32 => crc32_ieee(data).to_be_bytes().to_vec(),
         Algo::Crc32c => crc32c(data).to_be_bytes().to_vec(),
+        Algo::Crc64Nvme => crc64_nvme(data).to_be_bytes().to_vec(),
         Algo::Sha256 => sha256(data).to_vec(),
     };
     base64_encode(&raw)
@@ -297,6 +332,11 @@ fn crc_reference_check_values() {
         crc32c(b"123456789"),
         0xE306_9283,
         "CRC-32C/Castagnoli check value"
+    );
+    assert_eq!(
+        crc64_nvme(b"123456789"),
+        0xAE8B_1486_0A79_9888,
+        "CRC-64/NVME check value"
     );
 }
 
@@ -381,13 +421,34 @@ fn streaming_seed(
     algorithm: Algo,
     decoded_content_length: u64,
 ) -> (Vec<(String, String)>, SeedCtx) {
+    streaming_seed_query(
+        sentinel,
+        signed,
+        path,
+        "",
+        host,
+        algorithm,
+        decoded_content_length,
+    )
+}
+
+/// [`streaming_seed`] for a PUT with a query string (UploadPart).
+fn streaming_seed_query(
+    sentinel: &str,
+    signed: bool,
+    path: &str,
+    query: &str,
+    host: &str,
+    algorithm: Algo,
+    decoded_content_length: u64,
+) -> (Vec<(String, String)>, SeedCtx) {
     let creds = Credentials {
         access_key_id: ACCESS_KEY.to_string(),
         secret_access_key: SECRET_KEY.to_string(),
     };
     let amz_date = format_amz_date(SystemTime::now());
     let seed = sign_with_payload_hash(
-        "PUT", path, "", host, &amz_date, sentinel, &creds, REGION, "s3",
+        "PUT", path, query, host, &amz_date, sentinel, &creds, REGION, "s3",
     );
     let seed_signature = seed
         .authorization
@@ -648,11 +709,12 @@ async fn a_tampered_trailer_checksum_is_refused_and_stores_nothing() {
     assert_eq!(status, 404, "a refused PUT must store nothing");
 }
 
-/// Fail-closed edge (brief #505 scope: `x-amz-checksum-crc64nvme` is out of scope): an
-/// unrecognised checksum algorithm is refused BEFORE ADMISSION (before any body is read),
+/// Fail-closed edge (brief #505; `x-amz-checksum-sha1` is a checksum the gateway does not
+/// compute, as `crc64nvme` was until #1458): an unrecognised checksum algorithm is refused BEFORE ADMISSION (before any body is read),
 /// never half-accepted. Distinguishes genuinely from the pre-fix blanket refusal by the
 /// error MESSAGE, since both are 403 `AuthorizationHeaderMalformed` — pre-fix the message
-/// names the sentinel, never `crc64nvme` (the trailer header is never even parsed).
+/// names the sentinel, never `sha1` (the trailer header is never even parsed). The refusal
+/// also names the supported set, `crc64nvme` included.
 #[tokio::test]
 async fn an_unrecognised_checksum_algorithm_is_refused_before_admission() {
     let (addr, _dir) = start_gateway().await;
@@ -681,17 +743,18 @@ async fn an_unrecognised_checksum_algorithm_is_refused_before_admission() {
         ("content-encoding".to_string(), "aws-chunked".to_string()),
         (
             "x-amz-trailer".to_string(),
-            "x-amz-checksum-crc64nvme".to_string(),
+            "x-amz-checksum-sha1".to_string(),
         ),
     ];
     // Refused before any body is read — an arbitrary (never-consumed) body still refuses.
     let (status, body) = send(addr, "PUT", path, &headers, b"0\r\n\r\n").await;
     assert_eq!(status, 403);
+    let text = String::from_utf8_lossy(&body);
     assert!(
-        String::from_utf8_lossy(&body).contains("crc64nvme"),
+        text.contains("`x-amz-checksum-sha1`") && text.contains("x-amz-checksum-crc64nvme"),
         "the refusal must name the unrecognised algorithm (proves the NEW trailer-parsing \
          path ran, not the pre-#505 blanket sentinel refusal): {}",
-        String::from_utf8_lossy(&body)
+        text
     );
 }
 
@@ -872,4 +935,188 @@ async fn a_decoded_content_length_mismatch_is_refused() {
         String::from_utf8_lossy(&body).contains("<Code>InvalidRequest</Code>"),
         "the mismatch must be refused as a malformed body, not for its size"
     );
+}
+
+/// The two `-TRAILER` framings: `(sentinel, per-chunk signed)`.
+const TRAILER_FRAMINGS: [(&str, bool); 2] = [
+    ("STREAMING-UNSIGNED-PAYLOAD-TRAILER", false),
+    ("STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER", true),
+];
+
+/// #1458: a PutObject that declares the `x-amz-checksum-crc64nvme` trailer (stock aws-cli
+/// v2's default) is accepted in both framings and round-trips byte-identical. Before the
+/// fix each was refused `403 AuthorizationHeaderMalformed` before its body was read.
+#[tokio::test]
+async fn crc64nvme_trailer_put_is_accepted_in_both_framings() {
+    for (sentinel, signed) in TRAILER_FRAMINGS {
+        let (addr, _dir) = start_gateway().await;
+        let host = addr.to_string();
+        let path = "/wyrd-bucket/crc64nvme-object";
+        let object: Vec<u8> = (0..1000u32).map(|i| (i % 239) as u8).collect();
+
+        let (headers, ctx) = streaming_seed(
+            sentinel,
+            signed,
+            path,
+            &host,
+            Algo::Crc64Nvme,
+            object.len() as u64,
+        );
+        let value = checksum_trailer_value(Algo::Crc64Nvme, &object);
+        let framed = frame_trailer_body(
+            &ctx,
+            &[&object[..300], &object[300..]],
+            trailer_name(Algo::Crc64Nvme),
+            &value,
+        );
+        let (status, body) = send(addr, "PUT", path, &headers, &framed).await;
+        assert_eq!(
+            status,
+            200,
+            "{sentinel}: a crc64nvme trailer PUT must be accepted: {}",
+            String::from_utf8_lossy(&body)
+        );
+
+        let (status, body) = send(
+            addr,
+            "GET",
+            path,
+            &signed_headers("GET", path, &host, b""),
+            b"",
+        )
+        .await;
+        assert_eq!(status, 200, "{sentinel}: GET");
+        assert_eq!(body, object, "{sentinel}: must round-trip byte-identical");
+    }
+}
+
+/// #1458: the crc64nvme trailer is verified, not consumed and ignored. A declared value
+/// that is the checksum of other bytes is `400 BadDigest` in both framings (in the signed
+/// one the trailer signature is valid over the wrong value, so only the checksum comparison
+/// can refuse it), and nothing is stored.
+#[tokio::test]
+async fn crc64nvme_trailer_put_with_a_wrong_checksum_is_bad_digest_and_stores_nothing() {
+    for (sentinel, signed) in TRAILER_FRAMINGS {
+        let (addr, _dir) = start_gateway().await;
+        let host = addr.to_string();
+        let path = "/wyrd-bucket/crc64nvme-wrong";
+        let object = vec![b'n'; 800];
+
+        let (headers, ctx) = streaming_seed(
+            sentinel,
+            signed,
+            path,
+            &host,
+            Algo::Crc64Nvme,
+            object.len() as u64,
+        );
+        let wrong = checksum_trailer_value(Algo::Crc64Nvme, b"not the real object");
+        let framed = frame_trailer_body(&ctx, &[&object], trailer_name(Algo::Crc64Nvme), &wrong);
+        let (status, body) = send(addr, "PUT", path, &headers, &framed).await;
+        let text = String::from_utf8_lossy(&body);
+        assert_eq!(status, 400, "{sentinel}: {text}");
+        assert!(text.contains("BadDigest"), "{sentinel}: {text}");
+
+        let (status, _) = send(
+            addr,
+            "GET",
+            path,
+            &signed_headers("GET", path, &host, b""),
+            b"",
+        )
+        .await;
+        assert_eq!(status, 404, "{sentinel}: a refused PUT must store nothing");
+    }
+}
+
+/// Open a multipart upload on `path` and return its upload id.
+async fn create_upload(addr: SocketAddr, path: &str) -> String {
+    let host = addr.to_string();
+    let (status, body) = send(
+        addr,
+        "POST",
+        &format!("{path}?uploads"),
+        &signed_query_headers("POST", path, "uploads", &host, b""),
+        b"",
+    )
+    .await;
+    let text = String::from_utf8_lossy(&body).into_owned();
+    assert_eq!(status, 200, "CreateMultipartUpload: {text}");
+    let start = text.find("<UploadId>").expect("an <UploadId>") + "<UploadId>".len();
+    let end = text.find("</UploadId>").expect("a closed <UploadId>");
+    text[start..end].to_string()
+}
+
+/// ListParts of `upload_id` on `path`: the response body.
+async fn list_parts(addr: SocketAddr, path: &str, upload_id: &str) -> String {
+    let host = addr.to_string();
+    let query = format!("uploadId={upload_id}");
+    let (status, body) = send(
+        addr,
+        "GET",
+        &format!("{path}?{query}"),
+        &signed_query_headers("GET", path, &query, &host, b""),
+        b"",
+    )
+    .await;
+    let text = String::from_utf8_lossy(&body).into_owned();
+    assert_eq!(status, 200, "ListParts: {text}");
+    text
+}
+
+/// #1458: UploadPart takes the same path. A part that declares the crc64nvme trailer is
+/// accepted in both framings when the value is the part's own, and is `400 BadDigest` with
+/// no part recorded when it is not.
+#[tokio::test]
+async fn crc64nvme_trailer_upload_part_is_verified_in_both_framings() {
+    for (sentinel, signed) in TRAILER_FRAMINGS {
+        for right in [true, false] {
+            let (addr, _dir) = start_gateway().await;
+            let host = addr.to_string();
+            let path = "/wyrd-bucket/crc64nvme-multipart";
+            let upload_id = create_upload(addr, path).await;
+            let part: Vec<u8> = (0..900u32).map(|i| (i % 233) as u8).collect();
+            let query = format!("partNumber=1&uploadId={upload_id}");
+
+            let (headers, ctx) = streaming_seed_query(
+                sentinel,
+                signed,
+                path,
+                &query,
+                &host,
+                Algo::Crc64Nvme,
+                part.len() as u64,
+            );
+            let value = if right {
+                checksum_trailer_value(Algo::Crc64Nvme, &part)
+            } else {
+                checksum_trailer_value(Algo::Crc64Nvme, b"another part")
+            };
+            let framed = frame_trailer_body(
+                &ctx,
+                &[&part[..400], &part[400..]],
+                trailer_name(Algo::Crc64Nvme),
+                &value,
+            );
+            let (status, body) =
+                send(addr, "PUT", &format!("{path}?{query}"), &headers, &framed).await;
+            let text = String::from_utf8_lossy(&body);
+            let parts = list_parts(addr, path, &upload_id).await;
+            if right {
+                assert_eq!(status, 200, "{sentinel}: UploadPart: {text}");
+                assert!(
+                    parts.contains("<PartNumber>1</PartNumber>")
+                        && parts.contains("<Size>900</Size>"),
+                    "{sentinel}: the part must be listed: {parts}"
+                );
+            } else {
+                assert_eq!(status, 400, "{sentinel}: {text}");
+                assert!(text.contains("BadDigest"), "{sentinel}: {text}");
+                assert!(
+                    !parts.contains("<PartNumber>"),
+                    "{sentinel}: a refused part must not be recorded: {parts}"
+                );
+            }
+        }
+    }
 }

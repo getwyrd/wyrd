@@ -387,6 +387,28 @@ fn verify_admits_the_trailer_sentinels_with_a_declared_trailer() {
         })
     );
     assert_eq!(ctx.decoded_content_length, Some(42));
+
+    // #1458: the trailer stock aws-cli v2 declares, in both framings.
+    for sentinel in [
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+        "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+    ] {
+        let payload = verify_with_claim_and_headers(
+            sentinel,
+            &[("x-amz-trailer", "x-amz-checksum-crc64nvme")],
+        )
+        .expect("a declared crc64nvme trailer authenticates");
+        let PayloadHash::Streaming(ctx) = payload else {
+            panic!("a -TRAILER sentinel must classify as PayloadHash::Streaming");
+        };
+        assert_eq!(
+            ctx.trailer,
+            Some(TrailerDeclaration {
+                name: "x-amz-checksum-crc64nvme".to_string(),
+                algorithm: ChecksumAlgorithm::Crc64Nvme,
+            })
+        );
+    }
 }
 
 /// #671: `x-amz-decoded-content-length` is read for the plain
@@ -422,7 +444,7 @@ fn verify_reads_the_decoded_length_for_every_streaming_variant() {
 /// The `-TRAILER` admission stays fail-closed on its OWN declaration (issue #505: "the
 /// trailer-mode DECLARATION headers are part of the contract, not decoration") — a
 /// `-TRAILER` sentinel with no `x-amz-trailer` at all, or one naming a checksum this
-/// gateway cannot verify (`x-amz-checksum-crc64nvme`, out of scope), is refused
+/// gateway cannot verify (`x-amz-checksum-sha1`), is refused
 /// **before any body is read**, never half-accepted.
 #[test]
 fn verify_rejects_an_unverifiable_trailer_declaration() {
@@ -433,7 +455,7 @@ fn verify_rejects_an_unverifiable_trailer_declaration() {
     assert!(matches!(
         verify_with_claim_and_headers(
             "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
-            &[("x-amz-trailer", "x-amz-checksum-crc64nvme")],
+            &[("x-amz-trailer", "x-amz-checksum-sha1")],
         ),
         Err(AuthError::Malformed(_))
     ));
