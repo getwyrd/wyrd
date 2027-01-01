@@ -794,6 +794,38 @@ pub async fn reconcile_after_restore(
         }
     }
 
+    // Where the RESTORED map says each fragment lives. A restore rewinds the placement record
+    // along with everything else, so this is the map's opinion — which the bytes may have moved
+    // on from (below). Over BOTH readings, on the same rule as the gate: a placement only the
+    // report read saw is still the map's opinion. `appeared.placed` holds only what
+    // `referenced.placed` does not, so no holder is listed twice.
+    let mut canonical: HashMap<FragmentId, Vec<DServerId>> = HashMap::new();
+    for &(dserver, frag) in referenced.placed.iter().chain(appeared.placed.iter()) {
+        canonical.entry(frag).or_default().push(dserver);
+    }
+
+    // WHAT THE FIRST READING PROTECTS, fragment by listed fragment — taken down now so that the
+    // sets it was judged from can be released before the second reading below is built. The
+    // staged set is what `W_ref` sizes this pass for (`0016:816-817`): holding two of them at
+    // once would double the pass's staged-reference memory on a store at its admission ceiling.
+    // What is kept is bounded by the listing, which is in memory already. Either set protects
+    // every fragment while it is incomplete, so a hole's withholding is carried here too.
+    let kept_committed: HashSet<(DServerId, FragmentId)> = on_disk
+        .iter()
+        .copied()
+        .filter(|&(dserver, frag)| {
+            referenced.protects(dserver, frag) || appeared.protects(dserver, frag)
+        })
+        .collect();
+    let kept_staged: HashSet<(DServerId, FragmentId)> = on_disk
+        .iter()
+        .copied()
+        .filter(|&(dserver, frag)| staged.protects(dserver, frag))
+        .collect();
+    let first_incomplete = !referenced.unresolvable.is_empty();
+    let malformed_first: HashSet<ChunkId> = referenced.malformed.keys().copied().collect();
+    drop((staged, referenced, appeared));
+
     // THE SECOND READING OF THE INTENT RECORDS — after the listing, and it is what makes the mark
     // half safe against a writer that STARTS while the pass runs (#805).
     //
@@ -813,16 +845,16 @@ pub async fn reconcile_after_restore(
     // the chunk in at least one of them (`0016:782-800`). A record gone from all three was
     // withdrawn without a commit, and its bytes are garbage.
     //
-    // The first reading is kept, and the gate below consults BOTH: the verdicts of Pass 3 are
-    // drawn from it, and what it protects stays protected. A hole this reading finds is this
-    // run's hole, on the terms of the first.
+    // What the first reading protects is kept (above), and the gate below consults BOTH: the
+    // verdicts of Pass 3 are drawn from the first, and what it protects stays protected. A hole
+    // this reading finds is this run's hole, on the terms of the first.
     let pending_after = pending_chunks(ctx.meta, &mut pending_unreadable).await?;
     let staged_after = staged_fragments(ctx.meta).await?;
     attribute_staged(&staged_after, &mut unreadable, &mut untrusted);
     let referenced_after = referenced_fragments(ctx.meta).await?;
     attribute_unresolvable(&referenced_after.unresolvable, &mut unreadable);
     let malformed_placements =
-        attribute_malformed_since(malformed_placements, &referenced, &referenced_after);
+        attribute_malformed_since(malformed_placements, &malformed_first, &referenced_after);
 
     let mut report = RestoreReport {
         // Either read's hole makes this report partial: the mark half is drawn from
@@ -855,7 +887,7 @@ pub async fn reconcile_after_restore(
     // The COMMITTED half of that hole: a record either reading of the committed namespace could
     // not read. The rest of `incomplete` is the staged class's own, and the gate below keeps it
     // under that class (and counts it there), not as a committed protection.
-    let committed_incomplete = !referenced.unresolvable.is_empty()
+    let committed_incomplete = first_incomplete
         || !committed.unresolvable.is_empty()
         || !referenced_after.unresolvable.is_empty();
     let mut marks = WriteBatch::new();
@@ -866,16 +898,6 @@ pub async fn reconcile_after_restore(
     // reconciliation, and the next operator to read it would believe fragments are collectable
     // that GC will never touch. Evidence is claimed only once it is durable.
     let mut batched: Vec<(DServerId, FragmentId)> = Vec::new();
-
-    // Where the RESTORED map says each fragment lives. A restore rewinds the placement record
-    // along with everything else, so this is the map's opinion — which the bytes may have moved
-    // on from (below). Over BOTH readings, on the same rule as the gate: a placement only the
-    // report read saw is still the map's opinion. `appeared.placed` holds only what
-    // `referenced.placed` does not, so no holder is listed twice.
-    let mut canonical: HashMap<FragmentId, Vec<DServerId>> = HashMap::new();
-    for &(dserver, frag) in referenced.placed.iter().chain(appeared.placed.iter()) {
-        canonical.entry(frag).or_default().push(dserver);
-    }
 
     // Pass 2 — decide, with the full picture: first which fragments may be marked at all, then
     // (below) which of those already are.
@@ -896,8 +918,7 @@ pub async fn reconcile_after_restore(
         // And over the reading taken AFTER the listing (#805): a write that began and committed
         // while the pass ran is referenced there and in neither reading before it.
         if committed_incomplete
-            || referenced.protects(dserver, frag)
-            || appeared.protects(dserver, frag)
+            || kept_committed.contains(&(dserver, frag))
             || referenced_after.protects(dserver, frag)
         {
             continue;
@@ -913,7 +934,10 @@ pub async fn reconcile_after_restore(
         //
         // Over both readings of the class: the one taken after the listing holds the records of
         // an upload that began while the pass ran (#805).
-        if incomplete || staged.protects(dserver, frag) || staged_after.protects(dserver, frag) {
+        if incomplete
+            || kept_staged.contains(&(dserver, frag))
+            || staged_after.protects(dserver, frag)
+        {
             report.staged_skipped += 1;
             continue;
         }
@@ -1767,14 +1791,14 @@ fn attribute_staged(
 /// the hold from being silent.
 fn attribute_malformed_since(
     mut found: Vec<MalformedReference>,
-    referenced: &ReferenceSet,
+    malformed_first: &HashSet<ChunkId>,
     referenced_after: &ReferenceSet,
 ) -> Vec<MalformedReference> {
     let known: HashSet<ChunkId> = found.iter().map(|found| found.chunk).collect();
     let since: BTreeMap<_, _> = referenced_after
         .malformed
         .iter()
-        .filter(|(chunk, _)| !known.contains(chunk) && !referenced.malformed.contains_key(chunk))
+        .filter(|(chunk, _)| !known.contains(chunk) && !malformed_first.contains(chunk))
         .collect();
     for (&chunk, fault) in since {
         let reference = MalformedReference {
