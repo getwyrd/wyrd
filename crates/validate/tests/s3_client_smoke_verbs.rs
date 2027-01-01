@@ -83,8 +83,8 @@
 //!   Express suffixes (one a host label could carry, one it could not), an S3 on Outposts
 //!   access-point alias, and names starting `arn:`; and `.` and `..`, each sent as that segment.
 //!   Against the scripted endpoint: an endpoint's path comes before the bucket, with or without
-//!   its trailing slash; the region `aws-global` is signed as given, and a region that is not a DNS
-//!   label is `RequestNotBuilt`. A request that fails before the connector is called (an empty,
+//!   its trailing slash; the region `aws-global` is signed as given, and one a host name cannot
+//!   carry is `RequestNotBuilt`. A request that fails before the connector is called (an empty,
 //!   all-white-space or overlong name; an endpoint with a query or a scheme other than
 //!   `http`/`https`) is `RequestNotBuilt`. One that reached the connector and got no answer is
 //!   classified as the older verbs classify it: closed unanswered, reset, a refused connection

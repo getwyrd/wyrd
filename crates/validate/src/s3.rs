@@ -556,7 +556,8 @@ fn request_id(raw: &HttpResponse) -> Option<String> {
 /// path-style bucket on a custom endpoint (`config/endpoint.rs:1867-1894`). The region is only
 /// ever that signing region, never part of a host name, so one of the rules' region rules does
 /// not apply either: a region of `aws-global` is signed as given, where the rules sign it as
-/// `us-east-1`. A region that is not a DNS label is still refused: the SDK checks that while
+/// `us-east-1`. A region the SDK does not accept in a host name (`us-east-2!`, say; dots are
+/// accepted) is still refused: the SDK checks that while
 /// it builds the endpoint parameters, before this resolution is asked, so such a request is
 /// never built. Nor do the rules' FIPS, dual-stack and accelerate rules apply: the client sets
 /// none of those options.
