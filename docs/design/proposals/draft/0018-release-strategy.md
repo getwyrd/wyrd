@@ -140,6 +140,11 @@ finds no profile for the final release. The `0.1.0` profile has to be in the las
 4. The release rehearsal in [#876](https://github.com/getwyrd/wyrd/issues/876) has been run.
 5. ADR-0030 is ratified ([#382](https://github.com/getwyrd/wyrd/issues/382)).
 
+**In every 0.1.0 tag message:** a "Known limits" section
+([#1340](https://github.com/getwyrd/wyrd/issues/1340)). Its text is kept, ready to paste, in
+[0.1 Alpha — known limits](../../architecture/alpha-0.1-known-limits.md), and is checked against
+the open issues when the tag is made.
+
 **Before the last candidate of 0.1.0:** the `0.1.0` capability profile in `wyrd-validate`.
 
 **Before `v0.1.0`:** the endurance verdict is committed

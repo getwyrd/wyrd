@@ -21,9 +21,11 @@ name: ci
 # maintainer). DCO sign-off must cover every commit (docs included), so it lives
 # in its own always-on workflow (dco.yml), unaffected by this skip.
 
+# Pushes to a release branch run the gate too (proposal 0018 section 6): a release
+# branch's tip is what a candidate is tagged on, so it needs a result of its own.
 on:
   push:
-    branches: [main]
+    branches: [main, "release/**"]
   pull_request:
     types: [opened, reopened, synchronize]
 

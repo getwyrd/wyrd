@@ -1370,9 +1370,18 @@ mod store {
                     for pair in chunk {
                         let physical: Vec<u8> = pair.0.into();
                         if let Some(logical) = keyspace::logical(&self.namespace, &physical) {
-                            rows.push(logical, pair.1, Bytes::from);
+                            // A row past the page's byte budget is left out and ends
+                            // the page (contract clause 7); `into_page` then hands
+                            // back the last row taken as the cursor, so the rest of
+                            // this chunk is read again by the next page.
+                            if !rows.push_in_page(logical, pair.1, Bytes::from) {
+                                break;
+                            }
                         }
                         last_physical = Some(physical);
+                    }
+                    if rows.page_ended(limit) {
+                        break;
                     }
                     // Full => the caller's bound is reached (and `into_page` below,
                     // which uses the SAME fullness rule, hands back the resume key);
@@ -1389,8 +1398,9 @@ mod store {
                     }
                 }
                 txn.rollback().await?;
-                // A page that stopped short of its bound has exhausted the prefix, so
-                // it is terminal; a full one carries its last key. Every key of this
+                // A page the range ran out under has exhausted the prefix, so it is
+                // terminal; one that stopped at its row or byte bound carries its last
+                // key. Every key of this
                 // bounded range carries the namespace by construction (the range ends
                 // at the prefix's upper bound), so `rows.count()` *is* the number of
                 // rows consumed.

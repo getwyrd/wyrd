@@ -1255,7 +1255,10 @@ async fn a_copy_whose_source_fails_partway_leaves_the_destination_as_it_was() {
         served
             .send(Request::copy(&source, destination))
             .await
-            .expect_error(500, "InternalError", destination);
+            // Too few fragments to rebuild a chunk is `503 ServiceUnavailable` since #464: the
+            // gateway cannot tell servers that are down from fragments that are gone, and says
+            // the retryable one. Still a `5xx`, the gateway's fault.
+            .expect_error(503, "ServiceUnavailable", destination);
         assert!(
             served.chunk_dirs().len() > chunks.len(),
             "{destination}: the copy failed after it had written some of the source"

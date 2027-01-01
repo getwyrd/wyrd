@@ -1174,6 +1174,10 @@ struct PacerState {
     base: u128,
     /// When each D server is next free under [`Pace::Steady`].
     free_at: [u64; N],
+    /// The object chunks each D server received a fragment write for, in the order they reached
+    /// it. [`Pace::Steady`] publishes in this order, so the steady leg's outcome rests on it
+    /// ([`assert_one_arrival_order`]).
+    arrivals: [Vec<usize>; N],
     rng: rand_chacha::ChaCha8Rng,
     /// Every object chunk a D server received a fragment write for, by index.
     asked: BTreeSet<usize>,
@@ -1242,6 +1246,7 @@ impl Pacer {
                 pace: Pace::Steady,
                 base: 0,
                 free_at: [0; N],
+                arrivals: Default::default(),
                 rng: paced_rng(0),
                 asked: BTreeSet::new(),
                 received: 0,
@@ -1333,6 +1338,7 @@ impl Pacer {
             return now;
         };
         state.asked.insert(chunk);
+        state.arrivals[dserver].push(chunk);
         state.received += 1;
         let publish_at = match state.pace {
             Pace::Steady => {
@@ -1385,6 +1391,47 @@ impl Pacer {
     fn outstanding(&self) -> usize {
         self.state.lock().unwrap().unpublished()
     }
+
+    /// The object chunks each D server received a fragment write for, in arrival order.
+    fn arrivals(&self) -> [Vec<usize>; N] {
+        self.state.lock().unwrap().arrivals.clone()
+    }
+}
+
+/// The steady leg's premise (issue #1275): every D server received the object's chunks in one
+/// order. [`Pace::Steady`] queues the writes on each D server separately and publishes them in
+/// the order they arrived. With one order on every server, the chunk at the head of the queues
+/// completes first everywhere, and chunks keep completing well inside half a TTL of each other.
+/// With a different order on each server, every chunk can be last on some server: none completes
+/// before the leases lapse, and `Conflict` is then the correct answer of a correct write path.
+/// So a harness or madsim change that reorders arrivals must fail here, under its own name, and
+/// not as a lease `Conflict` that points at the write path.
+fn assert_one_arrival_order(arrivals: &[Vec<usize>; N]) {
+    for (dserver, order) in arrivals.iter().enumerate() {
+        assert_eq!(
+            order, &arrivals[0],
+            "steady-leg premise broken (#1275): D server {dserver} received the chunks in a \
+             different order than D server 0. Pace::Steady publishes in arrival order, so the \
+             lease outcome this leg asserts is not meaningful until the arrival order is one \
+             again; this is a harness or madsim change, not a lease defect"
+        );
+    }
+}
+
+/// [`assert_one_arrival_order`] passes one order on every D server, whatever that order is.
+#[test]
+fn one_arrival_order_on_every_d_server_is_the_steady_legs_premise() {
+    assert_one_arrival_order(&std::array::from_fn(|_| vec![2, 0, 1, 3]));
+}
+
+/// [`assert_one_arrival_order`] names the premise when a single D server saw two chunks swapped,
+/// the smallest reordering there is.
+#[test]
+#[should_panic(expected = "steady-leg premise broken (#1275): D server 1 received")]
+fn a_d_server_with_its_own_arrival_order_breaks_the_steady_legs_premise() {
+    let mut arrivals: [Vec<usize>; N] = std::array::from_fn(|_| vec![0, 1, 2, 3]);
+    arrivals[1].swap(1, 2);
+    assert_one_arrival_order(&arrivals);
 }
 
 /// A property-9 D server: the in-memory [`DStore`] behind the real gRPC service, publishing each
@@ -1826,6 +1873,7 @@ impl Gc {
             fleet: &fleet,
             grace_window_millis: PACED_TTL,
             expired_pending: ExpiredPendingPolicy::Reclaim,
+            profile: wyrd_core::multipart::Budget::shipped(),
         };
         match reconcile_step(
             &self.zone,
@@ -2500,6 +2548,8 @@ async fn buffered_put_keeps_its_leases_through_a_slow_data_phase_beside_gc() {
         0x560_000,
     )
     .await;
+    // The premise first: without it the outcome below says nothing about the leases (#1275).
+    assert_one_arrival_order(&pacer.arrivals());
     assert_eq!(
         run.outcome,
         CommitOutcome::Committed,

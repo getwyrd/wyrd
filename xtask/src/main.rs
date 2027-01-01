@@ -163,6 +163,10 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             run_advisories(&rest)
         }
+        Some("release-tag") => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            xtask::release_tag::run(&workspace_root(), &rest)
+        }
         Some(other) => {
             eprintln!("xtask: unknown task `{other}`");
             print_usage();
@@ -186,7 +190,7 @@ fn main() -> ExitCode {
 fn print_usage() {
     eprintln!(
         "usage: cargo xtask \
-         <ci|ci-dry-run|blackbox-guard|conformance|gen-vectors|dst|statics|integration|tikv-conformance|fdb-conformance|fdb-doctor|fdb-metadata-tier1|metadata-nemesis|consistency-run|etcd-conformance|deploy-small-multi-node|s3-client-conformance|dist|disk-faults|jepsen|kill-reconstruct|metadata-tier1|metadata-tier2|bench|advisories>"
+         <ci|ci-dry-run|blackbox-guard|conformance|gen-vectors|dst|statics|integration|tikv-conformance|fdb-conformance|fdb-doctor|fdb-metadata-tier1|metadata-nemesis|consistency-run|etcd-conformance|deploy-small-multi-node|s3-client-conformance|dist|disk-faults|jepsen|kill-reconstruct|metadata-tier1|metadata-tier2|bench|advisories|release-tag>"
     );
 }
 

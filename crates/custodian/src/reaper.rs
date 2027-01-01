@@ -493,10 +493,10 @@ pub enum AdmissionProfile {
 /// **The one profile comparison** (`0016:348`, `:2063-2072`): read `mpuctl` and compare its
 /// stored profile, whole, with `local`.
 ///
-/// The reaper calls it before it reads any session and again after its last. #806's staged-set
-/// preflight is the second caller to add, at the deferral in `crate::gc::staged_fragments_observing`
-/// (the reference build that holds `W_ref` worth of chunk-refs in memory), so the two checks are
-/// one comparison, never two that could drift.
+/// The reaper calls it before it reads any session and again after its last. The staged-set
+/// preflight is its other caller ([`crate::gc::staged_profile_refusal`]: GC and the post-restore
+/// pass, before the reference build that holds `W_ref` worth of chunk-refs in memory), so the
+/// checks are one comparison, never two that could drift.
 ///
 /// What equal profiles do **not** prove is equal operation budgets: `B_ops`
 /// ([`MAX_BATCH_OPS`]) is not part of the stored profile. Every batch this module sends is sized
@@ -724,7 +724,7 @@ async fn unadmitted(ctx: &ReaperContext<'_>, pass: &mut Pass) -> Result<bool> {
 /// Why `found` refuses the pass, for the operator signal — or `None` when it does not: the
 /// stored profile matches, or there is no ledger (which [`unadmitted`] judges with the listing,
 /// and [`still_admitted`] with what the pass's first read found).
-fn refusal(found: &AdmissionProfile, profile: &Budget) -> Option<String> {
+pub(crate) fn refusal(found: &AdmissionProfile, profile: &Budget) -> Option<String> {
     match found {
         AdmissionProfile::Matches(_) | AdmissionProfile::Absent => None,
         AdmissionProfile::Differs { stored } => Some(format!(

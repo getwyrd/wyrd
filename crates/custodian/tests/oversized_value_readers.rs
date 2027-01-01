@@ -676,6 +676,7 @@ impl Run {
             fleet: &whole,
             grace_window_millis: GRACE,
             expired_pending,
+            profile: wyrd_core::multipart::Budget::shipped(),
         };
         match call {
             Call::Gc | Call::GcReclaimingLeases => {
