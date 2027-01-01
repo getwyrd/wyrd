@@ -786,6 +786,58 @@ different points in time, and that mismatch is the sharpest edge in this whole p
   cannot collide with a stranded chunk, so a new file can never accidentally address a dead
   file's fragments.
 
+### After a custodian rollback, or an older release leading
+
+**Not a supported operation, and this step does not make it one.** Until the first production
+release no older custodian may run on a store a newer one has written to: no rolling upgrade
+and no rollback ([§8.7](08-crosscutting-concepts.md)). If it happened all the same — a
+rollback, or a replica one release older took the custodian's place for a while — do this
+once the newer release is the only custodian again, before you trust its GC.
+
+What goes wrong: the newer custodian's **orphan-identity cleanup**
+([§6.7](06-runtime-view.md)) walks the `orphan:` ledger once, writes
+`custodian:orphan-identity-marker`, and from then on walks nothing; GC reclaims marked
+fragments on the strength of that marker. An older custodian can leave stale `orphan:` records
+behind it — one on a position a record still names — which is the very thing the marker says
+is not there. Nothing notices: the marker is still valid when the newer custodian returns, so
+the cleanup does not walk again, and a later multipart completion that supersedes such a
+position lets GC reclaim the fragment inside the grace a reader is owed.
+
+The remedy is to make the marker invalid, so the cleanup walks the whole ledger again.
+**No `wyrd` command deletes the marker.** The supported way is the post-restore pass: every
+run of it opens a new restore-fence generation as its first write, and a marker is valid only
+under the generation it was written in.
+
+```bash
+# 1. STOP EVERY WRITER (gateways, and every custodian of either release). The pass reads
+#    absence as meaning something, exactly as after a restore (step 7 above).
+# 2. Run the post-restore pass with the NEWER release's binary, over the COMPLETE fleet:
+wyrd custodian --reconcile-after-restore --metadata-backend fdb \
+    --endpoints http://d0:50051,http://d1:50051,http://d2:50051 \
+    --ids 0,1,2 \
+    --failure-domains rack-a,rack-b,rack-c
+#    Treat its result as after a restore (step 7 above explains each bill it can print):
+#    repair what it names and re-run, until a run exits 0 and says
+#    "restore-fence generation N COMPLETE". COMPLETE alone covers the uploads only.
+# 3. Start the newer custodian, then the gateways. Then run a scrub pass.
+```
+
+What it costs, and what it does not do:
+
+- **Every multipart upload that is open or mid-Complete is fenced and torn down**, as after a
+  restore; clients start those uploads again.
+- **Marked reclamation stops** until the cleanup has walked the ledger again and one more
+  grace window has passed (the audit log's `action=certified` line says when the new marker
+  was written); space from deletes and overwrites is not given back in the meantime. It
+  resumes on its own unless the walk meets a record it cannot judge: the cleanup names each
+  one in the audit log and writes no marker until it is repaired or retired
+  ([§6.7](06-runtime-view.md)).
+- **It undoes nothing the older custodian already did.** While the older binary led, its own
+  GC did not consult the marker at all, and the newer one may have reclaimed on a stale record
+  before you ran this. The scrub pass is how you learn whether a chunk lost fragments.
+- It settles the marker only. Any other record the older custodian left in a state the newer
+  one does not expect (§8.7 names the settlement record) is not repaired by this step.
+
 ### Retention — configure it, or the destination fills
 
 A continuous backup accumulates snapshots and mutation logs **forever**. Nothing expires by

@@ -169,12 +169,24 @@
 //! One exception is an inconsistent record, already flagged for a human: a chunk two staged parts
 //! name (`aliased-staged-record`, `crates/custodian/src/reconstruction/staged.rs:156-162`) is
 //! re-placed at its first site only, so a position that move vacates can stay named by the other.
-//! The marks the lap exists for — a restored image's, an older custodian's — are handled by its own
-//! walk, and come once: a restore starts a new lap. A rollback to an older custodian would start none,
-//! and what stands against one is the rule there already is: until the first production release, no
-//! custodian older than the settlement record (`vacated:`, #1311) may run on a store once one may
-//! exist (`docs/design/architecture/08-crosscutting-concepts.md`, section 8.7;
-//! `crates/custodian/src/vacated.rs:43-49`). A writer added later that leaves a mark on a named
+//! The marks the lap exists for — a restored image's, and those of an older custodian that ran
+//! before this one — are handled by its own walk: a restore starts a new lap. **An older custodian
+//! that runs after the marker is the case nothing here covers** (#1182): a rollback, or a leader
+//! one release older, can leave a mark on a named position, opens no fence generation, and so
+//! leaves the marker valid; no lap starts, and GC can reclaim inside a superseded generation's
+//! grace. Two things outside this module stand against it, and the certification depends on both,
+//! as it depends on the post-restore pass running after a restore:
+//!
+//! - the rule there already is: until the first production release, no custodian older than the
+//!   settlement record (`vacated:`, #1311) may run on a store once one may exist
+//!   (`docs/design/architecture/08-crosscutting-concepts.md`, section 8.7;
+//!   `crates/custodian/src/vacated.rs:43-49`);
+//! - an operator step for when one ran all the same: the post-restore pass, run once more with the
+//!   writers stopped, opens a new fence generation, which makes the marker invalid and starts a
+//!   lap (`docs/design/architecture/m4-first-deployment-blueprint.md`, "After a custodian
+//!   rollback, or an older release leading"). No command deletes the marker itself.
+//!
+//! A writer added later that leaves a mark on a named
 //! position breaks the certification silently: `tests/orphan_identity_cleanup.rs` (V1) drives the
 //! writer that once did, the staged in-place rebuild, through a lost adoption after the marker.
 //!
