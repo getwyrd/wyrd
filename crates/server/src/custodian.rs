@@ -583,6 +583,7 @@ impl CustodianService {
             // `meta`/`fleet`), so no expired-pending sweep can arm through it. `Defer` is
             // the honest value for an operator-facing entry.
             expired_pending: ExpiredPendingPolicy::Defer,
+            profile: wyrd_core::multipart::Budget::shipped(),
         };
         let report = reconcile_after_restore(&gc, now_millis)
             .with_subscriber(self.dispatch.clone())
@@ -1067,6 +1068,8 @@ impl CustodianService {
                     // `Defer` unless the operator armed `--gc-expired-pending`: "expired" is
                     // untrustworthy while any producer stamps logical-clock leases (#557).
                     expired_pending,
+                    // One profile with the reaper's, so the two checks of `mpuctl` agree.
+                    profile: policy.profile,
                 };
                 match self
                     .reconcile_pass(

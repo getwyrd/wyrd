@@ -110,7 +110,8 @@ use wyrd_core::multipart::abort::fence_batch;
 use wyrd_core::multipart::{
     decode_fence_generation, decode_part_record, decode_retire_obligation, decode_session_record,
     parse_mpu_key, parse_part_key, part_range, retire_key, FenceGeneration, RetireMode,
-    RetireObligation, RetireToken, SessionRecord, SessionState, UploadId, MPUFENCE_KEY, MPU_PREFIX,
+    RetireObligation, RetireToken, SessionRecord, SessionState, UploadId, MPUCTL_KEY, MPUFENCE_KEY,
+    MPU_PREFIX,
 };
 use wyrd_traits::{
     ChunkId, CommitOutcome, DServerId, FragmentId, MetadataStore, Result, WriteBatch,
@@ -118,7 +119,7 @@ use wyrd_traits::{
 
 use crate::gc::{
     marked_among, object_name, orphan_key, parse_pending_chunk, referenced_fragments,
-    staged_fragments, staged_page, GcContext, ReferenceSet, StagedSet,
+    staged_fragments, staged_page, staged_profile_refusal, GcContext, ReferenceSet, StagedSet,
 };
 
 /// How many orphan marks to commit at once.
@@ -204,14 +205,18 @@ pub struct RestoreReport {
     pub under_replicated: Vec<ChunkId>,
     /// Records this pass could **not read**, named by key as the store spells it, escaped rather
     /// than rendered lossily so two damaged records never arrive under one name, and ordered by
-    /// that key. Two kinds:
+    /// that key. Three kinds:
     ///
     /// - **committed objects** whose chunk map could not be read — a segmented generation whose
     ///   `seg:` records are incomplete, or a record that will not decode — by `inode:` key
     ///   ([`crate::gc::ReferenceSet::unresolvable`]); and
     /// - **staged multipart records** that could not be read — a session key naming no upload, a
     ///   part key or value that will not parse or decode, an owned staging key naming no chunk —
-    ///   by `mpu:`, `part:` or `sidx:` key ([`crate::gc::StagedSet::unresolvable`]).
+    ///   by `mpu:`, `part:` or `sidx:` key ([`crate::gc::StagedSet::unresolvable`]); and
+    /// - **`mpuctl`**, alone, when the budget-profile preflight refused the pass: its stored
+    ///   profile is not the one this custodian is sized for, or it cannot be read
+    ///   (`crate::gc::staged_profile_refusal`). The pass then read nothing else and wrote nothing,
+    ///   so every other field of the report is empty.
     ///
     /// The pass keeps going past them and marks **nothing** on their account: while any record
     /// is unresolvable the reading is incomplete, so every fragment in the fleet is held
@@ -247,9 +252,11 @@ pub struct RestoreReport {
     /// ([`UnaccountedSegments`]), in key order (also `action=session-segments-unaccounted`).
     pub segments_unaccounted: Vec<UnaccountedSegments>,
     /// This pass's **restore-fence generation** as it last wrote it under [`MPUFENCE_KEY`]
-    /// (`0016:723-728`, X17b): `Some` on every report the pass returns, and complete exactly when
+    /// (`0016:723-728`, X17b): `Some` on every report of a pass that ran, and complete exactly when
     /// [`RestoreReport::sessions_settled`] holds — so a run can need a human over a dangling chunk
-    /// and still complete it. `None` only on a report no pass returned (a default).
+    /// and still complete it. `None` on a report no pass returned (a default), and on the report of
+    /// a pass the `mpuctl` budget-profile preflight refused, which opens no generation
+    /// ([`RestoreReport::unresolvable`]).
     ///
     /// It says this pass finished its fence. It does not say this restore's pass ran: a restore
     /// brings back whatever generation record its image held, `complete` included (see
@@ -550,6 +557,15 @@ impl std::error::Error for FenceGenerationFault {}
 /// an upload that starts after that read is not protected by it — the runbook's writers-stopped
 /// rule is what covers that window today (#805).
 ///
+/// # A budget profile it is not sized for refuses the pass
+///
+/// Before anything else the pass compares the stored `mpuctl` budget profile with its own
+/// (`crate::gc::staged_profile_refusal`, `0016:348`, X99): the staged reading holds the chunk-refs
+/// that profile admits. A profile that differs, or a ledger that cannot be read, refuses the pass
+/// before it reads a staged record: it marks nothing, fences nothing, opens no generation, and
+/// returns a report naming `mpuctl` in [`RestoreReport::unresolvable`], so the run needs a human.
+/// No ledger is a store that never admitted a session, and the pass runs.
+///
 /// # Every session the image held `Open` or `Completing` is fenced — last
 ///
 /// A resurrected session could be completed over reclaimed bytes (0016 D-B, `0016:717-728`). So
@@ -662,7 +678,21 @@ pub async fn reconcile_after_restore(
     ctx: &GcContext<'_>,
     now_millis: u64,
 ) -> Result<RestoreReport> {
-    // FIRST OF ALL, this pass's restore-fence generation, NOT complete — acknowledged before the
+    // BEFORE ANYTHING ELSE, the staged-set preflight (`gc::staged_profile_refusal`, `0016:348`,
+    // X99): a stored `mpuctl` budget profile this custodian is not sized for refuses the pass
+    // before it reads a staged record — and before it writes anything, its generation included.
+    // The refusal is a report, not an `Err`: it names `mpuctl` as the record the pass could not
+    // speak past, so the run needs a human and is never clean.
+    if let Some(detail) = staged_profile_refusal(ctx.meta, &ctx.profile).await? {
+        emit_profile_refused(&detail);
+        let report = RestoreReport {
+            unresolvable: vec![object_name(MPUCTL_KEY)],
+            ..Default::default()
+        };
+        emit_summary(&report, None);
+        return Ok(report);
+    }
+    // THEN this pass's restore-fence generation, NOT complete — acknowledged before the
     // pass writes anything else, so no mark or fence it makes runs under a `complete` reading
     // (a restored image may carry one), and "complete" is observable only after its last write
     // (`close_generation`, below).
@@ -1990,6 +2020,23 @@ impl Cut {
             }
         }
     }
+}
+
+/// The staged-set preflight refused the pass (`gc::staged_profile_refusal`): the stored `mpuctl`
+/// budget profile is not the one this custodian is sized for, or cannot be read. Nothing was read
+/// past `mpuctl` and nothing was written.
+fn emit_profile_refused(detail: &str) {
+    tracing::warn!(monotonic_counter.restore_profile_refusals = 1_u64);
+    tracing::warn!(
+        target: "wyrd.custodian.restore.audit",
+        action = "restore-profile-mismatch",
+        record = "mpuctl",
+        detail = %detail,
+        "post-restore reconciliation refused before acting: the mpuctl budget profile is not the \
+         one this custodian is sized for, or cannot be established, so it read no staged record, \
+         marked nothing, fenced nothing and opened no restore-fence generation — NEEDS-HUMAN \
+         operator signal",
+    );
 }
 
 /// The pass's own verdict, so a restore's true cost lands in one line an operator can read.

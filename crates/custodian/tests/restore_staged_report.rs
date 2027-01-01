@@ -212,6 +212,7 @@ async fn restore_pass(meta: &Meta, d: &[Disk; 4]) -> RestoreReport {
         fleet: &fleet,
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Defer,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
     reconcile_after_restore(&ctx, NOW)
         .await

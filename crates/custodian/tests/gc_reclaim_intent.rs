@@ -551,6 +551,7 @@ impl Gc {
             fleet,
             grace_window_millis: GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
+            profile: wyrd_core::multipart::Budget::shipped(),
         };
         reconcile_step(
             &self.zone,
@@ -766,6 +767,7 @@ async fn a_restore_counts_every_shape_already_marked_and_rewrites_none() {
         fleet: &fleet,
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Defer,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
     let report: RestoreReport = reconcile_after_restore(&ctx, NOW)
         .await

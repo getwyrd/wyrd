@@ -537,6 +537,7 @@ impl Gc {
             fleet,
             grace_window_millis: GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
+            profile: wyrd_core::multipart::Budget::shipped(),
         };
         let outcome = reconcile_step(
             &self.zone,
