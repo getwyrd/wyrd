@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use xtask::release_tag::{
-    check, check_built, has_candidate, kind, ReleaseTag, TagAtCommit, RELEASE_TRIPLE,
+    check, check_built, kind, last_candidate, ReleaseTag, TagRef, RELEASE_TRIPLE,
 };
 
 fn workspace_root() -> PathBuf {
@@ -157,27 +157,32 @@ fn only_a_final_minor_release_needs_a_candidate() {
 }
 
 #[test]
-fn a_candidate_counts_only_for_its_own_version_and_only_annotated() {
+fn the_last_candidate_is_the_highest_annotated_one_of_the_same_version() {
     let release = ReleaseTag::parse("v0.2.0").unwrap();
-    let at = |name: &str, annotated: bool| TagAtCommit {
+    let at = |name: &str, annotated: bool, commit: &str| TagRef {
         name: name.to_string(),
         annotated,
+        commit: commit.to_string(),
     };
-    assert!(has_candidate(&release, &[at("v0.2.0-rc.3", true)]));
-    assert!(has_candidate(
-        &release,
-        &[
-            at("nightly", false),
-            at("v0.2.0", true),
-            at("v0.2.0-rc.1", true)
-        ]
-    ));
-    assert!(!has_candidate(&release, &[]));
-    assert!(!has_candidate(&release, &[at("v0.2.0", true)]));
-    assert!(!has_candidate(&release, &[at("v0.2.0-rc.1", false)]));
-    assert!(!has_candidate(&release, &[at("v0.1.0-rc.1", true)]));
-    assert!(!has_candidate(&release, &[at("v0.2.1-rc.1", true)]));
-    assert!(!has_candidate(&release, &[at("v0.2.0-rc1", true)]));
+    let last = |tags: &[TagRef]| last_candidate(&release, tags).map(|tag| tag.name.clone());
+
+    assert_eq!(last(&[]), None);
+    assert_eq!(last(&[at("v0.2.0", true, "a")]), None);
+    assert_eq!(last(&[at("v0.2.0-rc.1", false, "a")]), None, "lightweight");
+    assert_eq!(last(&[at("v0.1.0-rc.1", true, "a")]), None, "another minor");
+    assert_eq!(last(&[at("v0.2.1-rc.1", true, "a")]), None, "another patch");
+    assert_eq!(last(&[at("v0.2.0-rc1", true, "a")]), None, "malformed");
+    // Numeric order, not text order: rc.10 is after rc.9.
+    assert_eq!(
+        last(&[
+            at("v0.2.0-rc.9", true, "a"),
+            at("v0.2.0-rc.10", true, "b"),
+            at("v0.2.0-rc.2", true, "c"),
+            at("v0.2.0-rc.11", false, "d"),
+            at("v0.3.0-rc.12", true, "e"),
+        ]),
+        Some("v0.2.0-rc.10".to_string())
+    );
 }
 
 #[test]
@@ -232,7 +237,25 @@ fn a_final_tag_needs_a_candidate_on_its_own_commit() {
     commit(&repo.0, "one more change");
     annotated(&repo.0, "v0.1.0");
     let refused = check(&repo.0, "v0.1.0").expect_err("no candidate on this commit");
-    assert!(refused.contains("has no annotated candidate"), "{refused}");
+    assert!(
+        refused.contains("its last candidate `v0.1.0-rc.1` is on"),
+        "{refused}"
+    );
+
+    // On a candidate a later one superseded: refused, or the release would lack rc.2's fix.
+    let repo = self::repo("final-superseded");
+    annotated(&repo.0, "v0.1.0-rc.1");
+    git(
+        &repo.0,
+        &["tag", "-a", "v0.1.0", "-m", "notes", "v0.1.0-rc.1"],
+    );
+    commit(&repo.0, "a fix");
+    annotated(&repo.0, "v0.1.0-rc.2");
+    let refused = check(&repo.0, "v0.1.0").expect_err("rc.1 was superseded");
+    assert!(
+        refused.contains("its last candidate `v0.1.0-rc.2` is on"),
+        "{refused}"
+    );
 
     // No candidate at all, another release's candidate, or a lightweight one: refused.
     let repo = self::repo("final-bare");

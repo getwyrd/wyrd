@@ -7,8 +7,8 @@
 //! - a lightweight tag: every release tag is annotated and carries its release notes, and
 //!   `git describe` prefers an annotated tag, so a lightweight `v0.1.0` beside an annotated
 //!   `v0.1.0-rc.1` would build a final release that calls itself `0.1.0-rc.1`;
-//! - a final `vX.Y.0` with no candidate `vX.Y.0-rc.N` on the same commit: the final tag goes on
-//!   the commit that was tested.
+//! - a final `vX.Y.0` that is not on the commit of its last candidate, the `vX.Y.0-rc.N` with
+//!   the highest N: the final tag goes on the commit that was tested.
 //!
 //! And after the build it refuses to publish artifacts whose version is not the tag's
 //! ([`check_built`]).
@@ -95,7 +95,7 @@ impl ReleaseTag {
         self.candidate.is_some()
     }
 
-    /// Whether the tag is a final `vX.Y.0`, which needs a candidate on its own commit. A patch
+    /// Whether the tag is a final `vX.Y.0`, which goes on its last candidate's commit. A patch
     /// release (`vX.Y.Z`, Z from 1) needs none.
     pub fn needs_candidate(&self) -> bool {
         self.candidate.is_none() && self.patch == 0
@@ -127,21 +127,29 @@ fn number(text: &str) -> Option<u64> {
     }
 }
 
-/// One tag that points at a commit: its name and whether it is annotated.
+/// One tag of the repository: its name, whether it is annotated, and the commit it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TagAtCommit {
+pub struct TagRef {
     pub name: String,
     pub annotated: bool,
+    pub commit: String,
 }
 
-/// Whether one of `tags`, all on the commit of the final tag `release`, is an annotated
-/// candidate of it. Pure. A lightweight candidate does not count: this same check refused to
-/// publish it.
-pub fn has_candidate(release: &ReleaseTag, tags: &[TagAtCommit]) -> bool {
-    tags.iter().any(|tag| {
-        tag.annotated
-            && ReleaseTag::parse(&tag.name).is_ok_and(|parsed| parsed.is_candidate_of(release))
-    })
+/// The last candidate of the final tag `release` among `tags`: the annotated `vX.Y.Z-rc.N`
+/// with the highest N. Pure. A lightweight candidate does not count: this same check refused
+/// to publish it.
+pub fn last_candidate<'a>(release: &ReleaseTag, tags: &'a [TagRef]) -> Option<&'a TagRef> {
+    tags.iter()
+        .filter(|tag| tag.annotated)
+        .filter_map(|tag| {
+            let parsed = ReleaseTag::parse(&tag.name).ok()?;
+            let number = parsed
+                .candidate
+                .filter(|_| parsed.is_candidate_of(release))?;
+            Some((number, tag))
+        })
+        .max_by_key(|(number, _)| *number)
+        .map(|(_, tag)| tag)
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
@@ -162,8 +170,8 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 /// Check the tag `name` in the repository at `root` before anything is built: its grammar, that
-/// it is annotated and names a commit, and, for a final `vX.Y.0`, that an annotated candidate
-/// sits on the same commit. Reads the local repository only, so the caller must have fetched
+/// it is annotated and names a commit, and, for a final `vX.Y.0`, that it sits on the commit of
+/// its last annotated candidate. Reads the local repository only, so the caller must have fetched
 /// the tags as they are on the remote.
 pub fn check(root: &Path, name: &str) -> Result<ReleaseTag, String> {
     // The grammar first: only a name that passed it is handed to git.
@@ -184,29 +192,49 @@ pub fn check(root: &Path, name: &str) -> Result<ReleaseTag, String> {
     .map_err(|e| format!("tag `{name}` does not name a commit: {e}"))?;
 
     if tag.needs_candidate() {
+        // Every tag, with the commit it names: `*objectname` is what an annotated tag points
+        // at, and empty for a lightweight one, whose own object is the commit.
         let listed = git(
             root,
             &[
                 "for-each-ref",
-                "--points-at",
-                &commit,
-                "--format=%(objecttype) %(refname:strip=2)",
+                "--format=%(objecttype) %(objectname) %(*objectname) %(refname:strip=2)",
                 "refs/tags",
             ],
         )?;
-        let tags: Vec<TagAtCommit> = listed
+        let tags: Vec<TagRef> = listed
             .lines()
-            .filter_map(|line| line.split_once(' '))
-            .map(|(kind, name)| TagAtCommit {
-                name: name.to_string(),
-                annotated: kind == "tag",
+            .filter_map(|line| {
+                let mut fields = line.splitn(4, ' ');
+                let (kind, own, peeled, name) = (
+                    fields.next()?,
+                    fields.next()?,
+                    fields.next()?,
+                    fields.next()?,
+                );
+                let annotated = kind == "tag";
+                Some(TagRef {
+                    name: name.to_string(),
+                    annotated,
+                    commit: if annotated { peeled } else { own }.to_string(),
+                })
             })
             .collect();
-        if !has_candidate(&tag, &tags) {
-            return Err(format!(
-                "final tag `{name}` has no annotated candidate `{name}-rc.N` on its commit \
-                 {commit}; the final tag goes on the commit the last candidate tested"
-            ));
+        match last_candidate(&tag, &tags) {
+            None => {
+                return Err(format!(
+                    "final tag `{name}` has no annotated candidate `{name}-rc.N`; the final tag \
+                     goes on the commit the last candidate tested"
+                ));
+            }
+            Some(last) if last.commit != commit => {
+                return Err(format!(
+                    "final tag `{name}` is on commit {commit}, but its last candidate `{}` is on \
+                     {}; the final tag goes on the commit the last candidate tested",
+                    last.name, last.commit
+                ));
+            }
+            Some(_) => {}
         }
     }
     Ok(tag)
@@ -274,8 +302,8 @@ fn built_names(dist: &Path) -> String {
 }
 
 const USAGE: &str = "usage: cargo xtask release-tag <check|built|kind> <tag>\n\
-    \x20 check  refuse a tag that is malformed, lightweight, or a final vX.Y.0 with no candidate \
-    on its commit\n\
+    \x20 check  refuse a tag that is malformed, lightweight, or a final vX.Y.0 that is not on \
+    its last candidate's commit\n\
     \x20 built  refuse a target/dist whose version is not the tag's (run after `cargo xtask dist`)\n\
     \x20 kind   print `candidate` or `release` for a well-formed tag";
 

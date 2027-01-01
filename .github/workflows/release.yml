@@ -29,7 +29,7 @@ jobs:
   # The tag is checked before anything is built, signed or published (proposal 0018
   # section 6, #1308). The rules are `cargo xtask release-tag check`'s, so they are tested
   # and run on a laptop too: the tag is vX.Y.Z or vX.Y.Z-rc.N, it is annotated, and a final
-  # vX.Y.0 has a candidate on the same commit. A manual dispatch from a branch has no tag
+  # vX.Y.0 is on the commit of its last candidate. A manual dispatch from a branch has no tag
   # and publishes nothing (the last step of `release`), so it skips the check.
   tag:
     runs-on: ubuntu-latest
