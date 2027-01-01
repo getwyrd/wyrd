@@ -67,6 +67,17 @@ is in its *honest scope statement*. This page is only the list of hard edges.
   a PUT.
   ([#1330](https://github.com/getwyrd/wyrd/issues/1330))
 
+## Multipart uploads
+
+- **Without TLS on the whole path to the gateway, someone on that path can publish an upload with
+  parts missing.** aws-cli v2 sends the request that finishes a multipart upload with its part
+  list outside the signature (`UNSIGNED-PAYLOAD`), and the gateway serves it, as AWS S3 does. A
+  party that can alter that request, or that reads it and sends it again with a list of its own
+  while the signature is fresh, can leave parts out. It cannot add, swap, reorder or repeat them.
+  The client is answered `200`, and only the object's ETag and length show the difference. Use
+  TLS up to the gateway, or a client that signs this request's body, as boto3 does.
+  ([#1464](https://github.com/getwyrd/wyrd/issues/1464))
+
 ## S3 listing
 
 - **A listing page that takes more than 60 seconds answers `500`.** Two shapes of bucket can
@@ -120,6 +131,10 @@ issue when you report it.
 - How many fragments one D server can hold before garbage collection
   can no longer list it is not measured. The earlier limit of about
   175,000 fragments is gone. (#1364)
+- Without TLS on the whole path to the gateway, someone on that path can
+  finish an aws-cli multipart upload with parts left out, because that
+  client does not sign the part list. Parts cannot be added, swapped,
+  reordered or repeated. Use TLS up to the gateway. (#1464)
 - A ListObjects page that takes more than 60 seconds answers 500. A
   delimiter over very many groups of 32 or more keys can reach that (a
   smaller max-keys gets through), and so can a long run of names with
