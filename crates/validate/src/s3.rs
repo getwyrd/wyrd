@@ -554,11 +554,13 @@ fn request_id(raw: &HttpResponse) -> Option<String> {
 /// options say: SigV4 for `s3` in the configured region, with no double URI encoding and no
 /// path normalisation (`operation/create_bucket.rs:106-110`), the signing the rules give a
 /// path-style bucket on a custom endpoint (`config/endpoint.rs:1867-1894`). The region is only
-/// ever that signing region, never part of a host name, so two of the rules' region rules do
+/// ever that signing region, never part of a host name, so one of the rules' region rules does
 /// not apply either: a region of `aws-global` is signed as given, where the rules sign it as
-/// `us-east-1`, and a region that is not a DNS label is sent, where the rules refuse it
-/// (`config/endpoint.rs:3206-3218`). Nor do their FIPS, dual-stack and accelerate rules: the
-/// client sets none of those options.
+/// `us-east-1`. A region the SDK does not accept in a host name (`us-east-2!`, say; dots are
+/// accepted) is still refused: the SDK checks that while
+/// it builds the endpoint parameters, before this resolution is asked, so such a request is
+/// never built. Nor do the rules' FIPS, dual-stack and accelerate rules apply: the client sets
+/// none of those options.
 ///
 /// The endpoint is checked as the rules check it (`endpoint_lib/parse_url.rs:49-62`): a URL,
 /// `http` or `https`, with no query. A request to one the check refuses fails before anything
