@@ -2108,6 +2108,10 @@ async fn a_part_copy_commits_the_bytes_of_its_source() {
     assert!(still.body == source, "the source is as it was");
 }
 
+/// A part copy that is refused: what it is, its source, the headers signed beside it, and the
+/// status and S3 error code it answers.
+type RefusedCopy<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], u16, &'a str);
+
 /// **(D)** A part copy that is refused commits no part and leaves the upload usable: a source
 /// that does not exist, a condition on it that fails, a range it does not hold whole (never a
 /// shorter part), a range that is not `bytes=first-last`, a copy header outside the signature,
@@ -2132,7 +2136,7 @@ async fn a_refused_part_copy_commits_no_part_and_leaves_the_upload_usable() {
     let mark = served.store.mark();
     let past_end = format!("bytes=0-{}", source.len());
     let from_end = format!("bytes={}-{}", source.len(), source.len() + 5);
-    let refusals: &[(&str, &str, &[(&str, &str)], u16, &str)] = &[
+    let refusals: &[RefusedCopy] = &[
         (
             "a source with no object",
             "/b/absent",

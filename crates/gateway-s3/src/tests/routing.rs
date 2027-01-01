@@ -1253,6 +1253,10 @@ async fn upload_part_copy_hands_the_seam_the_sources_bytes() {
     assert_eq!(*gateway.puts.lock().unwrap(), 0, "no object PUT");
 }
 
+/// A refused UploadPartCopy: what it is, its signed headers, its body, and the status and S3
+/// error code it answers.
+type RefusedCopy<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [u8], u16, &'a str);
+
 /// Every UploadPartCopy the front door refuses is refused before the seam is handed a part: a
 /// copy header outside the signature, a source that is missing or malformed, a range the source
 /// does not hold whole (never a shorter part), a condition that fails, a header not served, and
@@ -1262,7 +1266,7 @@ async fn a_refused_upload_part_copy_never_reaches_the_seam() {
     let gateway = Arc::new(PartsGateway::default());
     let query = "partNumber=3&uploadId=U";
     let source = ("x-amz-copy-source", "/b/source");
-    let cases: &[(&str, &[(&str, &str)], &[u8], u16, &str)] = &[
+    let cases: &[RefusedCopy] = &[
         (
             "a missing source",
             &[("x-amz-copy-source", "/b/absent")],
