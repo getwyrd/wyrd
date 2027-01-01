@@ -306,8 +306,9 @@ fn a_patch_release_needs_no_candidate() {
     check(&repo.0, "v0.1.1").expect("a patch release is tagged without a candidate");
 }
 
-/// Write the operator tarball `cargo xtask dist` would, named for `named` and carrying a
-/// `VERSION` file that says `says`.
+/// Write what `cargo xtask dist` would: the operator tarball, named for `named` and carrying a
+/// `VERSION` file that says `says`, and a `SHA256SUMS` that lists this build alone, replacing
+/// any earlier one.
 fn dist_with(dist: &Path, named: &str, says: &str) {
     let top = format!("wyrd-{named}-{RELEASE_TRIPLE}");
     std::fs::create_dir_all(dist.join(&top)).expect("stage");
@@ -322,6 +323,15 @@ fn dist_with(dist: &Path, named: &str, says: &str) {
         .status()
         .expect("spawn tar");
     assert!(status.success());
+    std::fs::write(
+        dist.join("SHA256SUMS"),
+        format!(
+            "{}  {top}.tar.gz\n{}  wyrd-{named}-fdb.oci.tar.gz\n",
+            "0".repeat(64),
+            "1".repeat(64)
+        ),
+    )
+    .expect("write SHA256SUMS");
 }
 
 #[test]
@@ -341,7 +351,7 @@ fn the_built_version_must_be_the_tags() {
     // A build between tags, and nothing built at all.
     let scratch = Scratch::new("built-between");
     let refused = check_built(&scratch.0, &release).expect_err("nothing built");
-    assert!(refused.contains("built: nothing"), "{refused}");
+    assert!(refused.contains(": nothing)"), "{refused}");
     dist_with(&scratch.0, "0.1.0+git.3.abc12de", "0.1.0+git.3.abc12de");
     check_built(&scratch.0, &release).expect_err("a build past the tag");
 
@@ -350,6 +360,21 @@ fn the_built_version_must_be_the_tags() {
     dist_with(&scratch.0, "0.1.0", "0.1.0-rc.1");
     let refused = check_built(&scratch.0, &release).expect_err("VERSION disagrees");
     assert!(refused.contains("VERSION file"), "{refused}");
+
+    // A reused checkout: the final was built, then the candidate. Both tarballs are there, and
+    // only the candidate is the build at hand.
+    let scratch = Scratch::new("built-stale");
+    dist_with(&scratch.0, "0.1.0", "0.1.0");
+    dist_with(&scratch.0, "0.1.0-rc.1", "0.1.0-rc.1");
+    check_built(&scratch.0, &candidate).expect("the last build");
+    let refused = check_built(&scratch.0, &release).expect_err("an older build's tarball");
+    assert!(refused.contains("is not version 0.1.0"), "{refused}");
+
+    // No manifest at all.
+    let scratch = Scratch::new("built-no-manifest");
+    dist_with(&scratch.0, "0.1.0", "0.1.0");
+    std::fs::remove_file(scratch.0.join("SHA256SUMS")).expect("remove the manifest");
+    check_built(&scratch.0, &release).expect_err("no SHA256SUMS");
 
     let scratch = Scratch::new("built-final");
     dist_with(&scratch.0, "0.1.0", "0.1.0");
@@ -399,7 +424,19 @@ fn release_yml_checks_the_tag_before_it_builds_and_the_version_before_it_signs()
         "nothing is built for a tag the check refused"
     );
     let fetch = position(release, "git fetch --force --no-tags origin");
+    let recheck = position(
+        release,
+        "cargo xtask release-tag check \"$GITHUB_REF_NAME\"",
+    );
+    let head = position(
+        release,
+        "git rev-parse --verify \"refs/tags/$GITHUB_REF_NAME^{commit}\"",
+    );
     let build = position(release, "run: cargo xtask dist --oci-archive");
+    assert!(
+        fetch < recheck && recheck < head && head < build,
+        "a re-run of this job alone checks the tag again, as it is now"
+    );
     let built = position(
         release,
         "run: cargo xtask release-tag built \"$GITHUB_REF_NAME\"",

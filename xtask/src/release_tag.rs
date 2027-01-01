@@ -246,21 +246,34 @@ pub fn check(root: &Path, name: &str) -> Result<ReleaseTag, String> {
     Ok(tag)
 }
 
-/// Check that what `cargo xtask dist` built under `dist` is the tag's version: the operator
-/// tarball is named for it and its `VERSION` file says it. (`release.yml`'s installer smoke
-/// then holds the shipped binary to that `VERSION` file.) Fails if the tarball is absent, so a
-/// build that named itself for another version — a `git describe` that found another tag — is
-/// refused before anything is signed or published.
+/// Check that what `cargo xtask dist` last built under `dist` is the tag's version: the
+/// operator tarball its `SHA256SUMS` lists is named for the tag's version, and that tarball's
+/// `VERSION` file says it. (`release.yml`'s installer smoke then holds the shipped binary to
+/// that `VERSION` file.) So a build that named itself for another version — a `git describe`
+/// that found another tag — is refused before anything is signed or published.
+///
+/// `SHA256SUMS` is read because it names the last build alone: `dist` rewrites it on every
+/// run and leaves earlier tarballs where they are, so a tarball of the right name can be an
+/// older build's.
 pub fn check_built(dist: &Path, tag: &ReleaseTag) -> Result<(), String> {
     let version = tag.version();
     let top = format!("wyrd-{version}-{RELEASE_TRIPLE}");
-    let tarball = dist.join(format!("{top}.tar.gz"));
-    if !tarball.is_file() {
+    let name = format!("{top}.tar.gz");
+    let tarball = dist.join(&name);
+    let sums = std::fs::read_to_string(dist.join("SHA256SUMS")).unwrap_or_default();
+    let suffix = format!("-{RELEASE_TRIPLE}.tar.gz");
+    let built: Vec<&str> = sums
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .filter(|listed| listed.ends_with(&suffix))
+        .collect();
+    if built != [name.as_str()] || !tarball.is_file() {
         let found = built_names(dist);
         return Err(format!(
-            "the build is not version {version}: {} is missing (built: {found}). The version \
-             comes from `git describe`, so another tag was nearer than `{tag}`",
-            tarball.display()
+            "the build is not version {version}: SHA256SUMS lists the operator tarball(s) \
+             {built:?}, not {name} alone (in {}: {found}). The version comes from `git \
+             describe`, so another tag was nearer than `{tag}`",
+            dist.display()
         ));
     }
     let out = Command::new("tar")

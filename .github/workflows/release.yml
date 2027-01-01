@@ -101,9 +101,21 @@ jobs:
       # is fetched again as the remote holds it, for the reason given in the `tag` job: with
       # a final tag and its candidate on one commit, a final tag left lightweight here would
       # build a release that calls itself the candidate.
-      - name: fetch the tag as the remote holds it
+      #
+      # The tag is then checked again, here: a re-run of this job alone does not re-run the
+      # `tag` job, and a candidate tagged since would have moved what the final tag must
+      # sit on. And the tag must name the commit this job checked out and is about to build.
+      - name: fetch the tag as the remote holds it, and check it again
         if: github.ref_type == 'tag'
-        run: git fetch --force --no-tags origin "+refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+        run: |
+          set -eu
+          git fetch --force --no-tags origin "+refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          cargo xtask release-tag check "$GITHUB_REF_NAME"
+          tagged=$(git rev-parse --verify "refs/tags/$GITHUB_REF_NAME^{commit}")
+          built=$(git rev-parse --verify "HEAD^{commit}")
+          if [ "$tagged" != "$built" ]; then
+            echo "tag $GITHUB_REF_NAME names $tagged, but this job checked out $built"; exit 1
+          fi
 
       - name: shellcheck the installer
         run: shellcheck deploy/dist/install.sh
