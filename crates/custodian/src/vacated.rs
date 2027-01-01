@@ -351,8 +351,8 @@ impl Record {
         [CLAIM_OPEN, obligation, CLAIM_CLOSE].concat()
     }
 
-    /// What `value` says. No writer owes a `reclaiming` mark, GC's own decision, so a record that
-    /// holds one says nothing; nor does a claim by anything but a key the one grammar spells, so
+    /// What `value` says. No writer owes a `reclaiming` mark, GC's own decision, nor GC's observed
+    /// mark, so a record that holds either says nothing; nor does a claim by anything but a key the one grammar spells, so
     /// what decodes is exactly what was written.
     pub(crate) fn decode(value: &[u8]) -> std::result::Result<Self, RecordError> {
         let malformed = |detail: &str| RecordError::MalformedRecordValue {
@@ -372,6 +372,11 @@ impl Record {
         if owed.is_reclaiming() {
             return Err(malformed(
                 "it carries a `reclaiming` mark, which no move owes",
+            ));
+        }
+        if owed.is_observed() {
+            return Err(malformed(
+                "it carries GC's observed mark, which no move owes",
             ));
         }
         Ok(Self::Owed(owed))
@@ -860,6 +865,8 @@ mod tests {
         for damaged in [
             Bytes::from("no mark"),
             encode_orphan_mark(&reclaiming),
+            // GC's observed mark, which only GC writes and only to the ledger (#1100).
+            encode_orphan_mark(&OrphanMark::observed(1_000)),
             Bytes::from(vec![b'x'; MAX_VALUE_BYTES + 1]),
         ] {
             let held = [0x51, 0x52, 0x53];

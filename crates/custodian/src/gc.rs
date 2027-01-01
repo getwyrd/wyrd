@@ -2862,8 +2862,10 @@ impl<'a> Cleanup<'a> {
     /// when the deletes fail, so one fault costs only its own batch.
     async fn finish(mut self) -> Result<()> {
         let deleted = self.commit_queued().await;
-        self.commit_observed().await?;
-        deleted
+        let observed = self.commit_observed().await;
+        // The deletes' fault is the one reported where both fail: it may be an unknown outcome,
+        // which a caller must not lose behind an ordinary error.
+        deleted.and(observed)
     }
 
     /// Commit whatever is still queued after `fault` ended the pass — best effort.
