@@ -816,8 +816,9 @@ wyrd custodian --reconcile-after-restore --metadata-backend fdb \
     --endpoints http://d0:50051,http://d1:50051,http://d2:50051 \
     --ids 0,1,2 \
     --failure-domains rack-a,rack-b,rack-c
-#    Repeat until a run says "restore-fence generation N COMPLETE" (step 7 above explains
-#    each bill it can print).
+#    Treat its result as after a restore (step 7 above explains each bill it can print):
+#    repair what it names and re-run, until a run exits 0 and says
+#    "restore-fence generation N COMPLETE". COMPLETE alone covers the uploads only.
 # 3. Start the newer custodian, then the gateways. Then run a scrub pass.
 ```
 
@@ -826,9 +827,11 @@ What it costs, and what it does not do:
 - **Every multipart upload that is open or mid-Complete is fenced and torn down**, as after a
   restore; clients start those uploads again.
 - **Marked reclamation stops** until the cleanup has walked the ledger again and one more
-  grace window has passed. It resumes on its own (the audit log's `action=certified` line
-  says when the new marker was written); space from deletes and overwrites is not given back
-  in the meantime.
+  grace window has passed (the audit log's `action=certified` line says when the new marker
+  was written); space from deletes and overwrites is not given back in the meantime. It
+  resumes on its own unless the walk meets a record it cannot judge: the cleanup names each
+  one in the audit log and writes no marker until it is repaired or retired
+  ([§6.7](06-runtime-view.md)).
 - **It undoes nothing the older custodian already did.** While the older binary led, its own
   GC did not consult the marker at all, and the newer one may have reclaimed on a stale record
   before you ran this. The scrub pass is how you learn whether a chunk lost fragments.
