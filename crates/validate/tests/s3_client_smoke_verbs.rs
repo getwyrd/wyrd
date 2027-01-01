@@ -83,7 +83,8 @@
 //!   Express suffixes (one a host label could carry, one it could not), an S3 on Outposts
 //!   access-point alias, and names starting `arn:`; and `.` and `..`, each sent as that segment.
 //!   Against the scripted endpoint: an endpoint's path comes before the bucket, with or without
-//!   its trailing slash; the region is signed as given. A request that fails before the connector is called (an empty,
+//!   its trailing slash; the region `aws-global` is signed as given, and a region that is not a DNS
+//!   label is `RequestNotBuilt`. A request that fails before the connector is called (an empty,
 //!   all-white-space or overlong name; an endpoint with a query or a scheme other than
 //!   `http`/`https`) is `RequestNotBuilt`. One that reached the connector and got no answer is
 //!   classified as the older verbs classify it: closed unanswered, reset, a refused connection
@@ -1867,35 +1868,55 @@ async fn a_probe_that_reached_the_connector_and_got_no_answer_is_no_response_nev
 }
 
 #[tokio::test]
-async fn the_region_is_signed_as_given_whether_or_not_it_could_name_a_host() {
-    // `aws-global`, which the SDK's endpoint rules sign as `us-east-1`; and a region that is
-    // not a DNS label, which they refuse.
-    for region in ["aws-global", "us-east-2!"] {
-        let mut endpoint =
-            Endpoint::start(vec![bare_400("region-case"), bare_400("region-case")]).await;
-        let config = resolved(&format!("http://{}", endpoint.addr), region);
-        let client = S3Client::with_deadlines(&config, deadlines());
-        let answer = bounded(region, client.probe(&Probe::ListBuckets))
-            .await
-            .unwrap_or_else(|e| panic!("{region}: not sent: {e}"));
-        assert_eq!(answer.head.status, 400, "{region}: {answer:?}");
-        // An older verb goes through the same resolution.
-        let deleted = bounded(region, client.delete_object("dir/key")).await;
+async fn the_region_aws_global_is_signed_as_given() {
+    // `aws-global`, which the SDK's endpoint rules sign as `us-east-1`.
+    let region = "aws-global";
+    let mut endpoint =
+        Endpoint::start(vec![bare_400("region-case"), bare_400("region-case")]).await;
+    let config = resolved(&format!("http://{}", endpoint.addr), region);
+    let client = S3Client::with_deadlines(&config, deadlines());
+    let answer = bounded(region, client.probe(&Probe::ListBuckets))
+        .await
+        .unwrap_or_else(|e| panic!("{region}: not sent: {e}"));
+    assert_eq!(answer.head.status, 400, "{region}: {answer:?}");
+    // An older verb goes through the same resolution.
+    let deleted = bounded(region, client.delete_object("dir/key")).await;
+    assert!(
+        matches!(deleted, Err(S3Error::Service { status: 400, .. })),
+        "{region}: not sent: {deleted:?}"
+    );
+    drop(client);
+    let heads = endpoint.heads().await;
+    assert_eq!(heads.len(), 2, "{region}: {heads:?}");
+    let scope = format!("/{region}/s3/aws4_request");
+    for head in &heads {
         assert!(
-            matches!(deleted, Err(S3Error::Service { status: 400, .. })),
-            "{region}: not sent: {deleted:?}"
+            request_header(head, "authorization").is_some_and(|auth| auth.contains(&scope)),
+            "{region}: signed for {scope}: {head}"
         );
-        drop(client);
-        let heads = endpoint.heads().await;
-        assert_eq!(heads.len(), 2, "{region}: {heads:?}");
-        let scope = format!("/{region}/s3/aws4_request");
-        for head in &heads {
-            assert!(
-                request_header(head, "authorization").is_some_and(|auth| auth.contains(&scope)),
-                "{region}: signed for {scope}: {head}"
-            );
-        }
     }
+}
+
+#[tokio::test]
+async fn a_region_that_could_not_name_a_host_is_refused_before_anything_is_sent() {
+    // The SDK refuses such a region while it builds the endpoint parameters, which is before
+    // the client's own endpoint resolution is asked.
+    let endpoint = Endpoint::start(Vec::new()).await;
+    let relay = Relay::start(endpoint.addr).await;
+    let config = resolved(&format!("http://{}", relay.addr), "us-east-2!");
+    let client = S3Client::with_deadlines(&config, deadlines());
+    let probed = bounded("probe", client.probe(&Probe::ListBuckets)).await;
+    assert!(
+        matches!(&probed, Err(S3Error::RequestNotBuilt { detail }) if detail.contains("region")),
+        "{probed:?}"
+    );
+    // An older verb is refused the same way.
+    let deleted = bounded("delete", client.delete_object("dir/key")).await;
+    assert!(
+        matches!(&deleted, Err(S3Error::RequestNotBuilt { detail }) if detail.contains("region")),
+        "{deleted:?}"
+    );
+    assert_eq!(relay.accepted(), 0, "no connection was opened");
 }
 
 /// A listener whose accept queue is full, as `s3_client_roundtrip.rs`'s: further connection
