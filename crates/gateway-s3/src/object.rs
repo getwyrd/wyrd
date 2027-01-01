@@ -254,19 +254,49 @@ pub(crate) fn apply_object_headers(
 /// fragments as `503`). Later pieces fail as before.
 ///
 /// It runs only once the preconditions have passed, so a `304`/`412` still reads no chunk. The
-/// one piece held here is at most one chunk, as the stream's own bound already allows. The read
-/// is bounded as the body read always was, by the chunk store client's per-fragment budgets.
+/// one piece held here is at most one chunk, as the stream's own bound already allows.
+///
+/// The read is held to [`FIRST_PIECE_BUDGET`]. Nothing below bounds it: the gateway dials its D
+/// servers with no request timeout, so a chunk with fewer than `k` answers and one D server that
+/// never answers would otherwise keep the client waiting with no status line at all. Past the
+/// budget the stream is dropped, which ends the implementer's read of it, and the answer is the
+/// same retryable `503` ([`FirstPieceTimedOut`]).
 async fn first_piece_read(mut stream: ObjectStream) -> wyrd_traits::Result<ObjectStream> {
     use futures_util::StreamExt;
-    match stream.next().await {
-        Some(Ok(first)) => Ok(Box::pin(
+    match tokio::time::timeout(FIRST_PIECE_BUDGET, stream.next()).await {
+        Ok(Some(Ok(first))) => Ok(Box::pin(
             futures_util::stream::once(std::future::ready(Ok(first))).chain(stream),
         )),
-        Some(Err(err)) => Err(err),
+        Ok(Some(Err(err))) => Err(err),
         // An empty body (a zero-length object): nothing to read, nothing that can fail.
-        None => Ok(Box::pin(futures_util::stream::empty())),
+        Ok(None) => Ok(Box::pin(futures_util::stream::empty())),
+        Err(_elapsed) => Err(Box::new(FirstPieceTimedOut)),
     }
 }
+
+/// How long a GET waits for the first piece of its body before it answers `503` instead
+/// ([`first_piece_read`]). The time a D server gives itself for one request by default
+/// (`wyrd-server`'s `dserver::DEFAULT_REQUEST_TIMEOUT`), so one that is slow but alive has
+/// normally answered, and the client is not held longer than a request body may idle
+/// ([`crate::multipart_body::REQUEST_BODY_IDLE`]).
+pub(crate) const FIRST_PIECE_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The first piece of a GET body was not read within [`FIRST_PIECE_BUDGET`] (#464). Nothing was
+/// sent, and nothing says the object is lost: answered as a retryable service fault.
+#[derive(Debug)]
+pub(crate) struct FirstPieceTimedOut;
+
+impl std::fmt::Display for FirstPieceTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the first piece of the GET body was not read within {} s",
+            FIRST_PIECE_BUDGET.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for FirstPieceTimedOut {}
 
 /// A full-object `200` streaming response (the hot GET path), now advertising
 /// `Accept-Ranges: bytes`. Declares the exact object length so a body truncated by a mid-stream
@@ -758,4 +788,52 @@ pub(crate) fn content_type_header(content_type: Option<&str>) -> HeaderValue {
     content_type
         .and_then(|value| HeaderValue::from_str(value).ok())
         .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"))
+}
+
+#[cfg(test)]
+mod first_piece_tests {
+    use super::*;
+    use crate::error::classify;
+    use futures_util::StreamExt;
+
+    /// A body whose first piece never comes is given up on at the budget, as a retryable `503`,
+    /// and not before it.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_piece_that_never_comes_is_a_503_at_the_budget() {
+        let never: ObjectStream = Box::pin(futures_util::stream::pending());
+        let started = tokio::time::Instant::now();
+        let Err(err) = first_piece_read(never).await else {
+            panic!("a body that never yields is not a body")
+        };
+        assert_eq!(started.elapsed(), FIRST_PIECE_BUDGET);
+        assert!(err.downcast_ref::<FirstPieceTimedOut>().is_some());
+        let (status, code, _) = classify(&err);
+        assert_eq!(
+            (status, code),
+            (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
+        );
+    }
+
+    /// The body handed back is the whole body: the piece read ahead, then the rest, and a later
+    /// failure is still an item of it.
+    #[tokio::test]
+    async fn the_piece_read_ahead_stays_in_the_body() {
+        let body: ObjectStream = Box::pin(futures_util::stream::iter([
+            Ok(bytes::Bytes::from_static(b"one")),
+            Ok(bytes::Bytes::from_static(b"two")),
+            Err("later fault".into()),
+        ]));
+        let mut body = first_piece_read(body).await.expect("the first piece reads");
+        assert_eq!(body.next().await.unwrap().unwrap().as_ref(), b"one");
+        assert_eq!(body.next().await.unwrap().unwrap().as_ref(), b"two");
+        assert!(body.next().await.unwrap().is_err());
+        assert!(body.next().await.is_none());
+
+        let empty: ObjectStream = Box::pin(futures_util::stream::empty());
+        let mut empty = first_piece_read(empty).await.expect("an empty body");
+        assert!(empty.next().await.is_none());
+
+        let failed: ObjectStream = Box::pin(futures_util::stream::iter([Err("first".into())]));
+        assert!(first_piece_read(failed).await.is_err());
+    }
 }

@@ -131,12 +131,7 @@ enum Answer {
 }
 
 async fn get(client: &Client, bucket: &str, key: &str) -> Answer {
-    let sent = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        client.get_object().bucket(bucket).key(key).send(),
-    )
-    .await
-    .expect("the GET answers within 60s");
+    let sent = client.get_object().bucket(bucket).key(key).send().await;
     match sent {
         Ok(got) => match got.body.collect().await.map(|body| body.into_bytes().len()) {
             Ok(OBJECT_LEN) => Answer::Whole,
@@ -159,8 +154,17 @@ fn unavailable() -> Answer {
     }
 }
 
+/// The whole scenario is held to a bound: the client sets no deadlines and has stalled-stream
+/// protection off, so a gateway that stops answering, or a body that never ends, fails the test
+/// instead of hanging it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_get_whose_first_chunk_is_below_k_answers_503_before_any_body() {
+    tokio::time::timeout(std::time::Duration::from_secs(240), scenario())
+        .await
+        .expect("the scenario ends within 240s");
+}
+
+async fn scenario() {
     // Four D servers, rs(6,3): 9 fragments of a chunk over 4 servers, at most 3 on one. Hiding
     // a chunk on two servers leaves at most 5 readable, below k = 6.
     let mut endpoints = Vec::new();

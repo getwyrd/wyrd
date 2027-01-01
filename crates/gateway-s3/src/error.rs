@@ -288,6 +288,19 @@ pub(crate) fn classify(err: &BoxError) -> (StatusCode, &'static str, String) {
             "the request body did not arrive whole".to_string(),
         );
     }
+    // The first piece of a GET body did not arrive within its budget (#464): nothing was sent and
+    // nothing says the object is lost, so the same retryable answer as a chunk that cannot be
+    // rebuilt right now.
+    if err
+        .downcast_ref::<crate::object::FirstPieceTimedOut>()
+        .is_some()
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ServiceUnavailable",
+            "the object's data is not readable right now; try again later".to_string(),
+        );
+    }
     match err.downcast_ref::<GatewayError>() {
         Some(GatewayError::Conflict) => (
             StatusCode::CONFLICT,
