@@ -612,6 +612,7 @@ impl Rig {
             fleet: &fleet,
             grace_window_millis: 50,
             expired_pending,
+            observation_clock: None,
         };
         let (zone, custodian) = (&self.zone, &self.custodian);
         reconcile_step(

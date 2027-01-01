@@ -15,7 +15,9 @@
 //!   before: one inline batch of 904 operations for a 100-chunk RS(6,3) object; a segmented map is
 //!   refused `SegmentedMapUnsupported`. A restore's new fence generation landing between the gate
 //!   read and the commit makes the routed commit lose, and nothing is removed.
-//! * **(A1–A3)** A small delete stays inline and its fragments go past the grace. A delete past
+//! * **(A1–A3)** A small delete stays inline and its fragments go past the grace; its marks are
+//!   legacy ones, so GC leaves its own observed mark at each key and deletes that a late-write
+//!   deadline later (#1100). A delete past
 //!   one batch (100-chunk RS(6,3); the 83-chunk RS(4,2) boundary), an overwrite of one (both
 //!   superseding commits), and a delete and an overwrite of a segmented object a production
 //!   Complete published, each install exactly one obligation and no mark; the drain marks every
@@ -87,7 +89,7 @@ use wyrd_core::multipart::{
 };
 use wyrd_core::placement::Topology;
 use wyrd_core::write::{commit_create, commit_overwrite, intent, plan_write, release, WritePlan};
-use wyrd_custodian::gc::W_WRITE_MILLIS;
+use wyrd_custodian::gc::{LATE_WRITE_DEADLINE_MILLIS, W_WRITE_MILLIS};
 use wyrd_custodian::orphan_identity::MARKER_KEY;
 use wyrd_custodian::{
     reconcile_step, Custodian, ExpiredPendingPolicy, FencedZone, GcContext, ReaperContext,
@@ -782,6 +784,7 @@ impl Rig {
             fleet: &fleet,
             grace_window_millis: GRACE,
             expired_pending,
+            observation_clock: None,
         };
         let now = self.now();
         reconcile_step(&zone, &custodian, Some(&ctx), None, None, None, None, now)
@@ -1340,7 +1343,10 @@ impl Rig {
 // ─────────────────────────────── (A) ───────────────────────────────
 
 /// **(A1)** A 30-chunk RS(6,3) delete fits one batch (274 operations): its 270 marks are inline,
-/// and past the grace every fragment is gone.
+/// and past the grace every fragment is gone. The inline marks are legacy ones, whose stamp the
+/// delete read before its commit applied, so the pass that reclaims the fragments does not delete
+/// their keys (#1100): it leaves GC's observed mark at each, stamped at its own clock, and the
+/// ledger is empty only after a pass a late-write deadline later, the positions still empty.
 #[tokio::test]
 async fn a1_a_delete_that_fits_one_batch_stays_inline_and_is_reclaimed() {
     let rig = Rig::new(9).await;
@@ -1359,8 +1365,17 @@ async fn a1_a_delete_that_fits_one_batch_stays_inline_and_is_reclaimed() {
     assert!(routed_keys(batch).is_empty());
 
     rig.clock.advance(GRACE + 1);
+    let reclaimed_at = rig.now();
     rig.reclaim(ExpiredPendingPolicy::Defer).await;
     rig.assert_gone(&all);
+    rig.assert_marked(&all, "gc-observed", reclaimed_at).await;
+
+    rig.clock.advance(LATE_WRITE_DEADLINE_MILLIS - 1);
+    rig.reclaim(ExpiredPendingPolicy::Defer).await;
+    rig.assert_marked(&all, "gc-observed", reclaimed_at).await;
+
+    rig.clock.advance(1);
+    rig.reclaim(ExpiredPendingPolicy::Defer).await;
     rig.assert_ledgers_empty().await;
 }
 

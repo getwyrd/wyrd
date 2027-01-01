@@ -110,8 +110,12 @@
 //! adoption that consumes the pre-mark (`crate::reconstruction::staged`, #1175). A mark there is a
 //! restored image's or a pre-0016 custodian's, and the block names the record for a human.
 //!
-//! A mark is never re-stamped: no identity it could carry is sure to be the event that next
-//! unreferences its fragment. **Every drop is conditional**: its batch requires the mark's exact
+//! This cleanup never re-stamps a mark: no identity it could carry is sure to be the event that
+//! next unreferences its fragment. (GC does replace a legacy mark nothing names with its own
+//! observed mark, `crate::gc`, #1100. That mark carries GC's reserved event, which spells no
+//! retirement token, so the rules here read it as "any other mark", exactly as they read the
+//! legacy mark it replaced: dropped where a committed map or an obligation names its position,
+//! left where nothing does.) **Every drop is conditional**: its batch requires the mark's exact
 //! bytes, the exact bytes of every record the verdict read (the inode, the `seg:` record of the
 //! root that named the position as the resolver read it, the obligation and the `seg:` record of
 //! its group), and the lap record as the pass read it. An unlink or supersede deletes or replaces
@@ -164,7 +168,10 @@
 //!   that may hold such a record (`crate::vacated`). The settlement record the marking drain leaves
 //!   where it cannot read a mark is settled by that same GC pass, under the same reading;
 //! - GC moves a mark to `reclaiming` only on a position its own reading found unnamed
-//!   (`crate::gc`, `record_intents`, `crates/custodian/src/gc.rs:1069` onward).
+//!   (`crate::gc`, `record_intents`, `crates/custodian/src/gc.rs:1069` onward), and writes its
+//!   observed mark (#1100) only over a mark that already stood at such a position, under that
+//!   mark's exact bytes: a mover that has taken the position since replaced the mark with its
+//!   pre-mark first, and the observed mark's commit loses to it.
 //!
 //! One exception is an inconsistent record, already flagged for a human: a chunk two staged parts
 //! name (`aliased-staged-record`, `crates/custodian/src/reconstruction/staged.rs:156-162`) is

@@ -89,11 +89,35 @@
 //! listing of **this** pass reported, once the mark is at least the late-write deadline
 //! [`LATE_WRITE_DEADLINE_MILLIS`] old ([`Sweep::sweep_fragment_less_marks`]): the listing was then
 //! taken after the last instant a fragment could land under that mark, so the position's
-//! emptiness is an observation, never an inference from the mark's age. That holds for the marks
-//! written **after** their fragment — a legacy mark, and GC's own `reclaiming` mark; a structured
+//! emptiness is an observation, never an inference from the mark's age. That holds only for a
+//! stamp read after the commit that unreferenced the position had applied: GC's own observed
+//! mark, a retirement drain's mark once its obligation is gone, and the `reclaiming` mark GC made
+//! of either. A structured
 //! mark carrying an unreference event may have been written ahead of its fragment (a repoint's
 //! pre-mark, a teardown's planned placement), and a write whose effect the store could not verify
-//! may still land under it, so it is left to the slice that introduces its writer. A mark on a
+//! may still land under it, so it is left to the slice that introduces its writer.
+//!
+//! **A legacy mark's key is never deleted on its writer's stamp** (#1100; proposal 0016 decision
+//! 4.2, X96). A legacy mark — a gateway's unlink or overwrite, a move's vacated position —
+//! carries the stamp its writer read as it built its commit, and no `MetadataStore` commit says
+//! when it applied. A repair that rebuilds the fragment in place, authorized while the record
+//! still named the position, may write there up to `W_write` after that commit applied, however
+//! old the stamp had grown by then. So the first pass whose window reads a legacy mark does not
+//! retire its key. Where the position is empty it replaces the mark with an **observed** mark
+//! ([`OrphanMark::observed`]), stamped from a clock reading taken after the window was read
+//! ([`GcContext::observation_clock`]); where a fragment is listed, it reclaims the fragment on
+//! the writer's stamp, as before — those bytes were unreferenced all along — and then leaves the
+//! observed mark in place of the key it used to delete ([`Sweep::destroy`]). The sweep retires an
+//! observed mark once the late-write deadline has passed since its stamp and the position is
+//! still empty; a fragment that lands under it is reclaimed one grace after that stamp. Either
+//! way the write lands under a mark, and the mark has a deleter.
+//!
+//! deferred: #1462 — a seeded Tier-0 DST property over that schedule, and the staged re-place's
+//! leg of it. The interleavings are driven deterministically, at each held commit and held write,
+//! by `crates/custodian/tests/move_destination_marks.rs` (D11), `tests/gc_mark_sweep.rs` (F) and
+//! `tests/gc_reclaim_intent.rs` (E).
+//!
+//! A mark on a
 //! D server this pass did not list, at a position the reference set or the staged class protects,
 //! or whose value is none of the three shapes is left in place. Each delete is an exact-value
 //! compare-and-swap from the bytes the window read, in commits of at most [`CONDITIONAL_BATCH`]
@@ -309,16 +333,20 @@ pub const DELTA_CLOCK_MILLIS: u64 = 1_000;
 /// (below), and each move marks the position it vacates in the commit that repoints, or leaves a
 /// settlement record there when it cannot (`crate::vacated`), never ahead of a write.
 /// Every other writer on `main` writes before it marks — unlink marks the placed positions of a
-/// committed map, and a map commits only after every fragment it names is acknowledged. So the
-/// sweep is sound against today's tree, with one exception, deferred: #1100. A committed repair
-/// that rebuilds a fragment **in place** — on the server its placement already names — writes
-/// with no mark ahead of it, the position staying named, and an unreference that reads its stamp
-/// after the move's pre-mark batch marks the position no earlier than that batch
-/// (`crate::premark`). The exception is any unreference whose mark is stamped before the in-place
-/// batch and commits after it — a gateway unlink or a flat overwrite that read its stamp before
-/// the batch, or a competing move of the same fragment whose adoption was built before it: the
-/// sweep may retire that mark before the in-place write lands, and the fragment is then left
-/// unreferenced and unmarked — bytes kept, never bytes lost.
+/// committed map, and a map commits only after every fragment it names is acknowledged.
+///
+/// **The one writer that writes under no mark of its own** is a repair that rebuilds a fragment
+/// **in place** — on the server its record already names (`crate::premark`, and the staged
+/// re-place). Its position stays named, and an unreference that reads its stamp after the
+/// repair's batch marks the position no earlier than that batch. But an unreference whose mark is
+/// stamped before that batch and commits after it — a gateway unlink or a flat overwrite that
+/// read its stamp first, a competing move of the same fragment whose adoption was already built —
+/// leaves a mark older than the write's authorization, by as long as its commit was in flight.
+/// `D` counted from that stamp says nothing about the write. So the sweep never counts `D` from a
+/// writer's stamp on a legacy mark: it counts it from GC's own reading, taken after a pass had
+/// read the mark and so after the commit had applied ([`OrphanMark::observed`], #1100). The
+/// in-place write was authorized before that commit, so its deadline falls less than `W_write`
+/// after the reading, inside `D`.
 ///
 /// **`D` bounds acceptance, not effect, and the sweep relies on it only for marks written after
 /// their fragment.** A D server judges the deadline before it publishes, but the publishing step
@@ -440,6 +468,25 @@ pub struct GcContext<'a> {
     /// Whether input (1) — expired pending-lease garbage — may be reclaimed this
     /// pass. See [`ExpiredPendingPolicy`] for why a deployed caller must defer it.
     pub expired_pending: ExpiredPendingPolicy,
+    /// The clock a pass stamps its **observed** marks from ([`OrphanMark::observed`], #1100),
+    /// read once, after the pass has read its window of the ledger.
+    ///
+    /// **Which source owns this lifecycle** (ADR-0009): the loop's one clock, the source the
+    /// pass's `now_millis` was read from. The deployed loop passes its `LoopClock`
+    /// (`crates/server/src/custodian.rs`), the deployment wall clock every mark writer stamps
+    /// from and every D server judges a write deadline on. The stamp is written from this reading
+    /// and aged on a later pass's `now_millis`, so the two must be one source.
+    ///
+    /// `now_millis` itself is too early to stamp with: it is read before the pass reads anything,
+    /// and the reference classes are read between it and the window, so a commit may apply, and
+    /// an earlier-authorized write may still be owed its whole `W_write`, long after it. A reading
+    /// taken after the window is one at which every mark in the window had already been
+    /// committed.
+    ///
+    /// `None` is for a caller that drives a pass at a single logical instant, where `now_millis`
+    /// is the only reading there is (the in-process tests): the stamp is then `now_millis`. A loop
+    /// on a live clock MUST pass that clock.
+    pub observation_clock: Option<&'a (dyn wyrd_testkit::Clock + Sync)>,
 }
 
 /// Policy for GC input (1): the bytes a crashed write fan-out left under an expired
@@ -621,6 +668,12 @@ pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Re
     // later in the pass cannot pin the walk here for good: the window's marks are all still in
     // the ledger, and the walk reads them again on its next lap.
     window.record_resume_point(ctx.meta).await?;
+    // The stamp of every observed mark this pass writes ([`GcContext::observation_clock`]): read
+    // after the window, so every mark the window holds was committed before it. Never earlier
+    // than `now_millis`, whatever the clock has done since.
+    let observed_at = ctx
+        .observation_clock
+        .map_or(now_millis, |clock| clock.now_millis().max(now_millis));
     // The marks that moves and drains still owe the positions they left, settled after the window is
     // read, so that this pass reclaims nothing under a mark it writes here: its window does not hold
     // one, and a delete licensed by what the window does hold loses to it ([`Intent::record`],
@@ -645,6 +698,7 @@ pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Re
     let mut sweep = Sweep {
         ctx,
         now_millis,
+        observed_at,
         referenced: &referenced,
         staged: &staged,
         window: &window,
@@ -659,6 +713,7 @@ pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Re
         still_held: HashSet::new(),
         listed: HashSet::new(),
         marks_swept: false,
+        marks_observed: false,
         lost_sweep: false,
         gate_open,
         gate_held: false,
@@ -695,7 +750,7 @@ pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Re
             // unreadable staged record is the same hole in the other class: `StagedSet::protects`
             // withheld everything, and the answer says so.
             Reconciled::Blocked
-        } else if sweep.changed || sweep.marks_swept || settled.any {
+        } else if sweep.changed || sweep.marks_swept || sweep.marks_observed || settled.any {
             Reconciled::Changed
         } else if window.is_partial()
             || sweep.lost_intent
@@ -726,6 +781,9 @@ pub(crate) async fn reconcile(ctx: &GcContext<'_>, now_millis: u64) -> Result<Re
 struct Sweep<'p, 'a> {
     ctx: &'p GcContext<'a>,
     now_millis: u64,
+    /// The stamp of every observed mark this pass writes: the context's clock, read after the
+    /// window ([`GcContext::observation_clock`]).
+    observed_at: u64,
     referenced: &'p ReferenceSet,
     staged: &'p StagedSet,
     window: &'p OrphanWindow,
@@ -761,6 +819,9 @@ struct Sweep<'p, 'a> {
     listed: HashSet<(DServerId, FragmentId)>,
     /// Whether this pass deleted any fragment-less mark (a sweep whose commit landed).
     marks_swept: bool,
+    /// Whether this pass replaced any fragment-less mark with an observed one
+    /// ([`Self::commit_observations`]).
+    marks_observed: bool,
     /// Whether a sweep lost its precondition to a mark a fresh read then found still present.
     lost_sweep: bool,
     /// Whether the orphan-identity gate was open when this pass began
@@ -822,6 +883,31 @@ impl Sweepable<'_> {
         batch
             .require(self.key.clone(), encode_orphan_mark(self.mark))
             .delete(self.key.clone())
+    }
+}
+
+/// A fragment-less mark whose stamp is its writer's ([`OrphanMark::is_writer_stamped_legacy`]):
+/// its key, the position it names, and its value exactly as the pass's window read it. The sweep
+/// replaces it with an observed mark and deletes nothing.
+struct Observation<'w> {
+    key: Vec<u8>,
+    dserver: DServerId,
+    frag: FragmentId,
+    mark: &'w OrphanMark,
+}
+
+impl Observation<'_> {
+    /// Add this mark's replacement to `batch`, conditioned on the mark still holding the bytes
+    /// the pass read, as a sweep's delete is ([`Sweepable::delete`]). A mover that has pre-marked
+    /// the position since, or an unreference that has re-stamped it, fails it and keeps its own
+    /// mark.
+    fn record(&self, batch: WriteBatch, observed_at: u64) -> WriteBatch {
+        batch
+            .require(self.key.clone(), encode_orphan_mark(self.mark))
+            .put(
+                self.key.clone(),
+                encode_orphan_mark(&OrphanMark::observed(observed_at)),
+            )
     }
 }
 
@@ -898,7 +984,7 @@ impl<'p, 'a> Sweep<'p, 'a> {
                     .await?
                     .is_some_and(|now| now.is(&encode_orphan_mark(mark)))
                 {
-                    self.destroy(dserver, store, frag, "resumed", cleanup)
+                    self.destroy(dserver, store, frag, mark, "resumed", cleanup)
                         .await?;
                 } else {
                     self.settlement_hold(dserver, frag, "mark-changed");
@@ -1085,8 +1171,15 @@ impl<'p, 'a> Sweep<'p, 'a> {
             .fold(WriteBatch::new(), |batch, intent| intent.record(batch));
         if self.ctx.meta.commit(batch).await? == CommitOutcome::Committed {
             for intent in &intents {
-                self.destroy(intent.dserver, intent.store, intent.frag, "orphan", cleanup)
-                    .await?;
+                self.destroy(
+                    intent.dserver,
+                    intent.store,
+                    intent.frag,
+                    &intent.mark,
+                    "orphan",
+                    cleanup,
+                )
+                .await?;
             }
             return Ok(());
         }
@@ -1094,8 +1187,15 @@ impl<'p, 'a> Sweep<'p, 'a> {
             let alone = intent.record(WriteBatch::new());
             match self.ctx.meta.commit(alone).await? {
                 CommitOutcome::Committed => {
-                    self.destroy(intent.dserver, intent.store, intent.frag, "orphan", cleanup)
-                        .await?;
+                    self.destroy(
+                        intent.dserver,
+                        intent.store,
+                        intent.frag,
+                        &intent.mark,
+                        "orphan",
+                        cleanup,
+                    )
+                    .await?;
                 }
                 CommitOutcome::Conflict => {
                     let (meta, dserver, frag) = (self.ctx.meta, intent.dserver, intent.frag);
@@ -1112,33 +1212,73 @@ impl<'p, 'a> Sweep<'p, 'a> {
         Ok(())
     }
 
-    /// Carry out a recorded reclaim: delete the fragment's bytes, then queue its mark's key for
-    /// deletion — the one key this pass holds a licence to delete. Never called before the mark
-    /// is `reclaiming` in the store.
+    /// Carry out a recorded reclaim: delete the fragment's bytes, then queue what becomes of its
+    /// mark's key — the one key this pass holds a licence to change. Never called before the mark
+    /// is `reclaiming` in the store. `mark` is the mark as the window read it, stamped or already
+    /// `reclaiming`.
     ///
-    /// A pass that dies after the fragment is deleted and before the queued key delete commits
+    /// **A mark whose stamp GC wrote, or a drain wrote, is deleted; a legacy one is replaced by an
+    /// observed mark** (#1100). The grace a reclaim waits for is counted from the mark's stamp, and
+    /// a legacy mark's stamp is the one its writer read while it built its commit
+    /// ([`OrphanMark::is_writer_stamped_legacy`]) — however long before that commit applied. A
+    /// repair that rebuilds this fragment in place, authorized while the record still named the
+    /// position, may therefore still be inside its `W_write` when the grace, counted from the old
+    /// stamp, is over: the bytes deleted here are the damaged ones it is replacing, and its write
+    /// lands after them. Were the key deleted too, that write would lie unreferenced and
+    /// unmarked, and GC would keep it for ever. So the key is not deleted: it is given an observed
+    /// mark ([`OrphanMark::observed`]), stamped from this pass's own reading
+    /// ([`GcContext::observation_clock`]), under the `reclaiming` bytes this pass recorded or
+    /// read. A write that lands is then a marked, unreferenced fragment with a grace counted from
+    /// that reading, and a position that stays empty loses the mark to the fragment-less sweep a
+    /// late-write deadline later ([`Self::sweep_fragment_less_marks`]).
+    ///
+    /// The other stamps need none of that. An observed mark's is a GC pass's reading, and a
+    /// retirement drain's is read after the obligation it drains was installed: each is later than
+    /// the commit that unreferenced the position, so a write authorized before that commit has
+    /// landed, or been refused, before the grace counted from the stamp is over (`G_orphan >
+    /// W_write + δ_clock`).
+    ///
+    /// A pass that dies after the fragment is deleted and before the queued key write commits
     /// leaves a `reclaiming` mark over bytes that are gone. It is safe — nothing preconditioned on
     /// the mark's earlier bytes can commit, and no writer overwrites it — and this walk, driven by
-    /// `list_fragments()`, never visits the position again; the fragment-less sweep deletes the
-    /// key instead ([`Self::sweep_fragment_less_marks`]).
+    /// `list_fragments()`, never visits the position again; the fragment-less sweep settles the
+    /// key instead.
     async fn destroy(
         &mut self,
         dserver: DServerId,
         store: &dyn ChunkStore,
         frag: FragmentId,
+        mark: &OrphanMark,
         reason: &str,
         cleanup: &mut Cleanup<'_>,
     ) -> Result<()> {
         store.delete_fragment(frag).await?;
         emit_reclaim(dserver, frag, reason);
         self.reclaimed(frag.chunk);
-        cleanup.delete(orphan_key(dserver, frag)).await
+        let key = orphan_key(dserver, frag);
+        if mark.is_writer_stamped_legacy() {
+            let reclaiming = encode_orphan_mark(&mark.clone().into_reclaiming());
+            let observed = encode_orphan_mark(&OrphanMark::observed(self.observed_at));
+            cleanup.observe(key, reclaiming, observed).await
+        } else {
+            cleanup.delete(key).await
+        }
     }
 
     /// **Sweep the window's fragment-less marks** (proposal 0016, `0016:1359-1408`, X87, X91,
     /// X96): delete each mark this pass's window read whose position no listing of this pass
     /// reported, once the mark is at least [`LATE_WRITE_DEADLINE_MILLIS`] old — so every `orphan:`
     /// mark has a deleter whether or not a fragment ever lands under it (`0016:1406-1408`).
+    ///
+    /// **Two observations license the delete of a legacy mark, the first recorded** (#1100). A
+    /// legacy mark's stamp is its writer's, read before its commit applied, and a fragment
+    /// rebuilt in place may land up to `W_write` after that commit, whatever the stamp's age
+    /// ([`LATE_WRITE_DEADLINE_MILLIS`]). So a legacy mark — and the `reclaiming` mark GC made of
+    /// one, left over bytes an earlier pass deleted — is never deleted here. Whatever its age it
+    /// is replaced, under its exact bytes, by an observed mark stamped [`Self::observed_at`]
+    /// ([`Self::commit_observations`]): the record that a pass read the mark, and so that the
+    /// commit that wrote it had applied, by that reading. The delete is a later pass's, once that
+    /// stamp is `D` old and its own listing still shows the position empty.
     ///
     /// **An observation licenses the delete, never the mark's age** (X96, `0016:2625`). The pass's
     /// clock was read before the pass began — the deployed loop reads it as the pass's argument
@@ -1160,10 +1300,12 @@ impl<'p, 'a> Sweep<'p, 'a> {
     ///   gate, read the same way, so an incomplete set sweeps nothing as it reclaims nothing;
     /// - its value is none of the three shapes: there is no stamp to age, so it stays
     ///   byte-identical, as it was named when the window read it (ADR-0045 decision 3);
+    /// - it is a legacy mark, or a `reclaiming` one with no event: replaced by an observed mark,
+    ///   not deleted (above);
     /// - it is younger than `D`;
     /// - it names a retirement whose `retire:bytes:` obligation is still present
     ///   (`draining-retirement`), read by one keyed `get` as [`Self::retirement_draining`] reads
-    ///   it. Once that obligation is gone the mark is swept like a legacy one: a token is never
+    ///   it. Once that obligation is gone the mark is swept on its own stamp: a token is never
     ///   reused, so the drain writes no mark for it after its obligation is gone, and nothing else
     ///   would ever delete one — over a fragment GC destroyed before the drain re-marked the
     ///   position, say, or one a compensated attempt never wrote (`0016:1406-1408`). The drain
@@ -1186,9 +1328,13 @@ impl<'p, 'a> Sweep<'p, 'a> {
     ///   listing at `orphaned_at + D` does not prove the position stays empty (PR #821 review).
     ///   The staged re-place's pre-mark is such a mark (`crate::reconstruction`); its event joins
     ///   the swept set only once that writer settles how its marks are retired — see
-    ///   [`LATE_WRITE_DEADLINE_MILLIS`]. A legacy mark is written after its fragment (unlink, a
-    ///   vacated source — the re-place's included), and a `reclaiming` mark is GC's own decision
-    ///   over a position nothing may write under.
+    ///   [`LATE_WRITE_DEADLINE_MILLIS`].
+    ///
+    /// What is swept on its stamp, then, is a mark whose stamp was read after the unreference it
+    /// stands for had applied: an observed mark, a drained retirement's, and the `reclaiming` mark
+    /// GC made of either. A `reclaiming` mark is GC's own decision, but not over a position
+    /// nothing may write under: a fragment rebuilt in place may still land there, which is why
+    /// one made of a legacy mark is observed first.
     ///
     /// Only a key a writer spells is a mark here. The window files a mark under the position it
     /// names only when [`orphan_key`] spells that position as the very key read, and records a
@@ -1204,6 +1350,7 @@ impl<'p, 'a> Sweep<'p, 'a> {
         let fleet: HashSet<DServerId> =
             self.ctx.fleet.iter().map(|&(dserver, _)| dserver).collect();
         let mut judged = Vec::new();
+        let mut observations = Vec::new();
         for (dserver, frag, read) in window.marks_in_position_order() {
             let mark = match read {
                 ReadMark::Stamped(mark) | ReadMark::Reclaiming(mark) => mark,
@@ -1220,12 +1367,27 @@ impl<'p, 'a> Sweep<'p, 'a> {
                 .or_else(|| self.staged.protection(dserver, frag))
             {
                 Some(reason)
+            } else if mark.is_writer_stamped_legacy() {
+                // A legacy mark, or the `reclaiming` mark GC made of one: its stamp is its
+                // writer's, and no age counted from it licenses a delete. Whatever its age it is
+                // given this pass's reading instead, and a later pass judges that.
+                observations.push(Observation {
+                    key: orphan_key(dserver, frag),
+                    dserver,
+                    frag,
+                    mark,
+                });
+                continue;
             } else if self.now_millis
                 < mark
                     .orphaned_at_millis()
                     .saturating_add(LATE_WRITE_DEADLINE_MILLIS)
             {
                 Some("within-late-write-deadline")
+            } else if mark.is_observed() {
+                // GC's own mark, a late-write deadline after the pass that wrote it read the mark
+                // it replaced: swept, in either state.
+                None
             } else if !mark.is_reclaiming() && mark.retire_token().is_some() {
                 // A retirement drain's mark: kept while its obligation is present, swept once it
                 // is gone — one keyed read, as the reclaim's own protection makes (see the doc
@@ -1255,7 +1417,51 @@ impl<'p, 'a> Sweep<'p, 'a> {
         for batch in judged.chunks(CONDITIONAL_BATCH) {
             self.commit_sweep(batch).await?;
         }
+        for batch in observations.chunks(CONDITIONAL_BATCH) {
+            self.commit_observations(batch).await?;
+        }
         Ok(())
+    }
+
+    /// Commit one batch of the sweep's observations — each legacy mark replaced by an observed
+    /// one stamped [`Self::observed_at`] — and claim each only once its commit has landed.
+    ///
+    /// One commit while every mark in the batch still holds the bytes the pass read. A `Conflict`
+    /// says only that some precondition lost, so each is then committed alone, and one that loses
+    /// again keeps whatever it holds now: another writer's mark, which a pass that reads it
+    /// judges, or nothing. The pass then certifies nothing (`Partial`), as after a lost sweep.
+    ///
+    /// An `Err` ends the pass, a commit of unknown result included: the key holds the legacy mark
+    /// or the observed one, a later pass reads which, and either is a mark that pass judges
+    /// soundly. Nothing is deleted here, so there is no deletion to attribute.
+    async fn commit_observations(&mut self, batch: &[Observation<'p>]) -> Result<()> {
+        let at = self.observed_at;
+        let whole = batch
+            .iter()
+            .fold(WriteBatch::new(), |acc, mark| mark.record(acc, at));
+        if self.ctx.meta.commit(whole).await? == CommitOutcome::Committed {
+            for mark in batch {
+                self.claim_observation(mark);
+            }
+            return Ok(());
+        }
+        for mark in batch {
+            let alone = mark.record(WriteBatch::new(), at);
+            match self.ctx.meta.commit(alone).await? {
+                CommitOutcome::Committed => self.claim_observation(mark),
+                CommitOutcome::Conflict => {
+                    self.lost_sweep = true;
+                    emit_mark_skip(mark.dserver, mark.frag, "mark-changed");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Claim one observation whose commit has landed: its audit event and the pass's answer.
+    fn claim_observation(&mut self, mark: &Observation<'_>) {
+        emit_mark_observed(mark.dserver, mark.frag, self.observed_at);
+        self.marks_observed = true;
     }
 
     /// Commit one batch of the sweep's deletes, and claim each — audit it, count it — only once
@@ -2588,9 +2794,17 @@ pub(crate) async fn marked_among(
 ///
 /// Blind deletes, like the single batch this replaces: no precondition, so the commit can never
 /// come back `Conflict` (`CommitOutcome`, clause 3), and nothing here reads anything into one.
+///
+/// And the observed marks a pass leaves where it reclaimed under a legacy mark
+/// ([`Sweep::destroy`]): each a replacement of the `reclaiming` mark this pass recorded or read,
+/// under those exact bytes, never blind. A blind put applied late — after another pass finished
+/// the key and a mover took the position — would leave a mark on a position a placement names.
 struct Cleanup<'a> {
     meta: &'a dyn MetadataStore,
     batch: WriteBatch,
+    /// Queued observed marks: the key, the `reclaiming` bytes it must still hold, and the
+    /// observed mark that replaces them. At most [`CONDITIONAL_BATCH`].
+    observed: Vec<(Vec<u8>, Bytes, Bytes)>,
 }
 
 impl<'a> Cleanup<'a> {
@@ -2598,7 +2812,41 @@ impl<'a> Cleanup<'a> {
         Self {
             meta,
             batch: WriteBatch::new(),
+            observed: Vec::new(),
         }
+    }
+
+    /// Queue `key`'s `reclaiming` mark to be replaced by `observed`, committing the queue the
+    /// moment it holds [`CLEANUP_BATCH`].
+    async fn observe(&mut self, key: Vec<u8>, reclaiming: Bytes, observed: Bytes) -> Result<()> {
+        self.observed.push((key, reclaiming, observed));
+        if self.observed.len() >= CONDITIONAL_BATCH {
+            self.commit_observed().await?;
+        }
+        Ok(())
+    }
+
+    /// Commit the queued observed marks: all in one commit, and on a `Conflict` each alone. One
+    /// that loses alone no longer holds the `reclaiming` mark this pass knew — another pass
+    /// finished the key — and is left as it is: whatever is there now is that writer's.
+    async fn commit_observed(&mut self) -> Result<()> {
+        let queued = std::mem::take(&mut self.observed);
+        if queued.is_empty() {
+            return Ok(());
+        }
+        let replace = |batch: WriteBatch, (key, from, to): &(Vec<u8>, Bytes, Bytes)| {
+            batch
+                .require(key.clone(), from.clone())
+                .put(key.clone(), to.clone())
+        };
+        let whole = queued.iter().fold(WriteBatch::new(), replace);
+        if self.meta.commit(whole).await? == CommitOutcome::Committed {
+            return Ok(());
+        }
+        for one in &queued {
+            self.meta.commit(replace(WriteBatch::new(), one)).await?;
+        }
+        Ok(())
     }
 
     /// Queue `key` for deletion, committing the batch the moment it holds [`CLEANUP_BATCH`].
@@ -2610,9 +2858,12 @@ impl<'a> Cleanup<'a> {
         Ok(())
     }
 
-    /// Commit whatever is still queued.
+    /// Commit whatever is still queued: the deletes, and the observed marks after them even
+    /// when the deletes fail, so one fault costs only its own batch.
     async fn finish(mut self) -> Result<()> {
-        self.commit_queued().await
+        let deleted = self.commit_queued().await;
+        self.commit_observed().await?;
+        deleted
     }
 
     /// Commit whatever is still queued after `fault` ended the pass — best effort.
@@ -2669,6 +2920,23 @@ fn emit_mark_swept(dserver: DServerId, frag: FragmentId) {
         chunk = %wyrd_traits::chunk_hex(frag.chunk),
         index = frag.index,
         "gc deleted an orphan mark with no fragment beneath it: this pass's own listing, taken past the mark's late-write deadline, showed its position empty",
+    );
+}
+
+/// Emit a fragment-less legacy mark the sweep replaced with an observed one, on the same seam:
+/// the mark's stamp was its writer's, so no delete was licensed, and the late-write deadline now
+/// runs from `observed_at` ([`Sweep::commit_observations`]). Emitted only once the commit has
+/// landed.
+fn emit_mark_observed(dserver: DServerId, frag: FragmentId, observed_at: u64) {
+    tracing::info!(monotonic_counter.gc_orphan_marks_observed = 1_u64);
+    tracing::info!(
+        target: "wyrd.custodian.gc.audit",
+        action = "observe-mark",
+        dserver,
+        chunk = %wyrd_traits::chunk_hex(frag.chunk),
+        index = frag.index,
+        observed_at,
+        "gc found a legacy orphan mark with no fragment beneath it and re-stamped it as observed; a later pass deletes it once the late-write deadline has passed since and its position is still empty",
     );
 }
 

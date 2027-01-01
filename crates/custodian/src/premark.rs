@@ -46,7 +46,8 @@
 //! the server the placement already names for it — is written to a position that never stops
 //! being referenced, so there is nothing for a pre-mark to evidence: GC reclaims no referenced
 //! position, and an unreference that reads its stamp after the pre-mark batch marks the position,
-//! inline or through its drain, no earlier than the batch (#1100's exception, below). A pre-mark
+//! inline or through its drain, no earlier than the batch (one stamped earlier is GC's to cover,
+//! below). A pre-mark
 //! there would be the very defect this rule removes: a crash, a lost adoption or a refused write
 //! after the write landed would leave it standing on a referenced position, the next pass would
 //! find the chunk whole and drain its obligation without touching the mark, and a later supersede
@@ -59,27 +60,29 @@
 //! stamp the generation was still current, so an unreference stamped after it marks the position
 //! no earlier, and a write that lands before `t + W_write` lands inside that mark's grace.
 //!
-//! deferred: #1100 — the exception is any unreference whose mark is stamped before the in-place
-//! batch and commits after it: a gateway unlink or a flat overwrite that read its stamp before the
-//! batch, or a competing move of the same fragment whose adoption was built before it. Such a
-//! mark carries the stamp its writer read as it built the commit (no `MetadataStore` commit has a
+//! **An unreference stamped before the in-place batch and committed after it is covered by GC,
+//! not here** (#1100): a gateway unlink or a flat overwrite that read its stamp before the batch,
+//! or a competing move of the same fragment whose adoption was built before it. Such a mark
+//! carries the stamp its writer read as it built the commit (no `MetadataStore` commit has a
 //! stamp of its own, and `0016:1304-1312` rules out a caller-side time for when a commit applies),
-//! so GC may retire it before this move's write lands, and the fragment written in place is then
-//! left unreferenced and unmarked: bytes GC keeps for ever, never bytes lost. Closing it needs a
-//! fence proposal 0016 does not define.
+//! so its age says nothing about this move's write. GC therefore never retires a legacy mark's key
+//! on the writer's stamp: it leaves its own observed mark there first, stamped after a pass of
+//! its own read the mark, and retires that a late-write deadline later (`crate::gc`,
+//! `OrphanMark::observed`). This move's write was authorized before the unreference applied, so
+//! it lands, or is refused, inside that deadline, under a mark.
 //!
 //! **No outcome strands a fragment, and none publishes over one GC has decided to reclaim.**
 //! Every fragment a move writes is, at every instant, either named by the record it repoints or
-//! covered by its pre-mark — a fragment rebuilt in place under an unreference stamped before its
-//! batch and committed after it aside (deferred: #1100, above): the pre-mark is durable before
-//! any write is sent, and only the adoption deletes it. So:
+//! covered by its pre-mark, and one rebuilt in place under an unreference stamped before its
+//! batch and committed after it is covered by the mark GC leaves (above): the pre-mark is durable
+//! before any write is sent, and only the adoption deletes it. So:
 //!
 //! - a supersede, a racing move or a changed destination mark that landed before the pre-mark
 //!   makes the pre-mark lose, and nothing is written;
 //! - one that lands after it makes the adoption lose: the pre-mark stands over whatever was
 //!   written, and GC reclaims it after grace (`0016:2587`, the losing branch) — while a fragment
-//!   rebuilt in place stays named, or is marked by the unreference that beat it (stamped too
-//!   early only in #1100's case);
+//!   rebuilt in place stays named, or is marked by the unreference that beat it (or, where that
+//!   mark was stamped too early, by GC's observed mark);
 //! - GC recording its decision to reclaim the pre-mark (`reclaiming`, `crate::gc`) makes the
 //!   adoption lose on the pre-mark's exact bytes, whatever the adoption's latency, so no
 //!   placement is published over bytes GC is deleting (`0016:1314-1339`, outcome (c));
@@ -574,8 +577,8 @@ pub(crate) async fn premark(
         match (&dest.mark, dest.in_place()) {
             (_, false) => batch.put(key, value.clone()),
             // Rebuilt in place: the position stays named, so a mark there is stale — deleted,
-            // and none is written. deferred: #1100 — an unreference whose mark is stamped before
-            // this batch and commits after it can leave the write unmarked (the module doc).
+            // and none is written. An unreference whose mark is stamped before this batch and
+            // commits after it is covered by GC's observed mark (the module doc, #1100).
             (DestinationMark::Stamped(_), true) => batch.delete(key),
             (DestinationMark::Absent, true) => batch,
         }

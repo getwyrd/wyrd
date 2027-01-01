@@ -805,6 +805,7 @@ impl World {
                         fleet: &fleet,
                         grace_window_millis: GRACE,
                         expired_pending,
+                        observation_clock: None,
                     };
                     reconcile_step(&zone, &custodian, Some(&gc), None, None, None, None, now).await
                 }

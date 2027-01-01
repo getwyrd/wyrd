@@ -80,6 +80,9 @@ const T0: u64 = 10_000_000_000;
 const IDLE: u64 = T0 - 8 * 24 * 60 * 60 * 1_000;
 /// The orphan grace every GC pass here honours.
 const GRACE: u64 = 60_000;
+/// The late-write deadline (`gc::LATE_WRITE_DEADLINE_MILLIS`), stated here: how long GC keeps its
+/// own observed mark at an empty position before it sweeps it (#1100).
+const LATE_WRITE: u64 = 41_000;
 /// Two data fragments and one parity: three positions a chunk.
 const RS21: EcScheme = EcScheme::ReedSolomon { k: 2, m: 1 };
 const CHUNK_LEN: u64 = 64;
@@ -676,6 +679,7 @@ impl Run {
             fleet: &whole,
             grace_window_millis: GRACE,
             expired_pending,
+            observation_clock: None,
         };
         match call {
             Call::Gc | Call::GcReclaimingLeases => {
@@ -962,6 +966,21 @@ fn committed(inode: InodeId, chunks: &[ChunkRef]) -> Row {
 fn marked((dserver, frag): Position) -> Row {
     let mark = OrphanMark::legacy(1_000);
     (orphan_key(dserver, frag), encode_orphan_mark(&mark))
+}
+
+/// GC's own observed mark, stamped by a pass at `millis`, spelled out: a persisted format. It is
+/// what a pass leaves in place of a legacy mark, which it never deletes on the writer's stamp
+/// (#1100), and what the fragment-less sweep deletes a late-write deadline after the stamp.
+fn observed(millis: u64) -> Bytes {
+    Bytes::from(format!(
+        r#"{{"orphaned_at_millis":{millis},"event":"gc-observed"}}"#
+    ))
+}
+
+/// The row of an observed mark at `at` whose late-write deadline ran out long ago: one the sweep
+/// deletes if nothing is beneath it.
+fn observed_long_ago((dserver, frag): Position) -> Row {
+    (orphan_key(dserver, frag), observed(1_000))
 }
 
 fn topology(fleet: &[(DServerId, &dyn ChunkStore)]) -> Topology {
@@ -1368,33 +1387,61 @@ async fn gc_keeps_its_gate_shut(stands: Stands) {
 }
 
 /// A mark that is damaged between GC's read of it and GC's own write there is another writer's:
-/// neither the reclaim of its fragment nor the sweep of a mark over nothing goes through, and the
-/// marks beside it are settled as if alone.
+/// neither the reclaim of its fragment nor GC's write to a mark over nothing goes through, and the
+/// marks beside it are settled as if alone. That write is one of two (#1100). An observed mark past
+/// its late-write deadline is swept: the marks beside the damaged one are gone. A legacy mark is
+/// never deleted on its writer's stamp, however old: it is replaced by the pass's observed mark, so
+/// the two beside the damaged one hold that, each is audited `observe-mark`, and the one that lost
+/// is audited as changed.
 async fn gc_loses_a_mark_to_a_damaged_one(stands: Stands) {
     let raced = (3, frag(0x40, 0));
     let key = orphan_key(raced.0, raced.1);
     let bare = [(1, frag(0x20, 0)), (5, frag(0x80, 0))];
-    let case = beside_garbage(key.clone())
-        .rows(bare.map(marked))
-        .row(marked(raced))
-        .landing_under_a_pass()
-        .calling([Call::Gc]);
-    for case in [case.clone(), case.stray(raced)] {
-        let fragment = case.fragments.iter().any(|(id, f, _)| (*id, *f) == raced);
-        let outcome = case.same_as_undecodable(stands).await;
+    for swept in [true, false] {
+        let mark = if swept { observed_long_ago } else { marked };
+        let case = beside_garbage(key.clone())
+            .rows(bare.map(mark))
+            .row(mark(raced))
+            .landing_under_a_pass()
+            .calling([Call::Gc]);
+        for case in [case.clone(), case.stray(raced)] {
+            let fragment = case.fragments.iter().any(|(id, f, _)| (*id, *f) == raced);
+            let outcome = case.same_as_undecodable(stands).await;
 
-        outcome.left(&key);
-        assert_eq!(outcome.holds(raced), fragment);
-        outcome.garbage_reclaimed(true);
-        for (dserver, frag) in bare {
-            assert_eq!(outcome.value(&orphan_key(dserver, frag)), None);
+            outcome.left(&key);
+            assert_eq!(outcome.holds(raced), fragment);
+            outcome.garbage_reclaimed(true);
+            let left = without_draws(&observed(T0));
+            let left = (!swept).then_some(left.as_str());
+            for (dserver, frag) in bare {
+                assert_eq!(outcome.value(&orphan_key(dserver, frag)), left);
+            }
+            // Two marks beside the damaged one, each swept or each observed, and never both.
+            let (sweeps, observations) = if swept { (2, 0) } else { (0, 2) };
+            assert_eq!(outcome.events_of("sweep-mark").len(), sweeps);
+            assert_eq!(outcome.counter("gc_orphan_marks_observed"), observations);
+            let observed_at: Vec<_> = outcome
+                .events_of("observe-mark")
+                .iter()
+                .map(|event| event["dserver"].as_str())
+                .collect();
+            assert_eq!(observed_at, ["1", "5"][..observations as usize]);
+            if !fragment {
+                let lost: Vec<_> = outcome
+                    .events_of("skip-mark")
+                    .iter()
+                    .map(|event| (event["dserver"].as_str(), event["reason"].as_str()))
+                    .collect();
+                assert_eq!(lost, [("3", "mark-changed")], "swept {swept}");
+            }
         }
     }
 }
 
 /// A sweep whose outcome the store cannot report is settled by reading its marks again: one that is
 /// damaged by then is another writer's, and says nothing of the ones beside it, which are there and
-/// so were not swept.
+/// so were not swept. The marks are GC's own observed ones, past their late-write deadline: the
+/// sweep deletes no other mark that names no event (#1100).
 async fn gc_settles_an_unknown_sweep_past_a_damaged_mark(stands: Stands) {
     let raced = (3, frag(0x40, 0));
     let key = orphan_key(raced.0, raced.1);
@@ -1404,8 +1451,8 @@ async fn gc_settles_an_unknown_sweep_past_a_damaged_mark(stands: Stands) {
         ..beside_garbage(key.clone())
     };
     let case = case
-        .rows(bare.map(marked))
-        .row(marked(raced))
+        .rows(bare.map(observed_long_ago))
+        .row(observed_long_ago(raced))
         .landing_under_a_pass()
         .calling([Call::Gc]);
     let outcome = case.same_as_undecodable(stands).await;
@@ -1427,14 +1474,66 @@ async fn gc_settles_an_unknown_sweep_past_a_damaged_mark(stands: Stands) {
     ] {
         assert!(skipped.contains(&skip), "{skip:?} in {skipped:?}");
     }
+    let there = without_draws(&observed(1_000));
     for (dserver, frag) in bare {
-        assert!(outcome.value(&orphan_key(dserver, frag)).is_some());
+        let mark = outcome.value(&orphan_key(dserver, frag));
+        assert_eq!(mark, Some(there.as_str()), "byte for byte");
     }
     outcome.left(&key);
 }
 
+/// The same lost answer over legacy marks, which a pass replaces with its observed mark and does not
+/// delete (#1100). Nothing was deleted, so there is nothing to settle: the pass ends with the error,
+/// and reads no mark again. Each key holds the legacy mark or the observed one, and the next pass
+/// reads which: here the commit did not land, so that pass observes the two beside the damaged one,
+/// and leaves the damaged one as it is.
+async fn gc_settles_nothing_after_an_unknown_observation(stands: Stands) {
+    let raced = (3, frag(0x40, 0));
+    let key = orphan_key(raced.0, raced.1);
+    let bare = [(1, frag(0x20, 0)), (5, frag(0x80, 0))];
+    let case = Case {
+        unknown: true,
+        ..beside_garbage(key.clone())
+    };
+    let case = case
+        .rows(bare.map(marked))
+        .row(marked(raced))
+        .landing_under_a_pass();
+    let legacy = without_draws(&marked(raced).1);
+
+    let ended = case.clone().calling([Call::Gc]);
+    let ended = ended.same_as_undecodable(stands).await;
+    assert_eq!(ended.answers, ["failed"], "the pass ends with the error");
+    assert!(
+        ended.events_of("skip-mark").is_empty(),
+        "no mark is settled"
+    );
+    assert!(
+        ended.events_of("observe-mark").is_empty(),
+        "none is claimed"
+    );
+    assert_eq!(ended.counter("gc_orphan_marks_observed"), 0);
+    for (dserver, frag) in bare {
+        let mark = ended.value(&orphan_key(dserver, frag));
+        assert_eq!(mark, Some(legacy.as_str()), "byte for byte");
+    }
+    ended.left(&key);
+
+    let next = case.calling([Call::Gc, Call::Gc]);
+    let next = next.same_as_undecodable(stands).await;
+    next.answers_ok(1);
+    assert_eq!(next.counter("gc_orphan_marks_observed"), 2);
+    let left = without_draws(&observed(T0));
+    for (dserver, frag) in bare {
+        let mark = next.value(&orphan_key(dserver, frag));
+        assert_eq!(mark, Some(left.as_str()), "observed by the next pass");
+    }
+    next.left(&key);
+}
+
 on_both_stores![
     gc_settles_an_unknown_sweep_past_a_damaged_mark,
+    gc_settles_nothing_after_an_unknown_observation,
     gc_holds_everything_over_an_object,
     gc_leaves_a_lease,
     gc_leaves_a_mark,
@@ -1729,6 +1828,8 @@ fn vacating() -> (ChunkRef, Vec<u8>, Vec<u8>) {
 /// commit, the fragment left on server 1 keeps its whole grace from when the position stopped being
 /// named, and is then reclaimed. A mark that was read is the commit's own precondition, so the move
 /// loses and the next pass makes it; one that was refused is marked afresh once the move has landed.
+/// That fresh mark is a legacy one, so the pass that reclaims the fragment leaves its own observed
+/// mark at the key (#1100), and the first pass a late-write deadline later sweeps it.
 async fn a_vacated_mark_changes_under_a_move(stands: Stands) {
     let (object, root, vacated) = vacating();
     let stale = WriteBatch::new().put(vacated.clone(), marked((1, frag(object.id, 0))).1);
@@ -1755,9 +1856,15 @@ async fn a_vacated_mark_changes_under_a_move(stands: Stands) {
             assert_eq!(within.vacated_marks_unsettled, 0, "it was marked");
 
             let after = case.calling([Call::Wait(GRACE + 1), Call::Gc, Call::Gc]);
+            let swept = after.clone().calling([Call::Wait(LATE_WRITE), Call::Gc]);
             let after = after.run(stands).await;
             assert!(!after.holds((1, frag(object.id, 0))), "past its grace");
-            assert_eq!(after.value(&vacated), None);
+            let left = without_draws(&observed(T0 + GRACE + 1));
+            assert_eq!(after.value(&vacated), Some(left.as_str()));
+
+            let swept = swept.run(stands).await;
+            swept.answered(swept.answers.len() - 1, Reconciled::Changed);
+            assert_eq!(swept.value(&vacated), None, "a late-write deadline on");
         }
     }
 }

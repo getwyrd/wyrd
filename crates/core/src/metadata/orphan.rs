@@ -12,11 +12,30 @@ use super::*;
 /// most 328 bytes (pinned by this module's codec tests).
 pub const MAX_ORPHAN_EVENT_LEN: usize = 256;
 
+/// The one event identity no unreference writes: GC's own record that **a pass of its own read a
+/// mark at this position**, and when ([`OrphanMark::observed`]; proposal 0016 decision 4.2, X96;
+/// #1100).
+///
+/// A legacy mark carries the stamp its writer read while it built its commit, which says nothing
+/// of when that commit applied. A write authorized before the commit applied — a fragment rebuilt
+/// in place on a position the record still named — may land up to `W_write` after it applied,
+/// however old the stamp. So GC does not retire a legacy mark's key on the writer's stamp: it
+/// replaces the mark with this one, stamped from a clock reading taken after it read the mark, and
+/// retires that only once the late-write deadline has passed since (`crates/custodian/src/gc.rs`).
+///
+/// It is a structured mark, so a reader older than the rule decodes it as one: it judges a
+/// fragment under it by the stamp, which is never earlier than the mark it replaced, and keeps a
+/// fragment-less one as the mark of an event it does not know. It holds no `:`; every identity a
+/// writer spells does (a `retire:` token, an `<upload-id>:<epoch>`, a `repoint:` nonce), so it
+/// names no retirement ([`OrphanMark::retire_token`]) and no writer's event, and
+/// [`OrphanMark::structured`] refuses it.
+pub const OBSERVED_EVENT: &str = "gc-observed";
+
 /// The value of an `orphan:` mark, decoded: when its fragment became orphaned, which
 /// unreference event wrote the mark, and whether GC has recorded its decision to reclaim the
 /// fragment.
 ///
-/// **Three shapes, one codec** ([`encode_orphan_mark`], [`decode_orphan_mark`]; proposal 0016,
+/// **Three stored shapes, one codec** ([`encode_orphan_mark`], [`decode_orphan_mark`]; proposal 0016,
 /// `0016:1190-1216` and `:1321-1338`), defined here beside [`orphan_key`] for the reason the key
 /// is: every writer and every reader of a mark goes through one definition, so no two of them
 /// can spell a shape differently.
@@ -26,6 +45,9 @@ pub const MAX_ORPHAN_EVENT_LEN: usize = 256;
 /// | legacy | `1700000000000` | `orphaned_at_millis` alone: the bare decimal every writer before 0016 writes |
 /// | structured | `{"orphaned_at_millis":N,"event":"E"}` | the identity of the unreference event that wrote it, too |
 /// | reclaiming | `{"orphaned_at_millis":N,"event":"E","reclaiming":true}` | GC's recorded decision to reclaim; `event` is absent when the mark GC replaced was legacy |
+///
+/// A structured mark whose event is [`OBSERVED_EVENT`] is GC's **observed** mark
+/// ([`Self::observed`]): the same stored shape, written by GC alone, in place of a legacy mark.
 ///
 /// **Decoding accepts exactly what encoding writes** (ADR-0045). The shapes are told apart by
 /// the bytes' own form — ASCII digits or a JSON object — and a decoded value is re-encoded and
@@ -46,8 +68,12 @@ pub const MAX_ORPHAN_EVENT_LEN: usize = 256;
 /// must not replace it, neither with a fresh stamp nor with its own identity. GC's blind key
 /// delete would take the new value with it, leaving whatever that writer meant it to evidence
 /// with no evidence at all; and a position whose fragment GC is deleting is no place for a new
-/// write either. A writer that needs the position marked waits until the key is gone and writes
-/// under `require_absent`. Every mark writer that reads before it writes — the three-arm drain
+/// write either. A writer that needs the position marked waits until the key is gone — or holds
+/// GC's observed mark, which is an ordinary mark to every writer — and writes under the
+/// precondition of what it then reads. GC itself is the one that ends a `reclaiming` mark: it
+/// deletes the key, or, where the mark it replaced was a legacy one, replaces it under its exact
+/// bytes with an observed mark ([`OrphanMark::observed`]), which no adoption's precondition can
+/// match either. Every mark writer that reads before it writes — the three-arm drain
 /// (#659), the repoint pre-mark (#663) — inherits this rule. The writers that mark a position in
 /// the same commit that dereferences it (a delete, a supersede) do not read first: GC swaps a
 /// mark to `reclaiming` only on a position nothing referenced when it looked, and once every move
@@ -77,16 +103,49 @@ impl OrphanMark {
     /// [`MAX_ORPHAN_EVENT_LEN`] bytes of visible ASCII other than `"` and `\` — every identity
     /// 0016 enumerates, and nothing JSON would escape, so a mark's encoded size is its event's
     /// size plus a constant. Anything else is refused here, so no writer can encode a mark the
-    /// decoder would refuse.
+    /// decoder would refuse. So is [`OBSERVED_EVENT`], which is no unreference's identity: only
+    /// [`Self::observed`] builds a mark that carries it.
     pub fn structured(
         orphaned_at_millis: u64,
         event: impl Into<String>,
     ) -> std::result::Result<Self, crate::multipart::RecordError> {
+        let event = checked_orphan_event(event.into())?;
+        if event == OBSERVED_EVENT {
+            return Err(crate::multipart::RecordError::MalformedRecordValue {
+                namespace: "orphan:",
+                detail: format!("event {event:?} is reserved for the mark GC writes"),
+            });
+        }
         Ok(Self {
             orphaned_at_millis,
-            event: Some(checked_orphan_event(event.into())?),
+            event: Some(event),
             reclaiming: false,
         })
+    }
+
+    /// GC's **observed** mark ([`OBSERVED_EVENT`]): a pass read a legacy mark at this position and
+    /// replaced it, and `observed_at_millis` is that pass's clock reading, taken after it read the
+    /// mark. The stamp is where the fragment-less sweep's late-write deadline and a fragment's
+    /// grace are both counted from.
+    pub fn observed(observed_at_millis: u64) -> Self {
+        Self {
+            orphaned_at_millis: observed_at_millis,
+            event: Some(OBSERVED_EVENT.to_string()),
+            reclaiming: false,
+        }
+    }
+
+    /// Whether this is GC's observed mark, in either state: its stamp is a GC pass's own reading,
+    /// taken after the commit that unreferenced the position had applied.
+    pub fn is_observed(&self) -> bool {
+        self.event.as_deref() == Some(OBSERVED_EVENT)
+    }
+
+    /// Whether the stamp is one a **writer** read before its commit applied, with nothing to say
+    /// when it did: a legacy mark, or the `reclaiming` mark GC made of one. GC never deletes such
+    /// a mark's key; it leaves an observed mark there first ([`Self::observed`]).
+    pub fn is_writer_stamped_legacy(&self) -> bool {
+        self.event.is_none()
     }
 
     /// This mark in its terminal `reclaiming` state: the same stamp and the same event (none,

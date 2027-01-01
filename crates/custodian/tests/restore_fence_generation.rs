@@ -314,6 +314,7 @@ async fn restore_pass(meta: &Meta, d: &[Disk; 4]) -> Result<RestoreReport> {
         fleet,
         grace_window_millis,
         expired_pending,
+        observation_clock: None,
     };
     reconcile_after_restore(&ctx, 10_000).await
 }

@@ -26,9 +26,22 @@
 //! store would restart each time. Each leg asserts on the pass's `Result` before anything else:
 //! on `main` every leg's first pass fails on the ledger past the cap, and that is its red.
 //!
+//! **Which mark a leg seeds** (#1100). A legacy mark — the bare decimal `mark_orphaned` writes —
+//! carries a stamp its writer read before its commit applied, so GC never deletes a key on it.
+//! A reclaim under one deletes the fragment and leaves GC's own **observed** mark at the key,
+//! `{"orphaned_at_millis":<the pass's clock>,"event":"gc-observed"}`; a legacy mark with no
+//! fragment beneath it is replaced by an observed mark on first sight, whatever its age; and an
+//! observed mark over an empty position is deleted by the first pass to read it at or after its
+//! stamp + [`D`]. So a ledger of legacy marks drains in two laps, the second [`D`] after the
+//! first, and the legs that reclaim under legacy marks (A, C, D(i), E, G) say so where they
+//! count. An observed mark is one GC consumes as it always consumed a mark — the key deleted with
+//! the fragment — and one it leaves alone while it is fresh and its position empty, so the legs
+//! that only need such a mark (B's population, leg D's filler) seed that, as raw JSON.
+//!
 //! The legs:
 //!
-//! * **A** — a GC pass survives a ledger past the cap and drains it.
+//! * **A** — a GC pass survives a ledger past the cap and drains it: every fragment in the first
+//!   pass, every key in the second, [`D`] later.
 //! * **B** — one pass reads at most [`B`] entries (exactly [`B`] while that many remain), drains
 //!   `P` in exactly `⌈P / B⌉` passes, and commits its own deletes in batches of at most [`W`],
 //!   `⌈n / W⌉` of them.
@@ -109,6 +122,19 @@ const GRACE: u64 = 1_000;
 /// An instant far from zero, so a stamp at it is inside the grace window and a stamp at zero is
 /// long past it.
 const NOW: u64 = 1_000_000;
+
+/// **D**, the late-write deadline (`gc::LATE_WRITE_DEADLINE_MILLIS`): how long after an observed
+/// mark's stamp a pass keeps it over an empty position before it deletes it (#1100). Pinned by
+/// literal.
+const D: u64 = 41_000;
+
+/// GC's observed mark (#1100), spelled as it is stored: the structured shape under the one event
+/// only GC writes (`wyrd_core::metadata::OBSERVED_EVENT`).
+fn observed(at: u64) -> Bytes {
+    Bytes::from(format!(
+        r#"{{"orphaned_at_millis":{at},"event":"gc-observed"}}"#
+    ))
+}
 
 // ---- the metadata double ----
 
@@ -243,6 +269,12 @@ impl LedgerMeta {
     /// [`mark_orphaned`] writes (pinned by [`assert_seeding_is_mark_orphaned`]).
     fn seed_mark(&self, dserver: DServerId, frag: FragmentId, at: u64) {
         self.seed(orphan_key(dserver, frag), at.to_string());
+    }
+
+    /// Seed an observed mark for `frag` on `dserver`, stamped `at` — what a GC pass at `at` leaves
+    /// where it read a legacy mark ([`observed`]).
+    fn seed_observed(&self, dserver: DServerId, frag: FragmentId, at: u64) {
+        self.seed(orphan_key(dserver, frag), observed(at));
     }
 
     fn value(&self, key: &[u8]) -> Option<Bytes> {
@@ -548,6 +580,7 @@ impl Walk {
             fleet,
             grace_window_millis: GRACE,
             expired_pending: self.policy,
+            observation_clock: None,
         };
         let outcome: std::result::Result<Reconciled, ReconcileError> = reconcile_step(
             &self.zone,
@@ -654,9 +687,12 @@ fn relative(tap: &Tap, key: &[u8]) -> Relative {
 // ---- leg A: a GC pass survives a ledger past the cap ----
 
 /// A ledger larger than the lowered cap, every mark actionable — fragment present, unreferenced,
-/// past its grace window. Every pass returns `Ok`, and passes run until the ledger is empty
-/// reclaim every fragment and remove every consumed key. On `main` the first pass returns
-/// `Err(ReconcileError::Store)` from the single `scan` (`gc.rs:177`): the red.
+/// past its grace window. Every pass returns `Ok`, and two passes drain it. The marks are legacy
+/// ones, as `mark_orphaned` writes them, and the ledger fits one window, so (#1100) the first pass
+/// reclaims every fragment and leaves each key holding the observed mark stamped at its clock —
+/// the ledger is as long as it was — and the second, [`D`] later, finds every position still empty
+/// and deletes every key. On `main` the first pass returns `Err(ReconcileError::Store)` from the
+/// single `scan` (`gc.rs:177`): the red.
 #[tokio::test]
 async fn a_gc_pass_survives_an_orphan_ledger_past_the_scan_cap() {
     assert_seeding_is_mark_orphaned().await;
@@ -677,14 +713,12 @@ async fn a_gc_pass_survives_an_orphan_ledger_past_the_scan_cap() {
     let coord = MemCoordination::new();
     let mut walk = Walk::new(&coord, ExpiredPendingPolicy::Defer).await;
     let fleet = fleet_of(&servers);
-    while meta.orphan_len() > 0 {
-        assert!(
-            walk.passes < population.div_ceil(B) + 1,
-            "leg A: the ledger is not drained after {} passes",
-            walk.passes
-        );
-        walk.pass("leg A", &meta, &fleet, NOW).await;
-    }
+    assert_eq!(
+        population.div_ceil(B),
+        1,
+        "fixture: the ledger fits one window, so one pass reads all of it"
+    );
+    walk.pass("leg A", &meta, &fleet, NOW).await;
     for (id, server) in servers.iter().enumerate() {
         assert_eq!(
             server.fragment_count(),
@@ -692,6 +726,33 @@ async fn a_gc_pass_survives_an_orphan_ledger_past_the_scan_cap() {
             "leg A: every actionable fragment is reclaimed — D server {id} still holds some"
         );
     }
+    let stamped = observed(NOW);
+    let keys = meta.orphan_keys();
+    assert_eq!(
+        keys.len(),
+        population,
+        "leg A: a reclaim under a legacy mark keeps the key"
+    );
+    for key in &keys {
+        assert_eq!(
+            meta.value(key).as_ref(),
+            Some(&stamped),
+            "leg A: after the reclaim under a legacy mark, {:?} must hold the observed mark \
+             stamped at the pass's clock",
+            String::from_utf8_lossy(key)
+        );
+    }
+    assert_eq!(walk.outcome, Some(Reconciled::Changed), "leg A: pass 1");
+
+    // One late-write deadline later every position is still empty: the second pass deletes every
+    // key.
+    walk.pass("leg A", &meta, &fleet, NOW + D).await;
+    assert_eq!(
+        meta.orphan_len(),
+        0,
+        "leg A: the ledger is not drained by the pass {D} ms after the one that reclaimed"
+    );
+    assert_eq!(walk.outcome, Some(Reconciled::Changed), "leg A: pass 2");
 }
 
 // ---- leg B: one pass reads and writes a bounded, pinned amount ----
@@ -700,6 +761,10 @@ async fn a_gc_pass_survives_an_orphan_ledger_past_the_scan_cap() {
 /// while at least [`B`] remain a pass receives exactly [`B`] — so a budget that silently under-reads
 /// fails. `P` drains in exactly `⌈P / B⌉` passes, not fewer. Each pass consumes every mark it
 /// received, and commits those deletes in `⌈n / W⌉` commits of at most [`W`] (`assert_bounded`).
+///
+/// The marks are observed ones stamped long ago: marks whose key a reclaim deletes with its
+/// fragment, in the blind cleanup this leg bounds. Under a legacy mark the key is kept (#1100), so
+/// a ledger of them gives a pass no deletes to batch; leg A drains one.
 #[tokio::test]
 async fn b_one_pass_reads_and_writes_a_bounded_pinned_amount() {
     let meta = LedgerMeta::default();
@@ -709,7 +774,7 @@ async fn b_one_pass_reads_and_writes_a_bounded_pinned_amount() {
         let dserver = (i % servers.len()) as DServerId;
         let frag = frag(1_000_000 + i as ChunkId, 0);
         servers[dserver as usize].put(frag);
-        meta.seed_mark(dserver, frag, 0);
+        meta.seed_observed(dserver, frag, 0);
     }
 
     let coord = MemCoordination::new();
@@ -761,6 +826,11 @@ async fn b_one_pass_reads_and_writes_a_bounded_pinned_amount() {
 /// then, with the head aged past grace, every head fragment is reclaimed within as many further
 /// passes. A walk that restarted at the first key every pass never reaches the tail; one that
 /// stopped at the end never reaches the head again.
+///
+/// The marks are legacy ones, so each reclaim leaves the observed mark at its key (#1100) and the
+/// ledger is still `head + tail` long when the last fragment is gone. One late-write deadline
+/// after the last reclaim every one of those marks is due, and the walk deletes them all within as
+/// many passes again — it wraps a second time.
 #[tokio::test]
 async fn c_the_tail_does_not_starve_and_the_walk_wraps() {
     let meta = LedgerMeta::default();
@@ -828,9 +898,31 @@ async fn c_the_tail_does_not_starve_and_the_walk_wraps() {
     }
     assert_eq!(
         meta.orphan_len(),
-        0,
-        "leg C: every consumed mark is removed"
+        head + tail,
+        "leg C: a reclaim under a legacy mark leaves the observed mark at its key"
     );
+    for (dserver, f, at) in [(2, tail_frags[0], NOW), (1, head_frags[0], later)] {
+        assert_eq!(
+            meta.value(&orphan_key(dserver, f)),
+            Some(observed(at)),
+            "leg C: {f:?}'s key must hold the observed mark stamped by the pass that reclaimed it"
+        );
+    }
+
+    // One late-write deadline after the last reclaim, every observed mark is over a position
+    // still empty: the walk comes round once more and deletes them all.
+    let swept = later + D;
+    let mut passes = 0;
+    while meta.orphan_len() > 0 {
+        assert!(
+            passes < bound,
+            "leg C: {} observed marks are still in the ledger {passes} passes after the last of \
+             them came due (bound {bound})",
+            meta.orphan_len()
+        );
+        walk.pass("leg C", &meta, &fleet, swept).await;
+        passes += 1;
+    }
 }
 
 // ---- leg G: a partial walk is not a certification ----
@@ -841,6 +933,10 @@ async fn c_the_tail_does_not_starve_and_the_walk_wraps() {
 /// with the tail's garbage unvisited. Only once the ledger has been read to its end does a pass
 /// that reclaims nothing answer `Satisfied`. Negation: return `Satisfied` for an unchanged
 /// partial window — the first assertion fails.
+///
+/// The marks are legacy ones, so the drive to the end takes two laps (#1100): one that reclaims
+/// every fragment and leaves an observed mark at each key, and one, a late-write deadline later,
+/// that deletes those marks. No pass of either answers `Satisfied`.
 #[tokio::test]
 async fn g_a_partial_walk_that_reclaims_nothing_is_not_satisfied() {
     let meta = LedgerMeta::default();
@@ -884,16 +980,41 @@ async fn g_a_partial_walk_that_reclaims_nothing_is_not_satisfied() {
     );
 
     // Drive to the end: every pass before the ledger is empty is Changed or Partial, never
-    // Satisfied, and the tail is reclaimed on the way.
+    // Satisfied, and the tail is reclaimed on the way. The first lap, with every mark past grace,
+    // reclaims every fragment and leaves an observed mark at each key; the second, a late-write
+    // deadline after it, deletes those marks. Each lap is ⌈(head + tail) / B⌉ passes, and one more
+    // is allowed for where the walk stood when the lap began: after the first pass above, that is
+    // 1 + 2 · (⌈(head + tail) / B⌉ + 1) passes at most.
     let later = NOW + GRACE;
-    let bound = (head + tail).div_ceil(B) * 2 + 2;
+    let lap = (head + tail).div_ceil(B) + 1;
+    let bound = 1 + lap;
+    while servers[1].fragment_count() + servers[2].fragment_count() > 0 {
+        assert!(
+            walk.passes < bound,
+            "leg G: fragments not reclaimed after {} passes",
+            walk.passes
+        );
+        walk.pass("leg G", &meta, &fleet, later).await;
+        assert_ne!(
+            walk.outcome,
+            Some(Reconciled::Satisfied),
+            "leg G: Satisfied answered while {} marks remained",
+            meta.orphan_len()
+        );
+    }
+    assert_eq!(
+        meta.orphan_len(),
+        head + tail,
+        "leg G: a reclaim under a legacy mark leaves the observed mark at its key"
+    );
+    let bound = bound + lap;
     while meta.orphan_len() > 0 {
         assert!(
             walk.passes < bound,
             "leg G: ledger not drained after {} passes",
             walk.passes
         );
-        walk.pass("leg G", &meta, &fleet, later).await;
+        walk.pass("leg G", &meta, &fleet, later + D).await;
         assert_ne!(
             walk.outcome,
             Some(Reconciled::Satisfied),
@@ -906,7 +1027,7 @@ async fn g_a_partial_walk_that_reclaims_nothing_is_not_satisfied() {
         0,
         "leg G: the tail was never reclaimed"
     );
-    let tap = walk.pass("leg G", &meta, &fleet, later).await;
+    let tap = walk.pass("leg G", &meta, &fleet, later + D).await;
     assert!(
         tap.reached_end(),
         "leg G: an empty ledger is read to its end"
@@ -994,21 +1115,24 @@ const KEPT: FragmentId = FragmentId { chunk: 7, index: 0 };
 
 /// Fill the ledger with `before` marks on D server 1 and `after` marks on D server 3 — marks with
 /// no fragment on disk, which no pass reclaims and none consumes, so the ledger stays several
-/// windows long for as many passes as a leg runs. Stamped [`NOW`]: every pass these legs run is
-/// well inside the fillers' late-write deadline (41 s, `gc::LATE_WRITE_DEADLINE_MILLIS`), so GC's
-/// sweep of fragment-less marks (#800) keeps them too.
+/// windows long for as many passes as a leg runs. Observed marks stamped [`NOW`]: every pass these
+/// legs run is well inside the fillers' late-write deadline ([`D`]), so GC's sweep of
+/// fragment-less marks (#800) keeps them, and — being GC's own marks already — it does not
+/// re-stamp them either, as it would a legacy mark with no fragment beneath it (#1100).
 fn seed_filler(meta: &LedgerMeta, before: usize, after: usize) {
     for i in 0..before {
-        meta.seed_mark(1, frag(5_000_000 + i as ChunkId, 0), NOW);
+        meta.seed_observed(1, frag(5_000_000 + i as ChunkId, 0), NOW);
     }
     for i in 0..after {
-        meta.seed_mark(3, frag(6_000_000 + i as ChunkId, 0), NOW);
+        meta.seed_observed(3, frag(6_000_000 + i as ChunkId, 0), NOW);
     }
 }
 
 /// **D(i) — an unread mark outranks an expired lease.** Under `ExpiredPendingPolicy::Reclaim`, a
 /// fragment whose chunk carries an EXPIRED `pending:` lease and whose own mark is still inside its
-/// grace window survives every pass until that mark's grace elapses. The ledger is four windows
+/// grace window survives every pass until that mark's grace elapses; the pass that then reclaims
+/// it leaves the observed mark at the key, the mark being a legacy one (#1100), and retires the
+/// lease's entry. The ledger is four windows
 /// long, so in most passes the mark sits outside the window being read — ahead of it in some and
 /// behind it in others. A pass that reclaimed on the lease because it had not read the mark would
 /// tear a reader the mark's grace window protects (round 1's patch did; three blocking findings).
@@ -1068,9 +1192,11 @@ async fn d1_an_unread_mark_outranks_an_expired_lease() {
         walk.pass("leg D(i)", &meta, &fleet, later).await;
         passes += 1;
     }
-    assert!(
-        meta.value(&mark).is_none(),
-        "leg D(i): the consumed mark is removed with its fragment"
+    assert_eq!(
+        meta.value(&mark),
+        Some(observed(later)),
+        "leg D(i): the reclaim under the legacy mark leaves the observed mark at its key, \
+         stamped at the pass's clock"
     );
     assert!(
         meta.value(&metadata::pending_key(KEPT.chunk)).is_none(),
@@ -1148,8 +1274,8 @@ async fn d1_a_mark_on_the_resume_cursor_outranks_an_expired_lease() {
          {resumed_from} times)"
     );
 
-    // Its grace elapses: the next pass to read the mark reclaims the fragment, consumes the mark
-    // and retires the entry — within one lap.
+    // Its grace elapses: the next pass to read the mark reclaims the fragment, replaces the legacy
+    // mark with the observed one (#1100) and retires the entry — within one lap.
     let later = NOW + GRACE;
     let mut passes = 0;
     while servers[2].holds(KEPT) {
@@ -1160,9 +1286,11 @@ async fn d1_a_mark_on_the_resume_cursor_outranks_an_expired_lease() {
         walk.pass("leg D(i), cursor", &meta, &fleet, later).await;
         passes += 1;
     }
-    assert!(
-        meta.value(&mark).is_none(),
-        "leg D(i), cursor: the consumed mark is removed with its fragment"
+    assert_eq!(
+        meta.value(&mark),
+        Some(observed(later)),
+        "leg D(i), cursor: the reclaim under the legacy mark leaves the observed mark at its \
+         key, stamped at the pass's clock"
     );
     assert!(
         meta.value(&metadata::pending_key(KEPT.chunk)).is_none(),
@@ -1363,6 +1491,12 @@ async fn d3_an_unreadable_mark_counts_as_a_mark() {
 /// survives until its own mark's grace elapses, and the other spelling is never deleted,
 /// rewritten or acted on. A pass that judged the fragment on the early window alone would reclaim
 /// it on a key no writer wrote.
+///
+/// Every mark here is a legacy one (#1100). The reclaim under the fragment's own mark leaves the
+/// observed mark at its own key. The marks between the two spellings have no fragment beneath
+/// them, so the first pass to read each re-stamps it as observed, and none is deleted: no pass
+/// here runs a late-write deadline after that. The other spelling is no writer's key, so it is
+/// not re-stamped either.
 #[tokio::test]
 async fn e_only_a_fragments_own_key_licenses_a_reclaim() {
     let meta = LedgerMeta::default();
@@ -1427,9 +1561,17 @@ async fn e_only_a_fragments_own_key_licenses_a_reclaim() {
         touched.extend(tap.commits);
         passes += 1;
     }
-    assert!(
-        meta.value(&own_key).is_none(),
-        "leg E: the consumed own mark is removed"
+    assert_eq!(
+        meta.value(&own_key),
+        Some(observed(later)),
+        "leg E: the reclaim under the fragment's own legacy mark leaves the observed mark at \
+         its own key"
+    );
+    assert_eq!(
+        meta.orphan_len(),
+        keys.len(),
+        "leg E: no key is deleted — a legacy mark over an empty position is re-stamped, and \
+         none of those stamps is a late-write deadline old"
     );
     assert_eq!(
         meta.value(&other_key).as_ref(),
@@ -1491,6 +1633,7 @@ async fn f_restore_survives_the_ledger_and_never_restamps_a_mark_it_did_not_read
         fleet: &fleet,
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Reclaim,
+        observation_clock: None,
     };
     meta.take_tap();
     let report: RestoreReport = match reconcile_after_restore(&ctx, pass_clock).await {
@@ -1570,6 +1713,7 @@ async fn guard_a_page_outside_the_scan_page_contract_is_refused_not_walked() {
             fleet: &fleet,
             grace_window_millis: GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
+            observation_clock: None,
         };
 
         let coord = MemCoordination::new();

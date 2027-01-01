@@ -75,6 +75,14 @@
 //!   names, the next pass drains the obligation, and (D3) holds after it; **(b)** a supersede
 //!   between the pre-mark batch and the write: a write that lands before its deadline is
 //!   reclaimed only after the drain's mark's grace, and one held past the grace is refused.
+//! * **(D11)** #1100: a fragment rebuilt in place behind an unreference that commits late. The
+//!   unreference — a competing move's adoption, or a gateway's unlink of a flat object — reads
+//!   its stamp, and its commit is held; the in-place repair commits its batch and sends its
+//!   write, which is held in flight; the unreference then lands, its mark carrying the old stamp.
+//!   A GC pass runs once that stamp is old enough — a late-write deadline old where the position
+//!   is empty, a grace old where it still lists the damaged fragment — and the write lands after
+//!   it, inside its deadline. The fragment is never left unreferenced and unmarked: it lies under
+//!   GC's observed mark, stamped by that pass, and is reclaimed one grace after that stamp.
 //! * **(Swap)** A position a mark rules out rules out only itself: an RS(2,2) chunk missing two
 //!   fragments, with the selector's first pick for one of them on a position whose mark no
 //!   writer may replace, is repaired in one pass by the two free servers swapping fragments.
@@ -114,7 +122,7 @@ use wyrd_core::multipart::{
 use wyrd_core::placement::Topology;
 use wyrd_core::write::encode_ec_fragment;
 use wyrd_core::{erasure, repair};
-use wyrd_custodian::gc::{W_REPOINT_MILLIS, W_WRITE_MILLIS};
+use wyrd_custodian::gc::{LATE_WRITE_DEADLINE_MILLIS, W_REPOINT_MILLIS, W_WRITE_MILLIS};
 use wyrd_custodian::{
     reconcile_step, Custodian, ExpiredPendingPolicy, FencedZone, GcContext, Reconciled,
     ReconstructionContext, Tombstone,
@@ -256,6 +264,11 @@ fn legacy(at: u64) -> Bytes {
 
 fn reclaiming() -> Bytes {
     encode_orphan_mark(&OrphanMark::legacy(1_000).into_reclaiming())
+}
+
+/// The mark a GC pass at `at` leaves in place of a legacy one (#1100).
+fn observed(at: u64) -> Bytes {
+    encode_orphan_mark(&OrphanMark::observed(at))
 }
 
 fn name(key: &[u8]) -> String {
@@ -454,6 +467,11 @@ fn marks_source_alone(batch: &WriteBatch) -> bool {
 /// GC's reclaim-intent commit on the free server's position: its mark swapped to `reclaiming`.
 fn reclaims_free(batch: &WriteBatch) -> bool {
     marks_free(batch, OrphanMark::is_reclaiming)
+}
+
+/// A gateway's removal of the object: the commit that deletes its inode.
+fn unlinks(batch: &WriteBatch) -> bool {
+    batch.deletes.iter().any(|key| key.starts_with(b"inode:"))
 }
 
 /// `RedbMetadataStore` behind a wrapper that acts once on the first commit each armed hook
@@ -989,6 +1007,7 @@ impl Rig {
             fleet: &fleet,
             grace_window_millis: GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
+            observation_clock: None,
         };
         let now = self.clock.now_millis();
         reconcile_step(&zone, &custodian, Some(&ctx), None, None, None, None, now)
@@ -1500,13 +1519,18 @@ on_both_shapes!(d4_no_free_domain =>
     d4_a_flat_repair_with_no_free_domain_is_blocked_not_refused,
     d4_a_segmented_repair_with_no_free_domain_is_blocked_not_refused);
 
-/// **(D4, `reclaiming`)** …and once GC has finished the reclaim — its fragment-less sweep deletes
-/// the mark, nothing beneath it — a later pass repairs the chunk onto server 2.
+/// **(D4, `reclaiming`)** …and once GC has finished the reclaim — nothing beneath the mark, its
+/// fragment-less sweep replaces it with an observed mark (#1100), which any mover may pre-mark
+/// over — a later pass repairs the chunk onto server 2.
 async fn d4_reclaiming(shape: Shape) {
     let rig = refuses(shape, &reclaiming(), "destination-passed-over", "subject").await;
 
     rig.gc_until_quiet(&WITHOUT_SOURCE).await;
-    assert_eq!(rig.mark(FREE).await, None, "GC finished the reclaim");
+    assert_eq!(
+        rig.mark(FREE).await,
+        Some(observed(rig.clock.now_millis())),
+        "GC finished the reclaim"
+    );
     rig.assert_repaired_later().await;
 }
 
@@ -1713,7 +1737,7 @@ on_both_shapes!(d4_vacated_refused_settling_raced =>
 /// lands the swap just before that commit. The pre-mark loses on the mark the choice read:
 /// nothing is written, the `reclaiming` mark is byte-identical, the obligation stays queued, and
 /// the pass does not certify, though no record of the object moved. Once GC has finished the
-/// reclaim, a later pass repairs.
+/// reclaim — the mark is then an observed one (#1100) — a later pass repairs.
 async fn d4_destination_raced(shape: Shape) {
     let rig = Rig::new(shape).await;
     rig.plant_mark(FREE, STALE).await;
@@ -1741,7 +1765,11 @@ async fn d4_destination_raced(shape: Shape) {
     rig.audit.names_refusal("aborted", "pre-mark-lost");
 
     rig.gc_until_quiet(&WITHOUT_SOURCE).await;
-    assert_eq!(rig.mark(FREE).await, None, "GC finished the reclaim");
+    assert_eq!(
+        rig.mark(FREE).await,
+        Some(observed(rig.clock.now_millis())),
+        "GC finished the reclaim"
+    );
     rig.assert_repaired_later().await;
 }
 
@@ -2450,6 +2478,187 @@ async fn d10b(shape: Shape) {
 on_both_shapes!(d10b =>
     d10_b_a_flat_in_place_write_after_a_supersede_is_reclaimed_after_the_drains_grace,
     d10_b_a_segmented_in_place_write_after_a_supersede_is_reclaimed_after_the_drains_grace);
+
+// ─────────────────────────────── (D11) ───────────────────────────────
+
+/// The unreference a (D11) leg's in-place repair races.
+#[derive(Clone, Copy, Debug)]
+enum Racer {
+    /// Another repair of the same fragment, moving it to server 2: its adoption marks server 5's
+    /// position, which it vacates.
+    Move,
+    /// A gateway's unlink of the object, whose inline marks carry the stamp the caller read.
+    Unlink,
+}
+
+/// What server 5 holds of the fragment when the in-place repair rebuilds it.
+#[derive(Clone, Copy, Debug)]
+enum Damage {
+    /// Nothing: the position is empty, and GC reaches its mark through the fragment-less sweep.
+    Missing,
+    /// Bytes that fail their checksum, still listed: GC reaches its mark through the reclaim,
+    /// deleting the damaged fragment the repair is about to replace.
+    Corrupt,
+}
+
+/// **(D11)** #1100. The racer reads its stamp and builds its commit, which is held before it
+/// applies. The clock moves on, and a repair rebuilds the fragment in place on server 5: its batch
+/// commits, and its write is held in flight. The racer's commit is released and lands — nothing
+/// the repair's batch wrote is among its preconditions — leaving server 5's position unnamed
+/// under a legacy mark that carries the racer's stamp.
+///
+/// A GC pass then runs at the first instant that stamp licensed a delete before #1100: the stamp
+/// plus the late-write deadline where the position is empty (the fragment-less sweep deleted the
+/// mark), the stamp plus the grace where it lists the damaged fragment (the reclaim deleted the
+/// fragment and then the key). Either is before the repair's write deadline, and the write is
+/// released a millisecond before that deadline, so it lands.
+///
+/// The fragment it leaves is unreferenced — the repair's adoption lost — and must not be unmarked
+/// too: GC would keep it for ever. It lies under the observed mark that pass left, stamped at the
+/// pass, so its grace runs from an instant later than the racer's commit; GC reclaims it one grace
+/// after that stamp, not a millisecond earlier, and the key goes with it.
+async fn d11(shape: Shape, racer: Racer, damage: Damage) {
+    let rig = Rig::new(shape).await;
+    // Past the orphan-identity gate's own grace, so no reclaim below waits on it.
+    rig.clock.advance(GRACE);
+    match damage {
+        Damage::Missing => rig.lose(SOURCE).await,
+        Damage::Corrupt => {
+            rig.fleet
+                .put(SOURCE, moved(), Bytes::from_static(b"bit rot"));
+            repair::enqueue_repair(&rig.store, CHUNK, "scrub")
+                .await
+                .unwrap();
+        }
+    }
+    let stamp = rig.clock.now_millis();
+    // How long the racer's commit is in flight before the repair's batch, and when GC runs: the
+    // first pass the racer's stamp alone would have licensed.
+    let (in_flight, gc_at) = match damage {
+        Damage::Missing => (W_REPOINT + 2_000, stamp + LATE_WRITE_DEADLINE_MILLIS),
+        Damage::Corrupt => (W_WRITE_MILLIS + 1_000, stamp + GRACE),
+    };
+    let deadline = stamp + in_flight + W_WRITE_MILLIS;
+    assert!(gc_at < deadline, "the write is still inside its deadline");
+
+    let commit = Hold::default();
+    let held_commit: fn(&WriteBatch) -> bool = match racer {
+        Racer::Move => repoints,
+        Racer::Unlink => unlinks,
+    };
+    rig.store.arm(held_commit, Act::Before(commit.clone()));
+    let write = rig.fleet.hold_write(SOURCE, moved());
+    let (start_repair, racer_landed) = (Notify::new(), Notify::new());
+
+    let racing = async {
+        match racer {
+            Racer::Move => {
+                rig.repair(&WITHOUT_SOURCE).await;
+            }
+            Racer::Unlink => {
+                let unlinked = md::unlink(&rig.store, None, ROOT, OBJECT, stamp).await;
+                let unlinked = unlinked.unwrap().expect("the object is bound");
+                assert_eq!(unlinked.outcome, CommitOutcome::Committed, "the unlink");
+            }
+        }
+        racer_landed.notify_one();
+    };
+    let repairing = async {
+        start_repair.notified().await;
+        rig.repair(&WITHOUT_FREE).await
+    };
+    let script = async {
+        commit.reached.notified().await;
+        rig.clock.advance(in_flight);
+        start_repair.notify_one();
+        write.reached.notified().await;
+        assert_eq!(
+            rig.mark(SOURCE).await,
+            None,
+            "a fragment rebuilt in place is written under no mark"
+        );
+
+        commit.release.notify_one();
+        racer_landed.notified().await;
+        if matches!(racer, Racer::Move) {
+            assert_eq!(rig.placement().await, vec![3, 4, FREE], "the move landed");
+        }
+        assert_eq!(
+            rig.mark(SOURCE).await,
+            Some(legacy(stamp)),
+            "the unreference marks server 5's position with the stamp it read"
+        );
+
+        rig.clock.set(gc_at);
+        rig.gc(&SERVERS).await;
+        rig.clock.set(deadline - 1);
+        write.release.notify_one();
+    };
+    tokio::join!(racing, repairing, script);
+
+    assert!(
+        rig.fleet
+            .holds(SOURCE, moved())
+            .is_some_and(|bytes| repair::fragment_intact(&bytes, moved(), rig.scheme)),
+        "{racer:?}, {damage:?}: the in-place write landed before its deadline"
+    );
+    // Never unreferenced and unmarked. After an unlink no record is left to name anything, and
+    // the mark asserted next is the whole property.
+    if matches!(racer, Racer::Move) {
+        rig.assert_no_stray(SOURCE).await;
+    }
+    assert_eq!(
+        rig.mark(SOURCE).await,
+        Some(observed(gc_at)),
+        "{racer:?}, {damage:?}: the fragment lies under the mark the GC pass stamped, whose \
+         grace began after the unreference had landed"
+    );
+
+    rig.clock.set(gc_at + GRACE - 1);
+    rig.gc_until_quiet(&SERVERS).await;
+    assert!(
+        rig.fleet.holds(SOURCE, moved()).is_some(),
+        "{racer:?}, {damage:?}: reclaimed inside the observed mark's grace"
+    );
+    rig.clock.set(gc_at + GRACE);
+    rig.gc_until_quiet(&SERVERS).await;
+    assert!(
+        rig.fleet.holds(SOURCE, moved()).is_none(),
+        "{racer:?}, {damage:?}: the fragment written in place is kept for ever"
+    );
+    assert_eq!(
+        rig.mark(SOURCE).await,
+        None,
+        "the observed mark goes with its fragment"
+    );
+}
+
+async fn d11_move_missing(shape: Shape) {
+    d11(shape, Racer::Move, Damage::Missing).await;
+}
+
+on_both_shapes!(d11_move_missing =>
+    d11_a_flat_in_place_write_behind_a_late_move_is_never_left_unmarked,
+    d11_a_segmented_in_place_write_behind_a_late_move_is_never_left_unmarked);
+
+async fn d11_move_corrupt(shape: Shape) {
+    d11(shape, Racer::Move, Damage::Corrupt).await;
+}
+
+on_both_shapes!(d11_move_corrupt =>
+    d11_a_flat_in_place_write_over_a_reclaimed_fragment_is_never_left_unmarked,
+    d11_a_segmented_in_place_write_over_a_reclaimed_fragment_is_never_left_unmarked);
+
+#[tokio::test]
+async fn d11_an_in_place_write_behind_a_late_unlink_is_never_left_unmarked() {
+    d11(Shape::Flat, Racer::Unlink, Damage::Missing).await;
+}
+
+#[tokio::test]
+async fn d11_an_in_place_write_over_a_fragment_a_late_unlink_let_gc_reclaim_is_never_left_unmarked()
+{
+    d11(Shape::Flat, Racer::Unlink, Damage::Corrupt).await;
+}
 
 // ─────────────────────────────── the swap ───────────────────────────────
 

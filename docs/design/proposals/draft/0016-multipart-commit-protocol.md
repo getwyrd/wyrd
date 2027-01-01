@@ -877,7 +877,8 @@ fragment that lands where no mark is left — at a position that walk did not ma
 place by a staged re-place after its position's mark was swept — is garbage with none. Storage
 leaks, never data loss, owned by #1225. (A committed object's in-place repair can leave a
 fragment the same way — decision 4.2's #975 paragraph: #1225 when its publication straddles its
-deadline, deferred: #1100 when it lands in time.)
+deadline; when it lands in time it lands under GC's observed mark, decision 4.2's #1100
+paragraph.)
 
 **Failure-mode table.**
 
@@ -1135,8 +1136,9 @@ each is one JSON value:
    and where no mark covers it it is unprotected and unevidenced from the instant it lands: a late
    part fragment at a position the owned-staging walk did not mark, or one rebuilt in place whose
    mark the sweep retired first — decision 5 rule 1's residuals (2) and (3), #975, owned by
-   #1225 — and a committed object's fragment repaired in place the same way: #1225 when its
-   publication straddled its deadline, deferred: #1100 when it landed in time.)* It also means
+   #1225 — and a committed object's fragment repaired in place the same way when its
+   publication straddled its deadline (#1225). One that landed in time is evidenced: GC does not
+   retire a legacy mark on its writer's stamp, decision 4.2's #1100 paragraph.)* It also means
    the drain can never reclaim earlier than today's inline orphaning, only later: a strictly safe
    direction, at the cost of a longer retention window (registered as an accepted cost).
    **An `orphan:` mark is never re-stamped by a DUPLICATE of the retirement that wrote it, and is
@@ -1223,7 +1225,12 @@ each is one JSON value:
    - **encoding is not byte-identical across the change**, so the round-trip rule applies in the
      one direction that matters: a legacy value decodes and re-encodes as the *same legacy value*
      until an event replaces it, so an upgraded custodian that merely reads the ledger never
-     rewrites it and never restarts a grace clock (the `already_marked` property);
+     rewrites it and never restarts a grace clock (the `already_marked` property). *(As landed,
+     one reader is also a writer (#1100): a GC pass replaces a legacy mark that has no fragment
+     beneath it, and that nothing names, with its own observed mark — decision 4.2's #1100
+     paragraph. No fragment's grace is restarted by it, since there is none under the mark; one
+     that lands later is given a grace counted from the later stamp, the safe direction. Every
+     other reader still rewrites nothing.)*;
    - a **downgraded** custodian reading a structured value fails its bare-`u64` parse and today
      silently drops that entry from `orphan_leases` (`gc.rs:315-330`), which makes the fragment
      *unreclaimable* rather than wrongly reclaimed — the safe direction, and the same
@@ -1297,6 +1304,11 @@ each is one JSON value:
    a loop by a racing pair (they share an identity and take the skip arm) — the two properties are
    independent, and conflating them is what made the earlier rule wrong in one direction while
    fixing it in the other.
+   *(GC's observed mark (#1100, below) is neither arm. It is not an unreference and carries no
+   unreference's identity: it replaces a **legacy** mark, under its exact bytes, once, with a later
+   stamp under an event reserved for GC, and any later unreference replaces it as it would have
+   replaced the legacy mark. It is bounded the same way — once per legacy mark, since an observed
+   mark is never observed again — so it cannot be driven in a loop either.)*
    **A pre-mark must still stand when the move that relies on it commits.** The repoint and
    re-place moves (decision 2, X47/X29) write `orphan:<P_new>` *before* the destination fragment,
    then adopt it in a later CAS batch. A `orphan:` mark is a **grace-limited** promise: if the
@@ -1440,6 +1452,61 @@ each is one JSON value:
    fragment stays empty — the #975 paragraph below says which marks the sweep deletes on it, and
    what it accepts.)*
 
+   **`orphaned_at` is not a stamp the sweep may count from when a writer read it before its commit
+   applied: the licence to retire a legacy mark is two observations by GC, the first recorded,
+   a late-write deadline apart (normative; #1100).** The rule above measures the deadline from the
+   mark's own stamp. That is sound for a mark stamped after the commit that unreferenced its
+   position had applied. A **legacy** mark is not one: an unlink, a flat overwrite and a move's
+   adoption each read the clock while they build the commit that writes the mark, and nothing
+   bounds when that commit applies (the paragraph on caller-side deadlines above). Meanwhile a
+   repair may rebuild the same fragment **in place** — on the server its record still names — and
+   it writes under no mark of its own (X47): its batch changes no key the late commit pins, and
+   its write is authorized up to `W_repoint` after that batch and lands up to `W_write` after
+   that. So when the late commit applies, a write authorized before it may still be owed its
+   whole window, however old the mark's stamp already is. A sweep that trusted the stamp deleted
+   the mark before the write landed; a reclaim that trusted it deleted the damaged fragment the
+   repair was replacing, and then the key, before the write landed. Either way the fragment was
+   left unreferenced and unevidenced — outcome (a).
+
+   GC therefore treats a legacy mark, and the `reclaiming` mark it made of one, by what it can
+   itself attest:
+   - **First observation, recorded.** A pass whose window reads such a mark at a position its
+     listings show empty, that no reference class names, replaces it — an exact-value CAS on the
+     bytes read — with an **observed** mark: a structured mark under the reserved event
+     `gc-observed`, stamped with a clock reading the pass takes **after** it has read its window
+     (never the reading it took before the pass began, which may predate the late commit). The
+     pass read the mark, so the commit that wrote it had applied by that reading; every write
+     authorized before that commit is therefore accepted or refused less than `W_write + δ_clock`
+     after the observed stamp.
+   - **Second observation.** A later pass deletes an observed mark once its own listing, taken at
+     or after `observed_at + W_repoint + W_write + δ_clock`, still shows the position empty. A
+     fragment that landed in between is an unreferenced fragment under a mark: it is reclaimed once
+     `G_orphan` has passed since the observed stamp, by the ordinary grace arm, and the key is
+     deleted with it.
+   - **The reclaim leaves the same record.** Where a fragment is listed under a legacy mark, GC
+     reclaims it on the mark's own stamp, with the `reclaiming` swap first, exactly as before:
+     those bytes were unreferenced from the commit on, and a reader's grace is not shortened by
+     this rule or lengthened by it. But it does not delete the key afterwards. It replaces the
+     `reclaiming` mark, under its exact bytes, with an observed mark stamped as above, because the
+     position it has just emptied is one the in-place write may still land on. A `reclaiming` mark
+     GC made of a legacy mark is thus not a mark over a position nothing may write under, and one
+     found with no fragment beneath it — a pass that died between the fragment's delete and the
+     key's — is observed first as well, never swept on its stamp.
+
+   A mark whose stamp was read after its unreference applied needs none of this and is treated as
+   before: an observed mark itself, and a retirement drain's mark, which the drain stamps after it
+   has read the obligation that unreference installed. The observed stamp and the stamp it is
+   later aged against come from one clock, the custodian loop's own. No writer's path gains a
+   write: the cost is GC's, one more conditional write and one more pass of ledger lifetime per
+   legacy mark. The three-arm rule is untouched (its note above), and so is the rule that no
+   *writer* replaces a `reclaiming` mark: GC ends its own.
+   **Mixed versions.** The observed mark is stored in the structured shape, with no new field, so
+   a custodian that predates it decodes it. It keeps one that has no fragment beneath it for ever
+   (the `event-may-await-write` arm of the #975 paragraph below) — a ledger entry leaked, never
+   bytes — and it still retires legacy marks on their writers' stamps, so the rule holds only once
+   every custodian applies it (Backward compatibility; ADR-0050 decision 7 rules out mixed
+   versions until the first production release).
+
    **That deadline is `W_repoint + W_write + δ_clock`, not `W_write + δ_clock` (iteration-12
    finding 3).** A repoint **pre-mark is legitimately fragment-less** for up to `W_repoint` — that
    is the whole point of pre-marking *before* writing the destination — so sweeping at the shorter
@@ -1462,8 +1529,10 @@ each is one JSON value:
    fragment-less (`crates/custodian/src/gc.rs:287-302`, the doc on `LATE_WRITE_DEADLINE_MILLIS`).
    Past that deadline the sweep (`Sweep::sweep_fragment_less_marks`: its rules in the doc at
    `gc.rs:1002-1039`, its arms at `gc.rs:1063-1090`) treats a mark by what it is:
-   - a **legacy** mark (no event, written after its fragment) and a **`reclaiming`** mark (GC's
-     own decision) are swept;
+   - a **legacy** mark (no event), and the **`reclaiming`** mark GC made of one, is not swept: it
+     is replaced by GC's observed mark (#1100, the paragraph above), and that is swept once the
+     deadline has passed since *its* stamp. A `reclaiming` mark that carries an event is swept on
+     its stamp;
    - a **retirement drain's** mark — its event a `retire:bytes:` token — is kept while that
      obligation is present and swept once it is gone (the `draining-retirement` arm,
      `gc.rs:1077-1083`; `crates/custodian/tests/gc_mark_sweep.rs` B(ix)). Here the code accepts a
@@ -1479,14 +1548,16 @@ each is one JSON value:
      `<upload-id>:<epoch>` (`crates/core/src/metadata/orphan.rs:119-126`) — is kept however old
      (the `event-may-await-write` arm, `gc.rs:1084-1087`; pinned by `gc_mark_sweep.rs` B(viii)).
 
-   **A fragment rebuilt in place is the writer none of these arms covers.** A repair that
-   rebuilds a fragment on the server its record already names — committed (`crate::premark`) or
-   staged (`crates/custodian/src/reconstruction/staged.rs:17-19`) — writes under no mark of its
-   own, so a mark written over that position after the write was authorized, legacy or a
-   retirement drain's, can be swept before the write lands; the fragment is then unmarked and
-   unreferenced, and GC keeps it — kept, never lost. Landing in time behind a mark stamped before
-   the repair's batch is deferred: #1100 (`gc.rs:277-285`, `staged.rs:49-54`); a publication that
-   straddles its deadline past the sweep is a post-deadline publication, owned by #1225.
+   **A fragment rebuilt in place is the writer these arms cover only while it lands in time.** A
+   repair that rebuilds a fragment on the server its record already names — committed
+   (`crate::premark`) or staged (`crates/custodian/src/reconstruction/staged.rs:17-19`) — writes
+   under no mark of its own, so what evidences it is the mark an unreference writes over that
+   position after the write was authorized. One that lands inside its deadline lands under that
+   mark or under GC's observed mark: a legacy mark is not retired on its writer's stamp (#1100,
+   the paragraph above), and a retirement drain's is stamped after the unreference applied. A
+   publication that straddles its deadline past the sweep is a post-deadline publication: the
+   fragment is then unmarked and unreferenced, and GC keeps it — kept, never lost — owned by
+   #1225.
 
    So a multipart teardown's marks split by who wrote them. The owned-staging walk's marks — over
    an owned `sidx:` entry's placement, where a write may still be in flight
@@ -1736,13 +1807,14 @@ flight.
      (`retire:bytes:{parts}`, `crates/core/src/multipart/complete.rs:163`) — and GC sweeps that
      mark once its obligation has drained (the `draining-retirement` arm, `gc.rs:1077-1083`).
      Once a Complete has published the part, the unlink or overwrite that later removes the object
-     marks the position too, inline with a legacy mark swept past the deadline or through a
+     marks the position too, inline with a legacy mark GC observes and then sweeps (#1100) or through a
      `retire:bytes:g:<inode>:<version>` obligation whose mark is swept once drained
      (`crates/core/src/metadata/retirement.rs:13-19`, the inline marks at `:442-455`) — as GC
-     also sweeps a competing move's legacy mark on a position that move vacates. Whichever mark it
+     also treats a competing move's legacy mark on a position that move vacates. Whichever mark it
      is, a publication that straddles its deadline past the sweep lands with no mark and no
      record, and GC keeps it (the sweep's doc on the `draining-retirement` arm, `gc.rs:1012-1028`;
-     decision 4.2's #975 paragraph, which also names #1100's in-time case).
+     decision 4.2's #975 paragraph; a write that lands in time is covered, decision 4.2's #1100
+     paragraph).
      **A compensated attempt adds no fourth.** Its marks carry its obligation's token too, but a
      multipart attempt reaches the part commit, and so any compensation (rule 2,
      `crates/core/src/multipart/commit.rs:14`), only once every fragment write of every chunk it
@@ -2810,7 +2882,7 @@ tested against; every row states what actually happens and what makes it so.
 | X93 (iteration-12 finding 1) | This request's own renewal moves its slot mid-commit, and the commit's classification reaches the "slot moved while `Open`" branch | X84 added the benign-retry rule but left decision 5's *classification* saying that branch can only mean this attempt's release already landed — so an implementation following it would re-read the part record, find nothing, and have no defined outcome (or worse, report success for a part that does not exist). The branch now splits on that re-read: own commit present ⇒ the X38 retry-of-a-committed-batch case, return success without re-releasing; absent or another attempt's ⇒ the **benign retry**. Quiescing makes the second arm unreachable in a conforming implementation; it exists so a non-conforming one degrades to a retry rather than a false success | D5, X84, X38 |
 | X94 (iteration-12 finding 2) | The classification-sweep test helper is run against a correct execution mid-handoff | "Exactly one class" is the wrong assertion and would fail on correct executions: this protocol **deliberately** overlaps protection across both handoffs — a published chunk is committed-referenced *and* still named by a staged `part:` record until `retire:records:{parts}` drains, and a retirement's marks precede its record deletions by construction. That overlap is what closes the gaps the source-before-destination orders exist to prevent (X67), so a disjointness assertion would pressure an implementer to remove the property that makes the handoffs safe. Invariant (2) is a **no-gaps** claim, not a partition: assert **at least one** safe class, and separately reject only genuinely incompatible pairs | Tests, D2, X67 |
 | X95 (iteration-12 finding 6) | An implementer follows decision 6's *other* foreign-clock failure-mode row (the finding-6b guard-ordering row) | A second row still said the reaper "MUST skip the whole session", so X82's correction of the first row left the contradiction intact one row down — and the rows are the artefacts tests are written from. Both rows now assert the same two-sided property: no timestamp-comparing judgment against a foreign-clocked session, **and** its clock-free teardown still runs. Two rows saying different things about the same guard is the drift class these rounds keep surfacing | D6, X71, X82 |
-| X96 (iteration-13 finding 5) | GC lists a D server, a fragment lands into that position afterwards but still inside its authorized deadline, and the same pass then judges the mark old enough to sweep | The listing is a **stale observation**, not proof of absence: treating it as proof deletes the evidence for a fragment that is about to exist, leaving it unreferenced and unevidenced — outcome (a), reached through the sweep added to bound the ledger. The deletion is therefore conditioned on the **observation**, not the mark: either the listing showing the position empty was taken after `orphaned_at + W_repoint + W_write + δ_clock`, or the sweep makes a fresh targeted existence check at delete time; a pass that can do neither leaves the mark for the next pass *(qualified by the #975 note that ends this cell)*. **Note (#975): either observation is necessary, not sufficient.** A publication can straddle `W_write` (`WriteEffect::Unknown`, `crates/traits/src/lib.rs:1128-1141`), so neither proves that a position stays empty under a mark written *ahead of* its fragment (`crates/custodian/src/gc.rs:287-302`, the doc on `LATE_WRITE_DEADLINE_MILLIS`). As landed, the post-deadline listing licenses the delete only for a mark written *after* its fragment — a legacy or `reclaiming` mark, an in-place repair aside (decision 4.2's #975 paragraph: deferred: #1100 when it lands in time, #1225 when its publication straddles) — and for a retirement drain's mark once its obligation is gone, where the sweep accepts the late landing (the `draining-retirement` arm, `gc.rs:1077-1083`; the trade in the sweep's doc on that arm, `gc.rs:1012-1028`): a staged re-place's in-place rebuild still in flight under the mark a later retirement of its part wrote (the session's teardown, a re-upload of its part number, or a Complete that leaves it unnamed; once a Complete has published it, the object's removal) lands after the sweep with no mark and no record — this row's outcome (a), a fragment GC keeps forever, a storage leak, never data loss (decision 5's residual (3), owned by #1225). A mark whose writer marks ahead of its fragment — a repoint pre-mark, or the reaper's owned-staging walk's mark, each non-`reclaiming` with an event that is not a retirement token — is kept however old (the `event-may-await-write` arm, `gc.rs:1084-1087`), so the sweep never deletes the evidence for that writer's straddling write | X87, X91, D4.2 |
+| X96 (iteration-13 finding 5) | GC lists a D server, a fragment lands into that position afterwards but still inside its authorized deadline, and the same pass then judges the mark old enough to sweep | The listing is a **stale observation**, not proof of absence: treating it as proof deletes the evidence for a fragment that is about to exist, leaving it unreferenced and unevidenced — outcome (a), reached through the sweep added to bound the ledger. The deletion is therefore conditioned on the **observation**, not the mark: either the listing showing the position empty was taken after `orphaned_at + W_repoint + W_write + δ_clock`, or the sweep makes a fresh targeted existence check at delete time; a pass that can do neither leaves the mark for the next pass *(qualified by the #975 note that ends this cell)*. **Note (#975): either observation is necessary, not sufficient.** A publication can straddle `W_write` (`WriteEffect::Unknown`, `crates/traits/src/lib.rs:1128-1141`), so neither proves that a position stays empty under a mark written *ahead of* its fragment (`crates/custodian/src/gc.rs:287-302`, the doc on `LATE_WRITE_DEADLINE_MILLIS`). As landed, the post-deadline listing licenses the delete only for a mark whose stamp was read after the unreference it stands for had applied. **A legacy mark's is not (#1100):** its writer read the stamp before its commit applied, and a fragment rebuilt in place, authorized before that commit, may land up to `W_write` after it however old the stamp. So the licence to delete a legacy mark, or the `reclaiming` mark GC made of one, is **two observations by GC, the first recorded, `W_repoint + W_write + δ_clock` apart**: the first pass that reads it replaces it under its exact bytes with GC's observed mark, stamped after the pass read its window, and a later pass deletes that once the deadline has passed since the observed stamp and its own listing still shows the position empty; where a fragment is listed, GC reclaims it on the mark's own stamp and leaves the observed mark in place of the key (decision 4.2's #1100 paragraph). A write that straddles its deadline past that is #1225's. The listing also licenses the delete for a retirement drain's mark once its obligation is gone, where the sweep accepts the late landing (the `draining-retirement` arm, `gc.rs:1077-1083`; the trade in the sweep's doc on that arm, `gc.rs:1012-1028`): a staged re-place's in-place rebuild still in flight under the mark a later retirement of its part wrote (the session's teardown, a re-upload of its part number, or a Complete that leaves it unnamed; once a Complete has published it, the object's removal) lands after the sweep with no mark and no record — this row's outcome (a), a fragment GC keeps forever, a storage leak, never data loss (decision 5's residual (3), owned by #1225). A mark whose writer marks ahead of its fragment — a repoint pre-mark, or the reaper's owned-staging walk's mark, each non-`reclaiming` with an event that is not a retirement token — is kept however old (the `event-may-await-write` arm, `gc.rs:1084-1087`), so the sweep never deletes the evidence for that writer's straddling write | X87, X91, D4.2 |
 | X97 (iteration-13 finding 4) | The retirement drain falls behind under sustained deletes while GC needs to know which positions a pending obligation protects | X92 said `protects()` covers "every position named by an installed `retire:bytes:` obligation" — which requires **expanding** every pending obligation in memory, in the one namespace this design declines to bound by cardinality, with a single segmented generation expanding to ~1.78 M positions. The reconcile pass's memory becomes unbounded and GC OOMs or never finishes: a reader-safety window traded for a liveness failure of the whole collector. Pagination bounds each read, not the aggregate. The bounded form is a **keyed lookup** — an event's token *is* its obligation key, so the test is one `get` of `retire:bytes:<token(mark.event)>`, O(1) memory per position — and the residual stale-mark population (rollout skew, restore rewind) is **cleared once** by the upgrade and restore passes rather than protected against forever | X92, D4.2, D2 |
 | X98 (iteration-13 finding 3) | A drain batch of ~1,000 small `orphan:` marks, or an idle fence pinning tens of thousands of slot indices, runs against TiKV or FDB | `B` was derived from **bytes alone**, but the envelope is `10 MB / 5 s` and every backend applies preconditions and mutations **sequentially inside the transaction** (`metadata-tikv/src/lib.rs:1063-1095`, `metadata-fdb/src/lib.rs:1425-1438`). So a batch far under 5 MB can exceed the 5-second deadline and time out **indefinitely** — and a batch that always times out is stuck, not slow, so the drain step, fence or terminal delete it carries never completes at all. `B = min(B_bytes, B_ops)`, and for the batches that cannot be split (the terminal delete, the fence's pin) `B_ops` becomes a clamp on `MAX_INFLIGHT_PARTS` rather than on the batch | §3, D5, X77 |
 | X99 (iteration-13 finding 7) | A rolling change gives the **custodian** a smaller `W_ref` while old-profile sessions are live and old gateways still admit against the ledger | X76's profile check bound only admitters, which is the wrong process: the one that holds `W_ref` worth of chunk-refs is the **reconcile pass**. The custodian/reaper therefore compares its own profile with `prior.profile` and **fails closed with an alarm before constructing the reference set**, rather than discovering the mismatch as an OOM. The operator CAS gated on `count == 0` constrains the ledger, not any individual process's configuration, so it cannot substitute; `mpuctl` is now read by the custodian as well as by Create | D6 (**D-C**), X76, D2 |

@@ -1826,6 +1826,7 @@ impl Gc {
             fleet: &fleet,
             grace_window_millis: PACED_TTL,
             expired_pending: ExpiredPendingPolicy::Reclaim,
+            observation_clock: None,
         };
         match reconcile_step(
             &self.zone,
