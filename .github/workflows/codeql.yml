@@ -5,13 +5,15 @@ name: codeql
 # out. Default setup must stay off in Settings > Code security: while it is on, GitHub
 # refuses the results this workflow uploads.
 #
-# Runs on pull requests (the PR's CodeQL check compares against main), on pushes to
-# main (the baseline it compares against), and weekly, as default setup did.
+# Runs on pull requests (the PR's CodeQL check compares against its base branch), on
+# pushes to main (the baseline it compares against), and weekly, as default setup did.
+# Release branches are covered the same way, pushes and pull requests (proposal 0018
+# section 6): a cherry-pick is scanned against the release branch it lands on.
 on:
   push:
-    branches: [main]
+    branches: [main, "release/**"]
   pull_request:
-    branches: [main]
+    branches: [main, "release/**"]
   schedule:
     - cron: "41 3 * * 2"
   workflow_dispatch:

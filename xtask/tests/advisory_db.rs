@@ -139,7 +139,7 @@ fn release_and_the_daily_run_audit_the_newest_database() {
         "release.yml must audit the newest database before building"
     );
     assert!(
-        release.contains("  release:\n    needs: advisories\n"),
+        release.contains("  release:\n    needs: [tag, advisories]\n"),
         "the release job must wait for the advisory check"
     );
 
