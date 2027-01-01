@@ -216,7 +216,8 @@ pub struct RestoreReport {
     /// - **`mpuctl`**, alone, when the budget-profile preflight refused the pass: its stored
     ///   profile is not the one this custodian is sized for, or it cannot be read
     ///   (`crate::gc::staged_profile_refusal`). The pass then read nothing else and wrote nothing,
-    ///   so every other field of the report is empty.
+    ///   so every other finding of the report is empty, and [`RestoreReport::profile_refusal`]
+    ///   says why.
     ///
     /// The pass keeps going past them and marks **nothing** on their account: while any record
     /// is unresolvable the reading is incomplete, so every fragment in the fleet is held
@@ -262,6 +263,16 @@ pub struct RestoreReport {
     /// brings back whatever generation record its image held, `complete` included (see
     /// [`FenceGeneration`]).
     pub fence_generation: Option<FenceGeneration>,
+    /// Why the `mpuctl` budget-profile preflight **refused** this pass, when it did
+    /// (`crate::gc::staged_profile_refusal`): the stored profile and this custodian's, or the
+    /// fault that kept the ledger from being read. `None` on every pass that ran.
+    ///
+    /// A refused pass read nothing past `mpuctl` and wrote nothing, so it inspected no session:
+    /// [`RestoreReport::sessions_settled`] is false, and `mpuctl` is named in
+    /// [`RestoreReport::unresolvable`]. The record is not damaged by a mismatch — the remedy is to
+    /// give the custodian the profile the store's uploads were admitted under, never to remove the
+    /// ledger, which would lose the admission count and read as a fresh store.
+    pub profile_refusal: Option<String>,
 }
 
 /// One committed reference whose placement is malformed ([`RestoreReport::malformed_placements`]).
@@ -470,8 +481,13 @@ impl RestoreReport {
     /// `part:` / `sidx:` records (an untrusted one included) are [`Self::needs_human`]'s and do not
     /// withhold it: none of them lets a session publish. So a generation left not complete on a
     /// returned report always comes with a NEEDS-HUMAN finding, and the reverse does not hold.
+    ///
+    /// A pass the budget-profile preflight refused inspected no session, so it settled none
+    /// ([`RestoreReport::profile_refusal`]).
     pub fn sessions_settled(&self) -> bool {
-        self.sessions_unsettled.is_empty() && self.segments_unaccounted.is_empty()
+        self.profile_refusal.is_none()
+            && self.sessions_unsettled.is_empty()
+            && self.segments_unaccounted.is_empty()
     }
 }
 
@@ -687,9 +703,10 @@ pub async fn reconcile_after_restore(
         emit_profile_refused(&detail);
         let report = RestoreReport {
             unresolvable: vec![object_name(MPUCTL_KEY)],
+            profile_refusal: Some(detail),
             ..Default::default()
         };
-        emit_summary(&report, None);
+        emit_summary(&report, Some(Cut::Refused));
         return Ok(report);
     }
     // THEN this pass's restore-fence generation, NOT complete — acknowledged before the
@@ -2006,6 +2023,9 @@ enum Cut {
     Fence,
     /// The fence finished, but the generation's completion write did not land as acknowledged.
     Generation,
+    /// The budget-profile preflight refused the pass before it read or wrote anything else: no
+    /// session was inspected, so the fence never ran.
+    Refused,
 }
 
 impl Cut {
@@ -2017,6 +2037,11 @@ impl Cut {
             Self::Generation => {
                 "the restore-fence generation's completion write did not land as acknowledged, \
                  and the pass returns an error — re-run it"
+            }
+            Self::Refused => {
+                "the mpuctl budget-profile preflight refused the pass before it read a staged \
+                 record: nothing was marked and no session was fenced — give the custodian the \
+                 profile the store's uploads were admitted under, and re-run it"
             }
         }
     }
@@ -2067,7 +2092,7 @@ fn emit_summary(report: &RestoreReport, cut: Option<Cut>) {
         sessions_fenced = report.sessions_fenced,
         sessions_unsettled = report.sessions_unsettled.len(),
         segments_unaccounted = report.segments_unaccounted.len(),
-        fence_finished = !matches!(cut, Some(Cut::Fence)),
+        fence_finished = !matches!(cut, Some(Cut::Fence | Cut::Refused)),
         // The generation this pass opened, and whether it completed (0: none was opened).
         fence_generation = generation.map_or(0, |at| at.generation()),
         fence_generation_complete = generation.is_some_and(|at| at.is_complete()),

@@ -376,6 +376,12 @@ async fn restore_refuses_a_mismatching_profile_before_any_staged_read() {
 
     assert_eq!(report.unresolvable, ["mpuctl"]);
     assert!(report.needs_human() && !report.is_clean());
+    assert!(!report.sessions_settled(), "no session was inspected");
+    let refusal = report.profile_refusal.as_deref().unwrap_or_default();
+    assert!(
+        refusal.contains("w_ref: 16"),
+        "the stored profile: {refusal}"
+    );
     assert_eq!(report.stranded_marked, 0);
     assert_eq!(report.sessions_fenced, 0);
     assert_eq!(report.fence_generation, None, "no generation is opened");
@@ -410,6 +416,7 @@ async fn a_matching_or_absent_ledger_runs_both_passes() {
         let (meta, disks) = store(mpuctl.as_ref());
         let report = restore_pass(&meta, &disks).await;
         assert!(report.unresolvable.is_empty(), "{mpuctl:?}: {report:?}");
+        assert_eq!(report.profile_refusal, None);
         assert!(report.fence_generation.is_some());
         assert!(
             meta.holds(&orphan_key(1, frag(STRAY))),
