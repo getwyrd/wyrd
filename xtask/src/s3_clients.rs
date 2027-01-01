@@ -37,7 +37,8 @@ const CLIENTS_CONTEXT: &str = "deploy/s3-client-conformance";
 /// The compose project a run uses unless [`PROJECT_ENV`] names another. Its own name, so
 /// teardown (`down -v`) touches nothing a hand-started stack or another task owns.
 const DEFAULT_PROJECT: &str = "wyrd-s3-client-conformance";
-/// Overrides [`DEFAULT_PROJECT`], for a host where that name is taken.
+/// Overrides [`DEFAULT_PROJECT`], for a host where that name is taken. A project that already
+/// has containers is refused ([`refuse_existing_project`]).
 const PROJECT_ENV: &str = "WYRD_S3_CLIENTS_PROJECT";
 /// The network the compose file declares; compose names it `<project>_cluster`.
 const NETWORK: &str = "cluster";
@@ -106,6 +107,23 @@ pub(crate) fn project_name(raw: Option<String>) -> Result<String, String> {
     }
 }
 
+/// Refuse to run in a compose project that already has containers, given the output of
+/// `docker compose ps --all --quiet` for it ([`existing_containers`]). The run ends with
+/// `down -v`, which would destroy that stack's containers and volumes; the project name alone
+/// does not say the stack is this task's to remove.
+pub(crate) fn refuse_existing_project(project: &str, container_ids: &str) -> Result<(), String> {
+    let count = container_ids.split_whitespace().count();
+    if count == 0 {
+        return Ok(());
+    }
+    Err(format!(
+        "compose project `{project}` already has {count} container(s), and this run would \
+         remove them and their volumes when it ends. If they are a killed run's leftovers, \
+         remove them with `docker compose -p {project} down -v --remove-orphans`; otherwise \
+         name another project with {PROJECT_ENV}"
+    ))
+}
+
 /// The tag of the client image a run builds.
 pub(crate) fn clients_image(project: &str) -> String {
     format!("{project}-clients:local")
@@ -154,9 +172,10 @@ pub fn run() -> Result<(), String> {
     let compose = crate::workspace_root().join(COMPOSE_FILE);
     let compose = compose.to_string_lossy().to_string();
 
-    // A run that was killed leaves its project behind; clear it so `configure new` meets a
-    // fresh cluster. Only this run's own project is touched.
-    let _ = compose_cmd(&project, &compose, &["down", "-v", "--remove-orphans"]);
+    // A run tears down only what it brought up. A project that already has containers is
+    // somebody's stack (a hand-started one, or a killed run's leftovers): refuse it, never
+    // remove it.
+    refuse_existing_project(&project, &existing_containers(&project, &compose)?)?;
     finalize_panic_safe(
         || run_against_stack(&project, &compose),
         |result| {
@@ -164,7 +183,13 @@ pub fn run() -> Result<(), String> {
                 result,
                 || capture_logs(&project, &compose),
                 || {
-                    let _ = compose_cmd(&project, &compose, &["down", "-v", "--remove-orphans"]);
+                    let down = ["down", "-v", "--remove-orphans"];
+                    if let Err(e) = compose_cmd(&project, &compose, &down) {
+                        eprintln!(
+                            "warning: teardown failed ({e}); remove the stack by hand: \
+                             `docker compose -p {project} down -v --remove-orphans`"
+                        );
+                    }
                 },
             )
         },
@@ -235,6 +260,9 @@ fn configure_fdb(project: &str, compose: &str) -> Result<(), String> {
         "-T",
         "fdb0",
         "fdbcli",
+        // Bounds one attempt: without a quorum of coordinators `fdbcli` would wait for good.
+        "--timeout",
+        "10",
         "--exec",
         "configure new double ssd",
     ];
@@ -248,7 +276,9 @@ fn configure_fdb(project: &str, compose: &str) -> Result<(), String> {
         );
         std::thread::sleep(std::time::Duration::from_secs(2));
     }
-    Err("FoundationDB did not accept `configure new double ssd` within 60s".into())
+    Err(format!(
+        "FoundationDB did not accept `configure new double ssd` in {ATTEMPTS} attempts"
+    ))
 }
 
 /// Save the stack's container logs before teardown destroys them, under
@@ -276,6 +306,27 @@ fn capture_logs(project: &str, compose: &str) {
     match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &captured)) {
         Ok(()) => eprintln!("container logs saved to {}", path.display()),
         Err(e) => eprintln!("warning: could not write {}: {e}", path.display()),
+    }
+}
+
+/// The ids of every container, running or not, that `project` already has.
+fn existing_containers(project: &str, compose: &str) -> Result<String, String> {
+    let mut args = compose_base_args(project, compose);
+    args.extend_from_slice(&["ps", "--all", "--quiet"]);
+    let out = Command::new("docker")
+        .args(&args)
+        .current_dir(crate::workspace_root())
+        .output()
+        .map_err(|e| format!("failed to spawn docker: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(format!(
+            "`docker {}` failed with {}: {}",
+            args.join(" "),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
     }
 }
 
@@ -453,6 +504,15 @@ mod tests {
         for bad in ["Wyrd", "-lead", "a b", "a/b", "a.b"] {
             assert!(project_name(Some(bad.into())).is_err(), "{bad:?} accepted");
         }
+    }
+
+    #[test]
+    fn a_project_that_already_has_containers_is_refused_never_removed() {
+        assert!(refuse_existing_project("p", "").is_ok());
+        assert!(refuse_existing_project("p", "\n").is_ok());
+        let refused = refuse_existing_project("p", "3f2a\n9c1b\n").unwrap_err();
+        assert!(refused.contains("already has 2 container(s)"), "{refused}");
+        assert!(refused.contains(PROJECT_ENV), "{refused}");
     }
 
     #[test]

@@ -434,8 +434,12 @@ def _(tmp):
         "big.bin": blob("sync-big", MULTIPART_THRESHOLD + MIB),
     }
     local = tmp / "sync-src"
+    # `sync` uploads a file whose mtime is later than the object's LastModified, which the
+    # gateway reports in whole seconds: a file written in the second it is uploaded would look
+    # newer. The tree is dated an hour back, so "unchanged" does not depend on timing.
+    an_hour_ago = time.time() - 3600
     for name, data in tree.items():
-        write_file(local / name, data)
+        os.utime(write_file(local / name, data), (an_hour_ago, an_hour_ago))
     remote = f"s3://{B_CLI}/sync/"
     aws("s3", "sync", str(local), remote)
     equal(keys_under(B_CLI, "sync/"), sorted(f"sync/{n}" for n in tree), "synced keys")

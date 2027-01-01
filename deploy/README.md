@@ -219,7 +219,8 @@ cargo xtask s3-client-conformance
 ```
 
 It builds this image, brings up `small-multi-node-fdb/` under its own compose project
-(`wyrd-s3-client-conformance`; `WYRD_S3_CLIENTS_PROJECT` names another), runs
+(`wyrd-s3-client-conformance`; `WYRD_S3_CLIENTS_PROJECT` names another; a project that
+already has containers is refused, never removed), runs
 `configure new double ssd`, and runs the matrix from a container on the stack's network
 against `gateway0` (and `gateway1` for one case). For the unrecoverable-GET cases (#464) it
 stops `dserver0..dserver3`, which leaves every `rs(6,3)` chunk one fragment short of `k`,
