@@ -382,6 +382,7 @@ async fn reconcile<'a>(
             grace_window_millis: GRACE,
             expired_pending: ExpiredPendingPolicy::Reclaim,
             observation_clock: None,
+            profile: wyrd_core::multipart::Budget::shipped(),
         },
         NOW,
     )

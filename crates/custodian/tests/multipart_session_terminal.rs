@@ -970,6 +970,7 @@ impl Rig {
             grace_window_millis: GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
             observation_clock: None,
+            profile: profile(),
         };
         let now = self.clock.now_millis();
         reconcile_step(&zone, &custodian, Some(&ctx), None, None, None, None, now)

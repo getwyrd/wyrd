@@ -81,6 +81,11 @@ run the checks that match the surface you changed.
 - **`tier2-kill-reconstruct`** — nightly/manual Docker kill-and-reconstruct
   campaign. It is not a merge gate. For reconstruction/custodian durability
   changes, mention whether this scenario should be watched or triggered.
+- **`s3-client-conformance`** — nightly/manual Alpha S3 gate: stock aws-cli and boto3
+  against the single-zone FoundationDB stack (`cargo xtask s3-client-conformance`). It is
+  not a merge gate. For changes to the S3 gateway's wire surface or to
+  `deploy/small-multi-node-fdb/`, run it locally or mention that the nightly run should be
+  watched.
 - **`docs`** — publish-on-main workflow for `getwyrd.dev`. For docs publishing
   changes, run the same lint/render commands as `docs-check`; deployment itself
   happens only after merge to `main` or manual dispatch.

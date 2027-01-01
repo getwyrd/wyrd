@@ -551,7 +551,7 @@ impl CustodianService {
     }
 
     /// One **post-restore reconciliation** pass over the configured fleet (#551) — the
-    /// operator command run after a metadata restore, with the writers stopped.
+    /// operator command run after a metadata restore, before any gateway is re-enabled.
     ///
     /// A restore rewinds the metadata while the D servers stay at "now", and `gc` reclaims a
     /// fragment only on EVIDENCE of an elapsed grace deadline — an `orphan:` record or an
@@ -585,6 +585,7 @@ impl CustodianService {
             expired_pending: ExpiredPendingPolicy::Defer,
             // Inert here too: the restore pass writes no observed mark.
             observation_clock: None,
+            profile: wyrd_core::multipart::Budget::shipped(),
         };
         let report = reconcile_after_restore(&gc, now_millis)
             .with_subscriber(self.dispatch.clone())
@@ -1074,6 +1075,8 @@ impl CustodianService {
                     // writes (#1100). The same source as the pass's `now_millis` below, which
                     // ages those marks on a later pass (ADR-0009).
                     observation_clock: Some(&clock),
+                    // One profile with the reaper's, so the two checks of `mpuctl` agree.
+                    profile: policy.profile,
                 };
                 match self
                     .reconcile_pass(

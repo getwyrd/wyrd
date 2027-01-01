@@ -271,6 +271,7 @@ async fn a_stranded_fragment_is_marked_so_gc_can_finally_reclaim_it() {
         grace_window_millis: 1_000,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     let report = reconcile_after_restore(&ctx, NOW).await.unwrap();
@@ -315,6 +316,7 @@ async fn a_referenced_fragment_is_never_marked() {
         grace_window_millis: 1_000,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     let report = reconcile_after_restore(&ctx, NOW).await.unwrap();
@@ -365,6 +367,7 @@ async fn re_running_does_not_reset_an_existing_grace_clock() {
         grace_window_millis: 1_000,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     let report = reconcile_after_restore(&ctx, NOW).await.unwrap();
@@ -407,6 +410,7 @@ async fn an_in_flight_pending_chunk_is_left_to_gc() {
         grace_window_millis: 1_000,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     let report = reconcile_after_restore(&ctx, NOW).await.unwrap();
@@ -446,6 +450,7 @@ async fn an_unreadable_pending_entry_holds_its_chunk_and_needs_a_human() {
         grace_window_millis: 1_000,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     let report = reconcile_after_restore(&ctx, NOW).await.unwrap();
@@ -490,6 +495,7 @@ async fn a_chunk_below_k_surviving_fragments_is_reported_dangling() {
         grace_window_millis: 1_000,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     let report = reconcile_after_restore(&ctx, NOW).await.unwrap();
@@ -530,6 +536,7 @@ async fn a_chunk_still_at_k_is_under_replicated_not_dangling() {
         grace_window_millis: 1_000,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     let report = reconcile_after_restore(&ctx, NOW).await.unwrap();
@@ -573,6 +580,7 @@ async fn without_the_pass_a_stranded_fragment_leaks_forever() {
         grace_window_millis: 1_000,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
     let coord = MemCoordination::new();
     let (zone, leader) = elect(&coord).await;
@@ -623,6 +631,7 @@ async fn after_the_pass_gc_reclaims_the_stranded_fragment() {
         grace_window_millis: 1_000,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     // The operator runs the pass after the restore. It MARKS; it deletes nothing.
@@ -731,6 +740,7 @@ async fn every_stray_is_marked_across_batch_boundaries_including_the_tail() {
         grace_window_millis: 1_000,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     let report = reconcile_after_restore(&ctx, NOW).await.unwrap();
@@ -784,6 +794,7 @@ async fn the_only_copy_of_a_moved_fragment_is_never_marked() {
         grace_window_millis: 1_000,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     let report = reconcile_after_restore(&ctx, NOW).await.unwrap();
@@ -851,6 +862,7 @@ async fn a_stale_duplicate_is_marked_when_the_canonical_copy_survives() {
         grace_window_millis: 1_000,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     let report = reconcile_after_restore(&ctx, NOW).await.unwrap();
@@ -904,6 +916,7 @@ async fn a_single_fragment_chunk_whose_bytes_moved_is_reported_misplaced_not_hea
         grace_window_millis: 1_000,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     let report = reconcile_after_restore(&ctx, NOW).await.unwrap();
@@ -956,6 +969,7 @@ async fn a_chunk_below_k_at_its_placement_is_misplaced_not_under_replicated() {
         grace_window_millis: 1_000,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     let report = reconcile_after_restore(&ctx, NOW).await.unwrap();
@@ -1007,6 +1021,7 @@ async fn a_displaced_fragment_is_only_under_replicated_while_k_survive_at_the_pl
         grace_window_millis: 1_000,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     let report = reconcile_after_restore(&ctx, NOW).await.unwrap();
@@ -1072,6 +1087,7 @@ async fn every_unreadable_committed_record_is_named_and_stops_the_run_being_cert
         grace_window_millis: 1_000,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     let report = reconcile_after_restore(&ctx, NOW)
@@ -1167,6 +1183,7 @@ async fn an_object_committed_between_the_two_readings_is_never_marked() {
         grace_window_millis: 1_000,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     let report = reconcile_after_restore(&ctx, NOW).await.unwrap();

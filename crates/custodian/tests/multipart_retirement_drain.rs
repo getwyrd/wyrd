@@ -1623,6 +1623,7 @@ async fn restore_pass(store: &Store, disks: &[Disk; 4]) -> RestoreReport {
         grace_window_millis: 50,
         expired_pending: ExpiredPendingPolicy::Defer,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
     reconcile_after_restore(&ctx, NOW).await.unwrap()
 }

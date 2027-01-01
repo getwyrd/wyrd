@@ -93,7 +93,7 @@ use wyrd_custodian::{
     ReconstructionContext, RestoreReport, ScrubContext,
 };
 use wyrd_traits::{
-    page_cursor, page_limit, page_start, BoxError, ChunkId, ChunkStore, CommitOutcome, DServerId,
+    page_limit, page_of, page_start, BoxError, ChunkId, ChunkStore, CommitOutcome, DServerId,
     FragmentId, Health, MetadataStore, PageStart, Result, ScanCapExceeded, ScanPage, WriteBatch,
     SCAN_CAP,
 };
@@ -167,7 +167,7 @@ struct Hook {
 /// faults and read-triggered writers.
 ///
 /// `scan` refuses a result past the cap, and `scan_page` clamps a page to it through the seam's
-/// own `page_limit` / `page_start` / `page_cursor` — the shape of every backend's `with_scan_cap`
+/// own `page_limit` / `page_start` / `page_of` — the shape of every backend's `with_scan_cap`
 /// knob, so a lowered cap bites here exactly as it would there.
 struct Meta {
     kv: Mutex<BTreeMap<Vec<u8>, Bytes>>,
@@ -391,16 +391,16 @@ impl MetadataStore for Meta {
                 return Ok((Vec::new(), None));
             }
         };
-        let items: Vec<(Vec<u8>, Bytes)> = self
-            .kv
-            .lock()
-            .unwrap()
-            .range::<[u8], _>((lower, Bound::Unbounded))
-            .take_while(|(key, _)| key.starts_with(prefix))
-            .take(limit)
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        let next = page_cursor(&items, limit);
+        // Row bound, byte budget and cursor are the seam's (`page_of`).
+        let (items, next) = page_of(
+            self.kv
+                .lock()
+                .unwrap()
+                .range::<[u8], _>((lower, Bound::Unbounded))
+                .take_while(|(key, _)| key.starts_with(prefix))
+                .map(|(key, value)| (key.clone(), value.clone())),
+            limit,
+        );
         self.completed(prefix);
         Ok((items, next))
     }
@@ -535,6 +535,7 @@ async fn gc_pass(
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Defer,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
     reconcile_step(&zone, &custodian, Some(&ctx), None, None, None, None, now).await
 }
@@ -555,6 +556,7 @@ async fn restore_pass(meta: &Meta, d: &[Disk; 4]) -> Result<RestoreReport> {
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Defer,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
     let report = reconcile_after_restore(&ctx, NOW).await;
     let fence = meta.kv.lock().unwrap().get(MPUFENCE_KEY).map(|value| {
@@ -1549,19 +1551,39 @@ async fn publication_during_restore(
     );
     assert_published_in_two_batches(&meta, &id);
 
+    // The pass reads the classes twice: before it lists the fleet, and again after (#805). Each
+    // reading takes the upload's owned range, then its part range, then the committed namespace.
     let reads = meta.reads();
-    let first = |subject: &[u8]| reads.iter().position(|read| read.subject() == subject);
-    let last = |subject: &[u8]| reads.iter().rposition(|read| read.subject() == subject);
-    let (owned_range, parts_range) = (sidx_range(&id), part_range(&id));
-    let in_order = matches!(
-        (last(&owned_range), first(&parts_range), last(&parts_range), first(b"inode:")),
-        (Some(owned_last), Some(parts_first), Some(parts_last), Some(inode_first))
-            if owned_last < parts_first && parts_last < inode_first
-    );
+    let at = |subject: &[u8]| -> Vec<usize> {
+        let hits = reads.iter().enumerate();
+        hits.filter(|(_, read)| read.subject() == subject)
+            .map(|(at, _)| at)
+            .collect()
+    };
+    let (owned, parts, inodes) = (at(&sidx_range(&id)), at(&part_range(&id)), at(b"inode:"));
+    let ordered = |owned: &[usize], parts: &[usize], inode: usize| {
+        matches!(
+            (owned.last(), parts.first(), parts.last()),
+            (Some(owned_last), Some(parts_first), Some(parts_last))
+                if owned_last < parts_first && *parts_last < inode
+        )
+    };
+    let split = |hits: &[usize], end: usize| -> (Vec<usize>, Vec<usize>) {
+        hits.iter().partition(|&&at| at < end)
+    };
+    let in_order = match (inodes.first(), inodes.last()) {
+        (Some(&inode_first), Some(&inode_last)) if inode_first < inode_last => {
+            let (owned_first, owned_again) = split(&owned, inode_first);
+            let (parts_first, parts_again) = split(&parts, inode_first);
+            ordered(&owned_first, &parts_first, inode_first)
+                && ordered(&owned_again, &parts_again, inode_last)
+        }
+        _ => false,
+    };
     assert!(
         in_order,
-        "the post-restore pass must read the upload's owned range, then its part range, before \
-         its first `inode:` scan: {reads:?}"
+        "each reading of the post-restore pass must take the upload's owned range, then its part \
+         range, before its `inode:` scan: {reads:?}"
     );
 }
 

@@ -1105,6 +1105,7 @@ impl Rig {
             grace_window_millis: GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
             observation_clock: None,
+            profile: profile(),
         };
         let now = self.now();
         reconcile_step(&zone, &custodian, Some(&ctx), None, None, None, None, now)
@@ -1532,6 +1533,7 @@ async fn restore_on(meta: &RedbMetadataStore, fleet: &Fleet, now: u64) {
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Defer,
         observation_clock: None,
+        profile: profile(),
     };
     reconcile_after_restore(&ctx, now)
         .await

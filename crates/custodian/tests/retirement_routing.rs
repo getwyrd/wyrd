@@ -785,6 +785,7 @@ impl Rig {
             grace_window_millis: GRACE,
             expired_pending,
             observation_clock: None,
+            profile: profile(),
         };
         let now = self.now();
         reconcile_step(&zone, &custodian, Some(&ctx), None, None, None, None, now)

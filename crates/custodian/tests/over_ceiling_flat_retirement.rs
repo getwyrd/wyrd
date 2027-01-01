@@ -620,6 +620,7 @@ impl Rig {
             grace_window_millis: GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
             observation_clock: None,
+            profile: profile(),
         };
         let drain = ReconstructionContext {
             meta: &self.store,

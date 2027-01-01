@@ -573,8 +573,8 @@ fn streaming_variant(sentinel: &str) -> Option<(bool, bool)> {
 /// Parse and validate a `-TRAILER` framing's declaration header `x-amz-trailer`
 /// (required: the ONE checksum trailer this slice supports, brief #505 scope). Runs **before any body is read**, so an
 /// unverifiable declaration (a missing `x-amz-trailer`, more than one declared trailer
-/// name, an unrecognised checksum algorithm — including the out-of-scope
-/// `x-amz-checksum-crc64nvme`) is refused up front rather than admitted and only later
+/// name, a checksum algorithm the gateway does not compute, such as
+/// `x-amz-checksum-sha1`) is refused up front rather than admitted and only later
 /// discovered unconsumable in the decoder (the same "no half-accept" invariant
 /// [`streaming_variant`] documents).
 fn parse_trailer_declaration(headers: &HeaderMap) -> Result<TrailerDeclaration, AuthError> {
@@ -590,7 +590,10 @@ fn parse_trailer_declaration(headers: &HeaderMap) -> Result<TrailerDeclaration, 
     }
     let name = raw.trim().to_ascii_lowercase();
     let algorithm = ChecksumAlgorithm::from_trailer_name(&name).ok_or_else(|| {
-        AuthError::Malformed(format!("unsupported x-amz-trailer checksum `{name}`"))
+        AuthError::Malformed(format!(
+            "unsupported x-amz-trailer checksum `{name}` (supported: {})",
+            crate::checksum::SUPPORTED_TRAILER_NAMES
+        ))
     })?;
     Ok(TrailerDeclaration { name, algorithm })
 }

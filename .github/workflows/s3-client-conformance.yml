@@ -1,0 +1,61 @@
+name: s3-client-conformance
+
+# **The Alpha S3 gate** (#512, epic #513): stock aws-cli and boto3, pinned
+# (`deploy/s3-client-conformance/`), against the canonical single-zone stack
+# (`deploy/small-multi-node-fdb/`): bucket create/head/list/delete, put/head/get, listing
+# (v2 and v1), copy under and over the 8 MiB multipart threshold, delete and bulk delete,
+# multipart upload, range and conditional GET, `aws s3 sync`, `aws s3 mv`, `rm --recursive`,
+# the percent-encoded subresource denylist vectors (#491), and an unrecoverable GET answering a
+# structured `503` with four of the nine D servers stopped (#464). Every round trip is compared
+# by hash; every error case by its S3 error code and status.
+#
+# Modelled on `tier2-kill-reconstruct.yml`. Not a required status check: it builds the
+# `wyrd:fdb` image and stands up 21 containers, so its value is the nightly answer to "do the
+# stock clients still work", and a manual run before a release.
+
+on:
+  schedule:
+    # 01:00 UTC daily, clear of the other nightly legs (02:00 to 07:00).
+    - cron: "0 1 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: s3-client-conformance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  s3-client-conformance:
+    runs-on: ubuntu-latest
+    # A cold `wyrd:fdb` release build dominates; the matrix itself takes a few minutes.
+    timeout-minutes: 60
+    env:
+      CI: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Docker info
+        run: docker info
+
+      - name: cargo xtask s3-client-conformance
+        run: cargo xtask s3-client-conformance
+
+      # The runner saves the stack's container logs before it tears the stack down.
+      - name: Upload container diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: s3-client-conformance-logs
+          path: target/s3-client-conformance-logs/
+          if-no-files-found: ignore
+          retention-days: 14

@@ -581,6 +581,7 @@ impl Walk {
             grace_window_millis: GRACE,
             expired_pending: self.policy,
             observation_clock: None,
+            profile: wyrd_core::multipart::Budget::shipped(),
         };
         let outcome: std::result::Result<Reconciled, ReconcileError> = reconcile_step(
             &self.zone,
@@ -1634,6 +1635,7 @@ async fn f_restore_survives_the_ledger_and_never_restamps_a_mark_it_did_not_read
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
     meta.take_tap();
     let report: RestoreReport = match reconcile_after_restore(&ctx, pass_clock).await {
@@ -1714,6 +1716,7 @@ async fn guard_a_page_outside_the_scan_page_contract_is_refused_not_walked() {
             grace_window_millis: GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
             observation_clock: None,
+            profile: wyrd_core::multipart::Budget::shipped(),
         };
 
         let coord = MemCoordination::new();

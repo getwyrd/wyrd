@@ -141,7 +141,10 @@
 //! that unreferences the position. Every in-tree mark writer keeps that rule:
 //!
 //! - an unlink or supersede whose whole batch fits one batch's budget marks each position in the
-//!   batch that stops naming it (`wyrd_core::metadata::unlink`, `commit_chunk_map_superseding`);
+//!   batch that stops naming it (`wyrd_core::metadata::unlink`, and
+//!   `commit_chunk_map_superseding_leased`, the supersede a production overwrite runs,
+//!   `wyrd_core::write::commit_overwrite`; `commit_chunk_map_superseding`, its unleased form,
+//!   keeps the same rule and has only test callers);
 //!   one past it, or over a segmented map, writes no mark: it installs the generation's
 //!   `retire:bytes:g:` obligation, and only while this module's marker is valid
 //!   (`crates/core/src/metadata/retirement.rs`);
@@ -171,17 +174,32 @@
 //!   (`crate::gc`, `record_intents`, `crates/custodian/src/gc.rs:1069` onward), and writes its
 //!   observed mark (#1100) only over a mark that already stood at such a position, under that
 //!   mark's exact bytes: a mover that has taken the position since replaced the mark with its
-//!   pre-mark first, and the observed mark's commit loses to it.
+//!   pre-mark first, and the observed mark's commit loses to it;
+//! - `crate::gc::mark_orphaned` is a public blind put of a mark at whatever position it is handed,
+//!   and checks no placement. It has no production caller: only tests seed marks with it. A
+//!   production caller would have to keep the rule itself.
 //!
 //! One exception is an inconsistent record, already flagged for a human: a chunk two staged parts
 //! name (`aliased-staged-record`, `crates/custodian/src/reconstruction/staged.rs:156-162`) is
 //! re-placed at its first site only, so a position that move vacates can stay named by the other.
-//! The marks the lap exists for — a restored image's, an older custodian's — are handled by its own
-//! walk, and come once: a restore starts a new lap. A rollback to an older custodian would start none,
-//! and what stands against one is the rule there already is: until the first production release, no
-//! custodian older than the settlement record (`vacated:`, #1311) may run on a store once one may
-//! exist (`docs/design/architecture/08-crosscutting-concepts.md`, section 8.7;
-//! `crates/custodian/src/vacated.rs:43-49`). A writer added later that leaves a mark on a named
+//! The marks the lap exists for — a restored image's, and those of an older custodian that ran
+//! before this one — are handled by its own walk: a restore starts a new lap. **An older custodian
+//! that runs after the marker is the case nothing here covers** (#1182): a rollback, or a leader
+//! one release older, can leave a mark on a named position, opens no fence generation, and so
+//! leaves the marker valid; no lap starts, and GC can reclaim inside a superseded generation's
+//! grace. Two things outside this module stand against it, and the certification depends on both,
+//! as it depends on the post-restore pass running after a restore:
+//!
+//! - the rule there already is: until the first production release, no custodian older than the
+//!   settlement record (`vacated:`, #1311) may run on a store once one may exist
+//!   (`docs/design/architecture/08-crosscutting-concepts.md`, section 8.7;
+//!   `crates/custodian/src/vacated.rs:43-49`);
+//! - an operator step for when one ran all the same: the post-restore pass, run once more with the
+//!   writers stopped, opens a new fence generation, which makes the marker invalid and starts a
+//!   lap (`docs/design/architecture/m4-first-deployment-blueprint.md`, "After a custodian
+//!   rollback, or an older release leading"). No command deletes the marker itself.
+//!
+//! A writer added later that leaves a mark on a named
 //! position breaks the certification silently: `tests/orphan_identity_cleanup.rs` (V1) drives the
 //! writer that once did, the staged in-place rebuild, through a lost adoption after the marker.
 //!

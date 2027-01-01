@@ -75,6 +75,7 @@ mod listing;
 mod multipart;
 mod multipart_body;
 mod multipart_complete;
+mod multipart_copy;
 mod multipart_listing;
 mod object;
 mod routing;

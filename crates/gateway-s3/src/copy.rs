@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use wyrd_gateway_core::{ContentHash, GatewayError, Generation, ObjectGateway, PublishedObject};
+use wyrd_gateway_core::{ContentHash, GatewayError, Generation, ObjectGateway};
 use wyrd_traits::BoxError;
 
 use crate::bulk_delete::{buffer_capped, BufferError};
@@ -62,6 +62,9 @@ const DATE_CONDITIONS: [(&str, &str); 2] = [
     (IF_MODIFIED_SINCE, IF_NONE_MATCH),
     (IF_UNMODIFIED_SINCE, IF_MATCH),
 ];
+/// The header that names the bytes of the source an UploadPartCopy takes (`bytes=first-last`).
+/// CopyObject does not take it.
+pub(crate) const COPY_SOURCE_RANGE: &str = "x-amz-copy-source-range";
 /// Whether the destination takes the source's metadata (`COPY`) or the request's (`REPLACE`).
 const METADATA_DIRECTIVE: &str = "x-amz-metadata-directive";
 
@@ -71,9 +74,10 @@ const METADATA_DIRECTIVE: &str = "x-amz-metadata-directive";
 const MAX_COPY_BODY_BYTES: usize = 4096;
 
 /// The first copy header of this request its signature does not cover, if any: one of
-/// [`COPY_SOURCE`], the `x-amz-copy-source-if-*` preconditions and [`METADATA_DIRECTIVE`]. Each
-/// changes what a PUT does, so served unsigned, anyone on the path could add one to a signed PUT
-/// and have it do something else. The PUT arm refuses it `403 AccessDenied`, as S3 does.
+/// [`COPY_SOURCE`], the `x-amz-copy-source-if-*` preconditions, [`COPY_SOURCE_RANGE`] and
+/// [`METADATA_DIRECTIVE`]. Each changes what a PUT does, so served unsigned, anyone on the path
+/// could add one to a signed PUT and have it do something else. The PUT arm refuses it `403
+/// AccessDenied`, as S3 does, and so does the UploadPart arm (UploadPartCopy, #1284).
 pub(crate) fn unsigned_copy_header(headers: &HeaderMap) -> Option<&str> {
     headers
         .keys()
@@ -81,6 +85,7 @@ pub(crate) fn unsigned_copy_header(headers: &HeaderMap) -> Option<&str> {
         .filter(|name| {
             *name == COPY_SOURCE
                 || *name == METADATA_DIRECTIVE
+                || *name == COPY_SOURCE_RANGE
                 || name.starts_with("x-amz-copy-source-if-")
         })
         .find(|name| !sigv4::signature_covers(headers, name))
@@ -112,9 +117,9 @@ where
             &format!("the `{name}` header is not supported on CopyObject"),
         );
     }
-    let source = match copy_source(headers) {
+    let source = match copy_source(headers, &[]) {
         Ok(source) => source,
-        Err(refused) => return refused.response(request_id),
+        Err(refused) => return refused.response(request_id, "CopyObject"),
     };
     let replace = match headers.get(METADATA_DIRECTIVE).map(|v| v.as_bytes()) {
         None | Some(b"COPY") => false,
@@ -128,27 +133,8 @@ where
             )
         }
     };
-    if let Some(name) = unreadable_date_condition(headers, epoch_secs_now()) {
-        return error_response(
-            request_id,
-            StatusCode::BAD_REQUEST,
-            "InvalidArgument",
-            &format!("`{name}` is not an HTTP date, such as `Sun, 06 Nov 1994 08:49:37 GMT`"),
-        );
-    }
-    // The evaluator takes its value as one tag, whatever it holds: a list naming the source's
-    // tag would read as a miss, and `if-none-match` would let the copy overwrite on it.
-    if let Some(name) = [IF_MATCH, IF_NONE_MATCH].into_iter().find(|name| {
-        headers
-            .get(*name)
-            .is_some_and(|v| !one_entity_tag(v.as_bytes()))
-    }) {
-        return error_response(
-            request_id,
-            StatusCode::BAD_REQUEST,
-            "InvalidArgument",
-            &format!("`{name}` must be one entity tag, or `*`"),
-        );
+    if let Some(refused) = malformed_source_condition(request_id, headers) {
+        return refused;
     }
     // Both names are decoded, so every spelling of the destination compares equal to it. A copy
     // onto itself that keeps the metadata asks for nothing; S3 refuses it, and so does this.
@@ -174,24 +160,8 @@ where
         Ok(None) => return no_such_key(request_id),
         Err(err) => return gateway_error_response(request_id, &err),
     };
-    // The conditionals judge the time a HEAD of the source would show, as `serve_get`'s do. A
-    // PUT has no `304`: either verdict refuses the copy. So does a date condition on a source
-    // that stores no time to judge it by, which the evaluator passes over. The unread stream is
-    // dropped, which costs no chunk read.
-    let now_secs = epoch_secs_now();
-    let undated = read.modified.is_none()
-        && DATE_CONDITIONS
-            .iter()
-            .any(|(date, etag)| headers.contains_key(*date) && !headers.contains_key(*etag));
-    if undated
-        || evaluate_conditionals(
-            &Conditionals::from_named(headers, COPY_SOURCE_CONDITIONS),
-            read.etag.as_deref(),
-            shown_modified(read.modified, now_secs),
-            now_secs,
-        )
-        .is_some()
-    {
+    // The unread stream is dropped, which costs no chunk read.
+    if source_condition_fails(headers, read.etag.as_deref(), read.modified) {
         return precondition_failed(request_id);
     }
 
@@ -245,9 +215,65 @@ where
             .await
     };
     match published {
-        Ok(published) => copy_result(&published),
+        Ok(published) => copy_result("CopyObjectResult", &published.etag, published.modified),
         Err(err) => gateway_error_response(request_id, &source_fault(err)),
     }
+}
+
+/// The answer to a copy whose `x-amz-copy-source-if-*` conditions cannot be judged as sent, if
+/// any, before the source is read: `400 InvalidArgument` for a date condition that names no
+/// instant ([`unreadable_date_condition`]) and for an ETag condition that is not one tag
+/// ([`one_entity_tag`]). CopyObject and UploadPartCopy share it.
+pub(crate) fn malformed_source_condition(
+    request_id: RequestId,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    if let Some(name) = unreadable_date_condition(headers, epoch_secs_now()) {
+        return Some(error_response(
+            request_id,
+            StatusCode::BAD_REQUEST,
+            "InvalidArgument",
+            &format!("`{name}` is not an HTTP date, such as `Sun, 06 Nov 1994 08:49:37 GMT`"),
+        ));
+    }
+    // The evaluator takes its value as one tag, whatever it holds: a list naming the source's
+    // tag would read as a miss, and `if-none-match` would let the copy overwrite on it.
+    let name = [IF_MATCH, IF_NONE_MATCH].into_iter().find(|name| {
+        headers
+            .get(*name)
+            .is_some_and(|v| !one_entity_tag(v.as_bytes()))
+    })?;
+    Some(error_response(
+        request_id,
+        StatusCode::BAD_REQUEST,
+        "InvalidArgument",
+        &format!("`{name}` must be one entity tag, or `*`"),
+    ))
+}
+
+/// Whether the `x-amz-copy-source-if-*` conditions of a copy refuse it (`412`), judged against
+/// the ETag and stored time of the one resolve its bytes come from. The conditionals judge the
+/// time a HEAD of the source would show, as `serve_get`'s do. A PUT has no `304`: either verdict
+/// refuses the copy. So does a date condition on a source that stores no time to judge it by,
+/// which the evaluator passes over.
+pub(crate) fn source_condition_fails(
+    headers: &HeaderMap,
+    etag: Option<&str>,
+    modified: Option<u64>,
+) -> bool {
+    let now_secs = epoch_secs_now();
+    let undated = modified.is_none()
+        && DATE_CONDITIONS
+            .iter()
+            .any(|(date, etag)| headers.contains_key(*date) && !headers.contains_key(*etag));
+    undated
+        || evaluate_conditionals(
+            &Conditionals::from_named(headers, COPY_SOURCE_CONDITIONS),
+            etag,
+            shown_modified(modified, now_secs),
+            now_secs,
+        )
+        .is_some()
 }
 
 /// Whether an ETag condition names one tag: `*`, or a tag, quoted or bare, possibly weak. A
@@ -293,13 +319,20 @@ pub(crate) fn unreadable_date_condition(
 }
 
 /// The object a copy reads, `{bucket}/{key}` decoded, from [`COPY_SOURCE`] and with every
-/// `x-amz-copy-source-*` header this gateway does not serve refused.
-fn copy_source(headers: &HeaderMap) -> Result<String, SourceRefusal> {
+/// `x-amz-copy-source-*` header the operation does not serve refused: the four preconditions are
+/// served on every copy, and `also_served` names what this operation takes beside them
+/// (UploadPartCopy's [`COPY_SOURCE_RANGE`]).
+pub(crate) fn copy_source(
+    headers: &HeaderMap,
+    also_served: &[&str],
+) -> Result<String, SourceRefusal> {
     // A header beside the source that asks for a part of it, or for a key to decrypt it with,
     // would change what is copied; dropping it would answer `200` for another copy than the one
     // asked for.
     if let Some(name) = headers.keys().map(|name| name.as_str()).find(|name| {
-        name.starts_with("x-amz-copy-source-") && !COPY_SOURCE_CONDITIONS.contains(name)
+        name.starts_with("x-amz-copy-source-")
+            && !COPY_SOURCE_CONDITIONS.contains(name)
+            && !also_served.contains(name)
     }) {
         return Err(SourceRefusal::Unserved(name.to_string()));
     }
@@ -363,7 +396,8 @@ pub(crate) enum SourceRefusal {
 }
 
 impl SourceRefusal {
-    fn response(&self, request_id: RequestId) -> Response {
+    /// The refusal's answer, naming the S3 `operation` that refused the header.
+    pub(crate) fn response(&self, request_id: RequestId, operation: &str) -> Response {
         let (status, code, message) = match self {
             Self::Malformed(why) => (
                 StatusCode::BAD_REQUEST,
@@ -380,7 +414,7 @@ impl SourceRefusal {
             Self::Unserved(name) => (
                 StatusCode::NOT_IMPLEMENTED,
                 "NotImplemented",
-                format!("the `{name}` header is not supported on CopyObject"),
+                format!("the `{name}` header is not supported on {operation}"),
             ),
         };
         error_response(request_id, status, code, &message)
@@ -390,7 +424,7 @@ impl SourceRefusal {
 /// Read a copy's request body and prove it empty, whole and as signed. A copy's bytes come from
 /// its source, so a body is a request for something else: refused `400 InvalidRequest`, never
 /// stored and never dropped. No length need be declared: an absent `Content-Length` is no body.
-async fn read_empty_body(
+pub(crate) async fn read_empty_body(
     request_id: RequestId,
     payload: sigv4::PayloadHash,
     body: RequestBody,
@@ -450,27 +484,25 @@ fn source_fault(err: BoxError) -> BoxError {
     }
 }
 
-/// `200` and the `CopyObjectResult`: the ETag and time of the object this copy committed, as a
-/// HEAD of it shows them. The clock is read here, after the commit, so the stored time is capped
-/// at the present and not at the start of a long copy, and the response's `Date` is that same
-/// reading. A field the gateway does not report, or that cannot be rendered, is left out: an ETag
-/// has to be one a header can carry ([`etag_header`]), as a HEAD's does, and one XML 1.0 can
-/// ([`xml10_text`]), or the client could not read the answer to a copy that was made.
-fn copy_result(published: &PublishedObject) -> Response {
-    let now_secs = epoch_secs_now();
-    let mut xml = String::from(
+/// `200` and the result document of a copy, `root` being `CopyObjectResult` or UploadPartCopy's
+/// `CopyPartResult`: the ETag and time of what this copy committed, as a HEAD of an object shows
+/// them. The clock is read here, after the commit, so the stored time is capped at the present
+/// and not at the start of a long copy, and the response's `Date` is that same reading. A field the gateway does not report, or that cannot be rendered, is left
+/// out: an ETag has to be one a header can carry ([`etag_header`]), as a HEAD's does, and one XML
+/// 1.0 can ([`xml10_text`]), or the client could not read the answer to a copy that was made.
+pub(crate) fn copy_result(root: &str, etag: &str, modified: Option<u64>) -> Response {
+    let mut xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
-         <CopyObjectResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+         <{root} xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
     );
-    if let Some(modified) = shown_modified(published.modified, now_secs).and_then(iso8601) {
+    let now_secs = epoch_secs_now();
+    if let Some(modified) = shown_modified(modified, now_secs).and_then(iso8601) {
         xml.push_str(&format!("<LastModified>{modified}</LastModified>"));
     }
-    if let Some(etag) =
-        etag_header(&published.etag).and_then(|_| xml10_text(&quote_etag(&published.etag)))
-    {
+    if let Some(etag) = etag_header(etag).and_then(|_| xml10_text(&quote_etag(etag))) {
         xml.push_str(&format!("<ETag>{etag}</ETag>"));
     }
-    xml.push_str("</CopyObjectResult>");
+    xml.push_str(&format!("</{root}>"));
     let mut response = list_response(xml);
     if let Some(date) = date_header(now_secs) {
         response.headers_mut().insert("date", date);

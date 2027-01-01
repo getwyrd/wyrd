@@ -1417,6 +1417,7 @@ async fn restore_image(meta: &dyn MetadataStore, image: &[(Vec<u8>, Bytes)]) {
         grace_window_millis: 60_000,
         expired_pending: crate::gc::ExpiredPendingPolicy::Defer,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
     crate::restore::reconcile_after_restore(&ctx, NOW)
         .await

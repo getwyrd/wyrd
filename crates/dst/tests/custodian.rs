@@ -1079,6 +1079,7 @@ async fn prop_gc_reclaims_only_true_orphans(rng: &mut ChaCha8Rng) {
         grace_window_millis: grace,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     let outcome = reconcile_step(&zone, &custodian, Some(&ctx), None, None, None, None, now)
@@ -2031,6 +2032,7 @@ async fn prop_gc_over_a_segmented_map_never_reclaims_it_and_never_over_certifies
         grace_window_millis: grace,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     let outcome = reconcile_step(&zone, &custodian, Some(&ctx), None, None, None, None, now)
@@ -2136,13 +2138,16 @@ const LATE_INODE: InodeId = 2;
 /// How far past the pass's start the concurrent writer's landing point is drawn from, in
 /// simulated milliseconds. One `network_hop` is 1 ms and the pass's two `inode:` readings are
 /// two hops apart, with the `pending:` scan between them (the `orphan:` ledger is read after both,
-/// and only for the fragments the pass may mark — #661), so this span spans "before the second
-/// reading", the tie with it, and "after the whole pass" — and the coverage property below
-/// **proves** the middle one is reached rather than assuming it. A writer drawn to land at 0 ms
-/// starts at once rather than sleeping: the simulator's `sleep` never finishes inside the tick it
-/// was called in, so a zero sleep would start the writer a hop late — onto the tie with the
-/// second reading, never ahead of it.
-const RESTORE_NEMESIS_SPAN: u32 = 6;
+/// and only for the fragments the pass may mark — #661); the pass's first read of all, the
+/// `mpuctl` budget-profile preflight (#806), is one more hop ahead of them, and after it has
+/// listed the fleet the pass reads the `pending:` ledger, the staged class and the `inode:`
+/// namespace once more (#805). So this span spans "before the second reading", the tie with it,
+/// the reading after the listing, and "after the whole pass" — and the coverage property below
+/// **proves** the middle one is reached rather than assuming it. A writer drawn to
+/// land at 0 ms starts at once rather than sleeping: the simulator's `sleep` never finishes inside
+/// the tick it was called in, so a zero sleep would start the writer a hop late — onto the tie
+/// with the second reading, never ahead of it.
+const RESTORE_NEMESIS_SPAN: u32 = 11;
 
 /// A recording tap over the DST tier's simulated-TiKV store: every trait call is forwarded
 /// unchanged — including the network hops that make a concurrent task's landing point matter —
@@ -2354,6 +2359,7 @@ async fn restore_under_a_concurrent_writer(nemesis: Nemesis, delay_millis: u64) 
         grace_window_millis: 50,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     // (1) CONTAINED. A record the pass cannot read may not turn the whole answer into an `Err`:
@@ -2825,6 +2831,7 @@ async fn gc_walk_under_a_concurrent_unlink(
             grace_window_millis: WALK_GRACE,
             expired_pending: ExpiredPendingPolicy::Reclaim,
             observation_clock: None,
+            profile: wyrd_core::multipart::Budget::shipped(),
         };
         let outcome = reconcile_step(
             &zone,
@@ -3380,6 +3387,7 @@ async fn staged_handoffs_under(driver: Driver, gaps: [u64; 3]) -> HandoffLanding
             grace_window_millis: HANDOFF_GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
             observation_clock: None,
+            profile: wyrd_core::multipart::Budget::shipped(),
         };
         let recon = ReconstructionContext {
             meta: &*meta,
@@ -3882,6 +3890,7 @@ async fn adoption_races_gc(premark: PreMark, delay_millis: u64) -> AdoptRun {
             grace_window_millis: ADOPT_GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
             observation_clock: None,
+            profile: wyrd_core::multipart::Budget::shipped(),
         };
         let outcome = reconcile_step(
             &zone,
@@ -4253,6 +4262,7 @@ async fn sweep_under_a_concurrent_restamp(
             grace_window_millis: SWEEP_GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
             observation_clock: None,
+            profile: wyrd_core::multipart::Budget::shipped(),
         };
         let outcome = reconcile_step(
             &zone,
@@ -4723,6 +4733,7 @@ async fn sweep_judged_after_an_ambiguous_commit(
             grace_window_millis: SWEEP_GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
             observation_clock: None,
+            profile: wyrd_core::multipart::Budget::shipped(),
         };
         let outcome = reconcile_step(
             &zone,
@@ -5884,6 +5895,7 @@ mod in_place_rows {
                 grace_window_millis: GRACE,
                 expired_pending: ExpiredPendingPolicy::Defer,
                 observation_clock: None,
+                profile: wyrd_core::multipart::Budget::shipped(),
             };
             reconcile_step(
                 self.zone,
@@ -6373,13 +6385,14 @@ const FENCE_NOW: u64 = 10_000;
 /// landing offset by half a millisecond so it never ties with a step of the pass (as
 /// [`REPLACE_SPAN`]'s are). One pass over this store is about a dozen hops: the staged reads
 /// (session listing, owned range, part range), the two `inode:` readings with the `pending:` scan
-/// between them, the fence's own listing (the seventh hop), its commit (two hops), and, after a
+/// between them, the same classes read once more after the fleet is listed (#805), the fence's
+/// own listing, its commit (two hops), and, after a
 /// `Completing` fence, the attempt's `seg:` and `part:` ranges. The writer's commit takes two hops
 /// of its own, so the span reaches from landings that apply well before the fence's listing to
 /// landings whose commit starts after the whole pass, with a few milliseconds' margin for a pass
 /// that grows a read; the coverage leg proves the window between the fence's read and its commit
 /// is still inside it.
-const RESTORE_FENCE_SPAN: u32 = 14;
+const RESTORE_FENCE_SPAN: u32 = 20;
 /// How many landings the campaign leg draws per arm per seed. The landing this property exists for
 /// — the writer's commit applying between the fence's read and its commit — is one of the span's
 /// fifteen, so one draw per seed would leave a 50-seed campaign without it about one run in thirty;
@@ -6877,6 +6890,7 @@ async fn restore_fence_under_a_concurrent_writer(arm: FenceArm, delay_micros: u6
         grace_window_millis: 50,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
     let report = reconcile_after_restore(&ctx, FENCE_NOW)
         .await
@@ -7113,6 +7127,7 @@ async fn restore_fence_after_an_ambiguous_commit(arm: FenceArm, fate: Fate) {
         grace_window_millis: 50,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     meta.log(FenceEvent::Pass);
@@ -9229,6 +9244,7 @@ async fn drain_races_gc(shape: RaceStale, lag: i64) -> bool {
             grace_window_millis: RACE_GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
             observation_clock: None,
+            profile: wyrd_core::multipart::Budget::shipped(),
         };
         let outcome = reconcile_step(
             &zone,
@@ -9658,6 +9674,7 @@ async fn lease_reclaim_races_a_writer(pin: LeasePin, now: u64, delay_millis: u64
             grace_window_millis: 50,
             expired_pending: ExpiredPendingPolicy::Reclaim,
             observation_clock: None,
+            profile: wyrd_core::multipart::Budget::shipped(),
         };
         let outcome = reconcile_step(
             &zone,
@@ -9919,6 +9936,7 @@ async fn sweep_races_a_revocation(delay_millis: u64, reply_millis: u64) -> Vec<S
         grace_window_millis: 50,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
     let pass = || {
         reconcile_step(
@@ -10628,6 +10646,7 @@ mod lap_rows {
             grace_window_millis: GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
             observation_clock: None,
+            profile: wyrd_core::multipart::Budget::shipped(),
         };
         let later = NOW + GRACE;
         let swept = reconcile_step(&zone, &custodian, Some(&gc), None, None, None, None, later);
@@ -11176,6 +11195,7 @@ mod vacated_rows {
             grace_window_millis: GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
             observation_clock: None,
+            profile: wyrd_core::multipart::Budget::shipped(),
         };
         let did = |did| log.lock().unwrap().push(did);
         let moving = async {

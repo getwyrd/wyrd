@@ -567,6 +567,7 @@ async fn segmented_objects_fragments_survive_gc_and_scrub_and_a_drain_answers_pe
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
     let scrub_ctx = ScrubContext {
         meta: &meta,
@@ -660,6 +661,7 @@ async fn one_unreadable_committed_inode_blocks_every_certifying_answer_and_recla
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
     let scrub_ctx = ScrubContext {
         meta: &meta,
@@ -802,6 +804,7 @@ async fn one_damaged_object_does_not_end_the_walk_the_rest_of_the_store_is_still
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
     let scrub_ctx = ScrubContext {
         meta: &meta,
@@ -910,6 +913,7 @@ async fn a_structurally_unreadable_committed_root_is_contained_not_propagated() 
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
     let scrub_ctx = ScrubContext {
         meta: &meta,
@@ -1017,6 +1021,7 @@ async fn assert_a_rewritten_root_is_contained(rewrites: Vec<Bytes>, arm: &str) {
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     let audit = Capture::default();
@@ -1103,6 +1108,7 @@ async fn two_blockers_whose_keys_are_not_utf8_are_each_attributed_under_their_ow
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     let audit = Capture::default();
@@ -1179,6 +1185,7 @@ async fn a_genuine_store_fault_during_resolve_propagates_rather_than_being_absor
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     let outcome = reconcile_step(
@@ -1277,6 +1284,7 @@ async fn a_blocked_loop_beside_a_converging_one_still_reports_the_blocked_answer
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
     let scrub_converging = ScrubContext {
         meta: &converging_meta,
@@ -1313,6 +1321,7 @@ async fn a_blocked_loop_beside_a_converging_one_still_reports_the_blocked_answer
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
     let scrub_blocked = ScrubContext {
         meta: &blocked_meta,

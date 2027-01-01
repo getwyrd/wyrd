@@ -613,6 +613,7 @@ impl Rig {
             grace_window_millis: 50,
             expired_pending,
             observation_clock: None,
+            profile: wyrd_core::multipart::Budget::shipped(),
         };
         let (zone, custodian) = (&self.zone, &self.custodian);
         reconcile_step(

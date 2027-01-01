@@ -228,7 +228,7 @@ is the day you want to hear about it, not the day you find the empty objects.
 | `ls` | `ListObjectsV2` with `delimiter=/` | required |
 | `rm --recursive` | paginated `ListObjectsV2` + `DeleteObjects` batched at 1000 | required |
 | `sync` | `ListObjectsV2` + size/mtime compare + `PutObject`/`GetObject` | required |
-| `mv` | `CopyObject` + `DeleteObject` | served since [#766][i766] below aws-cli's 8 MiB multipart threshold; from there on **blocked on `UploadPartCopy`, [#1284][i1284]**, and on the tag read the cli makes before it |
+| `mv` | `CopyObject` + `DeleteObject`; from aws-cli's 8 MiB multipart threshold on, `GetObjectTagging` + `UploadPartCopy` | served since [#766][i766] below the threshold and since [#1284][i1284] from there on |
 | `rb` | `DeleteBucket` | **blocked on [#511][i511]** |
 
 Two operations the Alpha bar names in everyday terms map onto gaps, and the matrix is where
@@ -236,10 +236,9 @@ that becomes visible rather than surprising. **"Rename" is not an S3 operation**
 copy-then-delete, so `mv` could not work until [#766][i766] served `CopyObject`. [#504][i504] had
 closed the *safety* half (stop the silent overwrite); the implementation was never filed until this
 review found the gap, so an earlier revision of this proposal named a closed issue as a live
-blocker. `mv` works now for an object under 8 MiB. From there on aws-cli copies in parts unless its
-`multipart_threshold` is raised: it reads the source's tags (`GetObjectTagging`), then sends
-`UploadPartCopy` ([#1284][i1284]), and both are still refused `501`. A refused `mv` leaves the
-source where it was.
+blocker. From 8 MiB on aws-cli copies in parts unless its `multipart_threshold` is raised: it reads the
+source's tags (`GetObjectTagging`), then sends `UploadPartCopy`. [#1284][i1284] serves both, the
+tag read as a stub that answers the empty tag set, since object tagging is past the Alpha.
 **"Directory removal" is not one either** — it is list-then-bulk-delete, and both halves are
 built, so `rm --recursive` works today.
 

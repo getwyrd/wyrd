@@ -36,7 +36,7 @@ use wyrd_core::multipart::{
 };
 use wyrd_custodian::{reconcile_after_restore, ExpiredPendingPolicy, GcContext, RestoreReport};
 use wyrd_traits::{
-    chunk_hex, page_cursor, page_limit, page_start, BoxError, ChunkId, ChunkStore, CommitOutcome,
+    chunk_hex, page_limit, page_of, page_start, BoxError, ChunkId, ChunkStore, CommitOutcome,
     CommitUnknownResult, DServerId, FragmentId, Health, MetadataStore, PageStart, Result,
     ScanCapExceeded, ScanPage, WriteBatch, SCAN_CAP,
 };
@@ -169,16 +169,16 @@ impl MetadataStore for Meta {
             PageStart::Prefix => Bound::Included(prefix),
             PageStart::PastPrefix => return Ok((Vec::new(), None)),
         };
-        let items: Vec<(Vec<u8>, Bytes)> = self
-            .kv
-            .lock()
-            .unwrap()
-            .range::<[u8], _>((lower, Bound::Unbounded))
-            .take_while(|(key, _)| key.starts_with(prefix))
-            .take(limit)
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        let next = page_cursor(&items, limit);
+        // Row bound, byte budget and cursor are the seam's (`page_of`).
+        let (items, next) = page_of(
+            self.kv
+                .lock()
+                .unwrap()
+                .range::<[u8], _>((lower, Bound::Unbounded))
+                .take_while(|(key, _)| key.starts_with(prefix))
+                .map(|(key, value)| (key.clone(), value.clone())),
+            limit,
+        );
         Ok((items, next))
     }
 
@@ -260,6 +260,7 @@ async fn restore_pass(meta: &Meta, d: &[Disk; 4]) -> Result<RestoreReport> {
         grace_window_millis: 50,
         expired_pending: ExpiredPendingPolicy::Defer,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
     reconcile_after_restore(&ctx, NOW).await
 }

@@ -211,6 +211,7 @@ async fn delete_orphans_fragment_reclaimed_by_gc_from_the_placed_dserver() {
         grace_window_millis: 50,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
 
     let outcome = reconcile_step(&zone, &custodian, Some(&ctx), None, None, None, None, 200)
@@ -317,6 +318,7 @@ async fn overwrite_orphans_prior_fragments_reclaimed_by_gc_but_keeps_the_current
         grace_window_millis: 50,
         expired_pending: ExpiredPendingPolicy::Reclaim,
         observation_clock: None,
+        profile: wyrd_core::multipart::Budget::shipped(),
     };
     let outcome = reconcile_step(&zone, &custodian, Some(&ctx), None, None, None, None, 200)
         .await
