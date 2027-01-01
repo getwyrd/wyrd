@@ -232,8 +232,9 @@ pub struct RestoreReport {
     /// length (ADR-0040 decision 4) — each with the object that holds it: one entry per (object,
     /// chunk), however many references repeat it, in key order.
     ///
-    /// Drawn over BOTH readings this pass makes of the committed namespace. Only the second knows
-    /// the object, so a chunk the first alone found malformed follows, by chunk id, with no object
+    /// Drawn over every reading this pass makes of the committed namespace. Only the second knows
+    /// the object, so a chunk the first alone found malformed — or the one taken after the
+    /// fragment listing alone — follows, by chunk id, with no object
     /// ([`MalformedReference::object`]).
     ///
     /// The pass drew no verdict from such a reference and marked no fragment of its chunk. That is
@@ -551,8 +552,22 @@ impl std::error::Error for FenceGenerationFault {}
 ///
 /// Then, last, every session the image holds `Open` or `Completing` is fenced (below).
 ///
-/// Deletes nothing: it writes marks, session fences and its generation record. Run it with
-/// **writers stopped**, after a restore.
+/// Deletes nothing: it writes marks, session fences and its generation record. Run it after a
+/// restore. Its marks do not depend on writers being stopped (below); the deployment order —
+/// this pass completes before any gateway is re-enabled — is the session fence's.
+///
+/// # A writer that starts mid-pass keeps its fragments
+///
+/// A fragment is marked only if **no intent record protects it**, judged on a reading of those
+/// records taken **after** the fragment listing, and not only on the one taken before it (#805;
+/// `docs/principles.md` §5 C-1). Every writer records its intent before its bytes — a write its
+/// `pending:` lease, an upload its owned `sidx:` entry — so a fragment the listing returned had
+/// its record durable before the listing, and the later reading finds it: still in the
+/// `pending:` ledger or the upload records, or moved on to a committed chunk map. That reading
+/// takes the classes in the order GC does — leases, the staged class, the committed reference
+/// set — so a hand-off landing mid-read is seen in at least one. A write or an upload that
+/// begins after the listing has no fragment in it. The earlier reading is kept: what it protects
+/// stays protected, and the report's verdicts are drawn from it.
 ///
 /// # Staged bytes are never marked
 ///
@@ -569,9 +584,9 @@ impl std::error::Error for FenceGenerationFault {}
 /// fails the pass with an `Err` naming the read. What the class keeps is counted
 /// ([`RestoreReport::staged_skipped`]).
 ///
-/// What this covers is the upload records **already durable when the pass read them**. A write or
-/// an upload that starts after that read is not protected by it — the runbook's writers-stopped
-/// rule is what covers that window today (#805).
+/// That first reading covers the upload records already durable when it ran. An upload that
+/// starts after it is covered by the second reading of the class, taken after the fragment
+/// listing (above).
 ///
 /// # A budget profile it is not sized for refuses the pass
 ///
@@ -616,7 +631,7 @@ impl std::error::Error for FenceGenerationFault {}
 /// The record says this pass finished its fence; it cannot say this restore's pass ran, because a
 /// restore rewinds it with everything else ([`FenceGeneration`]). Until a gateway reads it beside
 /// a restore-scoped signal (#508), what keeps multipart off a restored image is the runbook: this
-/// pass runs with writers stopped, before any gateway is re-enabled (`0016:3017-3021`).
+/// pass runs, and completes, before any gateway is re-enabled (`0016:3017-3021`).
 ///
 /// # An object it cannot read is CONTAINED, and the run is not certified
 ///
@@ -666,9 +681,9 @@ impl std::error::Error for FenceGenerationFault {}
 ///
 /// Both clauses cost the same thing — a stray that survives to the next run of an idempotent
 /// pass — and buy the one outcome this pass must never produce: GC handed a live object's only
-/// copy. A commit that lands after *both* reads remains the runbook's business, not this pass's
-/// (it is an operator one-shot, run with writers stopped); what is this pass's own is that the
-/// two readings it makes of its own accord never license a mark between them.
+/// copy. A commit that lands after *both* reads is covered by the reading taken after the
+/// fragment listing (above): that reading only ever withholds a mark, and no verdict is drawn
+/// from it.
 ///
 /// Marking is deletion-capable at one remove, so the rule is pinned under the **deterministic
 /// simulator** as well as by the per-pass tests: the seeded Tier-0 property
@@ -735,9 +750,9 @@ pub async fn reconcile_after_restore(
     // committed inode, so this order sees it in at least one of them (`0016:793-800`). A store
     // fault under it fails the pass here, before anything is marked.
     //
-    // deferred: #805 — this read protects the upload records already durable when it ran. A write
-    // or an upload that starts after it is not in it; until #805 that window is the runbook's
-    // writers-stopped rule, not this pass's.
+    // This reading protects the records already durable when it ran. A write or an upload that
+    // starts after it is protected by the second reading of the intent records, taken after the
+    // fragment listing (below).
     let staged = staged_fragments(ctx.meta).await?;
     // ATTRIBUTED THE INSTANT IT IS KNOWN, per record, before the next store read — the placement
     // `gc::reconcile` uses for the same set (`gc.rs`, its `unresolvable` loop sits between the
@@ -747,14 +762,13 @@ pub async fn reconcile_after_restore(
     // then, never reaches them at all. Attribution that a later transient fault can swallow is
     // not attribution.
     let mut unreadable = BTreeSet::new();
-    let staged_untrusted = attribute_staged(&staged, &mut unreadable);
+    let mut untrusted = BTreeSet::new();
+    attribute_staged(&staged, &mut unreadable, &mut untrusted);
     let referenced = referenced_fragments(ctx.meta).await?;
     attribute_unresolvable(&referenced.unresolvable, &mut unreadable);
     notice_malformed(&referenced);
-    let PendingLedger {
-        held: pending,
-        unreadable: pending_unreadable,
-    } = pending_chunks(ctx.meta).await?;
+    let mut pending_unreadable = BTreeSet::new();
+    let pending = pending_chunks(ctx.meta, &mut pending_unreadable).await?;
     // Read UP FRONT, before a fragment is marked: the mark gate below has to know about a hole
     // THIS read found before it decides anything (see the one-reading rule in this function's
     // docs). It is the same list this pass has always materialized, taken here rather than at
@@ -767,39 +781,6 @@ pub async fn reconcile_after_restore(
     // below consults both, so an object that committed between the two reads cannot have its live
     // fragments marked on the strength of the older one.
     let appeared = appeared_since(&referenced, &committed);
-
-    let mut report = RestoreReport {
-        // Either read's hole makes this report partial: the mark half is drawn from
-        // `referenced`, the verdicts below from `committed`. So the names are the UNION — a
-        // record only one of them could read is still a record this run cannot speak for —
-        // deduplicated and in the store's own key order, whichever read met each of them. A
-        // staged record the staged read could not read is in it too: the mark half gates on
-        // that class as well, so its hole is this run's hole.
-        unresolvable: unreadable.iter().map(|key| object_name(key)).collect(),
-        pending_unreadable,
-        staged_untrusted,
-        malformed_placements,
-        fence_generation: Some(generation),
-        ..Default::default()
-    };
-    // ONE READING, ONE CONCLUSION. `gc::ReferenceSet::protects` already withholds every fragment
-    // in the fleet while the reference BUILD found a hole; this extends the same withholding to
-    // a hole the verdict read found, so the pass can never both mark a fragment and report a
-    // record it could not read. Whichever read met the damage, the answer is the same one.
-    let incomplete = !report.unresolvable.is_empty();
-    // The COMMITTED half of that hole: a record either reading of the committed namespace could
-    // not read. The rest of `incomplete` is the staged class's own, and the gate below keeps it
-    // under that class (and counts it there), not as a committed protection.
-    let committed_incomplete =
-        !referenced.unresolvable.is_empty() || !committed.unresolvable.is_empty();
-    let mut marks = WriteBatch::new();
-    // The fragments queued in the CURRENT batch, held back until it commits. Counting or
-    // auditing a mark before its transaction lands would let a failed commit (an FDB
-    // transaction error, say) leave a permanent, append-only audit trail and a monotonic
-    // counter both claiming evidence that was never written — the report would overstate the
-    // reconciliation, and the next operator to read it would believe fragments are collectable
-    // that GC will never touch. Evidence is claimed only once it is durable.
-    let mut batched: Vec<(DServerId, FragmentId)> = Vec::new();
 
     // Pass 1 — WHAT IS ACTUALLY ON DISK, before deciding anything. The whole fleet's view has
     // to exist before a single mark is written, because the question "may I mark this copy?"
@@ -823,6 +804,101 @@ pub async fn reconcile_after_restore(
         canonical.entry(frag).or_default().push(dserver);
     }
 
+    // WHAT THE FIRST READING PROTECTS, fragment by listed fragment — taken down now so that the
+    // sets it was judged from can be released before the second reading below is built. The
+    // staged set is what `W_ref` sizes this pass for (`0016:816-817`): holding two of them at
+    // once would double the pass's staged-reference memory on a store at its admission ceiling.
+    // What is kept is bounded by the listing, which is in memory already. Either set protects
+    // every fragment while it is incomplete, so a hole's withholding is carried here too.
+    let kept_committed: HashSet<(DServerId, FragmentId)> = on_disk
+        .iter()
+        .copied()
+        .filter(|&(dserver, frag)| {
+            referenced.protects(dserver, frag) || appeared.protects(dserver, frag)
+        })
+        .collect();
+    let kept_staged: HashSet<(DServerId, FragmentId)> = on_disk
+        .iter()
+        .copied()
+        .filter(|&(dserver, frag)| staged.protects(dserver, frag))
+        .collect();
+    let first_incomplete = !referenced.unresolvable.is_empty();
+    let malformed_first: HashSet<ChunkId> = referenced.malformed.keys().copied().collect();
+    drop((staged, referenced, appeared));
+
+    // THE SECOND READING OF THE INTENT RECORDS — after the listing, and it is what makes the mark
+    // half safe against a writer that STARTS while the pass runs (#805).
+    //
+    // Every writer records its intent before its bytes: a write puts its `pending:` lease and only
+    // then fans its fragments out, and an upload's owned `sidx:` entry is durable before the
+    // fragment it plans. So a fragment the listing above returned had its intent record durable
+    // before the listing — but not necessarily before the FIRST reading of those records, which
+    // is older still. A write or an upload that began between the two would be listed with no
+    // record of this pass naming it, and marked: GC would then delete the bytes of a write that
+    // may since have been acknowledged (`docs/principles.md` §5 C-1).
+    //
+    // Read again now, every such fragment's record is found where it stands, or where it has
+    // moved to: the classes are read in the order GC reads them (`gc::reconcile`) — leases,
+    // then the staged class (owned entries before committed parts), then the committed
+    // reference set — the source of every hand-off before its destination, so a write that
+    // commits and releases its lease, a part commit, or a publication landing mid-read leaves
+    // the chunk in at least one of them (`0016:782-800`). A record gone from all three was
+    // withdrawn without a commit, and its bytes are garbage.
+    //
+    // What the first reading protects is kept (above), and the gate below consults BOTH: the
+    // verdicts of Pass 3 are drawn from the first, and what it protects stays protected. A hole
+    // this reading finds is this run's hole, on the terms of the first.
+    let pending_after = pending_chunks(ctx.meta, &mut pending_unreadable).await?;
+    let staged_after = staged_fragments(ctx.meta).await?;
+    attribute_staged(&staged_after, &mut unreadable, &mut untrusted);
+    let referenced_after = referenced_fragments(ctx.meta).await?;
+    attribute_unresolvable(&referenced_after.unresolvable, &mut unreadable);
+    let malformed_placements =
+        attribute_malformed_since(malformed_placements, &malformed_first, &referenced_after);
+
+    let mut report = RestoreReport {
+        // Either read's hole makes this report partial: the mark half is drawn from
+        // `referenced`, the verdicts below from `committed`. So the names are the UNION — a
+        // record only one of them could read is still a record this run cannot speak for —
+        // deduplicated and in the store's own key order, whichever read met each of them. A
+        // staged record the staged read could not read is in it too: the mark half gates on
+        // that class as well, so its hole is this run's hole.
+        unresolvable: unreadable.iter().map(|key| object_name(key)).collect(),
+        pending_unreadable: pending_unreadable
+            .iter()
+            .map(|key| object_name(key))
+            .collect(),
+        staged_untrusted: untrusted
+            .iter()
+            .map(|(record, _chunk)| record)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|record| object_name(record))
+            .collect(),
+        malformed_placements,
+        fence_generation: Some(generation),
+        ..Default::default()
+    };
+    // ONE READING, ONE CONCLUSION. `gc::ReferenceSet::protects` already withholds every fragment
+    // in the fleet while the reference BUILD found a hole; this extends the same withholding to
+    // a hole the verdict read found, so the pass can never both mark a fragment and report a
+    // record it could not read. Whichever read met the damage, the answer is the same one.
+    let incomplete = !report.unresolvable.is_empty();
+    // The COMMITTED half of that hole: a record either reading of the committed namespace could
+    // not read. The rest of `incomplete` is the staged class's own, and the gate below keeps it
+    // under that class (and counts it there), not as a committed protection.
+    let committed_incomplete = first_incomplete
+        || !committed.unresolvable.is_empty()
+        || !referenced_after.unresolvable.is_empty();
+    let mut marks = WriteBatch::new();
+    // The fragments queued in the CURRENT batch, held back until it commits. Counting or
+    // auditing a mark before its transaction lands would let a failed commit (an FDB
+    // transaction error, say) leave a permanent, append-only audit trail and a monotonic
+    // counter both claiming evidence that was never written — the report would overstate the
+    // reconciliation, and the next operator to read it would believe fragments are collectable
+    // that GC will never touch. Evidence is claimed only once it is durable.
+    let mut batched: Vec<(DServerId, FragmentId)> = Vec::new();
+
     // Pass 2 — decide, with the full picture: first which fragments may be marked at all, then
     // (below) which of those already are.
     let mut candidates: Vec<(DServerId, FragmentId)> = Vec::new();
@@ -838,9 +914,12 @@ pub async fn reconcile_after_restore(
         // says so. Otherwise an object committed in the instant between the two reads — absent
         // from `referenced` and present in `committed` — would have its live fragments marked
         // collectable, and GC would take the only copy after the grace window.
+        //
+        // And over the reading taken AFTER the listing (#805): a write that began and committed
+        // while the pass ran is referenced there and in neither reading before it.
         if committed_incomplete
-            || referenced.protects(dserver, frag)
-            || appeared.protects(dserver, frag)
+            || kept_committed.contains(&(dserver, frag))
+            || referenced_after.protects(dserver, frag)
         {
             continue;
         }
@@ -852,7 +931,13 @@ pub async fn reconcile_after_restore(
         // same, and the gate does not lean on it to). COUNTED, once, by the FIRST protection that
         // keeps it: after the committed readings, before the displaced check and the pending lease
         // below (`RestoreReport::staged_skipped`, `0016:823`).
-        if incomplete || staged.protects(dserver, frag) {
+        //
+        // Over both readings of the class: the one taken after the listing holds the records of
+        // an upload that began while the pass ran (#805).
+        if incomplete
+            || kept_staged.contains(&(dserver, frag))
+            || staged_after.protects(dserver, frag)
+        {
             report.staged_skipped += 1;
             continue;
         }
@@ -900,10 +985,11 @@ pub async fn reconcile_after_restore(
             continue;
         }
         // An in-flight write's fragments are not orphans: the pending lease is already their
-        // grace, and GC sweeps them when it expires. (With writers stopped, as the runbook
-        // requires, this should be empty — but running the pass against a live cluster must not
-        // steal fragments out from under a committing writer.)
-        if pending.contains(&frag.chunk) {
+        // grace, and GC sweeps them when it expires. Judged over both readings of the ledger: a
+        // write that began while the pass ran holds its lease in the one taken after the listing
+        // (#805), so running the pass against a live cluster never steals fragments out from
+        // under a committing writer.
+        if pending.contains(&frag.chunk) || pending_after.contains(&frag.chunk) {
             report.pending_skipped += 1;
             continue;
         }
@@ -1438,8 +1524,8 @@ struct CommittedChunks {
 /// What the report read of the committed namespace protects that the reference build did not —
 /// the **divergence between this pass's two readings**, and nothing else.
 ///
-/// Empty whenever they agree, which is every run of this operator one-shot as the runbook
-/// prescribes it (writers stopped). It exists for the runs where they do not: an object that
+/// Empty whenever they agree, which is every run over a store nothing writes to meanwhile. It
+/// exists for the runs where they do not: an object that
 /// commits, or a placement a repair repoints, between [`referenced_fragments`] and
 /// [`committed_chunks`] is absent from [`crate::gc::ReferenceSet::protects`] and present in the
 /// verdicts drawn below it, and marking its fragments on the strength of the older reading would
@@ -1677,7 +1763,11 @@ fn attribute_malformed(
 /// it read but cannot trust holds its chunk (the mark gate skips every fragment bearing its id), is
 /// named on the audit seam, and is returned, once per record, for
 /// [`RestoreReport::staged_untrusted`].
-fn attribute_staged(staged: &StagedSet, named: &mut BTreeSet<Vec<u8>>) -> Vec<String> {
+fn attribute_staged(
+    staged: &StagedSet,
+    named: &mut BTreeSet<Vec<u8>>,
+    untrusted: &mut BTreeSet<(Vec<u8>, ChunkId)>,
+) {
     for (record, fault) in &staged.unresolvable {
         if named.insert(record.clone()) {
             emit_unresolvable_staged(&object_name(record), fault);
@@ -1685,14 +1775,46 @@ fn attribute_staged(staged: &StagedSet, named: &mut BTreeSet<Vec<u8>>) -> Vec<St
     }
     // Named in the report too (not clean, and no human: `RestoreReport::needs_human` says why).
     // By record, not chunk: one part record may hold several chunks.
-    let mut untrusted = BTreeSet::new();
     for (&chunk, records) in &staged.held {
         for (record, fault) in records {
-            emit_untrusted_staged(&object_name(record), chunk, fault);
-            untrusted.insert(record.as_slice());
+            if untrusted.insert((record.clone(), chunk)) {
+                emit_untrusted_staged(&object_name(record), chunk, fault);
+            }
         }
     }
-    untrusted.into_iter().map(object_name).collect()
+}
+
+/// `found`, and after it every chunk only the reading taken **after the fragment listing** found
+/// malformed: named on the durability seam the moment that reading returns, and reported by chunk
+/// id with no object, as a chunk the first reading alone found is ([`attribute_malformed`]). The
+/// gate holds such a chunk's fragments either way ([`ReferenceSet::protects`]); this is what keeps
+/// the hold from being silent.
+fn attribute_malformed_since(
+    mut found: Vec<MalformedReference>,
+    malformed_first: &HashSet<ChunkId>,
+    referenced_after: &ReferenceSet,
+) -> Vec<MalformedReference> {
+    let known: HashSet<ChunkId> = found.iter().map(|found| found.chunk).collect();
+    let since: BTreeMap<_, _> = referenced_after
+        .malformed
+        .iter()
+        .filter(|(chunk, _)| !known.contains(chunk) && !malformed_first.contains(chunk))
+        .collect();
+    for (&chunk, fault) in since {
+        let reference = MalformedReference {
+            object: None,
+            chunk,
+        };
+        emit_malformed(&reference, fault);
+        found.push(reference);
+    }
+    // The findings with no object stay one run in chunk order, after the attributed ones.
+    let attributed = found
+        .iter()
+        .take_while(|found| found.object.is_some())
+        .count();
+    found[attributed..].sort_by_key(|found| found.chunk);
+    found
 }
 
 /// How many fragments must survive for this chunk to be rebuildable: `k` under
@@ -1704,16 +1826,6 @@ fn reconstruction_threshold(chunk: &wyrd_core::metadata::ChunkRef) -> u16 {
     }
 }
 
-/// What the `pending:` scan found: the chunks it holds, and the entries it could not read.
-struct PendingLedger {
-    /// Chunk ids under a `pending:` key — a live lease's, **and** an unreadable entry's (held on
-    /// the same terms; see [`RestoreReport::pending_unreadable`]).
-    held: HashSet<ChunkId>,
-    /// The entries [`wyrd_core::metadata::decode_pending_entry`] refused, or whose value the store
-    /// refused to return, by escaped key, in the store's own key order.
-    unreadable: Vec<String>,
-}
-
 /// Chunk ids that still hold a `pending:` lease — an in-flight write, GC's business — read
 /// through the namespace's one decode entry point, as every other `pending:` reader is.
 ///
@@ -1722,22 +1834,22 @@ struct PendingLedger {
 /// staging record protecting a write in flight. So its chunk is held as a live lease's would be,
 /// and the entry is named on the audit seam and in the report — never read as a valid lease on the
 /// strength of its key alone.
-async fn pending_chunks(meta: &dyn MetadataStore) -> Result<PendingLedger> {
-    let mut ledger = PendingLedger {
-        held: HashSet::new(),
-        unreadable: Vec::new(),
-    };
+async fn pending_chunks(
+    meta: &dyn MetadataStore,
+    unreadable: &mut BTreeSet<Vec<u8>>,
+) -> Result<HashSet<ChunkId>> {
+    let mut held = HashSet::new();
     for (key, value) in rows_under(meta, b"pending:").await? {
         if let Err(fault) = value.decoded(metadata::decode_pending_entry) {
-            let entry = object_name(&key);
-            emit_unreadable_pending(&entry, &fault);
-            ledger.unreadable.push(entry);
+            if unreadable.insert(key.clone()) {
+                emit_unreadable_pending(&object_name(&key), &fault);
+            }
         }
         if let Some(chunk) = parse_pending_chunk(&key) {
-            ledger.held.insert(chunk);
+            held.insert(chunk);
         }
     }
-    Ok(ledger)
+    Ok(held)
 }
 
 /// Emit a `pending:` entry this pass could **not read as an ordinary lease** on the

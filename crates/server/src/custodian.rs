@@ -551,7 +551,7 @@ impl CustodianService {
     }
 
     /// One **post-restore reconciliation** pass over the configured fleet (#551) — the
-    /// operator command run after a metadata restore, with the writers stopped.
+    /// operator command run after a metadata restore, before any gateway is re-enabled.
     ///
     /// A restore rewinds the metadata while the D servers stay at "now", and `gc` reclaims a
     /// fragment only on EVIDENCE of an elapsed grace deadline — an `orphan:` record or an

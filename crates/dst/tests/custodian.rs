@@ -2137,13 +2137,15 @@ const LATE_INODE: InodeId = 2;
 /// simulated milliseconds. One `network_hop` is 1 ms and the pass's two `inode:` readings are
 /// two hops apart, with the `pending:` scan between them (the `orphan:` ledger is read after both,
 /// and only for the fragments the pass may mark — #661); the pass's first read of all, the
-/// `mpuctl` budget-profile preflight (#806), is one more hop ahead of them. So this span spans
-/// "before the second reading", the tie with it, and "after the whole pass" — and the coverage
-/// property below **proves** the middle one is reached rather than assuming it. A writer drawn to
+/// `mpuctl` budget-profile preflight (#806), is one more hop ahead of them, and after it has
+/// listed the fleet the pass reads the `pending:` ledger, the staged class and the `inode:`
+/// namespace once more (#805). So this span spans "before the second reading", the tie with it,
+/// the reading after the listing, and "after the whole pass" — and the coverage property below
+/// **proves** the middle one is reached rather than assuming it. A writer drawn to
 /// land at 0 ms starts at once rather than sleeping: the simulator's `sleep` never finishes inside
 /// the tick it was called in, so a zero sleep would start the writer a hop late — onto the tie
 /// with the second reading, never ahead of it.
-const RESTORE_NEMESIS_SPAN: u32 = 7;
+const RESTORE_NEMESIS_SPAN: u32 = 11;
 
 /// A recording tap over the DST tier's simulated-TiKV store: every trait call is forwarded
 /// unchanged — including the network hops that make a concurrent task's landing point matter —
@@ -6276,13 +6278,14 @@ const FENCE_NOW: u64 = 10_000;
 /// landing offset by half a millisecond so it never ties with a step of the pass (as
 /// [`REPLACE_SPAN`]'s are). One pass over this store is about a dozen hops: the staged reads
 /// (session listing, owned range, part range), the two `inode:` readings with the `pending:` scan
-/// between them, the fence's own listing (the seventh hop), its commit (two hops), and, after a
+/// between them, the same classes read once more after the fleet is listed (#805), the fence's
+/// own listing, its commit (two hops), and, after a
 /// `Completing` fence, the attempt's `seg:` and `part:` ranges. The writer's commit takes two hops
 /// of its own, so the span reaches from landings that apply well before the fence's listing to
 /// landings whose commit starts after the whole pass, with a few milliseconds' margin for a pass
 /// that grows a read; the coverage leg proves the window between the fence's read and its commit
 /// is still inside it.
-const RESTORE_FENCE_SPAN: u32 = 14;
+const RESTORE_FENCE_SPAN: u32 = 20;
 /// How many landings the campaign leg draws per arm per seed. The landing this property exists for
 /// — the writer's commit applying between the fence's read and its commit — is one of the span's
 /// fifteen, so one draw per seed would leave a 50-seed campaign without it about one run in thirty;
