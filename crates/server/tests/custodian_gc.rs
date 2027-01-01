@@ -907,9 +907,33 @@ async fn deployed_role_defers_gc_and_preserves_a_skipped_servers_evidence() {
             && !present(&d2, DOOMED_CHUNK, 2).await,
         "once the fleet is whole again the deferred garbage — the skipped server's copy included — is reclaimed"
     );
+    // The unlink's record carried the stamp its caller read, so GC does not retire the key with
+    // the fragment: it leaves its own observed record there, stamped by the pass (#1100), in case
+    // a repair authorized before the unlink landed is still writing the fragment back in place.
+    let left = meta
+        .get(&metadata::orphan_key(
+            2,
+            wyrd_traits::FragmentId {
+                chunk: DOOMED_CHUNK,
+                index: 2,
+            },
+        ))
+        .await
+        .unwrap()
+        .expect("the record is replaced, not retired, in the pass that reclaims its fragment");
+    assert!(
+        metadata::decode_orphan_mark(&left).is_ok_and(|mark| mark.is_observed()),
+        "the consumed orphan record is replaced by GC's observed record once its fragment is \
+         actually reclaimed"
+    );
+
+    // PASS WINDOW 3 — the late-write deadline (41 s) after that pass, the position still empty:
+    // the observed record is retired.
+    drive_deployed_loop(&meta, &servers, past_grace + 41_000).await;
     assert!(
         !orphan_record_present(&meta, 2, DOOMED_CHUNK, 2).await,
-        "the consumed orphan record is retired only once its fragment is actually reclaimed"
+        "the observed record is retired once the late-write deadline has passed over an empty \
+         position"
     );
 }
 

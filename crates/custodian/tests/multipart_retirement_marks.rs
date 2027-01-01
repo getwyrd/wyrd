@@ -679,6 +679,7 @@ impl Rig {
             fleet: &fleet,
             grace_window_millis: GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
+            observation_clock: None,
             profile: profile(),
         };
         let now = self.clock.now_millis();
@@ -2074,6 +2075,7 @@ async fn restore_pass(rig: &Rig) -> RestoreReport {
         fleet: &fleet,
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Defer,
+        observation_clock: None,
         profile: profile(),
     };
     reconcile_after_restore(&ctx, rig.clock.now_millis())

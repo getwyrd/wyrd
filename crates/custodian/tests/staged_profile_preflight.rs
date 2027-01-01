@@ -259,6 +259,7 @@ fn ctx<'a>(meta: &'a Meta, fleet: &'a [(DServerId, &'a dyn ChunkStore)]) -> GcCo
         fleet,
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Reclaim,
+        observation_clock: None,
         profile: Budget::shipped(),
     }
 }

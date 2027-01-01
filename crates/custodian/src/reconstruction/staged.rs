@@ -48,17 +48,19 @@
 //! rewrites the session, a re-upload the part record, and the drain each installs marks only
 //! after), so the position is still unmarked when the adoption lands.
 //!
-//! deferred: #1100 — the exception is an unreference whose mark is stamped before the in-place
-//! batch and commits after it. On this path that is a competing re-place of the same fragment
-//! whose adoption was built before the batch: it marks the position it vacates under a stamp it
-//! read before, and pins nothing this batch moves. GC may then retire that mark before this move's
-//! write lands, leaving the fragment written in place unreferenced and unmarked: bytes GC keeps
-//! for ever, never bytes lost — as on the committed path (`crate::premark`).
+//! **An unreference stamped before the in-place batch and committed after it is covered by GC**
+//! (#1100). On this path that is a competing re-place of the same fragment whose adoption was
+//! built before the batch: it marks the position it vacates with a legacy mark under a stamp it
+//! read before, and pins nothing this batch moves. That stamp says nothing about this move's
+//! write, so GC never retires such a mark's key on it: it leaves its own observed mark there
+//! first, stamped after a pass of its own read the mark, and retires that a late-write deadline
+//! later — as on the committed path (`crate::premark`, `crate::gc`). The write, authorized before
+//! the competing adoption applied, lands or is refused inside that deadline, under a mark.
 //!
 //! **No outcome strands a fragment.** Every fragment the re-place writes is, at every instant,
-//! either named by the part record or covered by its pre-mark — the #1100 case above aside: the
-//! pre-mark is durable before the write is sent, and only the batch that adopts the fragment
-//! deletes it. So:
+//! either named by the part record or covered by its pre-mark — or, rebuilt in place behind a
+//! late competing adoption, by the mark GC leaves (above): the pre-mark is durable before the
+//! write is sent, and only the batch that adopts the fragment deletes it. So:
 //!
 //! - a fence before the pre-mark — a Complete, an Abort or a reaper moving the session out of
 //!   `Open@E`, or a writer replacing the part record — makes the pre-mark batch lose, and nothing
@@ -585,8 +587,8 @@ pub(super) async fn repair(
         batch = match (&dest.mark, dest.in_place(&plan.placement)) {
             (_, false) => batch.put(key, premark.clone()),
             // Rebuilt in place: the position stays named, so a mark there is stale — deleted,
-            // and none is written. deferred: #1100 — an unreference whose mark is stamped before
-            // this batch and commits after it can leave the write unmarked (the module doc).
+            // and none is written. An unreference whose mark is stamped before this batch and
+            // commits after it is covered by GC's observed mark (the module doc, #1100).
             (DestinationMark::Stamped(_), true) => batch.delete(key),
             (DestinationMark::Absent, true) => batch,
         }

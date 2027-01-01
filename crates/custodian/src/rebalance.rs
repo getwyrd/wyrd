@@ -1974,6 +1974,7 @@ mod tests {
                 fleet: &fleet,
                 grace_window_millis: GRACE,
                 expired_pending: ExpiredPendingPolicy::Defer,
+                observation_clock: None,
                 profile: profile(),
             };
             let now = self.clock.now_millis();
@@ -2390,13 +2391,19 @@ mod tests {
         rig
     }
 
-    /// **(D4, `reclaiming`)** …and once GC has finished the reclaim — its fragment-less sweep
-    /// deletes the mark, nothing beneath it — a later pass moves the chunk onto server 2.
+    /// **(D4, `reclaiming`)** …and once GC has finished the reclaim — nothing beneath the mark,
+    /// its fragment-less sweep replaces it with an observed mark (#1100), which any mover may
+    /// pre-mark over — a later pass moves the chunk onto server 2.
     async fn d4_reclaiming(shape: Shape) {
         let rig = refuses(shape, &reclaiming(), "destination-passed-over", "subject").await;
 
         rig.gc_until_quiet().await;
-        assert_eq!(rig.mark(FREE).await, None, "GC finished the reclaim");
+        let observed = encode_orphan_mark(&OrphanMark::observed(rig.clock.now_millis()));
+        assert_eq!(
+            rig.mark(FREE).await,
+            Some(observed),
+            "GC finished the reclaim"
+        );
         rig.assert_moved_later().await;
     }
 

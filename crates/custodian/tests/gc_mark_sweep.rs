@@ -16,29 +16,43 @@
 //! (`GC_GRACE_WINDOW_MILLIS` = `gc::G_ORPHAN_MILLIS`, `crates/server/src/custodian.rs`) and
 //! [`W`] the production batch (`gc::CLEANUP_BATCH`), pinned the same way.
 //!
+//! **Whose stamp a sweep may act on (#1100).** A legacy mark carries the stamp its writer read while
+//! it built its commit, which says nothing of when that commit applied, so GC never deletes a
+//! fragment-less legacy mark on that stamp, however old it is. It replaces the mark with its own
+//! **observed** mark — `{"orphaned_at_millis":<the pass's reading>,"event":"gc-observed"}` — and a
+//! later pass sweeps that once `D` has passed since the reading and the position is still empty.
+//! A `reclaiming` mark with no event is the `reclaiming` state of a legacy mark and is treated the
+//! same way. So the mark the legs below seed as "one the sweep deletes" is the observed mark, and
+//! leg F pins what becomes of a legacy one. A pass here runs at one logical instant
+//! (`GcContext::observation_clock` is `None`), so the reading it stamps is the `now` it was called
+//! with.
+//!
 //! Every leg runs the production `reconcile_step`, with a FRESH `GcContext` per pass, as the
 //! deployed loop builds one (`crates/server/src/custodian.rs`), over in-memory doubles built as
 //! `gc_ledger_walk.rs` builds them: a metadata double over an ordered map with a lowered cap, whose
 //! `scan_page` pages its own truth, and D-server doubles whose `list_fragments()` the test
 //! controls. The metadata double injects what the legs need — a writer landing between the pass's
-//! read of a mark and its delete, a commit that fails — and logs every commit and every keyed read
-//! in order. Structured and `reclaiming` values are seeded as raw JSON, as 0016 spells them, and
-//! the audit trail is read back as the pass wrote it. The file names no symbol the change adds, so
-//! it compiles against `main` and fails there by assertion. Every leg that asserts a mark survives
-//! also seeds a control the pass does sweep, so no such leg passes on a pass that swept nothing.
+//! read of a mark and its delete or its replacement, a commit that fails — and logs every commit
+//! and every keyed read in order. Structured, observed and `reclaiming` values are seeded as raw
+//! JSON, as they are stored, so the file pins the bytes and not a constructor, and the audit trail
+//! is read back as the pass wrote it. Every leg that asserts a mark survives also seeds a control
+//! the pass does sweep — an observed mark aged exactly `D` — so no such leg passes on a pass that
+//! swept nothing.
 //!
 //! The legs:
 //!
-//! * **A** — a fragment-less mark aged exactly `D`, judged on this pass's own listing, is deleted,
-//!   by a delete conditioned on the value read, and the delete is audited on the durability seam
-//!   and counted. `main`: it survives every pass.
+//! * **A** — a fragment-less observed mark aged exactly `D`, judged on this pass's own listing, is
+//!   deleted, by a delete conditioned on the value read, and the delete is audited on the
+//!   durability seam and counted. Before #800 it survived every pass.
 //! * **B** — only then. (i) The same mark aged `D − 1` survives. (ii) So does one whose D server is
 //!   not in the pass's fleet. (iii) A listed position is the reclaim's, not the sweep's. (iv) A
 //!   listing from an earlier pass never licenses a sweep (X96). (v) A fleet naming one server twice
 //!   never makes a listed position look unlisted. (vi) An incomplete reference set sweeps nothing
 //!   (the pass answers `Blocked`), and a referenced position is never swept. (vii) Each of the
-//!   marks written after their fragment — legacy, and `reclaiming` with and without its event —
-//!   is swept on its own stamp; a value that is none of the three shapes is never swept, stays
+//!   marks whose stamp a sweep may act on — GC's observed mark, stamped or `reclaiming`, and a
+//!   `reclaiming` mark that carries its event — is swept on its own stamp; a legacy mark and a
+//!   `reclaiming` mark with no event, whose stamp is their writer's, are re-stamped as observed
+//!   instead, at any age (leg F); a value that is none of the shapes is never swept, stays
 //!   byte-identical and is named. (viii) A structured mark that is not `reclaiming` — one that
 //!   may have been written ahead of its fragment — is never swept, however old, and is named
 //!   `event-may-await-write`: a write whose effect the store could not verify may still land under
@@ -63,6 +77,17 @@
 //!   carries more than `CW` deletes.
 //! * **E** — a differently spelled key never costs a mark: it lends the mark neither its stamp nor
 //!   its listing, and is itself never deleted or rewritten, only named.
+//!
+//! * **F** — a legacy mark is never swept on its writer's stamp (#1100). (i) Fragment-less, whatever
+//!   its age, it is replaced by GC's observed mark stamped with the pass's own reading, under a
+//!   precondition on the bytes read, at most `CW` to a commit, audited `observe-mark` and counted;
+//!   nothing is deleted, and the pass answers `Changed`. (ii) A later pass sweeps the observed mark
+//!   exactly `D` after that stamp, and not a millisecond earlier. (iii) A fragment that lands in
+//!   between is kept until the grace counted from the observed stamp is over, and is then reclaimed
+//!   by the walk. (iv) An observation loses to a writer that re-stamps the mark between the pass's
+//!   read and its commit: the writer's mark survives, and nothing is claimed. (v) A `reclaiming`
+//!   mark with no event and no fragment — what a reclaim under a legacy mark leaves if it dies after
+//!   its fragment is deleted — is re-stamped the same way instead of swept.
 //!
 //! Leg C — `D` strictly inside the deployed grace — is a compile-time assertion beside the deployed
 //! constant (`crates/server/src/custodian.rs`), and the seeded DST property is property 15 of
@@ -127,6 +152,9 @@ const AUDIT: &str = r#""target":"wyrd.custodian.gc.audit""#;
 /// The counter a landed sweep ticks.
 const SWEPT_COUNTER: &str = r#""monotonic_counter.gc_orphan_marks_swept":1"#;
 
+/// The counter a landed observation ticks: a fragment-less legacy mark replaced by an observed one.
+const OBSERVED_COUNTER: &str = r#""monotonic_counter.gc_orphan_marks_observed":1"#;
+
 // ---- what the metadata double saw ----
 
 /// One observation, in the order the pass produced it.
@@ -142,6 +170,7 @@ enum Event {
 #[derive(Clone, Debug)]
 struct Commit {
     preconditions: Vec<Vec<u8>>,
+    puts: Vec<Vec<u8>>,
     deletes: Vec<Vec<u8>>,
     /// `None` when the double failed it with an error.
     outcome: Option<CommitOutcome>,
@@ -153,12 +182,19 @@ impl Commit {
     fn conditionally_deletes(&self, key: &[u8]) -> bool {
         self.preconditions.iter().any(|k| k == key) && self.deletes.iter().any(|k| k == key)
     }
+
+    /// Whether it is a conditional replacement of `key`: a precondition on the key and a put of it
+    /// — the shape of the sweep's observation of a legacy mark (#1100).
+    fn conditionally_replaces(&self, key: &[u8]) -> bool {
+        self.preconditions.iter().any(|k| k == key) && self.puts.iter().any(|k| k == key)
+    }
 }
 
 // ---- the metadata double ----
 
-/// A writer that lands on a key the moment the pass's conditional delete of that key arrives,
-/// before the store answers it — between the pass's read of the mark and its delete.
+/// A writer that lands on a key the moment the pass's conditional delete of that key, or its
+/// conditional replacement, arrives, before the store answers it — between the pass's read of the
+/// mark and its commit.
 enum Racer {
     /// Rewrite the key to this value.
     Rewrite(Bytes),
@@ -308,17 +344,21 @@ impl MetadataStore for Meta {
                 .iter()
                 .map(|pre| pre.key.clone())
                 .collect(),
+            puts: batch.puts.iter().map(|(key, _)| key.clone()).collect(),
             deletes: batch.deletes.clone(),
             outcome: None,
         };
-        // A racing writer lands first, on a key this commit deletes under a precondition.
+        // A racing writer lands first, on a key this commit deletes or replaces under a
+        // precondition.
         let mut held = false;
         {
             let mut faults = self.faults();
             let targets: Vec<Vec<u8>> = faults
                 .racers
                 .keys()
-                .filter(|key| commit.conditionally_deletes(key))
+                .filter(|key| {
+                    commit.conditionally_deletes(key) || commit.conditionally_replaces(key)
+                })
                 .cloned()
                 .collect();
             for key in targets {
@@ -537,6 +577,7 @@ impl Gc {
             fleet,
             grace_window_millis: GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
+            observation_clock: None,
             profile: wyrd_core::multipart::Budget::shipped(),
         };
         let outcome = reconcile_step(
@@ -614,6 +655,18 @@ impl Pass {
     fn counted(&self) -> usize {
         self.log.matches(SWEPT_COUNTER).count()
     }
+
+    /// Whether this pass audited, exactly once, that it re-stamped the mark of `frag` on `dserver`
+    /// as observed at `at`.
+    fn observed(&self, dserver: DServerId, frag: FragmentId, at: u64) -> bool {
+        let lines = self.audit_of("observe-mark", dserver, frag);
+        lines.len() == 1 && number_field(lines[0], "observed_at", at)
+    }
+
+    /// How many times the observation counter ticked.
+    fn observations(&self) -> usize {
+        self.log.matches(OBSERVED_COUNTER).count()
+    }
 }
 
 /// Whether an audit line names `frag` on `dserver`.
@@ -658,6 +711,13 @@ fn structured(at: u64, event: &str) -> Bytes {
     ))
 }
 
+/// GC's observed mark, spelled as it is stored (`OrphanMark::observed`, `metadata::OBSERVED_EVENT`;
+/// #1100): a structured mark whose event no unreference writes, stamped with the reading of the
+/// pass that wrote it.
+fn observed(at: u64) -> Bytes {
+    structured(at, "gc-observed")
+}
+
 /// The `reclaiming` shape (`0016:1325`); `event` absent when the mark GC replaced was legacy.
 fn reclaiming(at: u64, event: Option<&str>) -> Bytes {
     Bytes::from(match event {
@@ -698,12 +758,12 @@ fn placing(chunk: ChunkId, dserver: DServerId) -> InodeRecord {
     }
 }
 
-/// Seed a control: a fragment-less mark on D server `dserver`, stamped so it is exactly `D` old at
-/// `now` — one the pass must sweep, so a leg asserting survival cannot pass on a pass that swept
-/// nothing.
+/// Seed a control: a fragment-less observed mark on D server `dserver`, stamped so it is exactly
+/// `D` old at `now` — one the pass must sweep, so a leg asserting survival cannot pass on a pass
+/// that swept nothing.
 fn seed_control(meta: &Meta, dserver: DServerId, chunk: ChunkId, now: u64) -> FragmentId {
     let control = frag(chunk, 0);
-    meta.seed(orphan_key(dserver, control), legacy(now - D));
+    meta.seed(orphan_key(dserver, control), observed(now - D));
     control
 }
 
@@ -717,7 +777,7 @@ fn assert_control_swept(
 ) {
     assert!(
         meta.value(&orphan_key(dserver, control)).is_none(),
-        "{leg}: the control — a fragment-less mark aged exactly D — was not swept, so this pass \
+        "{leg}: the control — a fragment-less observed mark aged exactly D — was not swept, so this pass \
          swept nothing and the leg proves nothing"
     );
     assert_eq!(
@@ -730,11 +790,11 @@ fn assert_control_swept(
 
 // ---- leg A: a fragment-less mark is swept once that is safe ----
 
-/// A mark at a position no listed server reports, aged exactly `D`, under a pass whose listing was
-/// taken at `orphaned_at + D`: deleted, by a delete conditioned on the mark's value; audited on the
+/// An observed mark at a position no listed server reports, aged exactly `D`, under a pass whose
+/// listing was taken at its stamp `+ D`: deleted, by a delete conditioned on the mark's value; audited on the
 /// GC audit seam naming its position; counted once; and the pass answers `Changed`. A fragment
 /// under a young mark beside it is the walk's, and untouched. The next pass finds nothing left to
-/// sweep. `main`: the mark survives every pass.
+/// sweep.
 #[tokio::test]
 async fn a_a_fragment_less_mark_aged_exactly_d_is_swept_audited_and_counted() {
     install_global_default();
@@ -744,7 +804,7 @@ async fn a_a_fragment_less_mark_aged_exactly_d_is_swept_audited_and_counted() {
     let fleet = fleet_of(&disks);
     let mark = frag(0xA1, 0);
     let key = orphan_key(1, mark);
-    meta.seed(key.clone(), legacy(T0));
+    meta.seed(key.clone(), observed(T0));
     // A neighbour: a fragment on disk under a mark stamped now, inside its grace window.
     let neighbour = frag(0xA2, 0);
     disks[1].put(neighbour);
@@ -756,8 +816,7 @@ async fn a_a_fragment_less_mark_aged_exactly_d_is_swept_audited_and_counted() {
     assert!(
         meta.value(&key).is_none(),
         "leg A: a mark with no fragment beneath it, aged exactly D, whose position this pass's \
-         own listing showed empty, must be swept — it survived. On main GC visits a mark only \
-         through a listed fragment, so this mark is never visited and never deleted"
+         own listing showed empty, must be swept — it survived"
     );
     let swept = pass.audit_of("sweep-mark", 1, mark);
     assert_eq!(
@@ -822,7 +881,7 @@ async fn b1_a_mark_aged_one_millisecond_short_of_d_survives() {
     let fleet = fleet_of(&disks);
     let now = T0 + D;
     let young = frag(0xB1, 0);
-    meta.seed(orphan_key(1, young), legacy(T0 + 1));
+    meta.seed(orphan_key(1, young), observed(T0 + 1));
     let control = seed_control(&meta, 1, 0xB2, now);
     let gc = Gc::elect().await;
 
@@ -830,7 +889,7 @@ async fn b1_a_mark_aged_one_millisecond_short_of_d_survives() {
     pass.answer("leg B(i)");
     assert_eq!(
         meta.value(&orphan_key(1, young)),
-        Some(legacy(T0 + 1)),
+        Some(observed(T0 + 1)),
         "leg B(i): a mark aged D − 1 ms was swept or rewritten: a fragment may still land under it"
     );
     assert!(
@@ -848,7 +907,9 @@ async fn b1_a_mark_aged_one_millisecond_short_of_d_survives() {
 }
 
 /// **B(ii).** A mark on a D server that is not in this pass's fleet — so no listing of this pass
-/// could show its position empty — survives byte-identical however old, and is named as such.
+/// could show its position empty — survives byte-identical however old, and is named as such. The
+/// mark is a legacy one: it is not re-stamped as observed either, for the pass observed nothing
+/// about its position.
 #[tokio::test]
 async fn b2_a_mark_on_a_d_server_outside_the_fleet_survives() {
     install_global_default();
@@ -882,7 +943,10 @@ async fn b2_a_mark_on_a_d_server_outside_the_fleet_survives() {
 /// **B(iii).** A mark whose position IS listed — a fragment is on disk under it — is the reclaim
 /// path's, not the sweep's: aged `D` it is inside grace, so the walk keeps both the fragment and
 /// the mark and the sweep never touches either; once its grace elapses the walk reclaims it, as a
-/// reclaim and not as a sweep.
+/// reclaim and not as a sweep. The mark is a legacy one, so the reclaim does not delete its key: it
+/// leaves an observed mark there, stamped with that pass's reading, in case a write authorized
+/// before the unreference applied is still to land (#1100). With the position still empty `D`
+/// later, the sweep deletes it — one pass more, and only then is the ledger empty.
 #[tokio::test]
 async fn b3_a_listed_position_is_the_reclaims_not_the_sweeps() {
     install_global_default();
@@ -916,22 +980,43 @@ async fn b3_a_listed_position_is_the_reclaims_not_the_sweeps() {
     );
     assert_control_swept("leg B(iii)", &meta, &pass, 1, control);
 
-    // Its grace elapses: the walk reclaims it, fragment then mark — never the sweep.
+    // Its grace elapses: the walk reclaims the fragment — never the sweep — and leaves the key an
+    // observed mark stamped with this pass's reading.
     let later = gc.pass(&meta, &fleet, T0 + GRACE).await;
     later.answer("leg B(iii), grace elapsed");
     assert!(
-        !disks[1].holds(listed) && meta.value(&orphan_key(1, listed)).is_none(),
-        "leg B(iii): past grace the walk reclaims the fragment and consumes its mark"
+        !disks[1].holds(listed),
+        "leg B(iii): past grace the walk reclaims the fragment"
+    );
+    assert_eq!(
+        meta.value(&orphan_key(1, listed)),
+        Some(observed(T0 + GRACE)),
+        "leg B(iii): a reclaim under a legacy mark must leave the key an observed mark stamped \
+         with the pass's reading, not delete it on the writer's stamp"
     );
     assert!(
         !later.audit_of("reclaim", 1, listed).is_empty() && !later.swept(1, listed),
         "leg B(iii): the listed position is reclaimed by the walk, not swept. got: {}",
         later.log
     );
+
+    // D after that reading, the position still empty: the sweep deletes the observed mark.
+    let drained = gc.pass(&meta, &fleet, T0 + GRACE + D).await;
+    assert_eq!(
+        drained.answer("leg B(iii), drained"),
+        Reconciled::Changed,
+        "leg B(iii): the pass that sweeps the observed mark converged something"
+    );
+    assert!(
+        meta.value(&orphan_key(1, listed)).is_none() && drained.swept(1, listed),
+        "leg B(iii): D after the reclaim's reading the observed mark must be swept. got: {}",
+        drained.log
+    );
 }
 
 /// **B(iv) — a listing from an earlier pass never licenses a sweep (X96, `0016:2625`).** Pass 1
-/// runs with the mark aged `D − 1` and sees its position empty. A fragment then lands there, still
+/// runs with the mark — an observed one, which a sweep may act on — aged `D − 1` and sees its
+/// position empty. A fragment then lands there, still
 /// inside its writer's deadline. Pass 2 runs with the mark aged exactly `D`, and pass 3 just short
 /// of its grace: only a pass's own listing may show the position empty, and theirs do not, so the
 /// mark and the fragment survive both. A sweep that trusted pass 1's observation — or checked the
@@ -944,14 +1029,14 @@ async fn b4_a_listing_from_an_earlier_pass_never_licenses_a_sweep() {
     let fleet = fleet_of(&disks);
     let mark = frag(0xB7, 0);
     let key = orphan_key(1, mark);
-    meta.seed(key.clone(), legacy(T0));
+    meta.seed(key.clone(), observed(T0));
     let gc = Gc::elect().await;
 
     let first = gc.pass(&meta, &fleet, T0 + D - 1).await;
     first.answer("leg B(iv), pass 1");
     assert_eq!(
         meta.value(&key),
-        Some(legacy(T0)),
+        Some(observed(T0)),
         "leg B(iv): aged D − 1, the mark must survive pass 1"
     );
     // The fragment lands after pass 1's listing, inside its writer's deadline.
@@ -962,7 +1047,7 @@ async fn b4_a_listing_from_an_earlier_pass_never_licenses_a_sweep() {
         let pass = gc.pass(&meta, &fleet, now).await;
         pass.answer("leg B(iv)");
         assert!(
-            meta.value(&key) == Some(legacy(T0)) && disks[1].holds(mark),
+            meta.value(&key) == Some(observed(T0)) && disks[1].holds(mark),
             "leg B(iv), pass {pass_no}: the mark was deleted, or its fragment reclaimed, although \
              this pass's own listing shows the fragment — a listing an earlier pass took licensed \
              the delete"
@@ -1016,7 +1101,8 @@ async fn b5_a_fleet_naming_one_server_twice_never_unlists_a_listed_position() {
 
 /// **B(vi), incomplete.** While a committed record cannot be read, the reference set is incomplete:
 /// the pass answers `Blocked`, and the sweep — answering to the reclaim's own gate — deletes
-/// nothing, and says so. Once the record is repaired, the next pass sweeps the mark.
+/// nothing, and says so. Once the record is repaired, the next pass sweeps the mark (an observed
+/// one aged `D`).
 #[tokio::test]
 async fn b6_an_incomplete_reference_set_sweeps_nothing() {
     install_global_default();
@@ -1025,7 +1111,7 @@ async fn b6_an_incomplete_reference_set_sweeps_nothing() {
     let fleet = fleet_of(&disks);
     let now = T0 + D;
     let mark = frag(0xBB, 0);
-    meta.seed(orphan_key(1, mark), legacy(T0));
+    meta.seed(orphan_key(1, mark), observed(T0));
     let unreadable = metadata::inode_key(9);
     meta.seed(
         unreadable.clone(),
@@ -1041,7 +1127,7 @@ async fn b6_an_incomplete_reference_set_sweeps_nothing() {
     );
     assert_eq!(
         meta.value(&orphan_key(1, mark)),
-        Some(legacy(T0)),
+        Some(observed(T0)),
         "leg B(vi): the sweep deleted a mark while the reference set was incomplete"
     );
     assert_eq!(
@@ -1068,7 +1154,8 @@ async fn b6_an_incomplete_reference_set_sweeps_nothing() {
 
 /// **B(vi), referenced.** A mark at a position a committed chunk map places — its fragment lost,
 /// so nothing is listed there — is never swept, however old: the reference set protects the
-/// position, exactly as it protects a fragment from a reclaim.
+/// position, exactly as it protects a fragment from a reclaim. The mark is a legacy one, and the
+/// protection comes first: it is not re-stamped as observed either, but left byte-identical.
 #[tokio::test]
 async fn b6_a_referenced_position_is_never_swept() {
     install_global_default();
@@ -1101,12 +1188,15 @@ async fn b6_a_referenced_position_is_never_swept() {
     assert_control_swept("leg B(vi), referenced", &meta, &pass, 1, control);
 }
 
-/// **B(vii).** Each shape a mark written after its fragment takes is swept on its own stamp: aged
-/// exactly `D` — a legacy decimal, a `reclaiming` mark with and without its event — it is swept;
-/// stamped a millisecond later it is kept, byte-identical. A value that is none of the three
-/// shapes, however old any stamp read out of it would be, is never swept, is left byte-identical,
-/// and is named on the audit seam carrying its key (ADR-0045 decision 3). The structured,
-/// non-`reclaiming` shape is leg B(viii)'s.
+/// **B(vii).** Each shape whose stamp a sweep may act on is swept on its own stamp: aged exactly
+/// `D` — GC's observed mark, its `reclaiming` state, and a `reclaiming` mark that carries its event
+/// — it is swept; stamped a millisecond later it is kept, byte-identical. The two shapes whose
+/// stamp is their writer's — a legacy decimal, and a `reclaiming` mark with no event — are not
+/// judged on it at all (#1100): aged `D`, a millisecond short of it, or far past it, each is
+/// re-stamped as observed with this pass's reading, and neither swept nor counted as swept (leg F
+/// follows them from there). A value that is none of the shapes, however old any stamp read out of
+/// it would be, is never swept, is left byte-identical, and is named on the audit seam carrying its
+/// key (ADR-0045 decision 3). The structured, non-`reclaiming` shape is leg B(viii)'s.
 #[tokio::test]
 async fn b7_each_shape_is_swept_on_its_stamp_and_a_fourth_is_never_swept() {
     install_global_default();
@@ -1116,9 +1206,9 @@ async fn b7_each_shape_is_swept_on_its_stamp_and_a_fourth_is_never_swept() {
     let now = T0 + D;
     let shapes = |at: u64| {
         [
-            legacy(at),
+            observed(at),
+            reclaiming(at, Some("gc-observed")),
             reclaiming(at, Some("move-8007")),
-            reclaiming(at, None),
         ]
     };
     let old: Vec<(FragmentId, Bytes)> = shapes(T0)
@@ -1131,6 +1221,13 @@ async fn b7_each_shape_is_swept_on_its_stamp_and_a_fourth_is_never_swept() {
         .enumerate()
         .map(|(i, value)| (frag(0xD0 + i as ChunkId, 0), value))
         .collect();
+    // The writer-stamped shapes, at three ages: exactly D, D − 1 ms, and far past D.
+    let writer_stamped: Vec<(FragmentId, Bytes)> = [T0, T0 + 1, 0]
+        .into_iter()
+        .flat_map(|at| [legacy(at), reclaiming(at, None)])
+        .enumerate()
+        .map(|(i, value)| (frag(0x1C0 + i as ChunkId, 0), value))
+        .collect();
     let fourth: Vec<(FragmentId, Bytes)> = [
         b"not a mark".as_slice(),
         b"007",
@@ -1142,7 +1239,12 @@ async fn b7_each_shape_is_swept_on_its_stamp_and_a_fourth_is_never_swept() {
     .enumerate()
     .map(|(i, value)| (frag(0xE0 + i as ChunkId, 0), Bytes::copy_from_slice(value)))
     .collect();
-    for (f, value) in old.iter().chain(&young).chain(&fourth) {
+    for (f, value) in old
+        .iter()
+        .chain(&young)
+        .chain(&writer_stamped)
+        .chain(&fourth)
+    {
         meta.seed(orphan_key(1, *f), value.clone());
     }
     let gc = Gc::elect().await;
@@ -1152,8 +1254,8 @@ async fn b7_each_shape_is_swept_on_its_stamp_and_a_fourth_is_never_swept() {
     for (f, value) in &old {
         assert!(
             meta.value(&orphan_key(1, *f)).is_none() && pass.swept(1, *f),
-            "leg B(vii): {:?}, aged exactly D, is a shape written after its fragment and must be \
-             swept on its stamp. got: {}",
+            "leg B(vii): {:?}, aged exactly D, is a shape whose stamp a sweep may act on and must \
+             be swept on it. got: {}",
             String::from_utf8_lossy(value),
             pass.log
         );
@@ -1170,6 +1272,22 @@ async fn b7_each_shape_is_swept_on_its_stamp_and_a_fourth_is_never_swept() {
             pass.mark_skips(1, *f),
             ["within-late-write-deadline"],
             "leg B(vii): {:?} must be kept on its own stamp. got: {}",
+            String::from_utf8_lossy(value),
+            pass.log
+        );
+    }
+    for (f, value) in &writer_stamped {
+        assert_eq!(
+            meta.value(&orphan_key(1, *f)),
+            Some(observed(now)),
+            "leg B(vii): {:?} carries its writer's stamp, which licenses no delete at any age; it \
+             must be re-stamped as observed with this pass's reading",
+            String::from_utf8_lossy(value)
+        );
+        assert!(
+            pass.observed(1, *f, now) && !pass.swept(1, *f) && pass.mark_skips(1, *f).is_empty(),
+            "leg B(vii): the re-stamp of {:?} must be audited once as `observe-mark`, and as \
+             nothing else. got: {}",
             String::from_utf8_lossy(value),
             pass.log
         );
@@ -1197,9 +1315,10 @@ async fn b7_each_shape_is_swept_on_its_stamp_and_a_fourth_is_never_swept() {
         );
     }
     assert_eq!(
-        pass.counted(),
-        old.len(),
-        "leg B(vii): exactly the swept marks are counted"
+        (pass.counted(), pass.observations()),
+        (old.len(), writer_stamped.len()),
+        "leg B(vii): exactly the swept marks are counted as swept, and exactly the re-stamped \
+         ones as observed"
     );
 }
 
@@ -1209,7 +1328,7 @@ async fn b7_each_shape_is_swept_on_its_stamp_and_a_fourth_is_never_swept() {
 /// Unknown` with the bytes possibly landed. So such a mark is never swept on `D`, however old:
 /// with a move nonce or an owned-staging walk's `<upload-id>:<epoch>` for its event — neither a
 /// retirement token (B(ix) has those) — aged `D` and aged far past it, it is kept byte-identical
-/// and named `event-may-await-write`, while the legacy control beside it is swept. Negation: drop
+/// and named `event-may-await-write`, while the control beside it is swept. Negation: drop
 /// the event-class arm — the first assertion fails.
 #[tokio::test]
 async fn b8_a_structured_mark_that_may_await_its_write_is_never_swept_on_the_deadline() {
@@ -1269,7 +1388,7 @@ async fn b8_a_structured_mark_that_may_await_its_write_is_never_swept_on_the_dea
 /// **B(ix).** A retirement drain's mark — its event a `retire:bytes:` token — is kept while that
 /// obligation is present, however old, and named `draining-retirement`: the drain may still be
 /// marking from it, and GC's protection reads the same key. Once the obligation is gone the mark is
-/// swept on its stamp like a legacy one: a token is never reused, so nothing else would ever
+/// swept on its stamp, as the control is: a token is never reused, so nothing else would ever
 /// delete it (#1062, `0016:1406-1408`). Fragment-less marks aged `D` and far past it: a generation
 /// token's whose obligation is present (any bytes — presence is the whole answer), kept; a session
 /// token's and a generation token's whose obligations are absent, swept, audited and counted, as
@@ -1339,7 +1458,8 @@ async fn b9_a_retirement_mark_is_kept_while_its_obligation_is_present_and_swept_
 
 // ---- leg D: never a newer mark, and the accounting matches what landed ----
 
-/// **D(i).** A writer re-stamps the mark after the pass read it and before its delete lands. The
+/// **D(i).** A writer re-stamps the mark — an observed one aged `D`, which the pass would sweep —
+/// after the pass read it and before its delete lands. The
 /// refreshed mark survives with its new value, and its sweep is neither audited nor counted; the
 /// control beside it in the same batch is still swept, audited and counted — the lost precondition
 /// costs only its own mark. The next pass judges the new value, which is young, and keeps it.
@@ -1352,7 +1472,7 @@ async fn d1_a_mark_restamped_after_the_read_survives_unclaimed() {
     let now = T0 + D;
     let mark = frag(0xF1, 0);
     let key = orphan_key(1, mark);
-    meta.seed(key.clone(), legacy(T0));
+    meta.seed(key.clone(), observed(T0));
     let control = seed_control(&meta, 1, 0xF2, now);
     let refreshed = structured(now, "move-f1");
     meta.faults()
@@ -1411,7 +1531,7 @@ async fn d1_a_pass_whose_only_sweep_lost_to_a_restamp_is_not_satisfied() {
     let now = T0 + D;
     let mark = frag(0xF3, 0);
     let key = orphan_key(1, mark);
-    meta.seed(key.clone(), legacy(T0));
+    meta.seed(key.clone(), observed(T0));
     meta.faults()
         .racers
         .insert(key.clone(), Racer::Rewrite(legacy(now)));
@@ -1449,7 +1569,7 @@ fn landed_and_not(
         .partition(|&&f| meta.value(&orphan_key(dserver, f)).is_none())
 }
 
-/// **D(ii), across a batch boundary.** `W + 5` fragment-less marks aged `D`, and the store fails
+/// **D(ii), across a batch boundary.** `W + 5` fragment-less observed marks aged `D`, and the store fails
 /// the commit that deletes the one sorting last. The pass fails with the fault — after the commits
 /// before it landed. Every mark whose delete landed is audited exactly once and counted; none whose
 /// delete did not land is; no commit carries more than `W` deletes. The next pass, with the fault
@@ -1465,7 +1585,7 @@ async fn d2_a_fault_across_a_batch_boundary_claims_exactly_what_landed() {
         .map(|i| frag(0x10_0000 + i as ChunkId, 0))
         .collect();
     for &f in &marks {
-        meta.seed(orphan_key(1, f), legacy(T0));
+        meta.seed(orphan_key(1, f), observed(T0));
     }
     let last = keys_of(1, &marks).pop().unwrap();
     meta.faults().fail_deleting = Some(last.clone());
@@ -1496,7 +1616,7 @@ async fn d2_a_fault_across_a_batch_boundary_claims_exactly_what_landed() {
             !pass.swept(1, f),
             "leg D(ii): {f:?}'s delete never landed, and its sweep was audited"
         );
-        assert_eq!(meta.value(&orphan_key(1, f)), Some(legacy(T0)));
+        assert_eq!(meta.value(&orphan_key(1, f)), Some(observed(T0)));
     }
     assert_eq!(
         (pass.audits("sweep-mark"), pass.counted()),
@@ -1545,7 +1665,7 @@ async fn d2_a_fault_inside_the_retry_claims_exactly_what_landed() {
     let now = T0 + D;
     let marks = [frag(0xF4, 0), frag(0xF5, 0), frag(0xF6, 0)];
     for &f in &marks {
-        meta.seed(orphan_key(1, f), legacy(T0));
+        meta.seed(orphan_key(1, f), observed(T0));
     }
     let keys = keys_of(1, &marks);
     let (first, middle, last) = (&keys[0], &keys[1], &keys[2]);
@@ -1562,7 +1682,7 @@ async fn d2_a_fault_inside_the_retry_claims_exactly_what_landed() {
     );
     assert_eq!(
         (meta.value(first), meta.value(middle), meta.value(last)),
-        (None, Some(legacy(now)), Some(legacy(T0))),
+        (None, Some(legacy(now)), Some(observed(T0))),
         "leg D(ii), retry: the first delete lands, the second loses to its re-stamp, the third \
          fails"
     );
@@ -1596,7 +1716,7 @@ async fn d3_a_mark_rewritten_then_deleted_under_the_pass_is_claimed_neither_swep
     let now = T0 + D;
     let mark = frag(0xF7, 0);
     let key = orphan_key(1, mark);
-    meta.seed(key.clone(), legacy(T0));
+    meta.seed(key.clone(), observed(T0));
     meta.faults()
         .racers
         .insert(key.clone(), Racer::RewriteThenDelete(legacy(now)));
@@ -1662,14 +1782,14 @@ async fn d3_a_delete_that_loses_to_an_unchanged_mark_leaves_it_for_the_next_pass
     let now = T0 + D;
     let mark = frag(0xF8, 0);
     let key = orphan_key(1, mark);
-    meta.seed(key.clone(), legacy(T0));
+    meta.seed(key.clone(), observed(T0));
     meta.faults().racers.insert(key.clone(), Racer::Hold(2));
     let gc = Gc::elect().await;
 
     let pass = gc.pass(&meta, &fleet, now).await;
     assert_eq!(
         (pass.answer("leg D(iii), unchanged"), meta.value(&key), pass.counted()),
-        (Reconciled::Partial, Some(legacy(T0)), 0),
+        (Reconciled::Partial, Some(observed(T0)), 0),
         "leg D(iii): a delete that lost to a held key keeps the mark, claims nothing, and does not \
          certify. got: {}",
         pass.log
@@ -1710,7 +1830,7 @@ async fn d4_an_out_of_flight_unknown_commit_is_judged_by_a_fresh_read() {
         let now = T0 + D;
         let marks: Vec<FragmentId> = (0..3).map(|i| frag(0x20_0000 + i, 0)).collect();
         for &f in &marks {
-            meta.seed(orphan_key(1, f), legacy(T0));
+            meta.seed(orphan_key(1, f), observed(T0));
         }
         meta.faults().unknown_deleting = Some(UnknownCommit {
             key: orphan_key(1, marks[0]),
@@ -1782,7 +1902,7 @@ async fn d4_an_out_of_flight_unknown_commit_is_judged_by_a_fresh_read() {
             for &f in &marks {
                 assert_eq!(
                     meta.value(&orphan_key(1, f)),
-                    Some(legacy(T0)),
+                    Some(observed(T0)),
                     "leg {label}: a delete that did not land leaves the mark untouched"
                 );
                 assert!(
@@ -1826,7 +1946,7 @@ async fn d5_an_unknown_commit_that_may_still_land_is_named_and_ends_the_pass() {
     let now = T0 + D;
     let marks: Vec<FragmentId> = (0..2).map(|i| frag(0x30_0000 + i, 0)).collect();
     for &f in &marks {
-        meta.seed(orphan_key(1, f), legacy(T0));
+        meta.seed(orphan_key(1, f), observed(T0));
     }
     meta.faults().unknown_deleting = Some(UnknownCommit {
         key: orphan_key(1, marks[0]),
@@ -1865,6 +1985,8 @@ async fn d5_an_unknown_commit_that_may_still_land_is_named_and_ends_the_pass() {
 /// the next pass sweeps the siblings. (b) It **did** land, and the other writer re-created one of
 /// its marks: a rewritten sibling proves nothing about the landing, so each gone mark stays
 /// `sweep-unattributed`, the re-created mark is `mark-changed` and survives, and nothing is counted.
+/// The re-created mark is a legacy one, so the next pass does not sweep it either: it re-stamps it
+/// as observed.
 /// Negation: judge each key alone — (a) claims the other writer's delete as this pass's sweep.
 #[tokio::test]
 async fn d6_a_writer_landing_before_the_re_read_never_earns_the_pass_a_claim() {
@@ -1878,7 +2000,7 @@ async fn d6_a_writer_landing_before_the_re_read_never_earns_the_pass_a_claim() {
     {
         let meta = Meta::default();
         for &f in &marks {
-            meta.seed(orphan_key(1, f), legacy(T0));
+            meta.seed(orphan_key(1, f), observed(T0));
         }
         meta.faults().unknown_deleting = Some(UnknownCommit {
             key: orphan_key(1, marks[0]),
@@ -1935,7 +2057,7 @@ async fn d6_a_writer_landing_before_the_re_read_never_earns_the_pass_a_claim() {
     {
         let meta = Meta::default();
         for &f in &marks {
-            meta.seed(orphan_key(1, f), legacy(T0));
+            meta.seed(orphan_key(1, f), observed(T0));
         }
         let refreshed = legacy(T0 + 1);
         meta.faults().unknown_deleting = Some(UnknownCommit {
@@ -1976,8 +2098,14 @@ async fn d6_a_writer_landing_before_the_re_read_never_earns_the_pass_a_claim() {
         next.answer(label);
         assert_eq!(
             meta.value(&orphan_key(1, marks[1])),
-            Some(refreshed),
-            "leg {label}: the re-created mark is inside its late-write deadline and survives"
+            Some(observed(now)),
+            "leg {label}: the re-created mark is a legacy one ({refreshed:?}); the next pass must \
+             not sweep it but re-stamp it as observed"
+        );
+        assert!(
+            next.observed(1, marks[1], now),
+            "leg {label}: the re-stamp must be audited: {}",
+            next.log
         );
         assert!(
             !next.swept(1, marks[1]),
@@ -1995,7 +2123,8 @@ async fn d6_a_writer_landing_before_the_re_read_never_earns_the_pass_a_claim() {
 /// touches it — and the alias is named on the audit seam:
 ///
 /// 1. the position is listed and the alias is old (past `D` and past grace), the mark young;
-/// 2. the position is unlisted, the alias aged past `D`, the mark younger than `D`.
+/// 2. the position is unlisted, the alias aged past `D`, the mark — an observed one, judged on its
+///    stamp — younger than `D`.
 ///
 /// A sweep that took the alias for the mark of its position would delete the mark on the alias's
 /// stamp, or on a listing flag kept per raw key.
@@ -2021,7 +2150,7 @@ async fn e_a_differently_spelled_key_never_costs_a_mark() {
             disks[1].put(mark);
             (legacy(T0 + D), legacy(0))
         } else {
-            (legacy(T0 + 1), legacy(T0 - 1))
+            (observed(T0 + 1), legacy(T0 - 1))
         };
         meta.seed(key.clone(), mark_value.clone());
         meta.seed(alias.clone(), alias_value.clone());
@@ -2085,4 +2214,508 @@ async fn e_a_differently_spelled_key_never_costs_a_mark() {
         }
         assert_control_swept("leg E", &meta, &pass, 2, control);
     }
+}
+
+// ---- leg F: a legacy mark is never swept on its writer's stamp (#1100) ----
+
+/// Every commit in `events` that names any of `keys`, as a precondition, a put or a delete.
+fn commits_naming(events: &[Event], keys: &[Vec<u8>]) -> Vec<Commit> {
+    let keys: HashSet<&Vec<u8>> = keys.iter().collect();
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Commit(commit)
+                if commit
+                    .preconditions
+                    .iter()
+                    .chain(&commit.puts)
+                    .chain(&commit.deletes)
+                    .any(|key| keys.contains(key)) =>
+            {
+                Some(commit.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// **F(i).** Fragment-less legacy marks of every age — stamped at zero, far past `D`, a
+/// millisecond either side of `D`, and at this very instant — are each replaced by GC's observed
+/// mark, stamped with the pass's own reading: the stamp a legacy mark carries is the one its
+/// writer read before its commit applied, so no age counted from it licenses a delete. Nothing is
+/// deleted. Each replacement is conditioned on the bytes the pass read; `CW + 5` of them go in
+/// exactly two commits, `CW` and then 5 (the conditional batch, as the sweep's deletes keep it);
+/// each is audited once as `observe-mark` carrying the stamp, and counted; none is audited or
+/// counted as swept; and the pass answers `Changed`, with no sweep beside it to earn that. A second
+/// pass at the same instant finds observed marks inside their deadline and leaves them
+/// byte-identical. Negation: judge a legacy mark on its stamp — every mark aged `D` or more is
+/// deleted.
+#[tokio::test]
+async fn f1_a_legacy_mark_of_any_age_is_restamped_as_observed_and_not_swept() {
+    install_global_default();
+    assert_legacy_is_mark_orphaned().await;
+    let meta = Meta::default();
+    let disks = disks(3);
+    let fleet = fleet_of(&disks);
+    let now = T0 + D;
+    let stamps = [0, 1, T0 - 1, T0, T0 + 1, now - 1, now];
+    let marks: Vec<FragmentId> = (0..CW + 5)
+        .map(|i| frag(0x50_0000 + i as ChunkId, 0))
+        .collect();
+    for (i, &f) in marks.iter().enumerate() {
+        meta.seed(orphan_key(1, f), legacy(stamps[i % stamps.len()]));
+    }
+    let gc = Gc::elect().await;
+
+    let pass = gc.pass(&meta, &fleet, now).await;
+    assert_eq!(
+        pass.answer("leg F(i)"),
+        Reconciled::Changed,
+        "leg F(i): a pass that re-stamped a mark changed the ledger, and must say so"
+    );
+    for (i, &f) in marks.iter().enumerate() {
+        assert_eq!(
+            meta.value(&orphan_key(1, f)),
+            Some(observed(now)),
+            "leg F(i): a fragment-less legacy mark stamped {} must be replaced by an observed mark \
+             stamped with the pass's reading ({now}) — not swept on its writer's stamp, and not \
+             left as it was",
+            stamps[i % stamps.len()]
+        );
+        assert!(
+            pass.observed(1, f, now),
+            "leg F(i): the re-stamp of {f:?} must be audited exactly once as `observe-mark`, \
+             carrying the stamp. got: {:?}",
+            pass.audit_of("observe-mark", 1, f)
+        );
+        assert!(
+            !pass.swept(1, f) && pass.mark_skips(1, f).is_empty(),
+            "leg F(i): {f:?} was audited as swept or as skipped"
+        );
+    }
+    assert_eq!(
+        (
+            pass.audits("observe-mark"),
+            pass.observations(),
+            pass.audits("sweep-mark"),
+            pass.counted()
+        ),
+        (marks.len(), marks.len(), 0, 0),
+        "leg F(i): every mark is audited and counted as observed, and none as swept"
+    );
+    let keys = keys_of(1, &marks);
+    let commits = commits_naming(&meta.take_events(), &keys);
+    // CW + 5 marks, at most CW to a commit, in position order: one commit of CW and one of 5.
+    assert_eq!(
+        commits
+            .iter()
+            .map(|commit| commit.puts.len())
+            .collect::<Vec<_>>(),
+        [CW, 5],
+        "leg F(i): the re-stamps must go at most {CW} to a commit — two operations a mark, the \
+         transaction's operation budget"
+    );
+    for commit in &commits {
+        assert!(
+            commit.outcome == Some(CommitOutcome::Committed)
+                && commit.deletes.is_empty()
+                && commit
+                    .puts
+                    .iter()
+                    .all(|key| commit.conditionally_replaces(key)),
+            "leg F(i): each re-stamp must be a put conditioned on the mark it replaces, and \
+             nothing may be deleted — a blind put overwrites a mark a writer re-stamped since: \
+             {commit:?}"
+        );
+    }
+
+    let again = gc.pass(&meta, &fleet, now).await;
+    again.answer("leg F(i), again");
+    for &f in &marks {
+        assert_eq!(
+            meta.value(&orphan_key(1, f)),
+            Some(observed(now)),
+            "leg F(i): an observed mark inside its deadline must be left byte-identical"
+        );
+    }
+    assert_eq!(
+        (again.audits("observe-mark"), again.audits("sweep-mark")),
+        (0, 0),
+        "leg F(i): an observed mark is not re-stamped again, and not swept inside its deadline. \
+         got: {}",
+        again.log
+    );
+}
+
+/// **F(i), a writer's clock ahead.** A legacy mark stamped later than the pass's own reading — a
+/// gateway clock running ahead of the custodian's, inside the allowed skew — keeps its stamp when
+/// it is re-stamped as observed: the observed mark carries the later of the two. A fragment that
+/// lands under it then has a grace no shorter than the mark it replaced gave it. Negation: stamp
+/// the observed mark with the pass's reading alone — the stamp moves backwards.
+#[tokio::test]
+async fn f1_an_observation_never_moves_a_stamp_backwards() {
+    install_global_default();
+    let meta = Meta::default();
+    let disks = disks(3);
+    let fleet = fleet_of(&disks);
+    let now = T0 + D;
+    let ahead = frag(0x51_0000, 0);
+    let behind = frag(0x51_0001, 0);
+    meta.seed(orphan_key(1, ahead), legacy(now + 500));
+    meta.seed(orphan_key(1, behind), legacy(now - 500));
+    let gc = Gc::elect().await;
+
+    let pass = gc.pass(&meta, &fleet, now).await;
+    pass.answer("leg F(i), clock ahead");
+    assert_eq!(
+        meta.value(&orphan_key(1, ahead)),
+        Some(observed(now + 500)),
+        "a legacy mark stamped after the pass's reading must keep its stamp when observed — the \
+         pass's earlier reading would shorten the grace of a fragment that lands under it"
+    );
+    assert!(
+        pass.observed(1, ahead, now + 500),
+        "the audit event must carry the stamp the observed mark was given. got: {:?}",
+        pass.audit_of("observe-mark", 1, ahead)
+    );
+    assert_eq!(
+        meta.value(&orphan_key(1, behind)),
+        Some(observed(now)),
+        "a legacy mark stamped before the pass's reading takes the reading"
+    );
+}
+
+/// **F(ii).** The late-write deadline of a re-stamped mark runs from the observed stamp, never
+/// from the writer's. A legacy mark stamped at zero — far older than `D` and than the grace — is
+/// re-stamped at `T0`. A pass at `T0 + D − 1` keeps the observed mark byte-identical, on its
+/// deadline, while a control aged exactly `D` beside it is swept; the pass at `T0 + D` sweeps it,
+/// by a delete conditioned on its value, audited and counted; and the pass after that finds the
+/// ledger empty. Negation: age the observed mark from the stamp it replaced — it is swept a pass
+/// early.
+#[tokio::test]
+async fn f2_an_observed_mark_is_swept_exactly_d_after_its_stamp_and_not_a_millisecond_earlier() {
+    install_global_default();
+    let meta = Meta::default();
+    let disks = disks(3);
+    let fleet = fleet_of(&disks);
+    let mark = frag(0xF9, 0);
+    let key = orphan_key(1, mark);
+    meta.seed(key.clone(), legacy(0));
+    let gc = Gc::elect().await;
+
+    let first = gc.pass(&meta, &fleet, T0).await;
+    first.answer("leg F(ii), first sight");
+    assert!(
+        meta.value(&key) == Some(observed(T0)) && first.observed(1, mark, T0),
+        "leg F(ii): on first sight the legacy mark is re-stamped as observed at the pass's \
+         reading. got: {}",
+        first.log
+    );
+
+    let early = T0 + D - 1;
+    let control = seed_control(&meta, 2, 0xFA, early);
+    let pass = gc.pass(&meta, &fleet, early).await;
+    pass.answer("leg F(ii), D − 1");
+    assert_eq!(
+        meta.value(&key),
+        Some(observed(T0)),
+        "leg F(ii): D − 1 ms after the observed stamp the mark was swept or rewritten — a write \
+         authorized before the unreference applied may still land under it"
+    );
+    assert!(
+        !pass.swept(1, mark),
+        "leg F(ii): its sweep was claimed a millisecond early"
+    );
+    assert_eq!(
+        pass.mark_skips(1, mark),
+        ["within-late-write-deadline"],
+        "leg F(ii): the observed mark must be kept on its own deadline. got: {}",
+        pass.log
+    );
+    assert_control_swept("leg F(ii)", &meta, &pass, 2, control);
+    meta.take_events();
+
+    let due = gc.pass(&meta, &fleet, T0 + D).await;
+    assert_eq!(
+        due.answer("leg F(ii), D"),
+        Reconciled::Changed,
+        "leg F(ii): the pass that sweeps the observed mark converged something"
+    );
+    assert!(
+        meta.value(&key).is_none(),
+        "leg F(ii): exactly D after the observed stamp, its position still empty, the mark must \
+         be swept"
+    );
+    assert_eq!(
+        (due.audit_of("sweep-mark", 1, mark).len(), due.counted()),
+        (1, 1),
+        "leg F(ii): the sweep must be audited and counted once. got: {}",
+        due.log
+    );
+    let deleting = commits_naming(&meta.take_events(), std::slice::from_ref(&key));
+    assert!(
+        deleting.len() == 1
+            && deleting[0].conditionally_deletes(&key)
+            && deleting[0].outcome == Some(CommitOutcome::Committed),
+        "leg F(ii): the observed mark must be deleted by exactly one commit, conditioned on its \
+         value: {deleting:?}"
+    );
+
+    let after = gc.pass(&meta, &fleet, T0 + D).await;
+    assert_eq!(
+        (after.answer("leg F(ii), after"), after.audits("sweep-mark")),
+        (Reconciled::Satisfied, 0),
+        "leg F(ii): with the mark gone the next pass has nothing to do. got: {}",
+        after.log
+    );
+}
+
+/// **F(iii).** A fragment that lands under a re-stamped mark is what the observed mark is there
+/// for: a write authorized before the unreference applied — a fragment rebuilt in place — lands
+/// after a pass has seen the position empty. A legacy mark stamped at zero is re-stamped at `T0`;
+/// the fragment lands; the passes at `T0 + D` and a millisecond short of `T0 + GRACE` keep both —
+/// the position is listed, so it is the walk's, and the walk counts the grace from the observed
+/// stamp — while a control is swept beside them. At `T0 + GRACE` the walk reclaims the fragment
+/// and, the mark being GC's own, deletes the key with it; the next pass certifies an empty ledger.
+/// Negation: sweep the legacy mark on first sight — the fragment that lands is unreferenced and
+/// unmarked, and no pass ever reclaims it.
+#[tokio::test]
+async fn f3_a_fragment_landing_under_an_observed_mark_is_reclaimed_on_the_observed_stamp() {
+    install_global_default();
+    let meta = Meta::default();
+    let disks = disks(3);
+    let fleet = fleet_of(&disks);
+    let mark = frag(0xFB, 0);
+    let key = orphan_key(1, mark);
+    meta.seed(key.clone(), legacy(0));
+    let gc = Gc::elect().await;
+
+    let first = gc.pass(&meta, &fleet, T0).await;
+    first.answer("leg F(iii), first sight");
+    assert_eq!(
+        meta.value(&key),
+        Some(observed(T0)),
+        "leg F(iii): on first sight the legacy mark is re-stamped, not swept"
+    );
+    // The late write lands after that pass's listing.
+    disks[1].put(mark);
+
+    for (pass_no, now) in [(2, T0 + D), (3, T0 + GRACE - 1)] {
+        let control = seed_control(&meta, 2, 0x1FC + pass_no, now);
+        let pass = gc.pass(&meta, &fleet, now).await;
+        pass.answer("leg F(iii), inside grace");
+        assert!(
+            meta.value(&key) == Some(observed(T0)) && disks[1].holds(mark),
+            "leg F(iii), at {now}: inside the grace counted from the observed stamp the mark was \
+             deleted or its fragment reclaimed"
+        );
+        assert!(
+            !pass.swept(1, mark) && pass.mark_skips(1, mark).is_empty(),
+            "leg F(iii), at {now}: the sweep judged a listed position. got: {}",
+            pass.log
+        );
+        assert_eq!(
+            pass.audit_of("skip", 1, mark).len(),
+            1,
+            "leg F(iii), at {now}: the walk must have judged the fragment (within grace). got: {}",
+            pass.log
+        );
+        assert_control_swept("leg F(iii)", &meta, &pass, 2, control);
+    }
+
+    let due = gc.pass(&meta, &fleet, T0 + GRACE).await;
+    due.answer("leg F(iii), grace elapsed");
+    assert!(
+        !disks[1].holds(mark) && meta.value(&key).is_none(),
+        "leg F(iii): once the grace counted from the observed stamp is over, the walk reclaims the \
+         fragment and deletes the observed mark with it"
+    );
+    assert!(
+        !due.audit_of("reclaim", 1, mark).is_empty() && !due.swept(1, mark),
+        "leg F(iii): the fragment is reclaimed by the walk, not swept. got: {}",
+        due.log
+    );
+    let after = gc.pass(&meta, &fleet, T0 + GRACE).await;
+    assert_eq!(
+        after.answer("leg F(iii), after"),
+        Reconciled::Satisfied,
+        "leg F(iii): nothing is left on disk or in the ledger"
+    );
+}
+
+/// **F(iv).** A writer re-stamps the legacy mark — an unreference stamping it afresh, or a mover
+/// pre-marking the position — after the pass read it and before the re-stamp commits. The
+/// observation is conditioned on the bytes the pass read, so it loses: the writer's mark survives
+/// byte-identical, is named `mark-changed`, and is neither audited nor counted as observed. A
+/// sibling in the same batch is still re-stamped — the lost precondition costs only its own mark —
+/// and with no sibling the pass, having observed nothing and not read the new value, answers
+/// `Partial`. Negation: put the observed mark blind — the writer's newer mark is overwritten.
+#[tokio::test]
+async fn f4_an_observation_loses_to_a_writer_that_restamps_the_mark() {
+    install_global_default();
+    let gc = Gc::elect().await;
+    let now = T0 + D;
+    for restamp in [legacy(now), structured(now, "move-fd")] {
+        for alone in [true, false] {
+            let meta = Meta::default();
+            let disks = disks(3);
+            let fleet = fleet_of(&disks);
+            let mark = frag(0xFD, 0);
+            let key = orphan_key(1, mark);
+            meta.seed(key.clone(), legacy(T0));
+            let sibling = frag(0xFE, 0);
+            if !alone {
+                meta.seed(orphan_key(1, sibling), legacy(T0));
+            }
+            meta.faults()
+                .racers
+                .insert(key.clone(), Racer::Rewrite(restamp.clone()));
+            let case = format!(
+                "{:?}, {}",
+                String::from_utf8_lossy(&restamp),
+                if alone { "alone" } else { "with a sibling" }
+            );
+
+            let pass = gc.pass(&meta, &fleet, now).await;
+            let answer = pass.answer("leg F(iv)");
+            assert!(
+                meta.faults().racers.is_empty(),
+                "fixture ({case}): the re-stamp must land between the pass's read and its commit — \
+                 the pass never tried to replace the mark"
+            );
+            assert_eq!(
+                meta.value(&key),
+                Some(restamp.clone()),
+                "leg F(iv) ({case}): the mark was re-stamped after the pass read it; the \
+                 observation must lose, and the writer's mark survive"
+            );
+            assert!(
+                pass.audit_of("observe-mark", 1, mark).is_empty() && !pass.swept(1, mark),
+                "leg F(iv) ({case}): the writer's mark survived but the pass claimed it. got: {}",
+                pass.log
+            );
+            assert_eq!(
+                pass.mark_skips(1, mark),
+                ["mark-changed"],
+                "leg F(iv) ({case}): the mark must be named as changed under the pass. got: {}",
+                pass.log
+            );
+            let landed: Vec<Commit> =
+                commits_naming(&meta.take_events(), std::slice::from_ref(&key))
+                    .into_iter()
+                    .filter(|commit| commit.outcome != Some(CommitOutcome::Conflict))
+                    .collect();
+            assert!(
+                landed.is_empty(),
+                "leg F(iv) ({case}): no commit naming the re-stamped mark may land: {landed:?}"
+            );
+            if alone {
+                assert_eq!(
+                    (answer, pass.observations()),
+                    (Reconciled::Partial, 0),
+                    "leg F(iv) ({case}): a pass whose only observation lost claims nothing and \
+                     does not certify. got: {}",
+                    pass.log
+                );
+            } else {
+                assert!(
+                    meta.value(&orphan_key(1, sibling)) == Some(observed(now))
+                        && pass.observed(1, sibling, now),
+                    "leg F(iv) ({case}): the sibling in the same batch must still be re-stamped \
+                     and audited. got: {}",
+                    pass.log
+                );
+                assert_eq!(
+                    (answer, pass.observations()),
+                    (Reconciled::Changed, 1),
+                    "leg F(iv) ({case}): only the sibling's re-stamp is counted"
+                );
+            }
+        }
+    }
+}
+
+/// **F(v).** A `reclaiming` mark with no event is the `reclaiming` state of a legacy mark: a pass
+/// recorded its decision to reclaim the fragment, deleted the fragment, and died before it settled
+/// the key. Its stamp is still the writer's, so the sweep that finds it over an empty position
+/// does not delete it, whatever its age: it re-stamps it as observed, exactly as a legacy mark,
+/// while a control beside it is swept. The observed mark is then kept a millisecond short of `D`
+/// after that stamp and swept at `D`. Negation: sweep it on its stamp — a fragment rebuilt in place
+/// after the reclaim deleted the damaged one lands unreferenced and unmarked.
+#[tokio::test]
+async fn f5_a_reclaiming_mark_with_no_event_and_no_fragment_is_restamped_not_swept() {
+    install_global_default();
+    let meta = Meta::default();
+    let disks = disks(3);
+    let fleet = fleet_of(&disks);
+    // Aged far past D, exactly D, and D − 1 ms at the first pass.
+    let stale: Vec<(FragmentId, Bytes)> = [0, T0 - D, T0 - D + 1]
+        .into_iter()
+        .enumerate()
+        .map(|(i, at)| (frag(0x1F0 + i as ChunkId, 0), reclaiming(at, None)))
+        .collect();
+    for (f, value) in &stale {
+        meta.seed(orphan_key(1, *f), value.clone());
+    }
+    let control = seed_control(&meta, 2, 0x1F8, T0);
+    let gc = Gc::elect().await;
+
+    let first = gc.pass(&meta, &fleet, T0).await;
+    first.answer("leg F(v), first sight");
+    for (f, value) in &stale {
+        assert_eq!(
+            meta.value(&orphan_key(1, *f)),
+            Some(observed(T0)),
+            "leg F(v): {:?} over an empty position must be re-stamped as observed with the pass's \
+             reading, not swept on its writer's stamp",
+            String::from_utf8_lossy(value)
+        );
+        assert!(
+            first.observed(1, *f, T0) && !first.swept(1, *f),
+            "leg F(v): the re-stamp of {:?} must be audited once as `observe-mark` and never as a \
+             sweep. got: {}",
+            String::from_utf8_lossy(value),
+            first.log
+        );
+    }
+    assert_control_swept("leg F(v)", &meta, &first, 2, control);
+    assert_eq!(
+        (first.counted(), first.observations()),
+        (1, stale.len()),
+        "leg F(v): only the control is counted as swept, and each re-stamp as observed"
+    );
+
+    let early = T0 + D - 1;
+    let control = seed_control(&meta, 2, 0x1F9, early);
+    let pass = gc.pass(&meta, &fleet, early).await;
+    pass.answer("leg F(v), D − 1");
+    for (f, _) in &stale {
+        assert_eq!(
+            meta.value(&orphan_key(1, *f)),
+            Some(observed(T0)),
+            "leg F(v): D − 1 ms after the observed stamp the mark was swept or rewritten"
+        );
+        assert_eq!(
+            pass.mark_skips(1, *f),
+            ["within-late-write-deadline"],
+            "leg F(v): the observed mark must be kept on its own deadline. got: {}",
+            pass.log
+        );
+    }
+    assert_control_swept("leg F(v)", &meta, &pass, 2, control);
+
+    let due = gc.pass(&meta, &fleet, T0 + D).await;
+    assert_eq!(due.answer("leg F(v), D"), Reconciled::Changed);
+    for (f, _) in &stale {
+        assert!(
+            meta.value(&orphan_key(1, *f)).is_none() && due.swept(1, *f),
+            "leg F(v): exactly D after the observed stamp the mark must be swept. got: {}",
+            due.log
+        );
+    }
+    assert_eq!(
+        due.counted(),
+        stale.len(),
+        "leg F(v): exactly the swept marks are counted"
+    );
 }

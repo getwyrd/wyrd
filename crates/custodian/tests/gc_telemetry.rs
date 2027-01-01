@@ -242,6 +242,7 @@ async fn emits_gc_actions_on_the_durability_seam() {
         fleet: &fleet,
         grace_window_millis: 10,
         expired_pending: ExpiredPendingPolicy::Reclaim,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
 

@@ -21,11 +21,24 @@
 //! assertion. Every leg seeds a control the pass does reclaim (restore's guard: one it does
 //! mark), so no leg passes on a pass that did nothing.
 //!
+//! **What a reclaim leaves at the key** (#1100). A legacy mark's stamp is the one its writer read
+//! before its commit applied, so GC no longer deletes a key on it. A reclaim under a mark with no
+//! event — a legacy mark, or the `reclaiming` mark GC made of one — deletes the fragment and then
+//! replaces the `reclaiming` mark with GC's own **observed** mark,
+//! `{"orphaned_at_millis":<the pass's clock>,"event":"gc-observed"}`, in a commit that requires
+//! the `reclaiming` bytes. A later pass deletes that mark once the late-write deadline [`D`] has
+//! passed since its stamp and the position is still empty. A reclaim under a mark that carries an
+//! event deletes the key blind, as before. So wherever a leg below reclaims under a legacy mark,
+//! "reclaimed" reads: the fragment is gone and the key holds the observed mark stamped at the
+//! pass's clock. Leg E pins the two fates side by side.
+//!
 //! The legs, and what `main` does to each:
 //!
 //! * **A** — three shapes decode, a fourth fails closed. A legacy, a structured and a
-//!   `reclaiming` mark (with and without its event) are each honoured; a value that is none of
-//!   them is left byte-identical, its fragment kept, and it is named on the audit seam. The
+//!   `reclaiming` mark (with and without its event) are each honoured — the fragment reclaimed,
+//!   the key deleted where the mark carried an event and given an observed mark where it did not;
+//!   a value that is none of them is left byte-identical, its fragment kept, and it is named on
+//!   the audit seam. The
 //!   guard, green on `main`: restore counts every marked fragment `already_marked`, whatever its
 //!   value, and leaves each value byte-identical. `main`: a structured mark past grace licenses
 //!   nothing.
@@ -34,20 +47,30 @@
 //!   its own intent, and a pass whose only candidate lost is not `Satisfied`. (iii) An adoption
 //!   CAS on the mark's original bytes, committed as GC deletes the fragment, gets `Conflict`.
 //!   (iv) A `reclaiming` mark stamped recently is finished with no grace test — the fragment
-//!   once, then the key. (v) A store fault after deletes leaves no consumed key behind, and the
-//!   error still propagates. `main`: (i)/(iii) delete first, (ii) reclaims on a changed mark,
-//!   (iv) does not decode, (v) drops the queued deletes.
+//!   once, then the key. (v) A store fault after deletes leaves no consumed key `reclaiming`
+//!   behind — each holds its observed mark — and the error still propagates. `main`: (i)/(iii)
+//!   delete first, (ii) reclaims on a changed mark, (iv) does not decode, (v) drops the queued
+//!   key writes.
 //! * **C** — intents are batched: [`W`] + 1 reclaimable marks are recorded in exactly
-//!   ⌈([`W`] + 1) / [`IW`]⌉ commits, none carrying more than [`IW`]. `main`: no commit records
-//!   anything.
+//!   ⌈([`W`] + 1) / [`IW`]⌉ commits, none carrying more than [`IW`], and their observed marks
+//!   are written in exactly ⌈([`W`] + 1) / [`OW`]⌉, none carrying more than [`OW`]. `main`: no
+//!   commit records anything.
 //! * **D** — a draining retirement protects by keyed lookup: a structured mark past grace whose
 //!   event is a retirement token keeps its fragment while `retire:bytes:<event>` exists, and the
 //!   next pass after it is deleted reclaims it; no pass reads `retire:` by range. `main`: the
 //!   second half.
+//! * **E** — what a reclaim leaves at the key (#1100). Under a legacy mark the key holds the
+//!   observed mark, written after the fragment's delete by a commit that requires the
+//!   `reclaiming` bytes; it is kept until [`D`] after its stamp and swept by the first pass at
+//!   or after that. Under a mark with an event the key is deleted blind, after the fragment.
+//! * **F** — an observed mark is never written over another writer's key (#1100). When one key's
+//!   `reclaiming` mark is deleted, or replaced, between its fragment's delete and the commit that
+//!   writes the pass's observed marks, that commit conflicts; each mark is then committed alone,
+//!   the untouched keys get theirs, and the changed key is left exactly as its writer left it.
 //!
-//! [`W`] and [`IW`] are the production batches (`gc::CLEANUP_BATCH`, `gc::INTENT_BATCH`), written
-//! as numbers as `gc_ledger_walk.rs` writes its own, so a change to either fails here instead of
-//! moving the bound.
+//! [`W`], [`IW`] and [`OW`] are the production batches (`gc::CLEANUP_BATCH`, `gc::INTENT_BATCH`,
+//! `gc::CONDITIONAL_BATCH`), written as numbers as `gc_ledger_walk.rs` writes its own, so a change
+//! to any fails here instead of moving the bound.
 
 #![forbid(unsafe_code)]
 
@@ -84,6 +107,10 @@ const W: usize = 1_000;
 /// networked backends, so the bound is the transaction's operation budget, not its byte budget (PR
 /// #821 review). Pinned by literal.
 const IW: usize = 125;
+/// **OW**, the production conditional batch (`gc::CONDITIONAL_BATCH`, half of
+/// `multipart::MAX_BATCH_OPS`): the most observed marks one commit writes — each a precondition on
+/// the mark it replaces plus a put, two sequential operations (#1100). Pinned by literal.
+const OW: usize = 250;
 
 /// The double's cap on one `scan` answer and one `scan_page` page, as `gc_ledger_walk.rs` lowers
 /// it. Every ledger here fits one page.
@@ -95,6 +122,10 @@ const GRACE: u64 = 1_000;
 /// An instant far from zero, so a stamp at it is inside the grace window and a stamp at zero is
 /// long past it.
 const NOW: u64 = 1_000_000;
+
+/// **D**, the late-write deadline (`gc::LATE_WRITE_DEADLINE_MILLIS`): how long after an observed
+/// mark's stamp a pass keeps it over an empty position before it sweeps it. Pinned by literal.
+const D: u64 = 41_000;
 
 const ORPHAN_PREFIX: &[u8] = b"orphan:";
 const RETIRE_PREFIX: &[u8] = b"retire:";
@@ -116,13 +147,18 @@ struct Commit {
     preconditions: Vec<Vec<u8>>,
     puts: Vec<Vec<u8>>,
     deletes: Vec<Vec<u8>>,
+    /// Each precondition with the value it requires (`None`: absent), in the batch's order.
+    required: Vec<(Vec<u8>, Option<Bytes>)>,
+    /// Each put with the value it writes, in the batch's order.
+    written: Vec<(Vec<u8>, Bytes)>,
     /// `None` when the double failed it with an error.
     outcome: Option<CommitOutcome>,
 }
 
 impl Commit {
     /// Whether it carries a precondition or a put on an `orphan:` key — what recording a reclaim
-    /// intent takes, and what no other commit of a GC pass does.
+    /// intent takes, and replacing a `reclaiming` mark with an observed one
+    /// ([`Self::writes_observed_marks`]), and what no other commit of a GC pass does.
     fn records_on_the_ledger(&self) -> bool {
         self.preconditions
             .iter()
@@ -136,6 +172,17 @@ impl Commit {
             .iter()
             .filter(|key| key.starts_with(ORPHAN_PREFIX))
             .count()
+    }
+
+    /// Whether every mark it moves becomes GC's observed mark: the commit a reclaim under a
+    /// legacy mark ends with (#1100), not the one that records an intent.
+    fn writes_observed_marks(&self) -> bool {
+        let mut marks = self
+            .written
+            .iter()
+            .filter(|(key, _)| key.starts_with(ORPHAN_PREFIX))
+            .peekable();
+        marks.peek().is_some() && marks.all(|(_, value)| is_observed(value))
     }
 
     fn applied(&self) -> bool {
@@ -309,6 +356,12 @@ impl MetadataStore for Meta {
                 .collect(),
             puts: batch.puts.iter().map(|(key, _)| key.clone()).collect(),
             deletes: batch.deletes.clone(),
+            required: batch
+                .preconditions
+                .iter()
+                .map(|pre| (pre.key.clone(), pre.expected.clone()))
+                .collect(),
+            written: batch.puts.clone(),
             outcome: None,
         };
         if self.faults().fail_recording && commit.records_on_the_ledger() {
@@ -503,6 +556,17 @@ fn reclaiming(at: u64, event: Option<&str>) -> Bytes {
     })
 }
 
+/// GC's observed mark (#1100), spelled as it is stored: the structured shape under the one event
+/// only GC writes (`wyrd_core::metadata::OBSERVED_EVENT`).
+fn observed(at: u64) -> Bytes {
+    structured(at, "gc-observed")
+}
+
+/// Whether a stored value is an observed mark, whatever its stamp.
+fn is_observed(value: &[u8]) -> bool {
+    value.ends_with(br#","event":"gc-observed"}"#)
+}
+
 /// The seeded legacy value is exactly what the production writer stores.
 async fn assert_legacy_is_mark_orphaned() {
     let written = Meta::new(&Log::default());
@@ -551,6 +615,7 @@ impl Gc {
             fleet,
             grace_window_millis: GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
+            observation_clock: None,
             profile: wyrd_core::multipart::Budget::shipped(),
         };
         reconcile_step(
@@ -571,6 +636,22 @@ impl Gc {
 fn key_deleted_at(events: &[Event], key: &[u8]) -> Option<usize> {
     events.iter().position(|event| match event {
         Event::Commit(commit) => commit.applied() && commit.deletes.iter().any(|k| k == key),
+        Event::FragmentDeleted(..) => false,
+    })
+}
+
+/// Where in `events` the first applied commit sits that puts `value` at `key` while requiring the
+/// key to hold `from` — the compare-and-swap that replaces one mark with another.
+fn key_swapped_at(events: &[Event], key: &[u8], from: &Bytes, value: &Bytes) -> Option<usize> {
+    events.iter().position(|event| match event {
+        Event::Commit(commit) => {
+            commit.applied()
+                && commit
+                    .required
+                    .iter()
+                    .any(|(k, expected)| k == key && expected.as_ref() == Some(from))
+                && commit.written.iter().any(|(k, v)| k == key && v == value)
+        }
         Event::FragmentDeleted(..) => false,
     })
 }
@@ -634,8 +715,10 @@ impl<'w> tracing_subscriber::fmt::MakeWriter<'w> for Capture {
 struct Shapes {
     /// Marks GC honours: a legacy and two structured marks past grace (one naming a retirement
     /// token whose obligation is gone, one a per-move nonce), and two `reclaiming` marks stamped
-    /// NOW, inside grace — with and without an event.
-    honoured: Vec<(FragmentId, Bytes)>,
+    /// NOW, inside grace — with and without an event. With each, what a pass at NOW leaves at its
+    /// key once the fragment is reclaimed (#1100): nothing where the mark carries an event, the
+    /// observed mark stamped NOW where it carries none.
+    honoured: Vec<(FragmentId, Bytes, Option<Bytes>)>,
     /// Values that are none of the three shapes, every one old enough that any stamp read out of
     /// it would be past grace: garbage, a second spelling of a decimal, a JSON mark with neither
     /// event nor `reclaiming`, a `reclaiming` written out as false, fields reordered.
@@ -646,11 +729,11 @@ struct Shapes {
 
 fn seed_shapes(meta: &Meta, disk: &Disk) -> Shapes {
     let honoured = vec![
-        (frag(0xA1, 0), legacy(0)),
-        (frag(0xA2, 0), structured(0, "g:1:1")),
-        (frag(0xA3, 0), structured(0, "move-5a17")),
-        (frag(0xA4, 0), reclaiming(NOW, Some("g:1:1"))),
-        (frag(0xA5, 0), reclaiming(NOW, None)),
+        (frag(0xA1, 0), legacy(0), Some(observed(NOW))),
+        (frag(0xA2, 0), structured(0, "g:1:1"), None),
+        (frag(0xA3, 0), structured(0, "move-5a17"), None),
+        (frag(0xA4, 0), reclaiming(NOW, Some("g:1:1")), None),
+        (frag(0xA5, 0), reclaiming(NOW, None), Some(observed(NOW))),
     ];
     let fourth: Vec<(FragmentId, Bytes)> = [
         b"not a mark".as_slice(),
@@ -663,7 +746,8 @@ fn seed_shapes(meta: &Meta, disk: &Disk) -> Shapes {
     .enumerate()
     .map(|(i, value)| (frag(0xB1 + i as ChunkId, 0), Bytes::copy_from_slice(value)))
     .collect();
-    for (f, value) in honoured.iter().chain(&fourth) {
+    let seeded = honoured.iter().map(|(f, value, _)| (f, value));
+    for (f, value) in seeded.chain(fourth.iter().map(|(f, value)| (f, value))) {
         disk.put(*f);
         meta.seed(orphan_key(disk.id, *f), value.clone());
     }
@@ -678,7 +762,9 @@ fn seed_shapes(meta: &Meta, disk: &Disk) -> Shapes {
 
 /// Every shape 0016 defines is honoured by one GC pass: the legacy and structured marks past grace
 /// are reclaimed, and the `reclaiming` marks — stamped NOW, so any grace test would keep them — are
-/// finished (B(iv)). Each value that is none of the shapes keeps its fragment and its exact bytes,
+/// finished (B(iv)). A mark that carries an event leaves no key; a legacy mark, and the `reclaiming`
+/// mark made of one, leave GC's observed mark stamped at the pass's clock (#1100, leg E). Each
+/// value that is none of the shapes keeps its fragment and its exact bytes,
 /// and is named on the GC audit seam carrying its key. Negation: decode only the bare decimal
 /// (`main`) — the structured mark past grace is kept.
 #[tokio::test]
@@ -705,13 +791,19 @@ async fn a_three_shapes_decode_and_a_fourth_fails_closed() {
         .await;
     assert!(outcome.is_ok(), "leg A: the pass failed: {outcome:?}");
 
-    for (f, value) in &shapes.honoured {
+    for (f, value, left) in &shapes.honoured {
         assert!(
-            !disks[0].holds(*f) && meta.value(&orphan_key(0, *f)).is_none(),
+            !disks[0].holds(*f),
             "leg A: {f:?}'s mark {:?} is one of 0016's three shapes and licenses its reclaim, but \
-             the pass left the fragment (on disk: {}) or the mark",
-            String::from_utf8_lossy(value),
-            disks[0].holds(*f)
+             the pass left the fragment",
+            String::from_utf8_lossy(value)
+        );
+        assert_eq!(
+            meta.value(&orphan_key(0, *f)),
+            *left,
+            "leg A: after the reclaim under {:?}, a mark with an event leaves no key and a mark \
+             with none leaves the observed mark stamped at the pass's clock",
+            String::from_utf8_lossy(value)
         );
     }
     for (f, value) in &shapes.fourth {
@@ -767,6 +859,7 @@ async fn a_restore_counts_every_shape_already_marked_and_rewrites_none() {
         fleet: &fleet,
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Defer,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
     let report: RestoreReport = reconcile_after_restore(&ctx, NOW)
@@ -777,7 +870,8 @@ async fn a_restore_counts_every_shape_already_marked_and_rewrites_none() {
         report.already_marked, marked,
         "leg A guard: every marked fragment, whatever its value, is already marked: {report:?}"
     );
-    for (f, value) in shapes.honoured.iter().chain(&shapes.fourth) {
+    let honoured = shapes.honoured.iter().map(|(f, value, _)| (f, value));
+    for (f, value) in honoured.chain(shapes.fourth.iter().map(|(f, value)| (f, value))) {
         assert_eq!(
             meta.value(&orphan_key(0, *f)).as_ref(),
             Some(value),
@@ -798,8 +892,9 @@ async fn a_restore_counts_every_shape_already_marked_and_rewrites_none() {
 
 /// **B(i).** The store fails the commit that records the reclaim intent. The fragment must still
 /// be on disk, its mark unchanged, and the fault must reach the caller; once the store takes the
-/// intent, the next pass reclaims it. Negation: delete the fragment before recording anything
-/// (`main`) — it is gone although nothing recorded its reclamation.
+/// intent, the next pass reclaims it, leaving the observed mark at the key (#1100). Negation:
+/// delete the fragment before recording anything (`main`) — it is gone although nothing recorded
+/// its reclamation.
 #[tokio::test]
 async fn b1_a_failed_intent_commit_destroys_nothing() {
     install_global_default();
@@ -838,13 +933,15 @@ async fn b1_a_failed_intent_commit_destroys_nothing() {
         Some(Reconciled::Changed),
         "leg B(i): the next pass reclaims"
     );
-    assert!(!disks[0].holds(x) && meta.value(&orphan_key(0, x)).is_none());
+    assert!(!disks[0].holds(x));
+    assert_eq!(meta.value(&orphan_key(0, x)), Some(observed(NOW)));
 }
 
 /// **B(ii).** A mark changes — a later unreference event re-stamps it — the instant after the
 /// pass's ledger page hands it out, so the pass holds its old bytes. Its intent must lose: its
 /// fragment survives and its new value is left as the writer wrote it, while the two other marks
-/// the pass judged in the same batch, one on each side of it, are still reclaimed. And a pass
+/// the pass judged in the same batch, one on each side of it, are still reclaimed (each key left
+/// holding the observed mark, #1100). And a pass
 /// whose ONLY candidate loses must not answer `Satisfied`: it read a value that is no longer
 /// there. Negation: reclaim on the value read (`main`), or let one lost precondition sink the
 /// whole batch.
@@ -881,7 +978,7 @@ async fn b2_a_mark_that_changes_after_the_read_loses_only_its_own_intent() {
     );
     for f in [before, after] {
         assert!(
-            !disks[0].holds(f) && meta.value(&orphan_key(0, f)).is_none(),
+            !disks[0].holds(f) && meta.value(&orphan_key(0, f)) == Some(observed(NOW)),
             "leg B(ii): {f:?} was judged in the same pass and nothing changed its mark, but a \
              lost precondition elsewhere cost it its reclaim"
         );
@@ -911,7 +1008,11 @@ async fn b2_a_mark_that_changes_after_the_read_loses_only_its_own_intent() {
     // Control: once the new stamp's grace has run, the next pass reclaims.
     let outcome = gc.pass(&meta, &fleet, NOW + GRACE).await;
     assert_eq!(outcome.ok(), Some(Reconciled::Changed));
-    assert!(!disks[0].holds(only) && meta.value(&orphan_key(0, only)).is_none());
+    assert!(!disks[0].holds(only));
+    assert_eq!(
+        meta.value(&orphan_key(0, only)),
+        Some(observed(NOW + GRACE))
+    );
 }
 
 /// **B(iii).** A mover pre-marked a position and wrote its fragment there, then paused past the
@@ -961,15 +1062,19 @@ async fn b3_an_adoption_on_the_marks_original_bytes_conflicts_as_gc_deletes() {
         meta.value(&adopter).is_none(),
         "leg B(iii): a record placing the deleted fragment was published"
     );
-    // Control: GC did reclaim the position, and consumed its mark.
-    assert!(!disks[1].holds(pos) && meta.value(&orphan_key(1, pos)).is_none());
+    // Control: GC did reclaim the position, and its mark — a legacy one — is now GC's observed
+    // mark (#1100), which no adoption preconditioned on the pre-mark's bytes can commit over.
+    assert!(!disks[1].holds(pos));
+    assert_eq!(meta.value(&orphan_key(1, pos)), Some(observed(NOW)));
 }
 
 /// **B(iv).** A `reclaiming` mark over a fragment still on disk — a pass that recorded its intent
 /// and died before its deletes — stamped NOW, well inside its grace window. The next pass finishes
-/// it with no grace test: the fragment is deleted exactly once, and only then the key, with and
-/// without the event the mark carries. Negation: decode only the bare decimal (`main`) — the mark
-/// reads as unreadable and the fragment is kept forever.
+/// it with no grace test: the fragment is deleted exactly once, and only then is the key settled,
+/// with and without the event the mark carries — deleted where it carries one, and where it
+/// carries none (GC made it of a legacy mark) replaced by the observed mark under the `reclaiming`
+/// bytes (#1100). Negation: decode only the bare decimal (`main`) — the mark reads as unreadable
+/// and the fragment is kept forever.
 #[tokio::test]
 async fn b4_a_reclaiming_mark_is_finished_with_no_grace_test() {
     install_global_default();
@@ -999,14 +1104,27 @@ async fn b4_a_reclaiming_mark_is_finished_with_no_grace_test() {
              reclamation was already decided, and a grace test would keep it until NOW + GRACE",
             String::from_utf8_lossy(value)
         );
-        let key = key_deleted_at(&events, &orphan_key(0, *f));
+        let key = if value == &reclaiming(NOW, None) {
+            key_swapped_at(&events, &orphan_key(0, *f), value, &observed(NOW))
+        } else {
+            key_deleted_at(&events, &orphan_key(0, *f))
+        };
         assert!(
             key.is_some_and(|key| key > deleted[0]),
-            "leg B(iv): the key of {f:?} must be deleted after its fragment, never before or \
+            "leg B(iv): the key of {f:?} must be settled after its fragment, never before or \
              never (fragment deleted at event {}, key at {key:?})",
             deleted[0]
         );
     }
+    assert_eq!(
+        (
+            meta.value(&orphan_key(0, marks[0].0)),
+            meta.value(&orphan_key(0, marks[1].0))
+        ),
+        (None, Some(observed(NOW))),
+        "leg B(iv): the mark with an event leaves no key; the one with none leaves the observed \
+         mark"
+    );
     assert_eq!(
         outcome.ok(),
         Some(Reconciled::Changed),
@@ -1015,11 +1133,14 @@ async fn b4_a_reclaiming_mark_is_finished_with_no_grace_test() {
 }
 
 /// **B(v).** A store fault ends a pass after it has already deleted fragments. The keys of the
-/// fragments it deleted must be gone afterwards — never left behind over bytes that are gone,
-/// where no `list_fragments()`-driven walk visits again — and the fault must still reach the
-/// caller. Two faults: the third delete of a recorded batch fails, and listing a later D server
-/// fails after an earlier one's `reclaiming` mark was finished. Once each fault clears, the next
-/// pass reclaims what is left. Negation: let the fault drop the queued deletes (`main`).
+/// fragments it deleted must be settled afterwards — never left `reclaiming` over bytes that are
+/// gone, where no `list_fragments()`-driven walk visits again — and the fault must still reach the
+/// caller. The marks here are legacy ones, so settled means each key holds the observed mark the
+/// pass had queued for it (#1100): the fault must not drop that queue any more than it may drop
+/// the queued deletes. Two faults: the third delete of a recorded batch fails, and listing a later
+/// D server fails after an earlier one's `reclaiming` mark was finished. Once each fault clears,
+/// the next pass reclaims what is left. Negation: let the fault drop the queued key writes
+/// (`main`, for its deletes).
 #[tokio::test]
 async fn b5_a_store_fault_after_deletes_still_commits_their_key_deletes() {
     install_global_default();
@@ -1048,12 +1169,19 @@ async fn b5_a_store_fault_after_deletes_still_commits_their_key_deletes() {
             !disks[0].holds(*f),
             "fixture: the pass must have deleted {f:?} before the fault"
         );
-        assert!(
-            meta.value(&orphan_key(0, *f)).is_none(),
-            "leg B(v): {f:?} was deleted, and the fault that ended the pass took its key delete \
-             with it — a mark left over bytes that are gone"
+        assert_eq!(
+            meta.value(&orphan_key(0, *f)),
+            Some(observed(NOW)),
+            "leg B(v): {f:?} was deleted, and the fault that ended the pass took its queued \
+             observed mark with it — a `reclaiming` mark left over bytes that are gone"
         );
     }
+    assert_eq!(
+        meta.value(&orphan_key(0, batch[2])),
+        Some(reclaiming(0, None)),
+        "leg B(v): the fragment whose delete failed keeps the `reclaiming` mark its intent \
+         recorded — nothing was queued for a fragment that was not deleted"
+    );
     assert!(
         disks[0].holds(batch[2]),
         "fixture: the failed delete deleted nothing"
@@ -1061,7 +1189,8 @@ async fn b5_a_store_fault_after_deletes_still_commits_their_key_deletes() {
     disks[0].faults().fail_delete = None;
     let outcome = gc.pass(&meta, &fleet, NOW).await;
     assert_eq!(outcome.ok(), Some(Reconciled::Changed));
-    assert!(!disks[0].holds(batch[2]) && meta.value(&orphan_key(0, batch[2])).is_none());
+    assert!(!disks[0].holds(batch[2]));
+    assert_eq!(meta.value(&orphan_key(0, batch[2])), Some(observed(NOW)));
 
     // A listing fault on a later D server, after an earlier one's `reclaiming` mark was finished.
     let log = Log::default();
@@ -1084,9 +1213,11 @@ async fn b5_a_store_fault_after_deletes_still_commits_their_key_deletes() {
         "leg B(v): the `reclaiming` mark's fragment on the first D server must be finished before \
          the second one's listing fails"
     );
-    assert!(
-        meta.value(&orphan_key(0, finished)).is_none(),
-        "leg B(v): the finished fragment's key must not be left behind by the fault"
+    assert_eq!(
+        meta.value(&orphan_key(0, finished)),
+        Some(observed(NOW)),
+        "leg B(v): the finished fragment's key must not be left `reclaiming` by the fault — its \
+         queued observed mark is committed"
     );
     disks[1].faults().fail_list = false;
     assert!(gc.pass(&meta, &fleet, NOW).await.is_ok());
@@ -1099,6 +1230,14 @@ async fn b5_a_store_fault_after_deletes_still_commits_their_key_deletes() {
 /// ⌈([`W`] + 1) / [`IW`]⌉, none moving more than [`IW`] marks, together every mark once. Negation:
 /// record each intent alone (v1's surviving mutant: 1,001 commits), all in one commit, or per D
 /// server; or record none (`main`).
+///
+/// The marks are legacy ones, so each reclaim ends by replacing its `reclaiming` mark with an
+/// observed one (#1100). Those commits also carry a precondition and a put on an `orphan:` key,
+/// and are counted apart, by what they write: exactly ⌈([`W`] + 1) / [`OW`]⌉ = 5 of them — four
+/// filled to [`OW`] as the walk goes and one with the last mark when the pass finishes — none
+/// moving more than [`OW`], together every mark once. So the pass's commits on the ledger number
+/// ⌈1,001 / 125⌉ + ⌈1,001 / 250⌉ = 9 + 5 = 14. One more pass, [`D`] later, sweeps the observed
+/// marks and leaves the ledger empty.
 #[tokio::test]
 async fn c_intents_are_recorded_in_batches_of_at_most_iw() {
     install_global_default();
@@ -1120,10 +1259,19 @@ async fn c_intents_are_recorded_in_batches_of_at_most_iw() {
     assert_eq!(outcome.ok(), Some(Reconciled::Changed), "leg C: the pass");
     let events = log.take();
     let answered = commits(&events);
-    let recording: Vec<&&Commit> = answered
+    let on_the_ledger: Vec<&&Commit> = answered
         .iter()
         .filter(|commit| commit.records_on_the_ledger())
         .collect();
+    assert_eq!(
+        on_the_ledger.len(),
+        population.div_ceil(IW) + population.div_ceil(OW),
+        "leg C: the pass's commits on the ledger are its intents and its observed marks, \
+         ⌈{population} / {IW}⌉ + ⌈{population} / {OW}⌉, and nothing else"
+    );
+    let (observing, recording): (Vec<&&Commit>, Vec<&&Commit>) = on_the_ledger
+        .into_iter()
+        .partition(|commit| commit.writes_observed_marks());
     assert_eq!(
         recording.len(),
         population.div_ceil(IW),
@@ -1147,6 +1295,30 @@ async fn c_intents_are_recorded_in_batches_of_at_most_iw() {
         population,
         "leg C: every intent is recorded once"
     );
+    assert_eq!(
+        observing.len(),
+        population.div_ceil(OW),
+        "leg C: {population} observed marks must be written in exactly ⌈{population} / {OW}⌉ = {} \
+         commits",
+        population.div_ceil(OW)
+    );
+    for commit in &observing {
+        assert!(
+            commit.applied() && commit.marks_moved() <= OW,
+            "leg C: one commit wrote {} observed marks, over the conditional batch of {OW}, or \
+             did not apply ({:?})",
+            commit.marks_moved(),
+            commit.outcome
+        );
+    }
+    assert_eq!(
+        observing
+            .iter()
+            .map(|commit| commit.marks_moved())
+            .sum::<usize>(),
+        population,
+        "leg C: every reclaimed position's observed mark is written once"
+    );
     for commit in &answered {
         assert!(
             commit.puts.len() + commit.deletes.len() <= W,
@@ -1156,8 +1328,25 @@ async fn c_intents_are_recorded_in_batches_of_at_most_iw() {
     }
     for &(dserver, f) in &reclaimable {
         assert!(
-            !disks[dserver as usize].holds(f) && meta.value(&orphan_key(dserver, f)).is_none(),
+            !disks[dserver as usize].holds(f)
+                && meta.value(&orphan_key(dserver, f)) == Some(observed(NOW)),
             "leg C: {f:?} on D server {dserver} was not reclaimed"
+        );
+    }
+
+    // The ledger drains one late-write deadline later: every observed mark is over an empty
+    // position, and the pass sweeps them all.
+    let outcome = gc.pass(&meta, &fleet, NOW + D).await;
+    assert_eq!(
+        outcome.ok(),
+        Some(Reconciled::Changed),
+        "leg C: the pass that sweeps the observed marks"
+    );
+    for &(dserver, f) in &reclaimable {
+        assert!(
+            meta.value(&orphan_key(dserver, f)).is_none(),
+            "leg C: {f:?}'s observed mark on D server {dserver} was not swept {D} ms after its \
+             stamp"
         );
     }
 }
@@ -1179,8 +1368,8 @@ fn chunk_json(chunk: ChunkId, dserver: DServerId) -> String {
 /// and a per-part session one, each seeded as the drain that marks them would find it — and the
 /// next pass after the obligation is deleted reclaims it, one retirement at a time. Every pass
 /// reads each obligation it depends on by key, and no pass reads `retire:` by range. The controls,
-/// reclaimed in the first pass: a legacy mark, and a structured one naming a retirement whose
-/// obligation is already gone. Negation: never reclaim a structured mark (`main`); or protect by
+/// reclaimed in the first pass: a legacy mark (its key left holding the observed mark, #1100), and
+/// a structured one naming a retirement whose obligation is already gone. Negation: never reclaim a structured mark (`main`); or protect by
 /// expanding `retire:` (a range read).
 #[tokio::test]
 async fn d_a_draining_retirement_protects_by_keyed_lookup() {
@@ -1255,7 +1444,7 @@ async fn d_a_draining_retirement_protects_by_keyed_lookup() {
         );
     }
     assert!(
-        !disks[2].holds(plain) && meta.value(&orphan_key(2, plain)).is_none(),
+        !disks[2].holds(plain) && meta.value(&orphan_key(2, plain)) == Some(observed(NOW)),
         "leg D, pass 1: the legacy control was not reclaimed"
     );
     assert!(
@@ -1298,4 +1487,314 @@ async fn d_a_draining_retirement_protects_by_keyed_lookup() {
         }
         no_retire_scan(&meta.take_scans(), pass);
     }
+}
+
+// ---- leg E: what a reclaim leaves at the key ----
+
+/// A reclaim settles its mark's key by what the mark's stamp is worth (#1100). Four fragments past
+/// grace, referenced by nothing, one per mark: a legacy mark, a `reclaiming` mark with no event
+/// (a pass recorded a legacy mark's intent and died), a structured mark naming a per-move nonce,
+/// and an observed mark.
+///
+/// * **No event** (the first two). The stamp is the one the mark's writer read before its commit
+///   applied, so the key is not deleted on it. The fragment is deleted, and after that one applied
+///   commit requires the key to hold the `reclaiming` bytes and puts the observed mark, stamped at
+///   the pass's clock; no commit of the pass deletes the key. The mark stays while the clock is
+///   short of its stamp + [`D`] — a write that landed late on the position would be found marked
+///   — and the first pass at stamp + [`D`] sweeps it, the position still empty, and answers
+///   `Changed`.
+/// * **An event** (the last two). The stamp was read after the commit that unreferenced the
+///   position, so the key is deleted as before: blind, in a commit with no precondition on it,
+///   after the fragment's delete, and no observed mark is written there.
+///
+/// Negation: delete a legacy mark's key with its fragment (the behaviour before #1100); write the
+/// observed mark blind, or before the fragment is deleted; or give a mark with an event an
+/// observed mark too.
+#[tokio::test]
+async fn e_a_reclaim_leaves_an_observed_mark_only_where_the_stamp_was_a_writers() {
+    install_global_default();
+    assert_legacy_is_mark_orphaned().await;
+    let log = Log::default();
+    let meta = Meta::new(&log);
+    let disks = servers(&log, 1);
+    // Each mark, and the `reclaiming` bytes its key holds when its fragment is deleted.
+    let eventless = [
+        (frag(0xE01, 0), legacy(0), reclaiming(0, None)),
+        (frag(0xE02, 0), reclaiming(0, None), reclaiming(0, None)),
+    ];
+    let with_event = [
+        (frag(0xE03, 0), structured(0, "move-5a17")),
+        (frag(0xE04, 0), observed(0)),
+    ];
+    for (f, value) in eventless
+        .iter()
+        .map(|(f, value, _)| (f, value))
+        .chain(with_event.iter().map(|(f, value)| (f, value)))
+    {
+        disks[0].put(*f);
+        meta.seed(orphan_key(0, *f), value.clone());
+    }
+    let fleet = fleet_of(&disks);
+    let gc = Gc::elect(&MemCoordination::new()).await;
+
+    let outcome = gc.pass(&meta, &fleet, NOW).await;
+    assert_eq!(outcome.ok(), Some(Reconciled::Changed), "leg E: the pass");
+    let events = log.take();
+    for (f, value, recorded) in &eventless {
+        let key = orphan_key(0, *f);
+        let deleted = fragment_deleted_at(&events, 0, *f);
+        assert_eq!(
+            deleted.len(),
+            1,
+            "leg E: {f:?} under {:?} is past grace and must be reclaimed once",
+            String::from_utf8_lossy(value)
+        );
+        let swapped = key_swapped_at(&events, &key, recorded, &observed(NOW));
+        assert!(
+            swapped.is_some_and(|swapped| swapped > deleted[0]),
+            "leg E: {f:?}'s key must be given the observed mark by a commit that requires the \
+             `reclaiming` bytes and comes after the fragment's delete (fragment deleted at event \
+             {}, key swapped at {swapped:?})",
+            deleted[0]
+        );
+        assert_eq!(
+            key_deleted_at(&events, &key),
+            None,
+            "leg E: a key whose mark carried its writer's stamp must not be deleted by the pass \
+             that reclaims its fragment"
+        );
+        assert_eq!(
+            meta.value(&key),
+            Some(observed(NOW)),
+            "leg E: {f:?}'s key must hold the observed mark, stamped at the pass's clock"
+        );
+    }
+    for (f, value) in &with_event {
+        let key = orphan_key(0, *f);
+        let deleted = fragment_deleted_at(&events, 0, *f);
+        assert_eq!(
+            deleted.len(),
+            1,
+            "leg E: {f:?} under {:?} is past grace and must be reclaimed once",
+            String::from_utf8_lossy(value)
+        );
+        let gone = key_deleted_at(&events, &key);
+        assert!(
+            gone.is_some_and(|gone| gone > deleted[0]),
+            "leg E: {f:?}'s mark carries an event, so its key is deleted after its fragment \
+             (fragment deleted at event {}, key at {gone:?})",
+            deleted[0]
+        );
+        let Some(Event::Commit(commit)) = gone.map(|gone| &events[gone]) else {
+            unreachable!("`key_deleted_at` names a commit");
+        };
+        assert!(
+            commit.preconditions.is_empty(),
+            "leg E: the delete of {f:?}'s key is blind, as before, but its commit carried \
+             preconditions on {:?}",
+            commit.preconditions
+        );
+        assert!(
+            !commits(&events).iter().any(|commit| commit
+                .written
+                .iter()
+                .any(|(k, v)| k == &key && is_observed(v))),
+            "leg E: a mark with an event must not be replaced by an observed mark"
+        );
+        assert_eq!(meta.value(&key), None, "leg E: {f:?}'s key must be gone");
+    }
+
+    // The observed marks stay until the late-write deadline has passed since their stamp.
+    let outcome = gc.pass(&meta, &fleet, NOW + D - 1).await;
+    assert!(
+        outcome.is_ok(),
+        "leg E: the pass before the deadline: {outcome:?}"
+    );
+    for (f, _, _) in &eventless {
+        assert_eq!(
+            meta.value(&orphan_key(0, *f)),
+            Some(observed(NOW)),
+            "leg E: {f:?}'s observed mark must be kept, unchanged, one millisecond short of its \
+             stamp + {D}"
+        );
+    }
+    let outcome = gc.pass(&meta, &fleet, NOW + D).await;
+    assert_eq!(
+        outcome.ok(),
+        Some(Reconciled::Changed),
+        "leg E: the pass at the deadline sweeps the observed marks"
+    );
+    for (f, _, _) in &eventless {
+        assert_eq!(
+            meta.value(&orphan_key(0, *f)),
+            None,
+            "leg E: {f:?}'s observed mark must be swept once its stamp + {D} is reached and its \
+             position is still empty"
+        );
+    }
+}
+
+// ---- leg F: an observed mark never lands on a key another writer changed ----
+
+/// What another writer does to one key's `reclaiming` mark, the moment GC has deleted that key's
+/// fragment and before the pass commits its observed marks.
+enum Interference {
+    /// Deletes the key: another pass finished it.
+    Deletes,
+    /// Replaces the mark with these bytes.
+    Replaces(Bytes),
+}
+
+/// One pass reclaims three legacy-marked fragments; `interference` lands on the middle one's key
+/// right after its fragment is deleted. Asserts everything leg F's doc states.
+async fn observed_marks_lose_to(case: &str, interference: Interference) {
+    install_global_default();
+    let log = Log::default();
+    let meta = Arc::new(Meta::new(&log));
+    let disks = servers(&log, 1);
+    let (before, changed, after) = (frag(0xF01, 0), frag(0xF02, 0), frag(0xF03, 0));
+    for f in [before, changed, after] {
+        disks[0].put(f);
+        meta.seed(orphan_key(0, f), legacy(0));
+    }
+    let changed_key = orphan_key(0, changed);
+    let (batch, left) = match interference {
+        Interference::Deletes => (WriteBatch::new().delete(changed_key.clone()), None),
+        Interference::Replaces(value) => (
+            WriteBatch::new().put(changed_key.clone(), value.clone()),
+            Some(value),
+        ),
+    };
+    let landed = Arc::new(Mutex::new(None));
+    disks[0].faults().adopt_on_delete = Some(Adoption {
+        meta: Arc::clone(&meta),
+        frag: changed,
+        batch,
+        outcome: Arc::clone(&landed),
+    });
+    let fleet = fleet_of(&disks);
+    let gc = Gc::elect(&MemCoordination::new()).await;
+
+    let outcome = gc.pass(&meta, &fleet, NOW).await;
+    assert_eq!(
+        outcome.ok(),
+        Some(Reconciled::Changed),
+        "leg F, {case}: a lost observed mark must not fail the pass that reclaimed"
+    );
+    assert_eq!(
+        *landed.lock().unwrap(),
+        Some(CommitOutcome::Committed),
+        "fixture, {case}: the other writer's commit must have landed"
+    );
+    let events = log.take();
+    let mut last_delete = 0;
+    for f in [before, changed, after] {
+        let deleted = fragment_deleted_at(&events, 0, f);
+        assert_eq!(
+            deleted.len(),
+            1,
+            "leg F, {case}: {f:?} must be deleted exactly once"
+        );
+        last_delete = last_delete.max(deleted[0]);
+    }
+
+    // The commits that write observed marks, in order: the three together, which loses to the
+    // changed key, then each alone.
+    let observing: Vec<(usize, &Commit)> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(at, event)| match event {
+            Event::Commit(commit) if commit.writes_observed_marks() => Some((at, commit)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        observing
+            .iter()
+            .map(|(_, commit)| (commit.marks_moved(), commit.outcome))
+            .collect::<Vec<_>>(),
+        vec![
+            (3, Some(CommitOutcome::Conflict)),
+            (1, Some(CommitOutcome::Committed)),
+            (1, Some(CommitOutcome::Conflict)),
+            (1, Some(CommitOutcome::Committed)),
+        ],
+        "leg F, {case}: the three observed marks are committed together, and on that commit's \
+         `Conflict` each alone — 1 + 3 commits, only the changed key's losing"
+    );
+    assert!(
+        observing[0].0 > last_delete,
+        "leg F, {case}: the observed marks are committed after the fragments are deleted"
+    );
+    for (_, commit) in &observing {
+        let conditioned = commit.written.iter().all(|(key, value)| {
+            value == &observed(NOW)
+                && commit
+                    .required
+                    .iter()
+                    .any(|(k, expected)| k == key && expected == &Some(reclaiming(0, None)))
+        });
+        assert!(
+            conditioned,
+            "leg F, {case}: every observed mark is put under a precondition on its key's \
+             `reclaiming` bytes, never blind: {commit:?}"
+        );
+    }
+    assert_eq!(
+        observing[2].1.puts,
+        vec![changed_key.clone()],
+        "leg F, {case}: the commit that lost alone is the changed key's"
+    );
+
+    for f in [before, after] {
+        let key = orphan_key(0, f);
+        assert!(
+            key_swapped_at(&events, &key, &reclaiming(0, None), &observed(NOW)).is_some(),
+            "leg F, {case}: {f:?}'s key was not touched by the other writer, and must be given \
+             its observed mark by a commit that requires its `reclaiming` bytes"
+        );
+        assert_eq!(
+            meta.value(&key),
+            Some(observed(NOW)),
+            "leg F, {case}: one lost precondition must not cost {f:?} its observed mark"
+        );
+    }
+    assert_eq!(
+        meta.value(&changed_key),
+        left,
+        "leg F, {case}: the changed key must be left exactly as the other writer left it — an \
+         observed mark put there would sit on a position that writer now answers for"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            Event::Commit(commit) if commit.applied()
+                && commit.writes_observed_marks()
+                && commit.puts.contains(&changed_key)
+        )),
+        "leg F, {case}: no applied commit may write an observed mark to the changed key"
+    );
+}
+
+/// The pass's observed marks are written under each key's `reclaiming` bytes, so one that another
+/// writer changed in the meantime loses, and loses alone (#1100). Three legacy-marked fragments
+/// past grace are reclaimed in one pass. The moment the middle one's fragment is deleted — after
+/// its intent made the mark `reclaiming`, before the pass commits the observed marks it has queued
+/// — another writer deletes that key, as a pass that finished it would; in the second case it
+/// replaces the mark with a mover's pre-mark. The commit carrying all three observed marks gets
+/// `Conflict`. Each is then committed alone: the two untouched keys end holding the observed mark,
+/// and the changed key is left exactly as the other writer left it, absent or holding its bytes.
+/// Every fragment is deleted and the pass answers `Changed`.
+///
+/// Negation: put the observed marks blind — the deleted key comes back, and the mover's pre-mark
+/// is overwritten; or give up on the whole batch at its `Conflict` — the two untouched keys stay
+/// `reclaiming`.
+#[tokio::test]
+async fn f_an_observed_mark_that_loses_its_precondition_loses_alone() {
+    observed_marks_lose_to("key deleted", Interference::Deletes).await;
+    observed_marks_lose_to(
+        "mark replaced",
+        Interference::Replaces(structured(NOW, "move-5a17")),
+    )
+    .await;
 }

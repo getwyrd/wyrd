@@ -217,6 +217,7 @@ async fn pass_with_a_writer_landing_mid_pass(
         fleet: &fleet,
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Defer,
+        observation_clock: None,
         profile: Budget::shipped(),
     };
     let report = reconcile_after_restore(&ctx, NOW)

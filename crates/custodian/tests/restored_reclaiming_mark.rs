@@ -14,6 +14,12 @@
 //! * **(c)** it is cleared again inside the grace, once a GC pass has met it;
 //! * **(d)** it is put there when the grace is over: nothing holds the fragment then.
 //!
+//! Both marks these legs reclaim under are stamped by their writer: the legacy one the move owes, and
+//! a `reclaiming` mark made of a legacy one. GC reclaims the fragment on that stamp but does not
+//! delete the key on it (#1100): the pass leaves its own observed mark there, and a later pass sweeps
+//! that once the late-write deadline ([`LATE_WRITE`]) has passed since and the position is still
+//! empty.
+//!
 //! The case only a store that refuses values can show, a mark that changes just before the move lands,
 //! is in `vacated_mark_settlement.rs`. Every pass is a real [`reconcile_step`] over in-memory redb.
 
@@ -50,6 +56,9 @@ use wyrd_traits::{
 const T0: u64 = 10_000_000_000;
 /// The orphan grace every GC pass here honours.
 const GRACE: u64 = 60_000;
+/// The late-write deadline (`gc::LATE_WRITE_DEADLINE_MILLIS`), stated here: how long GC keeps its
+/// own observed mark at an empty position before it sweeps it (#1100).
+const LATE_WRITE: u64 = 41_000;
 /// One chunk of three fragments and four servers, each its own failure domain: the one free server
 /// is where the move goes.
 const SERVERS: [DServerId; 4] = [1, 2, 3, 4];
@@ -79,6 +88,14 @@ fn owed() -> Bytes {
 /// The mark another writer puts there: GC's own decision, stamped long before the move.
 fn restored() -> Bytes {
     encode_orphan_mark(&OrphanMark::legacy(1_000).into_reclaiming())
+}
+
+/// The mark a GC pass at `millis` leaves where it reclaimed the fragment under either of those
+/// (#1100), spelled out: a persisted format.
+fn observed(millis: u64) -> Bytes {
+    Bytes::from(format!(
+        r#"{{"orphaned_at_millis":{millis},"event":"gc-observed"}}"#
+    ))
 }
 
 // ─────────────────────────────── the store and the fleet ───────────────────────────────
@@ -318,6 +335,7 @@ impl World {
                     fleet: &fleet,
                     grace_window_millis: GRACE,
                     expired_pending: self.policy,
+                    observation_clock: None,
                     profile: wyrd_core::multipart::Budget::shipped(),
                 };
                 reconcile_step(&zone, &custodian, Some(&ctx), None, None, None, None, now).await
@@ -360,17 +378,26 @@ impl World {
         assert!(!certified, "{at}: {answers:?}, {millis} ms in");
     }
 
-    /// GC passes `millis` after the move, past its grace, leave neither the fragment nor its mark,
-    /// nor what the move recorded.
+    /// GC passes `millis` after the move, past its grace, leave neither the fragment nor what the
+    /// move recorded. The mark the fragment went under was stamped by its writer, so the key holds
+    /// the observed mark of the pass that reclaimed it (#1100), through the last millisecond of the
+    /// late-write deadline; the first pass after that sweeps it, and says that it changed the store.
     async fn reclaims_at(&self, millis: u64, at: &str) {
         self.collect_at(millis).await;
         assert!(!self.left_behind(), "{at}: never reclaimed");
-        assert_eq!(self.value(&vacated()).await, None, "{at}: its mark stays");
+        let left = Some(observed(T0 + millis));
+        assert_eq!(self.value(&vacated()).await, left, "{at}: its mark");
         assert_eq!(
             self.value(&recorded()).await,
             None,
             "{at}: its record stays"
         );
+        self.collect_at(millis + LATE_WRITE - 1).await;
+        assert_eq!(self.value(&vacated()).await, left, "{at}: swept early");
+        let [swept, after] = self.collect_at(millis + LATE_WRITE).await;
+        assert_eq!(swept, Reconciled::Changed, "{at}: the sweep");
+        assert_eq!(after, Reconciled::Satisfied, "{at}: and nothing is left");
+        assert_eq!(self.value(&vacated()).await, None, "{at}: its mark stays");
     }
 }
 
@@ -444,7 +471,8 @@ async fn c_the_restored_mark_is_cleared_again() {
 }
 
 /// (d): the mark is put there once the grace is over, from its first instant on. GC finishes what the
-/// mark says was decided, and the record holds nothing for ever.
+/// mark says was decided, and the record holds nothing for ever. The restored mark names no event, so
+/// the key is not deleted with the fragment: it holds GC's observed mark for a late-write deadline.
 #[tokio::test]
 async fn d_the_mark_is_restored_after_the_grace() {
     for (mover, policy) in cases() {

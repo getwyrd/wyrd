@@ -263,6 +263,7 @@ async fn reclaims_expired_lease_byte_and_orphan_through_reconcile_step() {
         fleet: &fleet,
         grace_window_millis: 50,
         expired_pending: ExpiredPendingPolicy::Reclaim,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
 
@@ -330,6 +331,7 @@ async fn never_reclaims_a_referenced_fragment() {
         fleet: &fleet,
         grace_window_millis: 0,
         expired_pending: ExpiredPendingPolicy::Reclaim,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
 
@@ -416,6 +418,7 @@ async fn identity_fallback_none_empty_placement_protects_index0() {
         fleet: &fleet,
         grace_window_millis: 0,
         expired_pending: ExpiredPendingPolicy::Reclaim,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
 
@@ -496,6 +499,7 @@ async fn identity_fallback_rs_empty_placement_protects_index_above_zero() {
         fleet: &fleet,
         grace_window_millis: 0,
         expired_pending: ExpiredPendingPolicy::Reclaim,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
 
@@ -576,6 +580,7 @@ async fn short_placement_vector_fallback_protects_fallback_index() {
         fleet: &fleet,
         grace_window_millis: 0,
         expired_pending: ExpiredPendingPolicy::Reclaim,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
 
@@ -650,6 +655,7 @@ async fn identity_fallback_rs_6_3_empty_placement_protects_an_inner_index() {
         fleet: &fleet,
         grace_window_millis: 0,
         expired_pending: ExpiredPendingPolicy::Reclaim,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
 
@@ -721,6 +727,7 @@ async fn short_placement_vector_rs_6_3_fallback_protects_fallback_index() {
         fleet: &fleet,
         grace_window_millis: 0,
         expired_pending: ExpiredPendingPolicy::Reclaim,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
 
@@ -817,6 +824,7 @@ async fn malformed_placement_gc_treats_chunk_as_fully_referenced() {
         fleet: &fleet,
         grace_window_millis: 0,
         expired_pending: ExpiredPendingPolicy::Reclaim,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
 
@@ -866,6 +874,7 @@ async fn honours_the_reader_safe_grace_window() {
         fleet: &fleet,
         grace_window_millis: 50,
         expired_pending: ExpiredPendingPolicy::Reclaim,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
 
@@ -962,6 +971,7 @@ async fn a_segmented_root_gc_cannot_resolve_blocks_certification_and_reclaims_no
         fleet: &fleet,
         grace_window_millis: 0,
         expired_pending: ExpiredPendingPolicy::Reclaim,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
 
@@ -1165,6 +1175,7 @@ async fn gc_pass_over(
         fleet: &fleet,
         grace_window_millis: 50,
         expired_pending: ExpiredPendingPolicy::Reclaim,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
 
@@ -1444,6 +1455,7 @@ async fn reaper_marks_are_reclaimed_by_gc_at_the_grace_window() {
         fleet: &fleet,
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Defer,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
     let present = || async {
@@ -1900,6 +1912,7 @@ async fn a_fence_drains_marks_reclaimable_at_exactly_g_orphan_once_the_gate_is_o
         fleet: &fleet,
         grace_window_millis: G_ORPHAN_MILLIS,
         expired_pending: ExpiredPendingPolicy::Defer,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
     let gc_pass = |now: u64| {

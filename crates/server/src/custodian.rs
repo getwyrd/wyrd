@@ -583,6 +583,8 @@ impl CustodianService {
             // `meta`/`fleet`), so no expired-pending sweep can arm through it. `Defer` is
             // the honest value for an operator-facing entry.
             expired_pending: ExpiredPendingPolicy::Defer,
+            // Inert here too: the restore pass writes no observed mark.
+            observation_clock: None,
             profile: wyrd_core::multipart::Budget::shipped(),
         };
         let report = reconcile_after_restore(&gc, now_millis)
@@ -1068,6 +1070,11 @@ impl CustodianService {
                     // `Defer` unless the operator armed `--gc-expired-pending`: "expired" is
                     // untrustworthy while any producer stamps logical-clock leases (#557).
                     expired_pending,
+                    // The loop's one clock again, read by the pass itself after it has read
+                    // its window of the orphan ledger: the stamp of the observed marks it
+                    // writes (#1100). The same source as the pass's `now_millis` below, which
+                    // ages those marks on a later pass (ADR-0009).
+                    observation_clock: Some(&clock),
                     // One profile with the reaper's, so the two checks of `mpuctl` agree.
                     profile: policy.profile,
                 };

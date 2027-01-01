@@ -619,6 +619,7 @@ impl Rig {
             fleet: &fleet,
             grace_window_millis: GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
+            observation_clock: None,
             profile: profile(),
         };
         let drain = ReconstructionContext {

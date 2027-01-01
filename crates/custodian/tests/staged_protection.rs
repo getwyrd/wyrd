@@ -534,6 +534,7 @@ async fn gc_pass(
         fleet: &fleet,
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Defer,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
     reconcile_step(&zone, &custodian, Some(&ctx), None, None, None, None, now).await
@@ -554,6 +555,7 @@ async fn restore_pass(meta: &Meta, d: &[Disk; 4]) -> Result<RestoreReport> {
         fleet: &fleet,
         grace_window_millis: GRACE,
         expired_pending: ExpiredPendingPolicy::Defer,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
     let report = reconcile_after_restore(&ctx, NOW).await;

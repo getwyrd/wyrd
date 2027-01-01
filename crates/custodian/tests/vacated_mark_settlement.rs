@@ -1,6 +1,15 @@
 //! The fragment a committed move leaves behind keeps its whole reader grace, and is reclaimed after
 //! it, however the pass that moved it ends (#1311).
 //!
+//! The mark a move leaves at the position it vacates is a legacy one, stamped when the move read its
+//! clock, and so is the one an operator puts there in these legs. GC reclaims the fragment on that
+//! stamp, but it does not delete the key on it (#1100): it leaves its own observed mark there, stamped
+//! by the pass that reclaimed, and a later pass sweeps that once the late-write deadline
+//! ([`LATE_WRITE`]) has passed since and the position is still empty. So "reclaimed" reads here: the
+//! fragment is gone, the key holds the observed mark of that pass, and one pass a deadline later
+//! leaves nothing. A mark with an event of its own, a mover's on a destination or a drain's, still
+//! goes with its fragment.
+//!
 //! A committed repair or evacuation vacates a position whose `orphan:` mark nobody can read: the
 //! store refuses to return it ([`ValueCeilingExceeded`]), or it does not decode ([`Damage`]). No
 //! writer replaces such a mark, so the move leaves it, and an operator may put any other in its
@@ -81,6 +90,9 @@ const _: () = assert!(CEILING == wyrd_traits::MAX_VALUE_BYTES);
 const T0: u64 = 10_000_000_000;
 /// The orphan grace every GC pass here honours.
 const GRACE: u64 = 60_000;
+/// The late-write deadline (`gc::LATE_WRITE_DEADLINE_MILLIS`), stated here: how long GC keeps its
+/// own observed mark at an empty position before it sweeps it (#1100).
+const LATE_WRITE: u64 = 41_000;
 /// One chunk of three fragments and four servers, each its own failure domain: the one free server
 /// is where a move goes.
 const SERVERS: [DServerId; 4] = [1, 2, 3, 4];
@@ -388,6 +400,14 @@ fn reclaiming() -> Bytes {
     encode_orphan_mark(&OrphanMark::legacy(1_000).into_reclaiming())
 }
 
+/// The mark a GC pass at `millis` leaves where it reclaimed a fragment under a legacy mark, or under
+/// the `reclaiming` mark made of one (#1100), spelled out: a persisted format.
+fn observed(millis: u64) -> Bytes {
+    Bytes::from(format!(
+        r#"{{"orphaned_at_millis":{millis},"event":"gc-observed"}}"#
+    ))
+}
+
 /// The key of the mark at the position the first move vacates.
 fn vacated() -> Vec<u8> {
     orphan_key(1, FRAG)
@@ -597,6 +617,7 @@ impl World {
                         fleet: &fleet,
                         grace_window_millis: GRACE,
                         expired_pending,
+                        observation_clock: None,
                         profile: wyrd_core::multipart::Budget::shipped(),
                     };
                     reconcile_step(&zone, &custodian, Some(&ctx), None, None, None, None, now).await
@@ -689,19 +710,27 @@ impl World {
         rows.iter().map(|(k, v)| (text(k), text(v))).collect()
     }
 
-    /// The fragment keeps its grace from the first move to the last millisecond, and it and its
-    /// mark are gone after. What is left is every row the same move leaves, and no other.
+    /// The fragment keeps its grace from the first move to the last millisecond, and is gone after.
+    /// Its mark was a legacy one, so the pass that reclaimed it leaves its observed mark there, and
+    /// that goes a late-write deadline later (#1100). What is left is every row the same move leaves,
+    /// and no other.
     async fn keeps_its_grace(&self, mover: Mover, policy: ExpiredPendingPolicy, at: &str) {
         self.collect_at(GRACE - 1, policy).await;
         assert!(self.left_behind(), "{at}: reclaimed inside its grace");
         self.collect_at(GRACE + 1, policy).await;
         assert!(!self.left_behind(), "{at}: never reclaimed");
-        assert_eq!(self.value(&vacated()).await, None, "{at}: its mark stays");
+        let mark = self.value(&vacated()).await;
+        assert_eq!(mark, Some(observed(T0 + GRACE + 1)), "{at}: its mark");
         self.is_as_over_a_readable_mark(&[(mover, 1)], policy, at)
             .await;
+        assert_eq!(self.value(&vacated()).await, None, "{at}: its mark stays");
     }
 
-    /// The store holds the rows `moves` and a collection leave over a mark that could be read.
+    /// The store holds the rows `moves` and a collection leave over a mark that could be read, once
+    /// each has been collected again a late-write deadline later. Only then, because a pass stamps
+    /// the observed mark it leaves where it reclaimed under a legacy one (#1100), and the two stores
+    /// were not collected at the same times before this: by then every such mark has been swept, in
+    /// both. The clock is left that deadline on.
     async fn is_as_over_a_readable_mark(
         &self,
         moves: &[(Mover, DServerId)],
@@ -716,6 +745,8 @@ impl World {
         }
         let now = self.clock.now_millis();
         readable.collect_at(now - T0, policy).await;
+        readable.collect_at(now - T0 + LATE_WRITE, policy).await;
+        self.collect_at(now - T0 + LATE_WRITE, policy).await;
         assert_eq!(self.placement().await, readable.placement().await, "{at}");
         assert_eq!(self.rows().await, readable.rows().await, "{at}: the rows");
     }
@@ -758,7 +789,8 @@ async fn a_pass_stops_between_the_move_and_its_mark() {
 
 /// (b), (e): the mark is still unreadable when the pass ends, and GC passes run over it so. Cleared
 /// or replaced inside the grace, it changes nothing: the fragment keeps the rest of it. After the
-/// grace, the fragment is there until the mark changes, and then goes.
+/// grace, the fragment is there until the mark changes, and then goes; the pass that takes it leaves
+/// its observed mark, which goes a late-write deadline later (#1100).
 #[tokio::test]
 async fn b_the_mark_changes_after_the_pass() {
     for (mover, damage, policy) in cases() {
@@ -781,10 +813,12 @@ async fn b_the_mark_changes_after_the_pass() {
                 }
                 world.collect_at(changed_at + 1, policy).await;
                 assert!(!world.left_behind(), "{at}: never reclaimed");
-                assert_eq!(world.value(&vacated()).await, None, "{at}");
+                let mark = world.value(&vacated()).await;
+                assert_eq!(mark, Some(observed(T0 + changed_at + 1)), "{at}");
                 world
                     .is_as_over_a_readable_mark(&[(mover, 1)], policy, &at)
                     .await;
+                assert_eq!(world.value(&vacated()).await, None, "{at}");
             }
         }
     }
@@ -893,7 +927,8 @@ impl World {
     }
 
     /// The fragment is back on server 1, and stays there under no mark, past the grace and well
-    /// past it.
+    /// past it. The copy the second move left on server 4 is reclaimed meanwhile, and the observed
+    /// mark that leaves (#1100) is swept before the rows are compared.
     async fn stays_back(
         &self,
         moves: [(Mover, DServerId); 2],
@@ -1252,6 +1287,8 @@ async fn f_a_mark_is_cleared_as_the_position_is_settled() {
 /// another writer clears that mark just before each of the pass's store calls, for as long as what is
 /// owed still stands. The commit that ends it requires the mark, so it never leaves the fragment with
 /// neither, which nothing would ever reclaim: a later pass finds what is owed, and the fragment goes.
+/// The mark it goes under is the legacy one that pass writes from the record, so the key then holds
+/// the pass's observed mark, and is empty a late-write deadline later (#1100).
 #[tokio::test]
 async fn f_a_reclaiming_mark_is_cleared_as_gc_settles_past_the_grace() {
     for (mover, policy) in MOVERS.into_iter().flat_map(|a| POLICIES.map(|b| (a, b))) {
@@ -1279,11 +1316,13 @@ async fn f_a_reclaiming_mark_is_cleared_as_gc_settles_past_the_grace() {
 
             world.collect_at(GRACE, policy).await;
             assert!(!world.left_behind(), "{at}: never reclaimed");
-            assert_eq!(world.value(&vacated()).await, None, "{at}: its mark stays");
+            let mark = world.value(&vacated()).await;
+            assert_eq!(mark, Some(observed(T0 + GRACE)), "{at}: its mark");
             assert_eq!(world.value(&recorded()).await, None, "{at}: the record");
             world
                 .is_as_over_a_readable_mark(&[(mover, 1)], policy, &at)
                 .await;
+            assert_eq!(world.value(&vacated()).await, None, "{at}: its mark stays");
         }
         assert!(settling, "{mover:?} {policy:?}: just before that commit");
     }
@@ -1797,7 +1836,8 @@ async fn i_a_staged_part_still_names_the_vacated_position() {
 /// (j): another writer puts a `reclaiming` mark in the damaged one's place, just before the move lands
 /// over a mark the store refused, or just after. However the move's pass ends, what it recorded and
 /// that mark stand, byte for byte, until the grace is over; every GC pass says why it leaves them, and
-/// that the store has not converged. After the grace nothing is left.
+/// that the store has not converged. After the grace the fragment goes, and a late-write deadline
+/// after that nothing is left.
 #[tokio::test]
 async fn j_a_reclaiming_mark_ends_no_grace() {
     for (mover, damage, policy) in cases() {

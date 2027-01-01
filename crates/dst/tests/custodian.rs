@@ -1078,6 +1078,7 @@ async fn prop_gc_reclaims_only_true_orphans(rng: &mut ChaCha8Rng) {
         fleet: &fleet,
         grace_window_millis: grace,
         expired_pending: ExpiredPendingPolicy::Reclaim,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
 
@@ -2030,6 +2031,7 @@ async fn prop_gc_over_a_segmented_map_never_reclaims_it_and_never_over_certifies
         fleet: &dyn_fleet,
         grace_window_millis: grace,
         expired_pending: ExpiredPendingPolicy::Reclaim,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
 
@@ -2356,6 +2358,7 @@ async fn restore_under_a_concurrent_writer(nemesis: Nemesis, delay_millis: u64) 
         fleet: &fleet,
         grace_window_millis: 50,
         expired_pending: ExpiredPendingPolicy::Reclaim,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
 
@@ -2592,7 +2595,9 @@ enum WalkEvent {
     /// A `scan_page` of the `orphan:` ledger answered, ending on `last`; `more` is whether it
     /// handed back a cursor (the walk was not done).
     Page { last: Option<String>, more: bool },
-    /// A commit wrote these `orphan:` marks — the unlink, the only writer of marks in the run.
+    /// A commit wrote these `orphan:` marks: the unlink's, or GC's own on the positions it
+    /// reclaims — the `reclaiming` swap, then the observed mark it leaves in a legacy mark's key
+    /// (#1100) — which a pass writes only after its walk is done.
     Marked(Vec<String>),
 }
 
@@ -2825,6 +2830,7 @@ async fn gc_walk_under_a_concurrent_unlink(
             fleet: &fleet,
             grace_window_millis: WALK_GRACE,
             expired_pending: ExpiredPendingPolicy::Reclaim,
+            observation_clock: None,
             profile: wyrd_core::multipart::Budget::shipped(),
         };
         let outcome = reconcile_step(
@@ -2882,17 +2888,29 @@ async fn gc_walk_under_a_concurrent_unlink(
         );
     }
 
-    // (2) EVERY FRAGMENT ACTIONABLE AT THE START IS RECLAIMED BY THE END, its mark consumed.
+    // (2) EVERY FRAGMENT ACTIONABLE AT THE START IS RECLAIMED BY THE END, its legacy mark
+    // consumed: the pass that deleted the bytes left GC's observed mark in the key, stamped with
+    // its own reading (#1100), for the fragment-less sweep to retire a late-write deadline later.
+    let observed = metadata::encode_orphan_mark(&metadata::OrphanMark::observed(WALK_NOW));
     for &(dserver, frag) in &reclaimable {
         assert!(
             d[dserver as usize]
                 .get_fragment(frag)
                 .await
                 .unwrap()
-                .is_none()
-                && !is_marked(&*meta, dserver, frag).await,
+                .is_none(),
             "{frag:?} on server {dserver} was actionable from the start and survived the run \
              (page cap {page_cap}, unlink at {delay_millis} ms): {events:?}"
+        );
+        assert_eq!(
+            meta.get(&metadata::orphan_key(dserver, frag))
+                .await
+                .unwrap()
+                .map(|value| value.to_vec()),
+            Some(observed.to_vec()),
+            "{frag:?} on server {dserver} was reclaimed under a legacy mark, so its key must hold \
+             the observed mark of the pass that reclaimed it (page cap {page_cap}, unlink at \
+             {delay_millis} ms): {events:?}"
         );
     }
 
@@ -3368,6 +3386,7 @@ async fn staged_handoffs_under(driver: Driver, gaps: [u64; 3]) -> HandoffLanding
             fleet: &fleet,
             grace_window_millis: HANDOFF_GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
+            observation_clock: None,
             profile: wyrd_core::multipart::Budget::shipped(),
         };
         let recon = ReconstructionContext {
@@ -3870,6 +3889,7 @@ async fn adoption_races_gc(premark: PreMark, delay_millis: u64) -> AdoptRun {
             fleet: &fleet,
             grace_window_millis: ADOPT_GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
+            observation_clock: None,
             profile: wyrd_core::multipart::Budget::shipped(),
         };
         let outcome = reconcile_step(
@@ -4003,21 +4023,28 @@ async fn prop_gc_reclaim_intent_reaches_both_outcomes() {
 // genuinely concurrent task re-stamps one sweep target at an instant the seed picks — before the
 // pass reads it, between that read and the delete, inside the delete's own commit, or after it.
 //
-// The property: the refreshed mark always survives, holding exactly the refreshed value, and every
-// other sweep target is gone by the end of the run (the sweep is running). The coverage leg proves
-// that some landing point falls between a pass's read of the target and its delete of it, and
-// that some does not.
+// The sweep deletes on a stamp GC wrote, never on a writer's (#1100): the targets here are GC's
+// own observed marks, a late-write deadline old, and a legacy mark the sweep reads is not deleted
+// but replaced, under its exact bytes, by an observed mark stamped with the pass's reading.
+//
+// The property: the refreshed mark is never deleted. A structured re-stamp holds exactly the
+// refreshed value to the end of the run; a legacy one holds it until a pass reads it, and from
+// then on the key holds that pass's observed mark, stamped inside its late-write deadline for the
+// whole run. Every other sweep target is gone by the end of the run (the sweep is running). The
+// coverage leg proves that some landing point falls between a pass's read of the target and its
+// delete of it, and that some does not.
 
 /// Where the sweep targets' chunk ids start: target `i` is chunk `SWEEP_BASE + i`, fragment 0, on
-/// D server `i % 4` — a fragment-less mark stamped at zero, so every pass here is past its
-/// late-write deadline.
+/// D server `i % 4` — a fragment-less observed mark stamped at zero ([`observed_mark_at`]), so
+/// every pass here is past its late-write deadline.
 const SWEEP_BASE: ChunkId = 0x8050;
 /// The grace every pass runs with: the deployed 60 s, which the late-write deadline (41 s) sits
 /// strictly inside.
 const SWEEP_GRACE: u64 = 60_000;
 /// Every pass runs at this instant: past the late-write deadline of every mark stamped at zero, and
 /// inside that of the re-stamp, which is stamped here — so the refreshed mark is never old enough
-/// to sweep in this run, and a delete of it can only be the pass mistaking it for the mark it read.
+/// to sweep in this run, and neither is the observed mark a pass makes of a legacy re-stamp, which
+/// is stamped here too; a delete of either can only be the pass mistaking it for the mark it read.
 const SWEEP_NOW: u64 = 100_000;
 /// Passes per run: the first sweeps the ledger, the rest walk what the re-stamp left.
 const SWEEP_PASSES: usize = 3;
@@ -4047,6 +4074,15 @@ impl Restamp {
     }
 }
 
+/// GC's observed mark as it is stored (`wyrd_core::metadata::OBSERVED_EVENT`, #1100), stamped
+/// `at`: the one mark whose key the fragment-less sweep deletes on the stamp alone, a late-write
+/// deadline after it.
+fn observed_mark_at(at: u64) -> Bytes {
+    Bytes::from(format!(
+        r#"{{"orphaned_at_millis":{at},"event":"gc-observed"}}"#
+    ))
+}
+
 /// One observation at the store seam, in the order the simulation produced them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SweepEvent {
@@ -4059,6 +4095,9 @@ enum SweepEvent {
     DeleteTried(CommitOutcome),
     /// The concurrent writer's re-stamp committed.
     Restamped,
+    /// A commit replacing the target's mark under a precondition on it — a pass recording that it
+    /// read a legacy mark there (#1100) — was answered.
+    ObserveTried(CommitOutcome),
 }
 
 /// A recording tap over the simulated-TiKV store: every call is forwarded unchanged, network hops
@@ -4106,12 +4145,18 @@ impl MetadataStore for SweepMeta {
     async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
         let deletes_target = batch.deletes.contains(&self.target)
             && batch.preconditions.iter().any(|pre| pre.key == self.target);
-        let restamps = batch.puts.iter().any(|(key, _)| *key == self.target);
+        let puts_target = batch.puts.iter().any(|(key, _)| *key == self.target);
+        // The writer's re-stamp is blind; GC's replacement of a legacy mark is conditioned on the
+        // bytes it read.
+        let conditioned = batch.preconditions.iter().any(|pre| pre.key == self.target);
         let outcome = self.inner.commit(batch).await?;
         if deletes_target {
             self.log(SweepEvent::DeleteTried(outcome));
         }
-        if restamps && outcome == CommitOutcome::Committed {
+        if puts_target && conditioned {
+            self.log(SweepEvent::ObserveTried(outcome));
+        }
+        if puts_target && !conditioned && outcome == CommitOutcome::Committed {
             self.log(SweepEvent::Restamped);
         }
         Ok(outcome)
@@ -4162,7 +4207,12 @@ async fn sweep_under_a_concurrent_restamp(
         events: Mutex::new(Vec::new()),
     });
     for &(dserver, frag) in &marks {
-        mark_orphaned(&*meta, dserver, frag, 0).await.unwrap();
+        let seeded =
+            WriteBatch::new().put(metadata::orphan_key(dserver, frag), observed_mark_at(0));
+        assert_eq!(
+            meta.inner.commit(seeded).await.unwrap(),
+            CommitOutcome::Committed
+        );
     }
     // The run starts here: the fixture's own writes are not the concurrent writer.
     meta.events.lock().unwrap().clear();
@@ -4211,6 +4261,7 @@ async fn sweep_under_a_concurrent_restamp(
             fleet: &fleet,
             grace_window_millis: SWEEP_GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
+            observation_clock: None,
             profile: wyrd_core::multipart::Budget::shipped(),
         };
         let outcome = reconcile_step(
@@ -4236,12 +4287,25 @@ async fn sweep_under_a_concurrent_restamp(
         .expect("the concurrent re-stamp ran to completion");
     let events = meta.events.lock().unwrap().clone();
 
-    // (1) THE REFRESHED MARK ALWAYS SURVIVES, holding exactly what its writer wrote.
+    // (1) THE REFRESHED MARK IS NEVER DELETED. A structured one holds exactly what its writer
+    // wrote. So does a legacy one no pass read; one a pass did read was replaced by that pass's
+    // observed mark, stamped at the pass's instant and so inside its late-write deadline for the
+    // rest of the run (#1100).
+    let landed = events
+        .iter()
+        .position(|e| *e == SweepEvent::Restamped)
+        .expect("the re-stamp committed");
+    let read_since = events[landed..].contains(&SweepEvent::TargetRead);
+    let expected = match restamp {
+        Restamp::Legacy if read_since => observed_mark_at(SWEEP_NOW),
+        Restamp::Legacy | Restamp::Structured => refreshed,
+    };
     assert_eq!(
         meta.get(&target_key).await.unwrap(),
-        Some(refreshed),
-        "the re-stamped mark was deleted or changed ({restamp:?} re-stamp of #{restamped} at \
-         {delay_millis} ms, page cap {page_cap}, {targets} targets): {events:?}"
+        Some(expected),
+        "the re-stamped mark was deleted, or holds neither its writer's value nor the observed \
+         mark of a pass that read it ({restamp:?} re-stamp of #{restamped} at {delay_millis} ms, \
+         page cap {page_cap}, {targets} targets, read since: {read_since}): {events:?}"
     );
     // (2) EVERY OTHER TARGET IS SWEPT: the sweep ran, so the property above was earned.
     for (i, &(dserver, frag)) in marks.iter().enumerate() {
@@ -4320,15 +4384,20 @@ async fn prop_gc_fragment_less_sweep_reaches_between_the_read_and_the_delete() {
 // and a genuinely concurrent task lands its delete or re-stamp at an instant the seed picks —
 // before the pass's first read-back, between two of them, or after the last.
 //
+// The targets are marks the sweep deletes on their own stamp: GC's observed marks, a late-write
+// deadline old (#1100). The other writer's re-stamp is a legacy mark, which no pass deletes: the
+// first pass whose window reads it replaces it with its own observed mark.
+//
 // The property: the struck pass claims no sweep and answers `Partial`; every key it read back is
 // judged by the batch, not alone; and the sweep still converges — by the end of the run every
-// target is gone except a re-stamped one, which holds exactly its re-stamp. The coverage leg proves
+// target is gone except a re-stamped one, which holds exactly its re-stamp, or, once a pass has
+// read it, that pass's observed mark. The coverage leg proves
 // that under each fate the other writer's landing is reached both before the pass's first
 // read-back of the raced key and after its last read-back.
 
 /// Where this property's targets' chunk ids start: target `i` is chunk `AMBIG_BASE + i`, fragment
-/// 0, on D server `i % 4` — a fragment-less mark stamped at zero, past its late-write deadline at
-/// [`SWEEP_NOW`].
+/// 0, on D server `i % 4` — a fragment-less observed mark stamped at zero ([`observed_mark_at`]),
+/// past its late-write deadline at [`SWEEP_NOW`].
 const AMBIG_BASE: ChunkId = 0x8090;
 /// How far after the ambiguous answer the other writer's landing is drawn, in simulated
 /// milliseconds. The read-backs follow the answer at one hop each, one per target, so this spans
@@ -4348,9 +4417,15 @@ enum Fate {
 enum OtherWriter {
     /// A blind delete: the mark is gone by another hand.
     Delete,
-    /// A blind re-stamp at [`SWEEP_NOW`]: a fresh mark inside its late-write deadline.
+    /// A blind re-stamp at [`SWEEP_NOW`]: a fresh legacy mark, which no pass deletes. The first
+    /// pass to read it replaces it with an observed mark stamped at the same instant (#1100).
     Restamp,
 }
+
+/// How long the other writer waits for the ambiguous answer, in simulated milliseconds, before it
+/// gives the run up: far longer than the passes of a run take together, so a sweep that never
+/// commits a delete fails the run instead of leaving the writer waiting for ever.
+const AMBIG_ANSWER_WAIT: u64 = 1_000;
 
 /// One observation at the store seam, in the order the simulation produced them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4363,6 +4438,8 @@ enum AmbigEvent {
     ReadBack(usize, Option<Bytes>),
     /// The other writer's commit on its target landed.
     OtherLanded,
+    /// A ledger page handed the other writer's key to a pass.
+    RacedRead,
 }
 
 /// A tap over the simulated-TiKV store: every call is forwarded, network hops included, except the
@@ -4420,7 +4497,11 @@ impl MetadataStore for AmbiguousSweepMeta {
         after: Option<&[u8]>,
         limit: usize,
     ) -> Result<wyrd_traits::ScanPage> {
-        self.inner.scan_page(prefix, after, limit).await
+        let (items, next) = self.inner.scan_page(prefix, after, limit).await?;
+        if prefix == metadata::ORPHAN_PREFIX && items.iter().any(|(key, _)| *key == self.other) {
+            self.log(AmbigEvent::RacedRead);
+        }
+        Ok((items, next))
     }
 
     async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {
@@ -4582,8 +4663,12 @@ async fn sweep_judged_after_an_ambiguous_commit(
         answered: AtomicBool::new(false),
         events: Mutex::new(Vec::new()),
     });
-    for &(dserver, frag) in &marks {
-        mark_orphaned(&*meta, dserver, frag, 0).await.unwrap();
+    for key in &keys {
+        let seeded = WriteBatch::new().put(key.clone(), observed_mark_at(0));
+        assert_eq!(
+            meta.inner.commit(seeded).await.unwrap(),
+            CommitOutcome::Committed
+        );
     }
     let original = meta
         .get(&keys[0])
@@ -4599,8 +4684,15 @@ async fn sweep_judged_after_an_ambiguous_commit(
         let key = keys[raced].clone();
         let restamp = restamp.clone();
         async move {
+            let mut waited = 0;
             while !meta.answered() {
+                assert!(
+                    waited < AMBIG_ANSWER_WAIT,
+                    "no sweep commit was struck within {AMBIG_ANSWER_WAIT} ms — the passes \
+                     deleted no target"
+                );
                 madsim::time::sleep(Duration::from_millis(1)).await;
+                waited += 1;
             }
             if delay_millis > 0 {
                 madsim::time::sleep(Duration::from_millis(delay_millis)).await;
@@ -4640,6 +4732,7 @@ async fn sweep_judged_after_an_ambiguous_commit(
             fleet: &fleet,
             grace_window_millis: SWEEP_GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
+            observation_clock: None,
             profile: wyrd_core::multipart::Budget::shipped(),
         };
         let outcome = reconcile_step(
@@ -4763,13 +4856,26 @@ async fn sweep_judged_after_an_ambiguous_commit(
         }
     }
 
-    // (3) THE SWEEP STILL CONVERGES, and no mark is ever claimed twice.
+    // (3) THE SWEEP STILL CONVERGES, and no mark is ever claimed twice. The re-stamp is a legacy
+    // mark and is never deleted: it holds what its writer wrote until a pass's window reads it,
+    // and that pass's observed mark from then on — stamped at the pass's instant, so inside its
+    // late-write deadline for the rest of the run (#1100).
+    let read_since_the_restamp = events
+        .iter()
+        .position(|e| *e == AmbigEvent::OtherLanded)
+        .is_some_and(|landed| events[landed..].contains(&AmbigEvent::RacedRead));
     for (i, &(dserver, frag)) in marks.iter().enumerate() {
         if i == raced && other == OtherWriter::Restamp {
+            let expected = if read_since_the_restamp {
+                observed_mark_at(SWEEP_NOW)
+            } else {
+                restamp.clone()
+            };
             assert_eq!(
                 meta.get(&keys[i]).await.unwrap(),
-                Some(restamp.clone()),
-                "the re-stamped mark was deleted or changed — {context}"
+                Some(expected),
+                "the re-stamped mark was deleted, or holds neither its writer's value nor the \
+                 observed mark of a pass that read it — {context}"
             );
         } else {
             assert!(
@@ -5788,6 +5894,7 @@ mod in_place_rows {
                 fleet: self.gc_fleet,
                 grace_window_millis: GRACE,
                 expired_pending: ExpiredPendingPolicy::Defer,
+                observation_clock: None,
                 profile: wyrd_core::multipart::Budget::shipped(),
             };
             reconcile_step(
@@ -6782,6 +6889,7 @@ async fn restore_fence_under_a_concurrent_writer(arm: FenceArm, delay_micros: u6
         fleet: &fleet,
         grace_window_millis: 50,
         expired_pending: ExpiredPendingPolicy::Reclaim,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
     let report = reconcile_after_restore(&ctx, FENCE_NOW)
@@ -7018,6 +7126,7 @@ async fn restore_fence_after_an_ambiguous_commit(arm: FenceArm, fate: Fate) {
         fleet: &fleet,
         grace_window_millis: 50,
         expired_pending: ExpiredPendingPolicy::Reclaim,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
 
@@ -8771,22 +8880,57 @@ fn a_committed_moves_pre_mark_nonce_replays_under_its_seed() {
 // precondition, from the same stamped bytes (`0016:1312-1320`). At a position no record the drain
 // keeps names — a `{chunks}` obligation's, whose installing batch removed the naming record — both
 // can act on one stale mark. Exactly one commit wins. When GC's wins, the drain's re-read finds
-// `reclaiming` and leaves it byte-identical (arm 0) instead of re-stamping it, since GC deletes the
-// key blind and a value written over it would vanish with it; GC destroys the fragment and deletes
-// the key itself, and the drain then marks the position afresh (arm c) and empties the obligation.
+// `reclaiming` and leaves it byte-identical (arm 0) instead of re-stamping it, and GC destroys the
+// fragment and ends the `reclaiming` mark itself. How it ends it depends on whose stamp the stale
+// mark carried (#1100), so every run is made over both shapes ([`RaceStale`]):
+//
+// - a mark with an event — here GC's own observed mark, a stamp a pass read — has its key deleted
+//   blind, so a value the drain wrote over `reclaiming` would vanish with it; the drain then marks
+//   the position afresh (arm c) and empties the obligation;
+// - a legacy mark, whose stamp its writer read before its commit applied, has its key kept: GC
+//   replaces the `reclaiming` mark, under its exact bytes, with an observed mark stamped with the
+//   pass's reading. A value the drain wrote over `reclaiming` would make that replacement lose.
+//   The drain then finds an ordinary mark of another event and re-stamps it under its exact bytes
+//   (arm b), and empties the obligation.
 //
 // The race is made real, not hoped for: each writer's first commit built from the stale mark waits
 // at a rendezvous until the other's has arrived, so both are in flight against the same stale
 // bytes, and the seed's lag says which starts first — or neither, the scheduler breaking the tie —
-// over the simulated-TiKV model, whose every call spans a madsim hop. When GC's swap wins, its
-// blind key delete waits (bounded) for the drain's re-read, so the window between the swap and the
-// key delete — the one arm (0) exists for — is the one every GC-wins run exercises.
+// over the simulated-TiKV model, whose every call spans a madsim hop. When GC's swap wins, the
+// commit that ends its `reclaiming` mark — the blind key delete, or the replacement by an observed
+// mark — waits (bounded) for the drain's re-read, so the window between the swap and that commit
+// — the one arm (0) exists for — is the one every GC-wins run exercises.
 
 const RACE_UPLOAD: &str = "10621062106210621062106210621062";
 const RACE_ATTEMPT: &str = "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7";
 const RACE_CHUNK: ChunkId = 0x1062;
-/// The stale mark both writers act on: a legacy mark stamped at 0, its grace long elapsed.
-const RACE_STALE: &[u8] = b"0";
+/// Whose stamp the stale mark both writers act on carries. Stamped at 0 either way, its grace long
+/// elapsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RaceStale {
+    /// A legacy mark: its writer's stamp. GC ends the `reclaiming` mark it makes of it by
+    /// replacing it with an observed mark (#1100).
+    Legacy,
+    /// GC's observed mark: a pass's own reading. GC ends the `reclaiming` mark it makes of it by
+    /// deleting the key blind.
+    Observed,
+}
+
+impl RaceStale {
+    /// The stale mark as stored.
+    fn bytes(self) -> Bytes {
+        match self {
+            RaceStale::Legacy => Bytes::from_static(b"0"),
+            RaceStale::Observed => observed_mark_at(0),
+        }
+    }
+
+    /// The stale mark in GC's terminal shape: what its winning swap puts.
+    fn reclaiming(self) -> Bytes {
+        let mark = metadata::decode_orphan_mark(&self.bytes()).expect("a readable mark");
+        metadata::encode_orphan_mark(&mark.into_reclaiming())
+    }
+}
 const RACE_GRACE: u64 = 50;
 const RACE_NOW: u64 = 10_000;
 /// How far apart, in simulated milliseconds, the two stale-value commits may start: the seed draws
@@ -8794,8 +8938,8 @@ const RACE_NOW: u64 = 10_000;
 /// so a lag of 1 or more lets the earlier commit decide before the later one checks its
 /// precondition; 0 starts both in one tick.
 const RACE_LAG_SPAN: i64 = 2;
-/// How long a stale-value commit waits at the rendezvous for the other writer's, and GC's key
-/// delete for the drain's re-read, before going on alone — a bound, so a run whose race never forms
+/// How long a stale-value commit waits at the rendezvous for the other writer's, and the commit
+/// that ends GC's `reclaiming` mark for the drain's re-read, before going on alone — a bound, so a run whose race never forms
 /// fails its assertions instead of hanging.
 const RACE_WAIT_MILLIS: u64 = 200;
 const RACE_MAX_PASSES: usize = 32;
@@ -8816,11 +8960,6 @@ fn race_position() -> Vec<u8> {
     metadata::orphan_key(1, frag_of(RACE_CHUNK))
 }
 
-/// The stale mark in GC's terminal shape: what its winning swap puts.
-fn race_reclaiming() -> Bytes {
-    metadata::encode_orphan_mark(&metadata::OrphanMark::legacy(0).into_reclaiming())
-}
-
 /// One observation at the store seam, in the order the simulation produced them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RaceEvent {
@@ -8837,7 +8976,7 @@ enum RaceEvent {
     /// by its key here; GC reads the ledger in pages.
     ReadReclaiming,
     /// A batch with no precondition on the position deleted its key, and committed: GC's blind key
-    /// delete after it destroyed the fragment.
+    /// delete after it destroyed a fragment whose mark carried an event.
     KeyDeleted,
 }
 
@@ -8851,11 +8990,13 @@ struct Rendezvous {
     release: Option<madsim::time::Instant>,
 }
 
-/// A recording tap over the simulated-TiKV store, with the rendezvous and the key-delete wait
-/// above. Instance state only (ADR-0035).
+/// A recording tap over the simulated-TiKV store, with the rendezvous and the wait of the commit
+/// that ends GC's `reclaiming` mark above. Instance state only (ADR-0035).
 struct RaceMeta {
     inner: SimTikvMetadataStore,
     log: RaceLog,
+    /// The shape of the stale mark this run races over.
+    stale: RaceStale,
     /// How many milliseconds after GC's stale-value commit the drain's starts (negative: before).
     lag: i64,
     rendezvous: Mutex<Rendezvous>,
@@ -8891,8 +9032,9 @@ impl RaceMeta {
         }
     }
 
-    /// Hold GC's blind delete of the position's key until the drain has read the `reclaiming` mark
-    /// there, within the bound.
+    /// Hold the commit that ends GC's `reclaiming` mark — its blind delete of the position's key,
+    /// or its replacement of the mark by an observed one — until the drain has read the
+    /// `reclaiming` mark there, within the bound.
     async fn await_drain_read(&self) {
         for _ in 0..RACE_WAIT_MILLIS {
             if self
@@ -8912,7 +9054,7 @@ impl RaceMeta {
 impl MetadataStore for RaceMeta {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         let value = self.inner.get(key).await?;
-        if key == race_position() && value == Some(race_reclaiming()) {
+        if key == race_position() && value == Some(self.stale.reclaiming()) {
             self.log.lock().unwrap().push(RaceEvent::ReadReclaiming);
         }
         Ok(value)
@@ -8949,10 +9091,11 @@ impl MetadataStore for RaceMeta {
             .map(|(_, value)| value.clone());
         let drain = batch.preconditions.iter().any(|p| p.key == race_key());
         let blind_delete = expected.is_none() && batch.deletes.contains(&position);
-        if expected == Some(Some(Bytes::from_static(RACE_STALE))) {
+        if expected == Some(Some(self.stale.bytes())) {
             self.meet(drain).await;
         }
-        if blind_delete {
+        let ends_reclaiming = !drain && expected == Some(Some(self.stale.reclaiming()));
+        if blind_delete || ends_reclaiming {
             self.await_drain_read().await;
         }
         let outcome = self.inner.commit(batch).await?;
@@ -9005,15 +9148,16 @@ impl ChunkStore for SlowDServer<'_> {
     }
 }
 
-/// One run: GC passes back to back while drain passes run from the start until the obligation is
-/// gone, the drain's stale-value commit starting `lag` milliseconds after GC's. Asserts the
-/// property and returns whether the drain's re-stamp won.
-async fn drain_races_gc(lag: i64) -> bool {
+/// One run over a stale mark of shape `shape`: GC passes back to back while drain passes run from
+/// the start until the obligation is gone, the drain's stale-value commit starting `lag`
+/// milliseconds after GC's. Asserts the property and returns whether the drain's re-stamp won.
+async fn drain_races_gc(shape: RaceStale, lag: i64) -> bool {
     let d = servers();
     let log: RaceLog = Arc::new(Mutex::new(Vec::new()));
     let meta = Arc::new(RaceMeta {
         inner: SimTikvMetadataStore::new(),
         log: Arc::clone(&log),
+        stale: shape,
         lag,
         rendezvous: Mutex::new(Rendezvous::default()),
     });
@@ -9033,7 +9177,7 @@ async fn drain_races_gc(lag: i64) -> bool {
     decode_retire_obligation(&race_key(), obligation.as_bytes()).expect("a valid obligation");
     let fixture = WriteBatch::new()
         .put(race_key(), Bytes::from(obligation))
-        .put(race_position(), Bytes::from_static(RACE_STALE));
+        .put(race_position(), shape.bytes());
     assert_eq!(
         meta.inner.commit(fixture).await.unwrap(),
         CommitOutcome::Committed
@@ -9099,6 +9243,7 @@ async fn drain_races_gc(lag: i64) -> bool {
             fleet: &fleet,
             grace_window_millis: RACE_GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
+            observation_clock: None,
             profile: wyrd_core::multipart::Budget::shipped(),
         };
         let outcome = reconcile_step(
@@ -9125,8 +9270,11 @@ async fn drain_races_gc(lag: i64) -> bool {
     }
     drainer.await.expect("the drain ran to completion");
     let events = log.lock().unwrap().clone();
-    let stale = Bytes::from_static(RACE_STALE);
-    let reclaiming = race_reclaiming();
+    let stale = shape.bytes();
+    let reclaiming = shape.reclaiming();
+    // What GC leaves in a legacy mark's key once the fragment is gone: its observed mark, stamped
+    // with the reclaiming pass's reading (#1100).
+    let observed = observed_mark_at(RACE_NOW);
     let attempt = |drain: bool| {
         events.iter().position(|event| match event {
             RaceEvent::Commit {
@@ -9178,14 +9326,34 @@ async fn drain_races_gc(lag: i64) -> bool {
             "the earlier commit wins (lag {lag} ms): {events:?}"
         );
     }
-    // NO WRITE OVER `reclaiming`: no batch, the drain's or any other, is built from GC's terminal
-    // value — the drain's re-read leaves it byte-identical, never re-stamps it as arm (b).
-    assert!(
-        !events.iter().any(|event| matches!(
-            event,
-            RaceEvent::Commit { expected: Some(expected), .. } if *expected == reclaiming
-        )),
-        "a batch re-stamped GC's `reclaiming` mark (lag {lag} ms): {events:?}"
+    // NO WRITE OVER `reclaiming` BUT GC'S OWN: the drain's re-read leaves GC's terminal value
+    // byte-identical, never re-stamps it as arm (b). The one batch ever built from it is the one
+    // GC ends a legacy mark's reclaim with — the observed mark, once, committed — and under a
+    // mark that carries an event there is none at all: that key is deleted blind.
+    let over_reclaiming: Vec<&RaceEvent> = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                RaceEvent::Commit { expected: Some(expected), .. } if *expected == reclaiming
+            )
+        })
+        .collect();
+    let gc_observes = RaceEvent::Commit {
+        drain: false,
+        expected: Some(reclaiming.clone()),
+        put: Some(observed.clone()),
+        outcome: CommitOutcome::Committed,
+    };
+    let owed: &[&RaceEvent] = if swap_won && shape == RaceStale::Legacy {
+        &[&gc_observes]
+    } else {
+        &[]
+    };
+    assert_eq!(
+        over_reclaiming, owed,
+        "a batch other than GC's own replacement re-stamped GC's `reclaiming` mark ({shape:?}, \
+         lag {lag} ms): {events:?}"
     );
     assert!(
         failed.is_empty(),
@@ -9193,21 +9361,35 @@ async fn drain_races_gc(lag: i64) -> bool {
     );
     if swap_won {
         // GC won: the drain's conflict-triggered re-read met `reclaiming` after the swap and
-        // before GC's key delete, and every drain write to the position after that is arm (c).
+        // before GC ended that mark, and every drain write to the position after that is built
+        // from what GC left there — nothing under a mark with an event (arm c), the observed mark
+        // under a legacy one (arm b, on an ordinary mark of another event).
         let read = events
             .iter()
             .position(|event| *event == RaceEvent::ReadReclaiming)
             .unwrap_or_else(|| {
                 panic!("the drain never re-read `reclaiming` (lag {lag}): {events:?}")
             });
-        let deleted = events
+        let (ended, left) = match shape {
+            RaceStale::Observed => (RaceEvent::KeyDeleted, None),
+            RaceStale::Legacy => (gc_observes.clone(), Some(observed.clone())),
+        };
+        let ended = events
             .iter()
-            .position(|event| *event == RaceEvent::KeyDeleted)
-            .unwrap_or_else(|| panic!("GC never deleted the key (lag {lag}): {events:?}"));
+            .position(|event| *event == ended)
+            .unwrap_or_else(|| {
+                panic!("GC never ended its `reclaiming` mark ({shape:?}, lag {lag}): {events:?}")
+            });
         assert!(
-            swap < read && restamp < read && read < deleted,
-            "the drain's re-read met `reclaiming` between the swap and the key delete (lag {lag}): \
-             {events:?}"
+            swap < read && restamp < read && read < ended,
+            "the drain's re-read met `reclaiming` between the swap and the commit that ended it \
+             ({shape:?}, lag {lag}): {events:?}"
+        );
+        assert_eq!(
+            events.contains(&RaceEvent::KeyDeleted),
+            shape == RaceStale::Observed,
+            "the key is deleted under a mark with an event and kept under a legacy one \
+             ({shape:?}, lag {lag}): {events:?}"
         );
         for event in &events[restamp + 1..] {
             if let RaceEvent::Commit {
@@ -9217,8 +9399,9 @@ async fn drain_races_gc(lag: i64) -> bool {
             } = event
             {
                 assert_eq!(
-                    *expected, None,
-                    "after GC's swap the drain wrote over a mark (lag {lag} ms): {events:?}"
+                    *expected, left,
+                    "after GC's swap the drain wrote over something other than what GC left \
+                     ({shape:?}, lag {lag} ms): {events:?}"
                 );
             }
         }
@@ -9251,28 +9434,37 @@ async fn drain_races_gc(lag: i64) -> bool {
 }
 
 /// The campaign leg: the seed draws the lag between the two stale-value commits, so the seeds
-/// sweep which one starts first and the tie the scheduler breaks.
+/// sweep which one starts first and the tie the scheduler breaks. Each lag is run over both shapes
+/// of stale mark.
 async fn prop_retirement_restamp_races_gc_swap(rng: &mut ChaCha8Rng) {
     let span = 2 * RACE_LAG_SPAN + 1;
     let lag = i64::from(rng.next_u32()) % span - RACE_LAG_SPAN;
-    drain_races_gc(lag).await;
+    for shape in [RaceStale::Legacy, RaceStale::Observed] {
+        drain_races_gc(shape, lag).await;
+    }
 }
 
-/// **Both winners are genuinely REACHED.** Walks the lag across the whole span, asserting the
-/// property — a witnessed race, one winner, no write over `reclaiming`, the obligation drained — at
-/// every point, then asserts that the drain's re-stamp won in some run and GC's swap in another.
+/// **Both winners are genuinely REACHED, over each shape of stale mark.** Walks the lag across the
+/// whole span, asserting the property — a witnessed race, one winner, no write over `reclaiming`
+/// but GC's own, the obligation drained — at every point, then asserts that the drain's re-stamp
+/// won in some run and GC's swap in another.
 async fn prop_retirement_restamp_reaches_both_winners() {
-    let (mut restamp, mut swap) = (false, false);
-    for lag in -RACE_LAG_SPAN..=RACE_LAG_SPAN {
-        let won = drain_races_gc(lag).await;
-        restamp |= won;
-        swap |= !won;
+    for shape in [RaceStale::Legacy, RaceStale::Observed] {
+        let (mut restamp, mut swap) = (false, false);
+        for lag in -RACE_LAG_SPAN..=RACE_LAG_SPAN {
+            let won = drain_races_gc(shape, lag).await;
+            restamp |= won;
+            swap |= !won;
+        }
+        assert!(
+            restamp,
+            "{shape:?}: no lag in ±{RACE_LAG_SPAN} ms let the drain's re-stamp win"
+        );
+        assert!(
+            swap,
+            "{shape:?}: no lag in ±{RACE_LAG_SPAN} ms let GC's swap win"
+        );
     }
-    assert!(
-        restamp,
-        "no lag in ±{RACE_LAG_SPAN} ms let the drain's re-stamp win"
-    );
-    assert!(swap, "no lag in ±{RACE_LAG_SPAN} ms let GC's swap win");
 }
 
 // ---- property 22: GC's reclaim on an expired lease races a batch that pins the lease (#557) ----
@@ -9481,6 +9673,7 @@ async fn lease_reclaim_races_a_writer(pin: LeasePin, now: u64, delay_millis: u64
             fleet: &fleet,
             grace_window_millis: 50,
             expired_pending: ExpiredPendingPolicy::Reclaim,
+            observation_clock: None,
             profile: wyrd_core::multipart::Budget::shipped(),
         };
         let outcome = reconcile_step(
@@ -9742,6 +9935,7 @@ async fn sweep_races_a_revocation(delay_millis: u64, reply_millis: u64) -> Vec<S
         fleet: &fleet,
         grace_window_millis: 50,
         expired_pending: ExpiredPendingPolicy::Reclaim,
+        observation_clock: None,
         profile: wyrd_core::multipart::Budget::shipped(),
     };
     let pass = || {
@@ -10451,6 +10645,7 @@ mod lap_rows {
             fleet: &fleet,
             grace_window_millis: GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
+            observation_clock: None,
             profile: wyrd_core::multipart::Budget::shipped(),
         };
         let later = NOW + GRACE;
@@ -10585,6 +10780,7 @@ mod vacated_rows {
     use wyrd_core::metadata::{
         decode_orphan_mark, encode_orphan_mark, inode_key, orphan_key, OrphanMark,
     };
+    use wyrd_custodian::gc::LATE_WRITE_DEADLINE_MILLIS;
     use wyrd_testkit::ManualClock;
     use wyrd_traits::{ScanPage, ValueCeilingExceeded, MAX_VALUE_BYTES};
 
@@ -10748,6 +10944,13 @@ mod vacated_rows {
             let swaps = mark.is_some_and(|(_, mark)| {
                 decode_orphan_mark(mark).is_ok_and(|mark| mark.is_reclaiming())
             });
+            // The observed mark GC leaves where it reclaimed under a legacy one (#1100) settles
+            // nothing a move owes the position.
+            let marks = marks
+                && !(self.by == By::Gc
+                    && mark.is_some_and(|(_, mark)| {
+                        decode_orphan_mark(mark).is_ok_and(|mark| mark.is_observed())
+                    }));
             let (store, log, by) = (Arc::clone(&self.store), Arc::clone(&self.log), self.by);
             let commit = async move {
                 let outcome = store.commit(batch).await?;
@@ -10991,6 +11194,7 @@ mod vacated_rows {
             fleet: &whole,
             grace_window_millis: GRACE,
             expired_pending: ExpiredPendingPolicy::Defer,
+            observation_clock: None,
             profile: wyrd_core::multipart::Budget::shipped(),
         };
         let did = |did| log.lock().unwrap().push(did);
@@ -11113,12 +11317,41 @@ mod vacated_rows {
             let mark = store.get(&position()).await.unwrap();
             if !named && held {
                 as_young(mark);
+            } else if adopted.is_some() && named {
+                assert_eq!(mark, None, "a named position is marked ({at})");
             } else if adopted.is_some() {
-                assert_eq!(mark, None, "a named or reclaimed position is marked ({at})");
+                // Reclaimed, and under a mark with no event every time: the move's own, the old
+                // one put in its place, or the `reclaiming` mark made of either. So the key is not
+                // deleted with the fragment: it holds the observed mark of the pass that
+                // reclaimed, which the first pass a late-write deadline after it sweeps (#1100).
+                // A reclaim already decided is carried out at `NOW`, by the overlapping pass or
+                // the first one here, and the second pass here comes after that deadline.
+                let reclaimed_at = if decided { NOW } else { now };
+                let observed = (now < reclaimed_at + LATE_WRITE_DEADLINE_MILLIS)
+                    .then(|| encode_orphan_mark(&OrphanMark::observed(reclaimed_at)));
+                assert_eq!(mark, observed, "a reclaimed position's mark ({at})");
             }
             let recorded = store.get(&record()).await.unwrap();
             let stands = waits.then(fresh_mark);
             assert_eq!(recorded, stands, "what the move recorded, at {now} ({at})");
+        }
+        // And nothing keeps the ledger's entry after the fragment: one pass a late-write deadline
+        // after the last one here sweeps the observed mark that pass left, where it reclaimed.
+        if adopted.is_some() && !named {
+            let now = NOW + GRACE + 1 + LATE_WRITE_DEADLINE_MILLIS;
+            let swept = reconcile_step(&zone, &custodian, Some(&gc), None, None, None, None, now);
+            let answer = swept.await.expect("the GC pass never fails");
+            let owed = if decided {
+                Reconciled::Satisfied
+            } else {
+                Reconciled::Changed
+            };
+            assert_eq!(
+                answer, owed,
+                "the pass that sweeps the observed mark ({at})"
+            );
+            let mark = store.get(&position()).await.unwrap();
+            assert_eq!(mark, None, "a reclaimed position stays marked ({at})");
         }
 
         let landed = last(Did::Marked { landed: true });

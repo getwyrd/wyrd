@@ -1450,9 +1450,9 @@ async fn repair_chunk(
     let Some(deadline) = premarked.authorize(ctx.clock, ctx.staged_write_window_millis) else {
         return Ok(RepairOutcome::Stopped("pre-mark-stale"));
     };
-    // deferred: #1100 — a write to a position the placement already names (rebuilt in place)
-    // carries no pre-mark, and an unreference whose mark is stamped before the pre-mark batch and
-    // commits after it can leave it unmarked ([`premark`]'s module doc).
+    // A write to a position the placement already names (rebuilt in place) carries no pre-mark.
+    // An unreference whose mark is stamped before the pre-mark batch and commits after it leaves
+    // it under GC's observed mark (#1100; [`premark`]'s module doc).
     let sent = writes
         .into_iter()
         .map(|(store, frag, bytes)| store.put_fragment(frag, bytes, Some(deadline)));
