@@ -879,6 +879,7 @@ mod tests {
                     fleet: &[(DISK, &disk)],
                     grace_window_millis: GRACE,
                     expired_pending: ExpiredPendingPolicy::Reclaim,
+                    profile: wyrd_core::multipart::Budget::shipped(),
                 };
                 crate::gc::reconcile(&ctx, NOW).await.unwrap()
             };

@@ -857,10 +857,10 @@ impl Clock for Sim {
 /// It is nonetheless contract-correct for the small populations a double holds —
 /// raw byte-lexicographic order, exclusive cursor (floored at the prefix, terminal
 /// past it), `next` = the last key returned on a full page and `None` on a short
-/// one — because it resolves all three page-bound decisions through the seam's own
-/// shared helpers ([`page_limit`](wyrd_traits::page_limit),
-/// [`page_start`](wyrd_traits::page_start),
-/// [`page_cursor`](wyrd_traits::page_cursor)), the same ones the real backends use.
+/// one, and a page cut at the seam's byte budget — because it resolves all three
+/// page-bound decisions through the seam's own shared helpers
+/// ([`page_limit`](wyrd_traits::page_limit), [`page_start`](wyrd_traits::page_start),
+/// [`page_of`](wyrd_traits::page_of)), which rest on the rules the real backends use.
 /// A double delegating here can therefore be driven by any consumer that walks
 /// pages.
 ///
@@ -892,13 +892,13 @@ where
     // A double's `scan` is typically `HashMap`-backed and returns an arbitrary
     // order; the contract's first clause is raw byte-lexicographic order.
     hits.sort_by(|(a, _), (b, _)| a.cmp(b));
-    let items: Vec<_> = hits
-        .into_iter()
-        .filter(|(key, _)| cursor.is_none_or(|after| key.as_slice() > after))
-        .take(limit)
-        .collect();
-    let next = wyrd_traits::page_cursor(&items, limit);
-    Ok((items, next))
+    // Both page bounds and the cursor are the seam's: `limit` rows, the byte budget
+    // (contract clause 7), and `next` from why the page ended.
+    Ok(wyrd_traits::page_of(
+        hits.into_iter()
+            .filter(|(key, _)| cursor.is_none_or(|after| key.as_slice() > after)),
+        limit,
+    ))
 }
 
 /// A [`MetadataStore::get_many`](wyrd_traits::MetadataStore::get_many) body **for test

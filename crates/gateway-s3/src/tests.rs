@@ -588,6 +588,22 @@ async fn part_body_failures_and_a_foreign_clock_keep_their_s3_codes() {
         !message.contains("logical") && !message.contains("wall"),
         "the clocks are the operator's to see, not the client's: {message}"
     );
+
+    // A chunk with too few readable fragments (#464): retryable, and the counts stay in the log.
+    let unavailable: BoxError = Box::new(GatewayError::ObjectUnavailable {
+        chunk_id: 0xabc,
+        have: 5,
+        need: 6,
+    });
+    let (status, code, message) = classify(&unavailable);
+    assert_eq!(
+        (status, code),
+        (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
+    );
+    assert!(
+        !message.contains("abc") && !message.contains('5') && !message.contains('6'),
+        "the chunk and its fragment counts are the operator's to see: {message}"
+    );
 }
 
 use std::sync::{Arc as StdArc, Mutex};

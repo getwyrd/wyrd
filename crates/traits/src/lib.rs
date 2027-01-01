@@ -335,6 +335,21 @@ impl std::error::Error for ScanCapExceeded {}
 /// writer that weighs one must not disagree about the length.
 pub const MAX_VALUE_BYTES: usize = 100_000;
 
+/// The byte budget of one [`MetadataStore::scan_page`] page: 4 MiB of keys and values, clause 7
+/// of the [`MetadataStore`] contract. The row bound alone leaves a page of values just under
+/// [`MAX_VALUE_BYTES`] as large as `limit` makes it, up to [`SCAN_CAP`] rows of 100 000 bytes.
+///
+/// A page ends, with its cursor, before the row that would take it past this budget. The first
+/// row of a page is always taken, so a page can weigh more than the budget only by that one row,
+/// which clause 6 holds to one key and [`MAX_VALUE_BYTES`]. A row weighs its key plus its value;
+/// a row whose value was refused as oversized weighs its key alone, since only the key is kept.
+///
+/// It lives here for the reason [`SCAN_CAP`] does: every store must end the same page at the same
+/// row. Forty values at the ceiling fit, so a walk over the largest admissible rows still moves
+/// forty at a time, and a page of ordinary rows (tens to hundreds of bytes) fills its `limit`
+/// long before its bytes.
+pub const SCAN_PAGE_BYTES: usize = 4 << 20;
+
 /// One stored value a read refused as past the ceiling: its key and its length, never the value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OversizedValue {
@@ -714,8 +729,10 @@ pub fn page_is_full(got: usize, limit: usize) -> bool {
 /// "Full" is [`page_is_full`], the same predicate every backend's fill loop stops
 /// on — see there for why sharing it is load-bearing.
 ///
-/// A page that may have met an oversized value takes its cursor from
-/// [`ReadRows::into_page`], which applies this same rule to the oversized rows too.
+/// This is the **row** rule alone. A page that ended at its byte budget (clause 7) is short
+/// and still carries a cursor, so a store takes its cursor from [`ReadRows::into_page`], which
+/// knows why the page ended and applies this rule to the oversized rows too; a test double
+/// that already holds its rows takes page and cursor together from [`page_of`].
 #[must_use]
 pub fn page_cursor(items: &[(Vec<u8>, Bytes)], limit: usize) -> Option<Vec<u8>> {
     cursor_after(items.last().map(|(key, _)| key), items.len(), limit)
@@ -724,6 +741,37 @@ pub fn page_cursor(items: &[(Vec<u8>, Bytes)], limit: usize) -> Option<Vec<u8>> 
 /// The cursor of a page of `got` rows whose last key is `last`.
 fn cursor_after(last: Option<&Vec<u8>>, got: usize, limit: usize) -> Option<Vec<u8>> {
     last.filter(|_| page_is_full(got, limit)).cloned()
+}
+
+/// Whether a page that holds `got` rows weighing `bytes` takes one more row of `weight` bytes:
+/// clause 7 in one place. The first row is always taken, so every page makes progress.
+fn page_has_room(got: usize, bytes: usize, weight: usize) -> bool {
+    got == 0 || bytes.saturating_add(weight) <= SCAN_PAGE_BYTES
+}
+
+/// One [`MetadataStore::scan_page`] page out of rows a **test double** already holds: `rows` are
+/// the rows under the prefix and past the cursor, in key order. The page takes them until it has
+/// `limit` of them or the next would pass [`SCAN_PAGE_BYTES`] (clause 7), and carries the cursor
+/// of clause 3: its last key when it stopped at either bound, `None` when `rows` ran out.
+///
+/// `rows` is read lazily and no further than one row past the page. Values are not held to
+/// clause 6 here; a double that must refuse an oversized value builds its page with [`ReadRows`].
+pub fn page_of(rows: impl IntoIterator<Item = (Vec<u8>, Bytes)>, limit: usize) -> ScanPage {
+    let mut items: Vec<(Vec<u8>, Bytes)> = Vec::new();
+    let mut bytes = 0_usize;
+    for (key, value) in rows {
+        let weight = key.len() + value.len();
+        if page_is_full(items.len(), limit) || !page_has_room(items.len(), bytes, weight) {
+            // A row was left behind, so the prefix is not exhausted.
+            let next = items.last().map(|(key, _)| key.clone());
+            return (items, next);
+        }
+        bytes += weight;
+        items.push((key, value));
+    }
+    // `rows` ran out: the page is terminal unless it filled `limit` with its last row.
+    let next = page_cursor(&items, limit);
+    (items, next)
 }
 
 /// `value` as `keep` copies it, or its length when it is longer than [`MAX_VALUE_BYTES`].
@@ -849,16 +897,61 @@ pub fn admit_value<V: AsRef<[u8]>>(
 pub struct ReadRows {
     admissible: Vec<(Vec<u8>, Bytes)>,
     oversized: Vec<OversizedValue>,
+    /// What the rows kept weigh: each key, and each admissible value.
+    bytes: usize,
+    /// A row was left out because it would have taken the page past [`SCAN_PAGE_BYTES`].
+    cut: bool,
 }
 
 impl ReadRows {
     /// Add the next row read, in key order: a page and a refusal both need it. `keep` is
     /// [`admit_value`]'s.
     pub fn push<V: AsRef<[u8]>>(&mut self, key: Vec<u8>, value: V, keep: impl FnOnce(V) -> Bytes) {
+        self.bytes = self.bytes.saturating_add(key.len());
         match within_ceiling(value, keep) {
-            Ok(value) => self.admissible.push((key, value)),
+            Ok(value) => {
+                self.bytes = self.bytes.saturating_add(value.len());
+                self.admissible.push((key, value));
+            }
             Err(bytes) => self.oversized.push(OversizedValue { key, bytes }),
         }
+    }
+
+    /// Add the next row of a `scan_page` page, in key order, unless it would take the page past
+    /// [`SCAN_PAGE_BYTES`] (clause 7). `false` means the row was **not** taken and the page has
+    /// ended: the store stops reading, and [`into_page`](Self::into_page) hands back the last
+    /// row taken as the cursor, so the next page starts with the row left out here.
+    ///
+    /// The first row of a page is always taken. `keep` is [`admit_value`]'s and does not run for
+    /// a row left out, so a store that sees a value's length first never copies that value.
+    #[must_use]
+    pub fn push_in_page<V: AsRef<[u8]>>(
+        &mut self,
+        key: Vec<u8>,
+        value: V,
+        keep: impl FnOnce(V) -> Bytes,
+    ) -> bool {
+        let value_bytes = value.as_ref().len();
+        // An oversized value is not kept, so it weighs nothing: only its key stays.
+        let kept = if value_bytes > MAX_VALUE_BYTES {
+            0
+        } else {
+            value_bytes
+        };
+        if !page_has_room(self.count(), self.bytes, key.len().saturating_add(kept)) {
+            self.cut = true;
+            return false;
+        }
+        self.push(key, value, keep);
+        true
+    }
+
+    /// Whether a page of these rows has ended: it holds `limit` rows ([`page_is_full`]) or
+    /// [`push_in_page`](Self::push_in_page) left a row out. The rule a store's fill loop stops
+    /// on, and the one [`into_page`](Self::into_page) emits the cursor from.
+    #[must_use]
+    pub fn page_ended(&self, limit: usize) -> bool {
+        self.cut || page_is_full(self.count(), limit)
     }
 
     /// How many rows were read, the oversized ones included.
@@ -878,7 +971,9 @@ impl ReadRows {
     }
 
     /// What a `scan_page` that read these rows under a page bound of `limit` answers. The cursor
-    /// is [`page_cursor`]'s rule over every row read, so it may name an oversized one.
+    /// is [`page_cursor`]'s rule over every row read, so it may name an oversized one; a page
+    /// that left a row out at its byte budget carries its last row as the cursor whatever its
+    /// length ([`page_ended`](Self::page_ended)).
     ///
     /// # Errors
     ///
@@ -887,7 +982,12 @@ impl ReadRows {
         let admissible = self.admissible.last().map(|(key, _)| key);
         let oversized = self.oversized.last().map(|value| &value.key);
         // Both halves are in key order, so the last row read is the later of their last ones.
-        let next = cursor_after(admissible.max(oversized), self.count(), limit);
+        let last = admissible.max(oversized);
+        let next = if self.cut {
+            last.cloned()
+        } else {
+            cursor_after(last, self.count(), limit)
+        };
         self.answer(next)
     }
 
@@ -895,6 +995,7 @@ impl ReadRows {
         let Self {
             admissible,
             oversized,
+            ..
         } = self;
         if oversized.is_empty() {
             return Ok((admissible, next));
@@ -1737,6 +1838,22 @@ pub trait PlacementChunkStore: ChunkStore {
 /// `contract_reads_refuse_an_oversized_value` and
 /// `contract_scan_cap_counts_an_oversized_row`.
 ///
+/// **7. A `scan_page` page is bounded in bytes as well as in rows.** A page ends,
+/// with its cursor, before the row that would take its keys and values past
+/// [`SCAN_PAGE_BYTES`], so a `limit` of rows just under the value ceiling cannot
+/// make one page arbitrarily large (#674). The first row of a page is always
+/// returned, so a walk always makes progress; clause 6 bounds that one row. A row
+/// weighs its key plus its value, and a row refused as oversized weighs its key
+/// alone. The page rules are unchanged: a page cut at the budget is **short and
+/// not terminal**, its `next` is the last key it returned, and `next` is `None`
+/// only when the prefix is exhausted. A caller therefore decides "more remains"
+/// from `next` alone, never from a page's length. `scan` and `get_many` have no
+/// such budget: their row caps are their bound.
+///
+/// As clause 6, this bounds what a page returns and accumulates, not what a
+/// backend spends on one round trip to its substrate. Pinned by
+/// `contract_scan_page_bounds_a_page_in_bytes`.
+///
 /// # Errors and the caller's obligations
 ///
 /// The error channel is [`BoxError`], so backends distinguish failures by the
@@ -1885,7 +2002,9 @@ pub trait MetadataStore: Send + Sync {
     ///    terminal page** rather than an inverted range read.
     /// 3. **Termination.** `next` is `Some(last key returned)` while more may
     ///    remain, and `None` **only** when the prefix is exhausted at that
-    ///    instant. An empty page is therefore always terminal.
+    ///    instant. An empty page is therefore always terminal. A page shorter
+    ///    than `limit` is **not** always terminal: one cut at its byte budget
+    ///    carries a cursor (see "The page bound").
     /// 4. **No-skip for stable keys.** Under concurrent mutation, a key present
     ///    **throughout** the walk and not lexicographically before the cursor is
     ///    returned **exactly once**. Everything else is unconstrained: keys
@@ -1906,6 +2025,12 @@ pub trait MetadataStore: Send + Sync {
     /// resolves to `0` — from `limit == 0` or from a store cap of `0` — is rejected
     /// with [`ZeroPageLimit`] rather than answered with a page that makes no
     /// progress (or, worse, an unbounded one).
+    ///
+    /// A page is bounded in **bytes** too (contract clause 7): it ends before the
+    /// row that would take its keys and values past [`SCAN_PAGE_BYTES`], always
+    /// returns its first row, and then carries its last key as `next` however few
+    /// rows it holds. [`ReadRows::push_in_page`] decides that for every store.
+    ///
     /// [`page_limit`] resolves all of that in one place, and every backend calls
     /// it; [`page_cursor`] and [`page_start`] do the same for clauses 3 and 2, so
     /// the five implementations share one decision each instead of five
@@ -2868,6 +2993,138 @@ mod value_ceiling_tests {
         }
         assert_eq!(ReadRows::default().into_page(1).unwrap(), (vec![], None));
         assert!(ReadRows::default().into_rows().unwrap().is_empty());
+    }
+
+    /// Offers rows of two-byte keys, each value `bytes` long, to one page until a row is left out.
+    /// `keep` copies a row the page takes. Returns the page and how many rows it took.
+    fn paged(sizes: &[usize], keep: impl Fn(&[u8]) -> Bytes) -> (ReadRows, usize) {
+        let mut read = ReadRows::default();
+        for (taken, bytes) in sizes.iter().enumerate() {
+            let value = vec![b'v'; *bytes];
+            if !read.push_in_page(format!("{taken:02}").into_bytes(), value.as_slice(), &keep) {
+                return (read, taken);
+            }
+        }
+        (read, sizes.len())
+    }
+
+    /// Rows at the value ceiling, then one sized so the page weighs its budget less `spare` bytes.
+    fn filling(spare: usize) -> Vec<usize> {
+        let row = 2 + MAX_VALUE_BYTES;
+        let whole = (SCAN_PAGE_BYTES - spare) / row;
+        let mut sizes = vec![MAX_VALUE_BYTES; whole];
+        sizes.push(SCAN_PAGE_BYTES - spare - whole * row - 2);
+        sizes
+    }
+
+    /// Clause 7: a page takes rows up to its byte budget exactly, leaves out the row that would
+    /// pass it without copying it, and then carries a cursor though it is short of `limit`.
+    #[test]
+    fn a_page_ends_before_the_row_that_passes_its_byte_budget() {
+        let exact = filling(0);
+        let rows = exact.len();
+        let last = format!("{:02}", rows - 1).into_bytes();
+
+        // Rows that fill the budget to the byte and then run out: a terminal page, as before.
+        let (page, taken) = paged(&exact, Bytes::copy_from_slice);
+        assert_eq!(taken, rows);
+        assert!(
+            !page.page_ended(rows + 8),
+            "a page at its budget has not ended"
+        );
+        let (items, next) = page.into_page(rows + 8).unwrap();
+        assert_eq!((items.len(), next), (rows, None));
+
+        // One more row, of a key alone, is a byte too many. It is left out and never copied.
+        let mut more = exact.clone();
+        more.extend([0, 0]);
+        let copied = std::cell::Cell::new(0);
+        let (page, taken) = paged(&more, |value| {
+            copied.set(copied.get() + 1);
+            Bytes::copy_from_slice(value)
+        });
+        assert_eq!((taken, copied.get()), (rows, rows));
+        assert!(page.page_ended(rows + 8));
+        let (items, next) = page.into_page(rows + 8).unwrap();
+        assert_eq!(items.len(), rows);
+        assert_eq!(next, Some(last), "a page cut at its budget is not terminal");
+
+        // With the two bytes of that key to spare, it is taken.
+        let mut spare = filling(2);
+        spare.push(0);
+        assert_eq!(paged(&spare, Bytes::copy_from_slice).1, spare.len());
+    }
+
+    /// The first row is always taken, so a page makes progress whatever a row weighs.
+    #[test]
+    fn a_page_always_takes_its_first_row() {
+        let key = vec![b'k'; SCAN_PAGE_BYTES + 1];
+        let mut page = ReadRows::default();
+        assert!(page.push_in_page(key.clone(), &b"v"[..], Bytes::copy_from_slice));
+        assert!(!page.push_in_page(b"z".to_vec(), &b"v"[..], Bytes::copy_from_slice));
+        let (items, next) = page.into_page(8).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(next, Some(key));
+    }
+
+    /// An oversized row weighs its key alone, and a cut page that met one carries the cursor in
+    /// its refusal.
+    #[test]
+    fn an_oversized_row_weighs_its_key_in_a_page() {
+        // The oversized row first, then rows that fill what its two-byte key leaves.
+        let mut sizes = vec![OVER];
+        sizes.extend(filling(2));
+        let rows = sizes.len();
+        sizes.push(0);
+        let (page, taken) = paged(&sizes, Bytes::copy_from_slice);
+        assert_eq!(
+            taken, rows,
+            "the budget is spent on the key of the oversized row alone"
+        );
+        let refused = page.into_page(rows + 8).unwrap_err();
+        let refused = refused.downcast_ref::<ValueCeilingExceeded>().unwrap();
+        assert_eq!(keys(&refused.oversized, |value| &value.key), ["00"]);
+        assert_eq!(refused.admissible.len(), rows - 1);
+        let last = format!("{:02}", rows - 1).into_bytes();
+        assert_eq!(refused.next, Some(last));
+    }
+
+    /// [`page_of`] applies both bounds and clause 3 to rows a double already holds.
+    #[test]
+    fn page_of_bounds_a_doubles_page_in_rows_and_bytes() {
+        let rows = |sizes: &[usize]| -> Vec<(Vec<u8>, Bytes)> {
+            sizes
+                .iter()
+                .enumerate()
+                .map(|(i, bytes)| {
+                    (
+                        vec![b'a' + u8::try_from(i).unwrap()],
+                        vec![b'v'; *bytes].into(),
+                    )
+                })
+                .collect()
+        };
+        let page_keys = |sizes: &[usize], limit| {
+            let (items, next) = page_of(rows(sizes), limit);
+            (keys(&items, |(key, _)| key).concat(), next)
+        };
+        // The row bound: full pages carry a cursor, a short one is terminal.
+        assert_eq!(page_keys(&[1, 1, 1], 2), ("ab".into(), Some(b"b".to_vec())));
+        assert_eq!(page_keys(&[1, 1], 2), ("ab".into(), Some(b"b".to_vec())));
+        assert_eq!(page_keys(&[1, 1], 3), ("ab".into(), None));
+        assert_eq!(page_keys(&[], 3), (String::new(), None));
+        // The byte bound: cut short of `limit`, with a cursor.
+        let half = SCAN_PAGE_BYTES / 2 - 1;
+        assert_eq!(page_keys(&[half, half], 8), ("ab".into(), None));
+        assert_eq!(
+            page_keys(&[half, half, 0], 8),
+            ("ab".into(), Some(b"b".to_vec()))
+        );
+        assert_eq!(
+            page_keys(&[SCAN_PAGE_BYTES, 1], 8),
+            ("a".into(), Some(b"a".to_vec())),
+            "the first row is always taken"
+        );
     }
 
     /// Reading the row again meets the same value, so no caller may take the refusal for a fault
