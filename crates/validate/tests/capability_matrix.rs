@@ -16,7 +16,7 @@ use wyrd_validate::matrix::{
     classify, is_strong_etag, parse_version, select, select_reported, verdict, Answer, Arrived,
     Body, Bound, DeclaredCode, DeleteFailure, DeleteResult, Exercise, Expected, FailureClass,
     Listed, NoProfile, NotCovered, Operation, Outcome, PreId, Profile, Release, ReportedVersion,
-    Response, Row, RowResult, Unproved, VersionError, VersionRange, PRE_0_1, PROFILES,
+    Response, Row, RowResult, Unproved, VersionError, VersionRange, PRE_0_1, PROFILES, V0_1,
 };
 use wyrd_validate::ErrorCode;
 use FailureClass::{Integrity, Oracle, Protocol, UnexpectedSupport};
@@ -375,10 +375,26 @@ fn pre_0_1_covers_every_version_below_0_1_0() {
     for v in below.split_whitespace() {
         assert_eq!(selected(PROFILES, v), Ok("pre-0.1"), "{v}");
     }
-    for v in "0.1.0 0.1.0+git.dirty 0.1.0+git.3.abc1234 0.2.0 1.0.0".split(' ') {
-        let no_match = matches!(select_reported(PROFILES, v), Err(NoProfile::NoMatch(_)));
-        assert!(no_match, "{v} is not covered by pre-0.1");
+}
+
+#[test]
+fn v0_1_covers_0_1_0_and_its_patch_releases_only() {
+    let covered = "0.1.0 0.1.0+git.dirty 0.1.0+git.3.abc1234 0.1.1-rc.1 0.1.1 0.1.27";
+    for v in covered.split(' ') {
+        assert_eq!(selected(PROFILES, v), Ok("0.1"), "{v}");
     }
+    // The next minor version, its pre-releases included, is not this release.
+    for v in "0.2.0-dev 0.2.0-dev+git.abc1234 0.2.0-rc.1 0.2.0 1.0.0".split(' ') {
+        let no_match = matches!(select_reported(PROFILES, v), Err(NoProfile::NoMatch(_)));
+        assert!(no_match, "{v} is covered by no profile");
+    }
+}
+
+/// `0.1.0` is tagged on its last candidate's commit, so one build is judged by `pre-0.1` under the
+/// candidate's tag and by `0.1` under the final one. Both must expect the same of it.
+#[test]
+fn v0_1_expects_what_its_last_candidate_was_held_to() {
+    assert_eq!(V0_1.rows(), PRE_0_1.rows());
 }
 
 #[test]
