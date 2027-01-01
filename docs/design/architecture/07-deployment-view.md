@@ -67,7 +67,7 @@ Single-zone — homelab *or* one Hetzner location — survives disk/host/domain 
 
 Day-one verification gates trust, in order: (1) **label** each D server's failure domain so the selector spreads fragments; (2) **verify spread** — confirm a written chunk's 9 fragments landed in 9 distinct domains, or fix the labels; (3) **watch the durability plane** — under-replicated count must sit at zero in steady state; (4) **do the failure test** — kill one D server and watch reads keep serving from survivors, under-replicated count rise, the custodian rebuild, and the count return to zero. If that loop does not complete, the deployment is not yet production-durable.
 
-The full operational note — concrete machine counts, Hetzner `hcloud` provisioning, the `deploy/` TiKV+PD bring-up, failure-domain labelling, and the day-one runbook — is the [M4 first-deployment blueprint](m4-first-deployment-blueprint.md). It is operational guidance, not a normative spec.
+The full operational note — concrete machine counts, Hetzner `hcloud` provisioning, the `deploy/` TiKV+PD bring-up, failure-domain labelling, and the day-one runbook — is the [M4 first-deployment blueprint](m4-first-deployment-blueprint.md). It is operational guidance, not a normative spec. The scale and availability limits of the 0.1 Alpha build that a test deployment must be sized against are in [0.1 Alpha — known limits](alpha-0.1-known-limits.md).
 
 ## 7.5 Communication paths, ports, and protocols
 

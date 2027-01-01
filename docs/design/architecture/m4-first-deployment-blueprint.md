@@ -876,11 +876,21 @@ is your only disaster-recovery story until M9 cross-zone replication.
 > data you have another copy of, or for a tier that can tolerate that maturity —
 > not as the sole copy of anything you cannot lose.
 
+The hard edges of the 0.1 Alpha build itself — what stops writes, how many objects a
+deployment holds, what the gateway's `--endpoints` list must look like — are listed in
+[0.1 Alpha — known limits](alpha-0.1-known-limits.md). **Read it before you size a test
+deployment.**
+
 That sentence is not a weakness to hide; stating it plainly is what makes you
 trustworthy to the kind of early adopter who will give you real faults and become
 the operator-partner the project needs.
 
 ## Sizing cheat-sheet
+
+Size against [0.1 Alpha — known limits](alpha-0.1-known-limits.md) first: about one million
+objects per deployment, every D server up for a write to succeed, and fragments placed by
+position in the gateway's `--endpoints` list, so only a list of exactly `n` servers spreads a
+chunk one fragment per server.
 
 | | Homelab min (A.1) | Homelab full (A.2) | Hetzner cheap (B.1) | Hetzner full (B.1) |
 |--|--|--|--|--|
