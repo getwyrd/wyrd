@@ -286,8 +286,10 @@ pub const VISITS_PER_PASS: usize = 64;
 pub const LEDGER_PAGE: usize = 16;
 
 /// The most ledger pages one pass reads: the pages [`VISITS_PER_PASS`] fills, and one more for a
-/// short page that does not end the ledger. A conforming store needs no more (`scan_page`'s
-/// termination clause: a short page is the last); the cap makes the bound the walk's own.
+/// short page that does not end the ledger. A store may answer a short page that is not the last
+/// (one cut at the seam's byte budget carries a cursor), though a page of [`LEDGER_PAGE`] rows is
+/// too small to be cut; the cap makes the bound the walk's own, and a pass that runs out of
+/// pages saves its position.
 pub const LEDGER_PAGES_PER_PASS: usize = VISITS_PER_PASS / LEDGER_PAGE + 1;
 
 /// The most drain steps one pass plans. Each plans one batch and commits it at most once; a
@@ -1288,9 +1290,9 @@ fn member_keys(upload_id: &UploadId, member: u32) -> (Vec<u8>, Vec<u8>) {
 /// one-row read past the page finds the record the cursor moves to, or that none follows. Taking
 /// a short page for the end would delete the obligation with records left that nothing drains.
 ///
-/// The page from the cursor holds at most `MAX_BATCH_OPS - 1` records, values included: 49.9 MB
-/// at the value ceiling, inside the 51.2 MB one page of a staged read already holds
-/// (`crate::gc`, `STAGED_PAGE`).
+/// The page from the cursor holds at most `MAX_BATCH_OPS - 1` records, values included, and no
+/// more bytes than the seam's page budget (`wyrd_traits::SCAN_PAGE_BYTES`): a page cut there is
+/// short and carries a cursor, which the one-row read above tells from the end.
 async fn seg_step(
     meta: &dyn MetadataStore,
     payload: &RetirePayload,

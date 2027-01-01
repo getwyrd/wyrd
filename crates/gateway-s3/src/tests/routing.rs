@@ -1066,21 +1066,39 @@ impl ObjectGateway for PartsGateway {
         Ok(PARTS_ETAG.to_string())
     }
 
+    /// One object, [`PARTS_SOURCE`], holding [`PARTS_SOURCE_BYTES`] in two pieces.
     async fn get_object_streaming(
         self: Arc<Self>,
-        _key: &str,
+        key: &str,
     ) -> wyrd_traits::Result<Option<ObjectRead>> {
-        Ok(None)
+        let pieces = [&PARTS_SOURCE_BYTES[..4], &PARTS_SOURCE_BYTES[4..]]
+            .map(|piece| Ok(bytes::Bytes::from_static(piece)));
+        Ok((key == PARTS_SOURCE).then(|| ObjectRead {
+            size: PARTS_SOURCE_BYTES.len() as u64,
+            stream: Box::pin(futures_util::stream::iter(pieces)),
+            etag: Some("50f7ce".to_string()),
+            content_type: None,
+            modified: Some(1_600_000_000_000),
+        }))
     }
 
-    async fn head_object(&self, _key: &str) -> wyrd_traits::Result<Option<ObjectMeta>> {
-        Ok(None)
+    async fn head_object(&self, key: &str) -> wyrd_traits::Result<Option<ObjectMeta>> {
+        Ok((key == PARTS_SOURCE).then(|| ObjectMeta {
+            size: PARTS_SOURCE_BYTES.len() as u64,
+            etag: Some("50f7ce".to_string()),
+            content_type: None,
+            modified: Some(1_600_000_000_000),
+        }))
     }
 
     async fn delete_object(&self, _key: &str) -> wyrd_traits::Result<bool> {
         Ok(false)
     }
 }
+
+/// The one object [`PartsGateway`] holds, as the flat `{bucket}/{key}` name, and its bytes.
+const PARTS_SOURCE: &str = "b/source";
+const PARTS_SOURCE_BYTES: &[u8] = b"0123456789";
 
 /// One signed single-shot request through the real router over `gateway`, in a deployment that
 /// declares the multipart reaper, with `extra` signed beside the usual headers: its status,
@@ -1091,6 +1109,20 @@ async fn signed_part_request(
     path: &str,
     query: &str,
     extra: &[(&str, &str)],
+    body: &[u8],
+) -> (StatusCode, Option<String>, String) {
+    part_request(gateway, method, path, query, extra, &[], body).await
+}
+
+/// [`signed_part_request`], with `unsigned` sent beside the signed headers and outside the
+/// signature.
+async fn part_request(
+    gateway: &Arc<PartsGateway>,
+    method: &str,
+    path: &str,
+    query: &str,
+    extra: &[(&str, &str)],
+    unsigned: &[(&str, &str)],
     body: &[u8],
 ) -> (StatusCode, Option<String>, String) {
     use tower::ServiceExt;
@@ -1116,7 +1148,7 @@ async fn signed_part_request(
         .header("x-amz-date", signed.amz_date)
         .header("x-amz-content-sha256", signed.content_sha256)
         .header("content-length", body.len());
-    for (name, value) in extra {
+    for (name, value) in extra.iter().chain(unsigned) {
         request = request.header(*name, *value);
     }
     let request = request.body(Body::from(body.to_vec())).expect("request");
@@ -1141,46 +1173,281 @@ async fn signed_part_request(
     .expect("the request completes within 30s")
 }
 
-/// An UploadPart that carries `x-amz-copy-source` is an UploadPartCopy, refused `501` naming it
-/// before the seam is reached; the same request without the header is an UploadPart, whose body
-/// reaches the seam whole and whose committed part answers `200` with its ETag quoted.
+/// An UploadPart that carries `x-amz-copy-source` is an UploadPartCopy (#1284): the part the seam
+/// is handed is the source's bytes, whole or the range asked for, and it answers `200` with a
+/// `CopyPartResult` naming the part's ETag, and its commit time where the upload records one for
+/// that part. The same request without the header is an UploadPart, whose body reaches the seam.
 #[tokio::test]
-async fn upload_part_copy_is_refused_before_the_seam_and_a_part_reaches_it() {
+async fn upload_part_copy_hands_the_seam_the_sources_bytes() {
     let gateway = Arc::new(PartsGateway::default());
-    let query = "partNumber=3&uploadId=U";
+    let copy = [("x-amz-copy-source", "/b/source")];
+    let (status, etag, body) = signed_part_request(
+        &gateway,
+        "PUT",
+        "/b/k",
+        "partNumber=3&uploadId=U",
+        &copy,
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(etag, None, "the ETag is in the document");
+    assert!(
+        body.contains("<CopyPartResult xmlns=")
+            && body.contains("<ETag>&quot;5f1d0c7a&quot;</ETag></CopyPartResult>"),
+        "{body}"
+    );
+    // The upload lists no part 3, so there is no time to show and none is made up.
+    assert!(!body.contains("LastModified"), "{body}");
+
+    // Part 7 is the one the upload lists, under the ETag the copy committed.
+    let ranged = [
+        ("x-amz-copy-source", "/b/source"),
+        ("x-amz-copy-source-range", "bytes=2-5"),
+        ("x-amz-copy-source-if-match", "\"50f7ce\""),
+    ];
     let (status, _, body) = signed_part_request(
         &gateway,
         "PUT",
         "/b/k",
-        query,
-        &[("x-amz-copy-source", "/b/source")],
+        "partNumber=7&uploadId=U",
+        &ranged,
         b"",
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert_eq!(status, StatusCode::OK, "{body}");
     assert!(
-        body.contains("<Code>NotImplemented</Code>") && body.contains("UploadPartCopy"),
+        body.contains("<LastModified>2023-11-14T22:13:20.000Z</LastModified>"),
         "{body}"
     );
-    assert!(
-        gateway.parts.lock().unwrap().is_empty(),
-        "the copy reached the seam"
-    );
 
-    let (status, etag, body) =
-        signed_part_request(&gateway, "PUT", "/b/k", query, &[], b"part bytes").await;
+    let (status, etag, body) = signed_part_request(
+        &gateway,
+        "PUT",
+        "/b/k",
+        "partNumber=4&uploadId=U",
+        &[],
+        b"part bytes",
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(etag.as_deref(), Some("\"5f1d0c7a\""));
-    assert_eq!(
-        gateway.parts.lock().unwrap().as_slice(),
-        [(
+
+    let handed = |number: u32, bytes: &[u8]| {
+        (
             "b".to_string(),
             "k".to_string(),
             "U".to_string(),
-            3,
-            b"part bytes".to_vec()
-        )]
+            number,
+            bytes.to_vec(),
+        )
+    };
+    assert_eq!(
+        gateway.parts.lock().unwrap().as_slice(),
+        [
+            handed(3, PARTS_SOURCE_BYTES),
+            handed(7, b"2345"),
+            handed(4, b"part bytes")
+        ]
     );
+    assert_eq!(*gateway.puts.lock().unwrap(), 0, "no object PUT");
+}
+
+/// A refused UploadPartCopy: what it is, its signed headers, its body, and the status and S3
+/// error code it answers.
+type RefusedCopy<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [u8], u16, &'a str);
+
+/// Every UploadPartCopy the front door refuses is refused before the seam is handed a part: a
+/// copy header outside the signature, a source that is missing or malformed, a range the source
+/// does not hold whole (never a shorter part), a condition that fails, a header not served, and
+/// a body.
+#[tokio::test]
+async fn a_refused_upload_part_copy_never_reaches_the_seam() {
+    let gateway = Arc::new(PartsGateway::default());
+    let query = "partNumber=3&uploadId=U";
+    let source = ("x-amz-copy-source", "/b/source");
+    let cases: &[RefusedCopy] = &[
+        (
+            "a missing source",
+            &[("x-amz-copy-source", "/b/absent")],
+            b"",
+            404,
+            "NoSuchKey",
+        ),
+        (
+            "a source naming no key",
+            &[("x-amz-copy-source", "/b")],
+            b"",
+            400,
+            "InvalidArgument",
+        ),
+        (
+            "a version of the source",
+            &[("x-amz-copy-source", "/b/source?versionId=3")],
+            b"",
+            501,
+            "NotImplemented",
+        ),
+        (
+            "a range ending past the source",
+            &[source, ("x-amz-copy-source-range", "bytes=5-10")],
+            b"",
+            400,
+            "InvalidArgument",
+        ),
+        (
+            "a range starting past the source",
+            &[source, ("x-amz-copy-source-range", "bytes=10-12")],
+            b"",
+            400,
+            "InvalidArgument",
+        ),
+        (
+            "an open range",
+            &[source, ("x-amz-copy-source-range", "bytes=5-")],
+            b"",
+            400,
+            "InvalidArgument",
+        ),
+        (
+            "a suffix range",
+            &[source, ("x-amz-copy-source-range", "bytes=-5")],
+            b"",
+            400,
+            "InvalidArgument",
+        ),
+        (
+            "an ETag condition that fails",
+            &[source, ("x-amz-copy-source-if-match", "\"other\"")],
+            b"",
+            412,
+            "PreconditionFailed",
+        ),
+        (
+            "a failing condition beside a range the source cannot satisfy",
+            &[
+                source,
+                ("x-amz-copy-source-if-none-match", "\"50f7ce\""),
+                ("x-amz-copy-source-range", "bytes=5-10"),
+            ],
+            b"",
+            412,
+            "PreconditionFailed",
+        ),
+        (
+            "a date condition that is no date",
+            &[source, ("x-amz-copy-source-if-modified-since", "yesterday")],
+            b"",
+            400,
+            "InvalidArgument",
+        ),
+        (
+            "a list of entity tags",
+            &[source, ("x-amz-copy-source-if-match", "\"a\", \"50f7ce\"")],
+            b"",
+            400,
+            "InvalidArgument",
+        ),
+        (
+            "a source header that is not served",
+            &[
+                source,
+                (
+                    "x-amz-copy-source-server-side-encryption-customer-algorithm",
+                    "AES256",
+                ),
+            ],
+            b"",
+            501,
+            "NotImplemented",
+        ),
+        ("a body", &[source], b"not a copy", 400, "InvalidRequest"),
+    ];
+    for (what, headers, body, status, code) in cases {
+        let (answered, _, text) =
+            signed_part_request(&gateway, "PUT", "/b/k", query, headers, body).await;
+        assert_eq!(answered.as_u16(), *status, "{what}: {text}");
+        assert!(
+            text.contains(&format!("<Code>{code}</Code>")),
+            "{what}: {text}"
+        );
+    }
+    // Outside the signature, the header that makes the request a copy and each that changes
+    // the copy: `403`, whether or not the request is otherwise a valid one.
+    for (signed, unsigned) in [
+        (&[][..], &[source][..]),
+        (
+            &[source][..],
+            &[("x-amz-copy-source-range", "bytes=0-3")][..],
+        ),
+        (
+            &[source][..],
+            &[("x-amz-copy-source-if-match", "\"50f7ce\"")][..],
+        ),
+    ] {
+        let (answered, _, text) =
+            part_request(&gateway, "PUT", "/b/k", query, signed, unsigned, b"").await;
+        assert_eq!(answered, StatusCode::FORBIDDEN, "{unsigned:?}: {text}");
+        assert!(text.contains("<Code>AccessDenied</Code>"), "{text}");
+    }
+    assert!(
+        gateway.parts.lock().unwrap().is_empty(),
+        "a refused copy reached the seam"
+    );
+}
+
+/// GetObjectTagging is served read-only (#1284): an object that exists has the empty tag set, a
+/// key with no object is `404 NoSuchKey`, and every other tagging request keeps its `501`.
+#[tokio::test]
+async fn get_object_tagging_answers_the_empty_tag_set_and_nothing_else_of_tagging_is_served() {
+    let gateway = Arc::new(PartsGateway::default());
+    for query in [
+        "tagging",
+        "tagging=",
+        "t%61gging",
+        "tagging&x-id=GetObjectTagging",
+    ] {
+        let (status, _, body) =
+            signed_part_request(&gateway, "GET", "/b/source", query, &[], b"").await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        assert!(
+            body.ends_with(
+                "<Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet/></Tagging>"
+            ),
+            "{query}: {body}"
+        );
+    }
+    let (status, _, body) =
+        signed_part_request(&gateway, "GET", "/b/absent", "tagging", &[], b"").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.contains("<Code>NoSuchKey</Code>"), "{body}");
+    let (status, _, body) =
+        signed_part_request(&gateway, "GET", "/b%2Fa/source", "tagging", &[], b"").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("<Code>InvalidBucketName</Code>"), "{body}");
+
+    for (method, path, query) in [
+        ("PUT", "/b/source", "tagging"),
+        ("DELETE", "/b/source", "tagging"),
+        ("HEAD", "/b/source", "tagging"),
+        ("POST", "/b/source", "tagging"),
+        ("GET", "/b", "tagging"),
+        ("PUT", "/b", "tagging"),
+        ("DELETE", "/b", "tagging"),
+        ("GET", "/b/source", "tagging&versionId=3"),
+        ("GET", "/b/source", "versionId=3&tagging"),
+        ("GET", "/b/source", "tagging&acl"),
+        ("GET", "/b/source", "tagging&uploadId=U"),
+        ("GET", "/b/source", "tagging&unknown=1"),
+    ] {
+        let (status, _, body) = signed_part_request(&gateway, method, path, query, &[], b"").await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_IMPLEMENTED,
+            "{method} {path}?{query}: {body}"
+        );
+    }
+    assert!(gateway.parts.lock().unwrap().is_empty());
     assert_eq!(*gateway.puts.lock().unwrap(), 0, "no object PUT");
 }
 

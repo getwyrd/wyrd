@@ -26,6 +26,37 @@ on:
 permissions: {}
 
 jobs:
+  # The tag is checked before anything is built, signed or published (proposal 0018
+  # section 6, #1308). The rules are `cargo xtask release-tag check`'s, so they are tested
+  # and run on a laptop too: the tag is vX.Y.Z or vX.Y.Z-rc.N, it is annotated, and a final
+  # vX.Y.0 is on the commit of its last candidate. A manual dispatch from a branch has no tag
+  # and publishes nothing (the last step of `release`), so it skips the check.
+  tag:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      # The grammar first, so only a well-formed name reaches git. Then the tag is fetched
+      # again as the remote holds it: a checkout of a tag ref may leave the local tag
+      # pointing at the commit, which would make every annotated tag look lightweight here.
+      # The repository is public, so the fetch needs no credentials.
+      - name: check the release tag
+        if: github.ref_type == 'tag'
+        run: |
+          set -eu
+          cargo xtask release-tag kind "$GITHUB_REF_NAME"
+          git fetch --force --no-tags origin "+refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          cargo xtask release-tag check "$GITHUB_REF_NAME"
+
   # A release is checked against the NEWEST RustSec advisory database, not the commit
   # the PR gate pins (ADR-0049): nothing ships with a known advisory just because the
   # Dependabot PR moving the pin has not merged yet.
@@ -52,7 +83,7 @@ jobs:
         run: cargo xtask advisories --latest
 
   release:
-    needs: advisories
+    needs: [tag, advisories]
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the GitHub Release and upload assets
@@ -65,6 +96,26 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           fetch-tags: true
+
+      # The version comes from `git describe`, which prefers an annotated tag. So the tag
+      # is fetched again as the remote holds it, for the reason given in the `tag` job: with
+      # a final tag and its candidate on one commit, a final tag left lightweight here would
+      # build a release that calls itself the candidate.
+      #
+      # The tag is then checked again, here: a re-run of this job alone does not re-run the
+      # `tag` job, and a candidate tagged since would have moved what the final tag must
+      # sit on. And the tag must name the commit this job checked out and is about to build.
+      - name: fetch the tag as the remote holds it, and check it again
+        if: github.ref_type == 'tag'
+        run: |
+          set -eu
+          git fetch --force --no-tags origin "+refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          cargo xtask release-tag check "$GITHUB_REF_NAME"
+          tagged=$(git rev-parse --verify "refs/tags/$GITHUB_REF_NAME^{commit}")
+          built=$(git rev-parse --verify "HEAD^{commit}")
+          if [ "$tagged" != "$built" ]; then
+            echo "tag $GITHUB_REF_NAME names $tagged, but this job checked out $built"; exit 1
+          fi
 
       - name: shellcheck the installer
         run: shellcheck deploy/dist/install.sh
@@ -80,6 +131,13 @@ jobs:
 
       - name: build distribution artifacts
         run: cargo xtask dist --oci-archive
+
+      # Fail here, before the smoke, the signatures and the Release, if what was built does
+      # not carry the tag's version (proposal 0018 section 6). The smoke below then holds the
+      # shipped binary to the same VERSION file.
+      - name: the built version is the tag's
+        if: github.ref_type == 'tag'
+        run: cargo xtask release-tag built "$GITHUB_REF_NAME"
 
       # The deferred half of xtask/tests/dist_templates.rs (which pins the template
       # SHAPES container-free in `ci`): actually install the tarball in a clean
@@ -190,7 +248,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          gh release create "$GITHUB_REF_NAME" --verify-tag \
+          # A candidate (vX.Y.Z-rc.N) is published as a pre-release (proposal 0018 section 1).
+          kind=$(cargo xtask release-tag kind "$GITHUB_REF_NAME")
+          if [ "$kind" = candidate ]; then set -- --prerelease; else set --; fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag "$@" \
             --title "wyrd $GITHUB_REF_NAME" \
             --notes "See SHA256SUMS and the .sigstore.json bundles (keyless cosign) to verify; build provenance is attested via GitHub artifact attestations." \
             target/dist/*.tar.gz target/dist/SHA256SUMS target/dist/*.sigstore.json

@@ -219,8 +219,9 @@ enum GroupRange {
 /// A row past the claim, a key this module's grammar refuses, or a value past
 /// [`MAX_VALUE_BYTES`] ends the walk where it is met — so the rows this function keeps
 /// are at most the root's claim, and the pages it asks for at most one more than
-/// `claim / SEGMENT_PAGE_LIMIT`. (What one value in a page may cost is the seam's bound, not
-/// this walk's: clause 6 of the [`MetadataStore`] contract.)
+/// `claim / SEGMENT_PAGE_LIMIT` unless the store cuts a page at its byte budget, which adds
+/// pages and no rows. (What one value and one page may cost are the seam's bounds, not this
+/// walk's: clauses 6 and 7 of the [`MetadataStore`] contract.)
 ///
 /// Rows are collected into a [`BTreeMap`] keyed by their **parsed** index — never the
 /// order a page returned them in: the paging contract states byte-lexicographic key

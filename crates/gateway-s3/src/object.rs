@@ -458,6 +458,33 @@ pub(crate) fn precondition_failed(request_id: RequestId) -> Response {
     )
 }
 
+/// **GetObjectTagging** (`GET /{bucket}/{key}?tagging`, #1284), as a deliberate read-only stub:
+/// this gateway stores no object tags (object tagging is past the 0.1 Alpha, epic #513), so every
+/// object that exists has the empty tag set, and that is what it answers, `200`. It is served
+/// because aws-cli reads the source's tags before it copies an object in parts, and an empty set
+/// makes it send no tag of its own. A key with no object answers `404 NoSuchKey` and a bucket
+/// with no record `404 NoSuchBucket`, as a HEAD of the object does, from the same metadata-only
+/// lookup. PutObjectTagging, DeleteObjectTagging and the bucket's tagging stay `501`: a tag taken
+/// and not stored would be lost without a word.
+pub(crate) async fn get_object_tagging<G>(
+    state: &AppState<G>,
+    request_id: RequestId,
+    object_key: &str,
+) -> Response
+where
+    G: ObjectGateway,
+{
+    match state.gateway.head_object(object_key).await {
+        Ok(Some(_)) => crate::listing::list_response(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet/></Tagging>"
+                .to_string(),
+        ),
+        Ok(None) => no_such_key(request_id),
+        Err(err) => gateway_error_response(request_id, &err),
+    }
+}
+
 /// A `416 Range Not Satisfiable` for an unsatisfiable `Range`, carrying `Content-Range: bytes
 /// */{size}` so the client learns the object's true length (RFC 9110 §14.4 / §15.5.17; S3's
 /// `InvalidRange`).

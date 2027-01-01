@@ -291,9 +291,12 @@ fn page_from_truth(
         .take_while(|(key, _)| key.starts_with(prefix))
         .take(limit)
     {
-        rows.push(key.clone(), value, Bytes::clone);
+        // The seam's byte budget ends the page as it does on the production backends.
+        if !rows.push_in_page(key.clone(), value, Bytes::clone) {
+            break;
+        }
     }
-    // A short page means the prefix is exhausted; an empty one therefore never
+    // A page the range ran out under has exhausted the prefix; an empty one therefore never
     // carries a cursor (no progress + not terminal is what makes a drain loop
     // forever). Same shared decision the production backends use, which counts an
     // oversized row as a row of the page (#674).

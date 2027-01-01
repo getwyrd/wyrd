@@ -30,7 +30,7 @@ use wyrd_metadata_conformance as conformance;
 use wyrd_traits::{
     page_is_full, page_limit, page_start, BoxError, CommitOutcome, CommitUnknownResult,
     MetadataStore, OversizedValue, PageStart, Result, ScanCapExceeded, ScanPage, TransientFault,
-    ValueCeilingExceeded, WriteBatch, MAX_VALUE_BYTES,
+    ValueCeilingExceeded, WriteBatch, MAX_VALUE_BYTES, SCAN_PAGE_BYTES,
 };
 
 // ---- Violating store 1: a read cache that pins after the SECOND write -----
@@ -786,6 +786,7 @@ impl MetadataStore for CeilingStore {
         }
         let start = page_start(prefix, after);
         let mut rows: Vec<Row> = Vec::new();
+        let mut bytes = 0;
         for (key, value) in self.truth.lock().unwrap().iter() {
             let ahead = match start {
                 PageStart::Prefix => true,
@@ -794,6 +795,18 @@ impl MetadataStore for CeilingStore {
             };
             if !key.starts_with(prefix) || !ahead {
                 continue;
+            }
+            // Clause 7: the page ends before the row that would pass its byte budget. A
+            // refused value is not kept, so its row weighs its key alone.
+            let kept = if self.is_oversized(value) {
+                0
+            } else {
+                value.len()
+            };
+            bytes += key.len() + kept;
+            if let Some((last, _)) = rows.last().filter(|_| bytes > SCAN_PAGE_BYTES) {
+                let next = Some(last.clone());
+                return self.page(rows, next);
             }
             rows.push((key.clone(), value.clone()));
             if self.fault == Fault::EndsAtIt && self.is_oversized(value) {
