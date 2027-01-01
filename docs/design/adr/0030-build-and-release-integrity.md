@@ -1,7 +1,7 @@
 ---
 created: 22.06.2026 20:20
 type: adr
-status: Proposed
+status: Accepted
 tags:
   - adr
   - security
@@ -19,9 +19,9 @@ enforced in CI. The **outbound** supply chain — what a user actually downloads
 unguarded. There are no signed release artifacts, no build provenance, and GitHub Actions are
 referenced by mutable tags rather than pinned commits. A compromised CI run, a hijacked Action tag,
 or a malicious release would ship a backdoored static binary or OCI image that a user has no way to
-detect. The threat model lists "Build / release-pipeline compromise" (section 14.5) and marks it
-open (section 14.9). For a system whose entire pitch is verifiable correctness, an unverifiable
-build is a conspicuous gap.
+detect. The threat model lists "Build / release-pipeline compromise" (section 14.5) and marked it
+open (section 14.9) when this record was proposed. For a system whose entire pitch is verifiable
+correctness, an unverifiable build is a conspicuous gap.
 
 ## Decision
 
@@ -58,4 +58,5 @@ recorded now so the release workflow is built signed from the start rather than 
 - Pinning Actions by SHA trades a little manual/Dependabot upkeep for removing the mutable-tag attack
   surface — the same "tracked change, not surprise" discipline as the dependency wall.
 - Closes the section 14.9 build/release-integrity open item and complements ADR-0003 (inbound
-  supply chain). Status Proposed; lands with the first real release artifacts.
+  supply chain). It binds from the first published release artifact, the first release candidate
+  included.
