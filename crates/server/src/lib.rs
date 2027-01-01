@@ -925,13 +925,13 @@ where
             tokio::spawn(
                 async move {
                     for (index, chunk) in chunk_map.iter().enumerate() {
-                        // A body nobody reads any more is not read on: the wire layer drops it
-                        // when the client goes or the first piece outlasts its budget (#464).
-                        let piece = tokio::select! {
-                            piece = read::read_chunk_verified(&*this.meta, &*this.chunks, chunk) => piece,
-                            () = tx.closed() => break,
-                        }
-                        .map_err(|err| unreadable_chunk(&key, index, err));
+                        // Read to its end even if the receiver has gone meanwhile: the read
+                        // records a repair obligation for a fragment it found corrupt only
+                        // once it is over, and a cancelled read would lose that finding. The
+                        // closed channel is noticed at the send below.
+                        let piece = read::read_chunk_verified(&*this.meta, &*this.chunks, chunk)
+                            .await
+                            .map_err(|err| unreadable_chunk(&key, index, err));
                         let is_err = piece.is_err();
                         if tx.send(piece).await.is_err() || is_err {
                             break;
@@ -1033,11 +1033,9 @@ where
             tokio::spawn(
                 async move {
                     for (index, (chunk, skip, take)) in covering.iter().enumerate() {
-                        // As the whole-object read: a body nobody reads any more is not read on.
-                        let piece = tokio::select! {
-                            piece = read::read_chunk_verified(&*this.meta, &*this.chunks, chunk) => piece,
-                            () = tx.closed() => break,
-                        }
+                        // Read to its end, as the whole-object read is.
+                        let piece = read::read_chunk_verified(&*this.meta, &*this.chunks, chunk)
+                            .await
                             .map_err(|err| unreadable_chunk(&key, index, err))
                             .map(|bytes| {
                                 // Trim the covered sub-span out of the chunk. Clamp defensively

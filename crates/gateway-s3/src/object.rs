@@ -259,8 +259,9 @@ pub(crate) fn apply_object_headers(
 /// The read is held to [`FIRST_PIECE_BUDGET`]. Nothing below bounds it: the gateway dials its D
 /// servers with no request timeout, so a chunk with fewer than `k` answers and one D server that
 /// never answers would otherwise keep the client waiting with no status line at all. Past the
-/// budget the stream is dropped, which ends the implementer's read of it, and the answer is the
-/// same retryable `503` ([`FirstPieceTimedOut`]).
+/// budget the stream is dropped and the answer is the same retryable `503`
+/// ([`FirstPieceTimedOut`]). The implementer finishes the chunk read it has in hand, so what that
+/// read found out about its fragments is not lost, and reads no further chunk.
 async fn first_piece_read(mut stream: ObjectStream) -> wyrd_traits::Result<ObjectStream> {
     use futures_util::StreamExt;
     match tokio::time::timeout(FIRST_PIECE_BUDGET, stream.next()).await {
@@ -270,7 +271,7 @@ async fn first_piece_read(mut stream: ObjectStream) -> wyrd_traits::Result<Objec
         Ok(Some(Err(err))) => Err(err),
         // An empty body (a zero-length object): nothing to read, nothing that can fail.
         Ok(None) => Ok(Box::pin(futures_util::stream::empty())),
-        Err(_elapsed) => Err(Box::new(FirstPieceTimedOut)),
+        Err(_elapsed) => Err(Box::new(FirstPieceTimedOut::new())),
     }
 }
 
@@ -283,8 +284,19 @@ pub(crate) const FIRST_PIECE_BUDGET: std::time::Duration = std::time::Duration::
 
 /// The first piece of a GET body was not read within [`FIRST_PIECE_BUDGET`] (#464). Nothing was
 /// sent, and nothing says the object is lost: answered as a retryable service fault.
+///
+/// It carries a [`wyrd_traits::TransientFault`] as its source, so the seam's classifier
+/// (`wyrd_traits::classify`) counts it as transient on the request plane, as its `503` says.
 #[derive(Debug)]
-pub(crate) struct FirstPieceTimedOut;
+pub(crate) struct FirstPieceTimedOut(wyrd_traits::TransientFault);
+
+impl FirstPieceTimedOut {
+    fn new() -> Self {
+        Self(wyrd_traits::TransientFault::new(
+            "a GET body's first piece outlasted its read budget",
+        ))
+    }
+}
 
 impl std::fmt::Display for FirstPieceTimedOut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -296,7 +308,11 @@ impl std::fmt::Display for FirstPieceTimedOut {
     }
 }
 
-impl std::error::Error for FirstPieceTimedOut {}
+impl std::error::Error for FirstPieceTimedOut {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
 
 /// A full-object `200` streaming response (the hot GET path), now advertising
 /// `Accept-Ranges: bytes`. Declares the exact object length so a body truncated by a mid-stream
@@ -811,6 +827,11 @@ mod first_piece_tests {
         assert_eq!(
             (status, code),
             (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
+        );
+        assert_eq!(
+            wyrd_traits::classify(err.as_ref()),
+            wyrd_traits::ErrorClass::Transient,
+            "a read that ran out of time is counted as transient, as its 503 says"
         );
     }
 
