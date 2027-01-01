@@ -99,7 +99,7 @@ Each defended attack maps to the decision that owns it.
 | Malformed / malicious fragment parse (overrun, integer overflow, oversized payload-length) | header checksum verified *before* any field is acted on; every read bounds-checked; reserved flags and unknown code points rejected; `#![forbid(unsafe_code)]`; continuously fuzzed | ADR-0019, section 13 |
 | Silent bit rot / fragment corruption | crc32c header + payload checksums verified on read; scrubber detects within scrub-cycle P; reconstruct from *k* survivors | ADR-0019, section 8.2 (Q2) |
 | Tampered-fragment substitution by a compromised D server | payload checksum over the *stored* bytes + chunk-id binding; EC reconstruction from *k* honest survivors | ADR-0019 |
-| Torn write / half-commit observable | one linearizable commit point; pending-chunk ledger makes a failed write's chunks collectable, never half-visible | ADR-0015 (Q3) |
+| Torn write / half-commit observable | one linearizable commit point; pending-chunk ledger makes a failed write's chunks collectable, never half-visible; one exception leaks storage and loses no data: a fragment that lands after the GC pass that retires its chunk's expired lease has listed the chunk's fragments is kept with no record naming it (§14.9, #1225) | ADR-0015 (Q3) |
 | Premature GC of a still-referenced fragment (silent data loss) | reader-safe grace window; lease-expiry + orphan-ledger discipline; the "never reclaim a referenced fragment" invariant asserted under DST | custodian, ADR-0011 (Q3) |
 | Clock skew extends a lease or breaks GC timing | bounded skew tolerance + authenticated time source + implausible-clock fail-closed / drain | ADR-0024 |
 | Split-brain custodian / two active maintainers | leadership fencing token; single-active reconciliation; a stale term is fenced | ADR-0006, ADR-0007 |
@@ -130,7 +130,7 @@ the conformance vectors (section 8.6). Representative cases:
 
 - a fragment with a corrupted header checksum is rejected, before any header field is trusted (M0);
 - a fragment with a flipped payload byte is rejected, and the chunk still reconstructs from *k* survivors (M1);
-- a write interrupted at every step leaves either the old version or the new, never a hybrid, and its orphans are collected (M0, Q3);
+- a write interrupted at every step leaves either the old version or the new, never a hybrid, and its orphans are collected, except a fragment that lands after the GC pass that retires its chunk's lease has listed the chunk's fragments, which the test allows as a leftover (§14.9, #1225) (M0, Q3);
 - a referenced fragment is never reclaimed while a reader holds the old version (M3, Q3);
 - a lease expired past the skew budget does not renew (M3, ADR-0024);
 - a fragment offered under the wrong chunk id is rejected (M2);
@@ -151,7 +151,7 @@ section 13; "DST" is Tier 0, the correctness authority.
 |--------|------|------|-----------|
 | Malformed-fragment parse | `chunk-format` reader unit + conformance vectors (fuzzing planned, §14.9) | 0 | M0 → continuous |
 | Bit rot / corruption detection | checksum-verify + scrub property tests | 0–1 | M1 / M3 |
-| Torn write / atomicity | commit-protocol property tests under fault injection (`wyrd-dst`) | 0 | M0 |
+| Torn write / atomicity | commit-protocol property tests under fault injection (`wyrd-dst`); the buffered-PUT leg beside GC (`crates/dst/tests/network.rs`) allows for a late fragment GC keeps unnamed and does not assert it is collected (§14.9, #1225) | 0 | M0 |
 | Premature GC | custodian GC property test: referenced fragment never reclaimed; a fragment a move left under a mark nobody can read (undecodable, or refused by the store) keeps its whole reader grace, and goes after it, though another writer changes that mark (a `reclaiming` one put in its place ends no grace), the move's pass stops between its commits or a GC pass overlaps them; a move that could leave no such evidence is not made, and no pass deletes a fragment that a move back has placed again under the default lease policy (`vacated_mark_settlement`, `restored_reclaiming_mark`; seeded in `wyrd-dst` `custodian`). A fragment of a removed object under such a mark keeps the grace the retirement drain puts on record for it, counted from the drain, though an operator changes the mark or the drain's pass stops between its commits; where GC has already decided to reclaim the fragment, under a mark an operator put back, the drain records no grace for it (`unreadable_mark_on_an_owed_position`, a deterministic test only: not seeded, #660) | 0 | M3 |
 | Oversized metadata value | the shared conformance clauses `contract_reads_refuse_an_oversized_value` and `contract_scan_cap_counts_an_oversized_row`, on redb, and under DST on redb and the simulated TiKV and FoundationDB; redb held to the whole error (`value_ceiling`); core's and the custodian's readers held to what they do with a damaged row (`oversized_value_readers`); every commit of an object's record held to refusing one past the ceiling, and a bucket to listing after an S3 PUT that tried (`inode_ceiling`, `s3_object_metadata`) | 0 | M4 |
 | Endless or short fragment listing | a scripted D server that always advances, and one that sheds every request, each end the call at its budget as an error; a piece that repeats, goes back or is longer than asked for is refused (`wyrd-chunkstore-grpc` `client`); a store root swapped between two pieces or within one ends the listing as a transient error, whatever the new root holds, and one swapped away and back within a piece hides none of its fragments (`wyrd-chunkstore-fs` `conformance`); a root swapped between two pieces that a caller asks for one by one over a real connection is an error, and a fan-out refuses to be listed that way (`wyrd-chunkstore-grpc` `client`, `fanout`); seeded DST fails a later piece, or swaps the storage before it, and requires an error (`wyrd-dst` `network`) | 0 | M4 |
@@ -223,5 +223,13 @@ The threat model records its own holes and tracks them to closure.
 - **CI security workflows** — a CodeQL (Rust) static-analysis workflow and a coverage-guided
   fuzz target on `chunk_format::decode` are *planned* additions, alongside the existing
   `cargo-deny`, Dependabot, and `cargo-mutants` jobs; OSS-Fuzz / Scorecard enrolment is reserved.
+- **A failed write's late fragment is not collected** — §14.5 says the pending-chunk ledger
+  makes a failed write's chunks collectable. One case is outside that: a fragment of a chunk whose
+  own writes outlast its lease can land after a GC pass has listed the chunk's fragments. That
+  pass reclaims the fragments its listing found and then retires the lease, so the late fragment,
+  whether it lands before the lease is retired or after, is kept with no record naming it:
+  `pending:` entries have no late-write bound yet (section 6.1). The effect is leaked storage, not lost or wrong
+  data: the write published nothing. A writer that can stall its own fragment writes, or a slow
+  D server, can repeat it. #1225 owns closing it.
 - **Privacy threat modeling (LINDDUN)** — a deeper privacy pass over metadata / PII is reserved,
   not built into this STRIDE pass.
