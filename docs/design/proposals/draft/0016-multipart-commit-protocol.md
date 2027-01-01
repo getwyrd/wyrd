@@ -1477,7 +1477,9 @@ each is one JSON value:
      (never the reading it took before the pass began, which may predate the late commit). The
      pass read the mark, so the commit that wrote it had applied by that reading; every write
      authorized before that commit is therefore accepted or refused less than `W_write + δ_clock`
-     after the observed stamp.
+     after the observed stamp. Where the replaced mark's own stamp is later than that reading —
+     its writer's clock ran ahead, inside `δ_clock` — the observed mark keeps the later stamp, so
+     an observation never moves a stamp backwards and never shortens a grace.
    - **Second observation.** A later pass deletes an observed mark once its own listing, taken at
      or after `observed_at + W_repoint + W_write + δ_clock`, still shows the position empty. A
      fragment that landed in between is an unreferenced fragment under a mark: it is reclaimed once

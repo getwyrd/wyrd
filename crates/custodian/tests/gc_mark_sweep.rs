@@ -2346,6 +2346,44 @@ async fn f1_a_legacy_mark_of_any_age_is_restamped_as_observed_and_not_swept() {
     );
 }
 
+/// **F(i), a writer's clock ahead.** A legacy mark stamped later than the pass's own reading — a
+/// gateway clock running ahead of the custodian's, inside the allowed skew — keeps its stamp when
+/// it is re-stamped as observed: the observed mark carries the later of the two. A fragment that
+/// lands under it then has a grace no shorter than the mark it replaced gave it. Negation: stamp
+/// the observed mark with the pass's reading alone — the stamp moves backwards.
+#[tokio::test]
+async fn f1_an_observation_never_moves_a_stamp_backwards() {
+    install_global_default();
+    let meta = Meta::default();
+    let disks = disks(3);
+    let fleet = fleet_of(&disks);
+    let now = T0 + D;
+    let ahead = frag(0x51_0000, 0);
+    let behind = frag(0x51_0001, 0);
+    meta.seed(orphan_key(1, ahead), legacy(now + 500));
+    meta.seed(orphan_key(1, behind), legacy(now - 500));
+    let gc = Gc::elect().await;
+
+    let pass = gc.pass(&meta, &fleet, now).await;
+    pass.answer("leg F(i), clock ahead");
+    assert_eq!(
+        meta.value(&orphan_key(1, ahead)),
+        Some(observed(now + 500)),
+        "a legacy mark stamped after the pass's reading must keep its stamp when observed — the \
+         pass's earlier reading would shorten the grace of a fragment that lands under it"
+    );
+    assert!(
+        pass.observed(1, ahead, now + 500),
+        "the audit event must carry the stamp the observed mark was given. got: {:?}",
+        pass.audit_of("observe-mark", 1, ahead)
+    );
+    assert_eq!(
+        meta.value(&orphan_key(1, behind)),
+        Some(observed(now)),
+        "a legacy mark stamped before the pass's reading takes the reading"
+    );
+}
+
 /// **F(ii).** The late-write deadline of a re-stamped mark runs from the observed stamp, never
 /// from the writer's. A legacy mark stamped at zero — far older than `D` and than the grace — is
 /// re-stamped at `T0`. A pass at `T0 + D − 1` keeps the observed mark byte-identical, on its

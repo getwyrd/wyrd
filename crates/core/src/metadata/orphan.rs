@@ -125,7 +125,8 @@ impl OrphanMark {
 
     /// GC's **observed** mark ([`OBSERVED_EVENT`]): a pass read a legacy mark at this position and
     /// replaced it, and `observed_at_millis` is that pass's clock reading, taken after it read the
-    /// mark. The stamp is where the fragment-less sweep's late-write deadline and a fragment's
+    /// mark — or the replaced mark's own stamp where that is later, so the stamp never moves
+    /// backwards. The stamp is where the fragment-less sweep's late-write deadline and a fragment's
     /// grace are both counted from.
     pub fn observed(observed_at_millis: u64) -> Self {
         Self {

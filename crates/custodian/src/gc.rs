@@ -886,6 +886,18 @@ impl Sweepable<'_> {
     }
 }
 
+/// The stamp of the observed mark that replaces `mark`: the pass's reading `observed_at`, and
+/// never one earlier than the stamp the mark already carries. A writer whose clock runs ahead of
+/// the custodian's, inside the skew the deployment allows, can have stamped its mark later than
+/// this pass reads its own clock; replacing that stamp with the reading would move it backwards
+/// and end the grace of a fragment that lands under the mark sooner than the mark it replaced
+/// allowed. The later of the two keeps both bounds: it is no earlier than the pass's reading, so
+/// the late-write deadline still runs from after the commit had applied, and no earlier than the
+/// writer's stamp, so no grace is shortened.
+fn observed_stamp(mark: &OrphanMark, observed_at: u64) -> u64 {
+    observed_at.max(mark.orphaned_at_millis())
+}
+
 /// A fragment-less mark whose stamp is its writer's ([`OrphanMark::is_writer_stamped_legacy`]):
 /// its key, the position it names, and its value exactly as the pass's window read it. The sweep
 /// replaces it with an observed mark and deletes nothing.
@@ -906,8 +918,14 @@ impl Observation<'_> {
             .require(self.key.clone(), encode_orphan_mark(self.mark))
             .put(
                 self.key.clone(),
-                encode_orphan_mark(&OrphanMark::observed(observed_at)),
+                encode_orphan_mark(&OrphanMark::observed(self.stamp(observed_at))),
             )
+    }
+
+    /// The stamp this mark's replacement carries: the pass's reading, or the mark's own stamp
+    /// where that is the later ([`observed_stamp`]).
+    fn stamp(&self, observed_at: u64) -> u64 {
+        observed_stamp(self.mark, observed_at)
     }
 }
 
@@ -1258,7 +1276,10 @@ impl<'p, 'a> Sweep<'p, 'a> {
         let key = orphan_key(dserver, frag);
         if mark.is_writer_stamped_legacy() {
             let reclaiming = encode_orphan_mark(&mark.clone().into_reclaiming());
-            let observed = encode_orphan_mark(&OrphanMark::observed(self.observed_at));
+            let observed = encode_orphan_mark(&OrphanMark::observed(observed_stamp(
+                mark,
+                self.observed_at,
+            )));
             cleanup.observe(key, reclaiming, observed).await
         } else {
             cleanup.delete(key).await
@@ -1460,7 +1481,7 @@ impl<'p, 'a> Sweep<'p, 'a> {
 
     /// Claim one observation whose commit has landed: its audit event and the pass's answer.
     fn claim_observation(&mut self, mark: &Observation<'_>) {
-        emit_mark_observed(mark.dserver, mark.frag, self.observed_at);
+        emit_mark_observed(mark.dserver, mark.frag, mark.stamp(self.observed_at));
         self.marks_observed = true;
     }
 
