@@ -16,8 +16,8 @@
 // items only they call are unused there. The normal build still lints them.
 #![cfg_attr(madsim, allow(dead_code))]
 
-#[cfg(not(madsim))]
 mod bounded_reads;
+#[cfg(not(madsim))]
 pub mod cli;
 pub mod consistency_observable;
 pub mod consistency_workload;
