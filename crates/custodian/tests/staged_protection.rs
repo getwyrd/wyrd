@@ -1549,19 +1549,39 @@ async fn publication_during_restore(
     );
     assert_published_in_two_batches(&meta, &id);
 
+    // The pass reads the classes twice: before it lists the fleet, and again after (#805). Each
+    // reading takes the upload's owned range, then its part range, then the committed namespace.
     let reads = meta.reads();
-    let first = |subject: &[u8]| reads.iter().position(|read| read.subject() == subject);
-    let last = |subject: &[u8]| reads.iter().rposition(|read| read.subject() == subject);
-    let (owned_range, parts_range) = (sidx_range(&id), part_range(&id));
-    let in_order = matches!(
-        (last(&owned_range), first(&parts_range), last(&parts_range), first(b"inode:")),
-        (Some(owned_last), Some(parts_first), Some(parts_last), Some(inode_first))
-            if owned_last < parts_first && parts_last < inode_first
-    );
+    let at = |subject: &[u8]| -> Vec<usize> {
+        let hits = reads.iter().enumerate();
+        hits.filter(|(_, read)| read.subject() == subject)
+            .map(|(at, _)| at)
+            .collect()
+    };
+    let (owned, parts, inodes) = (at(&sidx_range(&id)), at(&part_range(&id)), at(b"inode:"));
+    let ordered = |owned: &[usize], parts: &[usize], inode: usize| {
+        matches!(
+            (owned.last(), parts.first(), parts.last()),
+            (Some(owned_last), Some(parts_first), Some(parts_last))
+                if owned_last < parts_first && *parts_last < inode
+        )
+    };
+    let split = |hits: &[usize], end: usize| -> (Vec<usize>, Vec<usize>) {
+        hits.iter().partition(|&&at| at < end)
+    };
+    let in_order = match (inodes.first(), inodes.last()) {
+        (Some(&inode_first), Some(&inode_last)) if inode_first < inode_last => {
+            let (owned_first, owned_again) = split(&owned, inode_first);
+            let (parts_first, parts_again) = split(&parts, inode_first);
+            ordered(&owned_first, &parts_first, inode_first)
+                && ordered(&owned_again, &parts_again, inode_last)
+        }
+        _ => false,
+    };
     assert!(
         in_order,
-        "the post-restore pass must read the upload's owned range, then its part range, before \
-         its first `inode:` scan: {reads:?}"
+        "each reading of the post-restore pass must take the upload's owned range, then its part \
+         range, before its `inode:` scan: {reads:?}"
     );
 }
 
