@@ -165,6 +165,10 @@ async fn a_get_whose_first_chunk_is_below_k_answers_503_before_any_body() {
 }
 
 async fn scenario() {
+    // The multipart verbs answer only in a deployment that declares its reaper, which the gateway
+    // reads once as it starts. This file holds one test, so nothing else reads the variable.
+    std::env::set_var("WYRD_S3_MULTIPART_REAPER_DEPLOYED", "true");
+
     // Four D servers, rs(6,3): 9 fragments of a chunk over 4 servers, at most 3 on one. Hiding
     // a chunk on two servers leaves at most 5 readable, below k = 6.
     let mut endpoints = Vec::new();
@@ -308,10 +312,45 @@ async fn scenario() {
         "a precondition that settles the request is answered before any chunk is read"
     );
 
+    // A part copied from it (UploadPartCopy, #1284) reads the same stream, so it is refused the
+    // same way.
+    let upload = client
+        .create_multipart_upload()
+        .bucket(bucket)
+        .key("unrecoverable/copy")
+        .send()
+        .await
+        .expect("CreateMultipartUpload is accepted");
+    let upload_id = upload.upload_id().expect("an upload id");
+    let copy_part = || {
+        client
+            .upload_part_copy()
+            .bucket(bucket)
+            .key("unrecoverable/copy")
+            .upload_id(upload_id)
+            .part_number(1)
+            .copy_source(format!("{bucket}/{key}"))
+            .send()
+    };
+    let refused = copy_part()
+        .await
+        .expect_err("a part copy of the unreadable object is refused");
+    assert_eq!(
+        (
+            refused.raw_response().map(|r| r.status().as_u16()),
+            refused.code()
+        ),
+        (Some(503), Some("ServiceUnavailable")),
+        "a part copy whose source chunk is below k answers 503"
+    );
+
     // The fragments back, the object is whole again: the 503 was the truth about then, and
-    // nothing about the object was changed by it.
+    // nothing about the object was changed by it. The upload the copy was refused on takes it now.
     unhide(two, &first_chunk);
     assert_eq!(get(&client, bucket, key).await, Answer::Whole);
+    copy_part()
+        .await
+        .expect("the same part copy is served once the source is readable");
 
     gateway_task.abort();
     for server in servers {
