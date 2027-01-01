@@ -87,6 +87,15 @@
 //!   pre-prerequisite bring-up (proposal 0015's "Deployment prerequisite" note): it
 //!   proves the topology stands up on static endpoints, not yet "peers discovered
 //!   through L5" (gated on #365 + the runnable gateway/custodian roles).
+//! - `s3-client-conformance` — **the Alpha S3 gate** (#512, epic #513): bring up the
+//!   canonical `deploy/small-multi-node-fdb/` stack, run the stock-client matrix (pinned
+//!   aws-cli v2 + boto3, `deploy/s3-client-conformance/`) against its S3 gateways from a
+//!   container on the stack's network, stop enough D servers to take every chunk below `k`
+//!   for the unrecoverable-GET cases (#464), start them again, tear the stack down, and fail
+//!   when any case failed. Not part of `ci` (it needs a container runtime and builds the
+//!   `wyrd:fdb` image); on demand and nightly (`.github/workflows/s3-client-conformance.yml`).
+//!   The run's plan and its agreement with the stack are unit-tested in `ci`
+//!   (`xtask/src/s3_clients.rs`).
 //! - `bench` — the tracked throughput benchmarks (EC micro-bench + the M2
 //!   aggregate D-server throughput bench). Tracked, not gated.
 //! - `dist` — the distribution-packaging pipeline (#570, ADR-0010's ship order):
@@ -106,6 +115,7 @@ mod consistency_run_runner;
 mod faults;
 mod fdb_faults;
 mod kill_reconstruct;
+mod s3_clients;
 mod vectors;
 
 use std::path::{Path, PathBuf};
@@ -138,6 +148,7 @@ fn main() -> ExitCode {
         Some("consistency-run") => consistency_run_runner::run_consistency_check(),
         Some("etcd-conformance") => run_etcd_conformance(),
         Some("deploy-small-multi-node") => run_deploy_small_multi_node(),
+        Some("s3-client-conformance") => s3_clients::run(),
         Some("dist") => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             xtask::dist::run_dist(&rest)
@@ -175,7 +186,7 @@ fn main() -> ExitCode {
 fn print_usage() {
     eprintln!(
         "usage: cargo xtask \
-         <ci|ci-dry-run|blackbox-guard|conformance|gen-vectors|dst|statics|integration|tikv-conformance|fdb-conformance|fdb-doctor|fdb-metadata-tier1|metadata-nemesis|consistency-run|etcd-conformance|deploy-small-multi-node|dist|disk-faults|jepsen|kill-reconstruct|metadata-tier1|metadata-tier2|bench|advisories>"
+         <ci|ci-dry-run|blackbox-guard|conformance|gen-vectors|dst|statics|integration|tikv-conformance|fdb-conformance|fdb-doctor|fdb-metadata-tier1|metadata-nemesis|consistency-run|etcd-conformance|deploy-small-multi-node|s3-client-conformance|dist|disk-faults|jepsen|kill-reconstruct|metadata-tier1|metadata-tier2|bench|advisories>"
     );
 }
 

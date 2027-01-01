@@ -165,3 +165,35 @@ Two notes on the reference choices:
 | M11 — failover & DR, drilled | Tier 0–3; real zone-loss on independent hardware |
 
 The escalation is deliberate: the expensive Tier-3 rig is not stood up until the cross-zone milestones genuinely require real WAN and real failure-domain independence, and even then only on demand.
+
+### 13.5 The Alpha S3 gate
+
+The 0.1 Alpha bar for the S3 front door is that **stock aws-cli and boto3 work end to end** for everyday object workflows (epic #513). The Alpha S3 gate is the measurement of that bar (#512), and one command runs it:
+
+```sh
+cargo xtask s3-client-conformance
+```
+
+It brings up the canonical single-zone stack (`deploy/small-multi-node-fdb/`: FoundationDB, etcd, nine D servers, three custodians, three S3 gateways), runs the client matrix against the gateways from a container on the stack's network, tears the stack down, and exits non-zero when any case failed. The clients are pinned in the image the run builds (`deploy/s3-client-conformance/`: aws-cli v2 by version and installer hash, boto3 by a hash-locked `requirements.txt`, the base image by digest), so a run never depends on what the host has installed. In the ladder of 13.2 it is a Tier 1 leg: real processes over real sockets on one host.
+
+**The gate passes when every case passes, with both clients.** The harness keeps no list of expected failures. The matrix covers:
+
+| Area | With aws-cli | With boto3 |
+|------|--------------|------------|
+| Buckets | `s3 mb`, `head-bucket`, `s3 ls`, `s3 rb` (refused while not empty, then `--force`) | `create_bucket`, `head_bucket`, `list_buckets`, `delete_bucket` |
+| Objects | `s3 cp` up and down, `head-object`; an empty object; a key with spaces and non-ASCII characters | `put_object`, `head_object`, `get_object`; overwrite; an empty object; `Content-Type` |
+| Listing | `list-objects-v2` and `list-objects` (v1): pages, prefix, delimiter; `s3 ls --recursive` | the two paginators, `StartAfter`, `Marker`, delimiter |
+| Copy | `s3 cp` between two keys under, at and over the 8 MiB multipart threshold | `copy_object`; the managed `copy` under and over the threshold |
+| Delete | `s3 rm`, `delete-objects`, `s3 rm --recursive` | `delete_object`, `delete_objects` (also quiet) |
+| Multipart upload | the default large `s3 cp` (8 MiB parts) | `upload_file` and `download_file` with multipart; the six verbs by hand, abort included |
+| Range and conditional GET | `get-object --range`, `--if-match`, `--if-none-match`, `--if-modified-since`, `--if-unmodified-since` | the same on `get_object` and `head_object` |
+| Directory workflows | `s3 sync` up, down, unchanged and with `--delete`; `s3 mv` of a small and of a large object | read through a second gateway what the first wrote |
+
+Every round trip is compared by SHA-256. Every error case asserts the S3 error code, and with boto3 the HTTP status too: `NoSuchKey` and `NoSuchBucket` (`404`), `BucketAlreadyOwnedByYou` and `BucketNotEmpty` (`409`), `InvalidRange` (`416`), `PreconditionFailed` (`412`), `304`, `InvalidPart` (`400`), `NoSuchUpload` (`404`).
+
+Two groups of cases go past what a stock client sends or what a healthy stack shows:
+
+- **The unsupported-operation denylist under percent-encoded names (#491).** Requests signed by botocore and sent with one character of a subresource name percent-encoded (`?%74agging`, `?ac%6C`, `?version%49d=1`, and others, on object and bucket paths) must answer `501 NotImplemented` and leave the object as it was. The issue's own vector, `?part%4Eumber=1&uploadId=…`, must be refused as an upload part (`404 NoSuchUpload`) and never carried out as a plain PUT.
+- **An unrecoverable GET (#464).** The run stops four of the nine D servers, which leaves every `rs(6,3)` chunk with five fragments, one short of `k`. A GET must then answer `503 ServiceUnavailable` with an S3 error body, never `200` and a cut stream, while HEAD and listing still answer. The run starts the D servers again and the object must read back byte-identical.
+
+The gate is not a PR check: it builds the `wyrd:fdb` image and stands up 21 containers. It runs nightly and on manual dispatch (`.github/workflows/s3-client-conformance.yml`), and before a release. It does not replace `wyrd-validate` (proposal 0017), which checks the front door's correctness against a model through `aws-sdk-s3`; this gate asks only whether the clients people already use work. Out of the Alpha bar, and so out of the matrix: ACLs, tagging, versioning, object lock, lifecycle, bucket policy, CORS, presigned URLs, storage classes and SSE headers (epic #513).

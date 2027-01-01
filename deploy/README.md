@@ -209,6 +209,33 @@ orchestrator APIs" — is checked by `cargo xtask ci`'s `deploy-guard` step
 `xtask/tests/deploy_no_orchestrator_coupling.rs`, which also asserts this stack's
 `docker compose config` parses and declares all four component roles.
 
+## `s3-client-conformance/` — the pinned stock clients of the Alpha S3 gate (#512)
+
+Not a stack: the image of the two stock S3 clients, **aws-cli v2 and boto3**, and the matrix
+they run (`matrix.py`). The gate is one command:
+
+```sh
+cargo xtask s3-client-conformance
+```
+
+It builds this image, brings up `small-multi-node-fdb/` under its own compose project
+(`wyrd-s3-client-conformance`; `WYRD_S3_CLIENTS_PROJECT` names another), runs
+`configure new double ssd`, and runs the matrix from a container on the stack's network
+against `gateway0` (and `gateway1` for one case). For the unrecoverable-GET cases (#464) it
+stops `dserver0..dserver3`, which leaves every `rs(6,3)` chunk one fragment short of `k`,
+then starts them again. It always tears the stack down, saves the container logs under
+`target/s3-client-conformance-logs/` when a case failed, and exits non-zero on any failure.
+The run lays `gate.compose.yml` over the stack file: it publishes no host port, so a run
+cannot collide with one in use, and it declares the multipart reaper on the three gateways.
+The stack's fixed subnet (`172.30.59.0/24`) must be free. What the matrix covers, and what
+"passes" means, is the architecture's section 13.5 (`docs/design/architecture/`).
+
+The clients are pinned so two runs use the same ones and none depends on the host: the base
+image by digest, aws-cli by version and by the SHA-256 of AWS's installer for each
+architecture (`Dockerfile`), boto3 and its dependencies by a hash-locked `requirements.txt`
+(regenerated from `requirements.in`; the command is at the top of the file). Move the pins
+by hand, together with a run of the gate.
+
 ## `small-multi-node-fdb/` — the FoundationDB single-zone stack, the other single-zone peer
 
 The **FoundationDB peer** of the single-zone pair. It has the **identical role topology**
@@ -231,10 +258,11 @@ and gateways open the FDB store through the cluster file on the shared `fdb-clus
 (`WYRD_FDB_CLUSTER_FILE=/etc/foundationdb/fdb.cluster`); D servers dial etcd for L5
 Coordination (`--coordination-backend etcd`), exactly as on the TiKV peer.
 
-**Bring-up is the deferred, maintainer-confirmed leg.** A full bring-up is 21 containers
-and requires the multi-GB `wyrd:fdb` image to be built (`cargo build --release --features
-fdb,etcd`), so there is **no `cargo xtask` arm** for it yet (a one-command runner is a named
-follow-up, natural home alongside #442's battery). The maintainer confirms it by hand:
+**Bring-up is an on-demand leg, never part of `cargo xtask ci`.** A full bring-up is 21
+containers and requires the multi-GB `wyrd:fdb` image to be built (`cargo build --release
+--features fdb,etcd`). `cargo xtask s3-client-conformance` (below) brings the stack up,
+configures FoundationDB, runs the stock-client matrix against the gateways and tears the
+stack down. By hand:
 
 ```sh
 docker compose -f deploy/small-multi-node-fdb/docker-compose.yml up -d
@@ -246,6 +274,13 @@ docker compose -f deploy/small-multi-node-fdb/docker-compose.yml exec fdb0 \
 curl -s http://127.0.0.1:8081/    # an S3 gateway answers with --metadata-backend fdb
 docker compose -f deploy/small-multi-node-fdb/docker-compose.yml down -v
 ```
+
+Brought up by hand like this, the three gateways do not declare the multipart reaper
+(`WYRD_S3_MULTIPART_REAPER_DEPLOYED=true`, #668), so every multipart verb answers `503` and
+aws-cli's default upload of 8 MiB or more fails. The stack's three custodians do run the
+reaper, on every repair-loop pass over the same FoundationDB store, so the declaration is
+true of this stack; the gate's override (`s3-client-conformance/gate.compose.yml`) makes it
+for a gate run.
 
 **Same honest limits as the TiKV peer** (#454 → #455): the `wyrd s3` gateway is standalone
 (`cmd_s3` hardcodes local redb + FS + `MemCoordination`, #454) and there is no closed write

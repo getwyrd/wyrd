@@ -1,0 +1,3 @@
+# The stock boto3 the S3 client-conformance matrix runs (#512). requirements.txt is the
+# hash-locked resolution of this file; see the comment at its top for how to regenerate it.
+boto3==1.45.8

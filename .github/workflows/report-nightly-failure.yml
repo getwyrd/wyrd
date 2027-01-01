@@ -3,7 +3,8 @@ name: report-nightly-failure
 # Nightly quality-verification failure reporter.
 #
 # The off-Check nightly quality jobs (tier1-disk-faults, tier2-kill-reconstruct,
-# integration-nightly, the mutants full sweep, elle-register-verdict) run on a schedule and
+# integration-nightly, the mutants full sweep, elle-register-verdict,
+# s3-client-conformance) run on a schedule and
 # are NOT required status checks, so a failure produces no merge signal — it can rot
 # unnoticed until the next release. This workflow turns each nightly failure into
 # a tracked bug.
@@ -31,6 +32,7 @@ on:
       - integration-nightly
       - mutants
       - elle-register-verdict
+      - s3-client-conformance
     types:
       - completed
 
