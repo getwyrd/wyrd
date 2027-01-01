@@ -1,0 +1,54 @@
+# Compose override for the Alpha S3 gate (#512): what a gate run changes on the stack of
+# `deploy/small-multi-node-fdb/docker-compose.yml`. `cargo xtask s3-client-conformance` passes
+# both files to every compose call.
+#
+# 1. No port is published on the host. The gate's clients run in a container on the stack's
+#    own network and reach the gateways by service name, so nothing needs a host port. The
+#    stack's published ports (12379.., 50061.., 8081..) sit partly in Linux's ephemeral range,
+#    where any other process on the host may hold one at the moment the stack starts; a run
+#    that publishes none cannot collide. One `ports: !reset []` per service that publishes a
+#    port in the stack file.
+#
+# 2. The three gateways declare the multipart reaper (`WYRD_S3_MULTIPART_REAPER_DEPLOYED`,
+#    #668). The stack's three custodians run the reaper on every repair-loop pass over the same
+#    FoundationDB store, so the declaration is true of this stack; the stack file does not
+#    make it yet, and without it every multipart verb answers `503`.
+#
+# `xtask/src/s3_clients.rs` checks that this file and the stack file agree.
+services:
+  etcd0:
+    ports: !reset []
+  etcd1:
+    ports: !reset []
+  etcd2:
+    ports: !reset []
+  dserver0:
+    ports: !reset []
+  dserver1:
+    ports: !reset []
+  dserver2:
+    ports: !reset []
+  dserver3:
+    ports: !reset []
+  dserver4:
+    ports: !reset []
+  dserver5:
+    ports: !reset []
+  dserver6:
+    ports: !reset []
+  dserver7:
+    ports: !reset []
+  dserver8:
+    ports: !reset []
+  gateway0:
+    ports: !reset []
+    environment:
+      WYRD_S3_MULTIPART_REAPER_DEPLOYED: "true"
+  gateway1:
+    ports: !reset []
+    environment:
+      WYRD_S3_MULTIPART_REAPER_DEPLOYED: "true"
+  gateway2:
+    ports: !reset []
+    environment:
+      WYRD_S3_MULTIPART_REAPER_DEPLOYED: "true"
