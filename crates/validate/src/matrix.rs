@@ -347,8 +347,24 @@ pub const PRE_0_1: Profile = Profile::new(
     PRE_0_1_ROWS,
 );
 
+/// Release `0.1.0` and its patch releases (#1474). It declares the same rows as [`PRE_0_1`], so
+/// the two cannot drift apart while `main` still edits those in place: the final tag goes on the
+/// last candidate's commit (proposal 0018 §2), so what that candidate serves is what `0.1.0`
+/// serves. Once `v0.1.0` is tagged these rows are retained (0017 §3): the first row that changes
+/// after it goes into a profile of its own.
+pub const V0_1: Profile = Profile::new(
+    "0.1",
+    VersionRange {
+        from: Some(Bound::new(0, 1, 0)),
+        // Every patch release, and nothing of 0.2: `0.2.0-rc.1` sorts below `0.2.0`, so that bound
+        // would take in the next version's pre-releases.
+        below: Some(Bound::new(0, 1, u64::MAX)),
+    },
+    PRE_0_1_ROWS,
+);
+
 /// The profiles this tool ships, one per release range. The ranges do not overlap.
-pub const PROFILES: &[Profile] = &[PRE_0_1];
+pub const PROFILES: &[Profile] = &[PRE_0_1, V0_1];
 
 // --- Versions -------------------------------------------------------------------------------
 
