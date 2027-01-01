@@ -1808,6 +1808,12 @@ fn attribute_malformed_since(
         emit_malformed(&reference, fault);
         found.push(reference);
     }
+    // The findings with no object stay one run in chunk order, after the attributed ones.
+    let attributed = found
+        .iter()
+        .take_while(|found| found.object.is_some())
+        .count();
+    found[attributed..].sort_by_key(|found| found.chunk);
     found
 }
 
