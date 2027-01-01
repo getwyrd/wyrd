@@ -99,7 +99,7 @@ Each defended attack maps to the decision that owns it.
 | Malformed / malicious fragment parse (overrun, integer overflow, oversized payload-length) | header checksum verified *before* any field is acted on; every read bounds-checked; reserved flags and unknown code points rejected; `#![forbid(unsafe_code)]`; continuously fuzzed | ADR-0019, section 13 |
 | Silent bit rot / fragment corruption | crc32c header + payload checksums verified on read; scrubber detects within scrub-cycle P; reconstruct from *k* survivors | ADR-0019, section 8.2 (Q2) |
 | Tampered-fragment substitution by a compromised D server | payload checksum over the *stored* bytes + chunk-id binding; EC reconstruction from *k* honest survivors | ADR-0019 |
-| Torn write / half-commit observable | one linearizable commit point; pending-chunk ledger makes a failed write's chunks collectable, never half-visible; one exception leaks storage and loses no data: a fragment that lands after GC has reclaimed its chunk's other fragments and retired the lease is kept with no record naming it (§14.9, #1225) | ADR-0015 (Q3) |
+| Torn write / half-commit observable | one linearizable commit point; pending-chunk ledger makes a failed write's chunks collectable, never half-visible; one exception leaks storage and loses no data: a fragment that lands after the GC pass that retires its chunk's expired lease has listed the chunk's fragments is kept with no record naming it (§14.9, #1225) | ADR-0015 (Q3) |
 | Premature GC of a still-referenced fragment (silent data loss) | reader-safe grace window; lease-expiry + orphan-ledger discipline; the "never reclaim a referenced fragment" invariant asserted under DST | custodian, ADR-0011 (Q3) |
 | Clock skew extends a lease or breaks GC timing | bounded skew tolerance + authenticated time source + implausible-clock fail-closed / drain | ADR-0024 |
 | Split-brain custodian / two active maintainers | leadership fencing token; single-active reconciliation; a stale term is fenced | ADR-0006, ADR-0007 |
@@ -130,7 +130,7 @@ the conformance vectors (section 8.6). Representative cases:
 
 - a fragment with a corrupted header checksum is rejected, before any header field is trusted (M0);
 - a fragment with a flipped payload byte is rejected, and the chunk still reconstructs from *k* survivors (M1);
-- a write interrupted at every step leaves either the old version or the new, never a hybrid, and its orphans are collected, except a fragment that lands after GC retired its chunk's lease, which the test allows as a leftover (§14.9, #1225) (M0, Q3);
+- a write interrupted at every step leaves either the old version or the new, never a hybrid, and its orphans are collected, except a fragment that lands after the GC pass that retires its chunk's lease has listed the chunk's fragments, which the test allows as a leftover (§14.9, #1225) (M0, Q3);
 - a referenced fragment is never reclaimed while a reader holds the old version (M3, Q3);
 - a lease expired past the skew budget does not renew (M3, ADR-0024);
 - a fragment offered under the wrong chunk id is rejected (M2);
@@ -225,9 +225,10 @@ The threat model records its own holes and tracks them to closure.
   `cargo-deny`, Dependabot, and `cargo-mutants` jobs; OSS-Fuzz / Scorecard enrolment is reserved.
 - **A failed write's late fragment is not collected** — §14.5 says the pending-chunk ledger
   makes a failed write's chunks collectable. One case is outside that: a fragment of a chunk whose
-  own writes outlast its lease can land after GC has reclaimed the chunk's other fragments and
-  retired the lease, and GC then keeps it with no record naming it, because `pending:` entries
-  have no late-write bound yet (section 6.1). The effect is leaked storage, not lost or wrong
+  own writes outlast its lease can land after a GC pass has listed the chunk's fragments. That
+  pass reclaims the fragments its listing found and then retires the lease, so the late fragment,
+  whether it lands before the lease is retired or after, is kept with no record naming it:
+  `pending:` entries have no late-write bound yet (section 6.1). The effect is leaked storage, not lost or wrong
   data: the write published nothing. A writer that can stall its own fragment writes, or a slow
   D server, can repeat it. #1225 owns closing it.
 - **Privacy threat modeling (LINDDUN)** — a deeper privacy pass over metadata / PII is reserved,
