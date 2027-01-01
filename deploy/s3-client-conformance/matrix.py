@@ -803,7 +803,7 @@ RAW_BODY = b"the bytes no denylisted request may replace or delete"
 # gateway does not serve, with one character of the NAME percent-encoded, which is how #491 got
 # past a denylist that compared raw names: the request fell through to the plain verb.
 DENYLIST_VECTORS = [
-    ("GET", "tagging", "%74agging"),
+    ("GET", "retention", "%72etention"),
     ("PUT", "tagging", "%74agging"),
     ("DELETE", "tagging", "%74agging"),
     ("GET", "acl", "ac%6C"),
@@ -899,7 +899,10 @@ def _(tmp):
         DURABLE_KEY,
         str(out),
     )
-    aws_fails("ServiceUnavailable", "s3", "cp", f"s3://{B_DURABLE}/{DURABLE_KEY}", str(out))
+    # `aws s3 cp` reports a 503 in its transfer client's own words, with no S3 error code, so
+    # the code is asserted on `s3api` above. Here: it fails, and it leaves no file.
+    done = aws("s3", "cp", f"s3://{B_DURABLE}/{DURABLE_KEY}", str(out), expect_ok=False)
+    check(done.returncode != 0, "`aws s3 cp` of an unrecoverable object succeeded")
     check(not out.exists(), "a failed download left a file behind")
 
 
