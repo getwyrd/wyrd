@@ -401,10 +401,11 @@ pub(crate) const ORPHAN_CURSOR_KEY: &[u8] = b"gc:orphan-cursor";
 /// so one page of committed parts holds at most 512 × 158 = 80,896 — within [`U_REF`] (85,952),
 /// one admitted session's worst-case staged footprint (`0016:1469`), the unit the per-pass
 /// reference budget `W_ref` already charges every session. Reading one page therefore never holds
-/// more references than that budget allows a single session, and its raw bytes come to at most
-/// 512 × [`metadata::MAX_VALUE_BYTES`] = 51.2 MB. A session at `MAX_PARTS_PER_SESSION` (10,000
-/// parts) is read in 20 pages; its owned range, at most `MAX_INFLIGHT_PARTS × MAX_PART_CHUNKS` =
-/// 2,528 entries, in 5.
+/// more references than that budget allows a single session, and its raw bytes are held to the
+/// seam's page budget (`wyrd_traits::SCAN_PAGE_BYTES`, 4 MiB), which cuts a page of large values
+/// short of 512 rows. A session at `MAX_PARTS_PER_SESSION` (10,000 parts) is read in 20 pages or
+/// more; its owned range, at most `MAX_INFLIGHT_PARTS × MAX_PART_CHUNKS` = 2,528 entries, in 5 or
+/// more.
 const STAGED_PAGE: usize = 512;
 
 // The derivation above, held at compile time: a retuned page or part cap that breaks it fails the

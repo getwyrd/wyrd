@@ -965,9 +965,8 @@ mod store {
         Database, FdbError, KeySelector, RangeOption, Transaction, TransactionCommitError,
     };
     use wyrd_traits::{
-        admit_many, admit_value, get_many_admits, page_is_full, page_limit, page_start, BoxError,
-        CommitOutcome, ManyValues, MetadataStore, PageStart, ReadRows, Result, ScanPage,
-        WriteBatch,
+        admit_many, admit_value, get_many_admits, page_limit, page_start, BoxError, CommitOutcome,
+        ManyValues, MetadataStore, PageStart, ReadRows, Result, ScanPage, WriteBatch,
     };
 
     use crate::classify::{self, CommitClass};
@@ -1451,21 +1450,25 @@ mod store {
                 for kv in values.iter() {
                     // The range is bounded by `limit` too, so this never drops a row: it
                     // keeps the page inside its bound whatever the client hands back.
-                    if page_is_full(rows.count(), limit) {
+                    if rows.page_ended(limit) {
                         break;
                     }
                     if let Some(logical) = keyspace::logical(&self.prefix, kv.key()) {
-                        rows.push(logical, kv.value(), Bytes::copy_from_slice);
+                        // A row past the page's byte budget is left out, not copied,
+                        // and ends the page (contract clause 7).
+                        if !rows.push_in_page(logical, kv.value(), Bytes::copy_from_slice) {
+                            break;
+                        }
                     }
                 }
                 // The seam's fullness rule, not a comparison spelled again here: the
                 // condition this loop stops on IS the condition `into_page` emits
-                // the resume cursor from ([`page_is_full`]). Spelled apart, an
+                // the resume cursor from ([`ReadRows::page_ended`]). Spelled apart, an
                 // off-by-one stops the fill early and the short page it returns is
                 // then labelled `next: None` — a walk that silently skips the rest of
                 // the prefix, which is the exact defect a live-cluster mutation of
                 // this line demonstrated (#634, iteration-5 adversarial review).
-                if page_is_full(rows.count(), limit) {
+                if rows.page_ended(limit) {
                     return Ok(rows);
                 }
                 match range.next_range(&values) {

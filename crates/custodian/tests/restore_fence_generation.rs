@@ -30,7 +30,7 @@ use wyrd_core::metadata::{self as md, ChunkRef, EcScheme, SegmentGroup, SegmentR
 use wyrd_core::multipart::{self as mp, PartScope, RetireMode, UploadId};
 use wyrd_custodian::{reconcile_after_restore, ExpiredPendingPolicy, GcContext, RestoreReport};
 use wyrd_traits::{
-    page_cursor, page_limit, page_start, BoxError, ChunkId, ChunkStore, CommitOutcome,
+    page_limit, page_of, page_start, BoxError, ChunkId, ChunkStore, CommitOutcome,
     CommitUnknownResult, DServerId, FragmentId, Health, MetadataStore, PageStart, Result,
     ScanCapExceeded, ScanPage, WriteBatch, SCAN_CAP,
 };
@@ -206,9 +206,12 @@ impl MetadataStore for Meta {
             PageStart::Prefix => Bound::Included(prefix),
             PageStart::PastPrefix => return Ok((Vec::new(), None)),
         };
-        let items = self.range(lower, prefix, limit);
-        let next = page_cursor(&items, limit);
-        Ok((items, next))
+        // One row of look-ahead, so `page_of` can tell a full page from the last one; the
+        // row bound, the byte budget and the cursor are the seam's.
+        Ok(page_of(
+            self.range(lower, prefix, limit.saturating_add(1)),
+            limit,
+        ))
     }
 
     async fn commit(&self, batch: WriteBatch) -> Result<CommitOutcome> {

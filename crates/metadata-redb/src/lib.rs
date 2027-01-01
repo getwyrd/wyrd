@@ -50,8 +50,8 @@ use redb::{
     StorageError, TableDefinition, TableError,
 };
 use wyrd_traits::{
-    admit_value, get_many_admits, page_is_full, page_limit, page_start, BoxError, CommitOutcome,
-    ManyRows, ManyValues, MetadataStore, PageStart, ReadRows, Result, ScanPage, WriteBatch,
+    admit_value, get_many_admits, page_limit, page_start, BoxError, CommitOutcome, ManyRows,
+    ManyValues, MetadataStore, PageStart, ReadRows, Result, ScanPage, WriteBatch,
 };
 
 /// The shared per-`scan` ceiling and its fail-loud error, re-exported from the
@@ -311,18 +311,22 @@ impl MetadataStore for RedbMetadataStore {
             if !key.starts_with(prefix) {
                 break;
             }
-            rows.push(key.to_vec(), v.value(), Bytes::copy_from_slice);
-            // The seam's fullness rule, not a local comparison: the condition this
-            // loop stops on IS the condition `into_page` emits a cursor from, so a
-            // page that stops filling can never be labelled "prefix exhausted".
-            if page_is_full(rows.count(), limit) {
+            // The seam's two page bounds, not local comparisons: a row that would
+            // take the page past its byte budget is left out (and not copied), and
+            // the condition this loop stops on IS the condition `into_page` emits a
+            // cursor from, so a page that stops filling can never be labelled
+            // "prefix exhausted".
+            if !rows.push_in_page(key.to_vec(), v.value(), Bytes::copy_from_slice)
+                || rows.page_ended(limit)
+            {
                 break;
             }
         }
-        // A short page means the prefix is exhausted at this instant; a full one
-        // may have more behind it, so it carries the last key as the cursor. An
-        // empty page therefore never carries one — a non-terminal answer that
-        // made no progress is what makes a drain loop forever.
+        // A page the range ran out under has exhausted the prefix at this instant;
+        // one that stopped at its row or byte bound may have more behind it, so it
+        // carries the last key as the cursor. An empty page therefore never carries
+        // one — a non-terminal answer that made no progress is what makes a drain
+        // loop forever.
         rows.into_page(limit)
     }
 
