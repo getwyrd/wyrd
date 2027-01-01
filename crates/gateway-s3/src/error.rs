@@ -288,6 +288,19 @@ pub(crate) fn classify(err: &BoxError) -> (StatusCode, &'static str, String) {
             "the request body did not arrive whole".to_string(),
         );
     }
+    // The first piece of a GET body did not arrive within its budget (#464): nothing was sent and
+    // nothing says the object is lost, so the same retryable answer as a chunk that cannot be
+    // rebuilt right now.
+    if err
+        .downcast_ref::<crate::object::FirstPieceTimedOut>()
+        .is_some()
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ServiceUnavailable",
+            "the object's data is not readable right now; try again later".to_string(),
+        );
+    }
     match err.downcast_ref::<GatewayError>() {
         Some(GatewayError::Conflict) => (
             StatusCode::CONFLICT,
@@ -331,6 +344,15 @@ pub(crate) fn classify(err: &BoxError) -> (StatusCode, &'static str, String) {
             "this upload is stamped under a clock this gateway does not keep, so it takes no part \
              here until an operator resolves the upload"
                 .to_string(),
+        ),
+        // A chunk of the object has too few readable fragments to rebuild (#464), found before
+        // any response byte was sent. The servers holding the rest may return, so this is S3's
+        // retryable `503`, which stock SDKs retry with backoff. The message names no chunk and no
+        // counts: those are the operator's, in the log.
+        Some(GatewayError::ObjectUnavailable { .. }) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ServiceUnavailable",
+            "the object's data is not readable right now; try again later".to_string(),
         ),
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
