@@ -21,6 +21,8 @@
 //! image and takes minutes. It is not `wyrd-validate` (proposal 0017), which checks correctness
 //! against a model through `aws-sdk-s3`; this asks whether the stock clients work.
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::process::Command;
 
 use crate::{docker_available, finalize_panic_safe, finish_integration, is_ci, print_step};
@@ -347,26 +349,67 @@ fn existing_volumes(project: &str) -> Result<String, String> {
     docker_stdout(&["volume", "ls", "--quiet", "--filter", &name])
 }
 
-/// Take the host-wide lock of `project` for as long as the returned file lives, so that two
+/// The label of a reservation volume that names the run holding it.
+const RESERVATION_LABEL: &str = "wyrd.s3-client-conformance.run";
+
+/// The volume that reserves `project`. Its name does not hold `<project>_`, so it is none of the
+/// project's own ([`existing_volumes`]), and `down -v` leaves it alone.
+fn reservation_volume(project: &str) -> String {
+    format!("{project}-reservation")
+}
+
+/// A run's hold on its compose project ([`reserve_project`]), given up when dropped.
+struct Reservation {
+    volume: String,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Err(e) = docker_stdout(&["volume", "rm", &self.volume]) {
+            eprintln!(
+                "warning: could not release the run's reservation ({e}); remove it by hand: \
+                 `docker volume rm {}`",
+                self.volume
+            );
+        }
+    }
+}
+
+/// Reserve `project` on the Docker daemon for as long as the returned value lives, so that two
 /// runs never share a stack: each would pass the empty-project check before the other creates
-/// a container, and then tear the other's stack down. The operating system drops the lock
-/// when the process ends, however it ends, so a killed run leaves none behind.
-fn reserve_project(project: &str) -> Result<std::fs::File, String> {
-    let path = std::env::temp_dir().join(format!("wyrd-s3-client-conformance-{project}.lock"));
-    let file = std::fs::File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .map_err(|e| format!("could not open {}: {e}", path.display()))?;
-    file.try_lock().map_err(|e| {
-        format!(
-            "another s3-client-conformance run holds compose project `{project}` ({}: {e}); \
-             wait for it, or name another project with {PROJECT_ENV}",
-            path.display()
-        )
-    })?;
-    Ok(file)
+/// a container, and then tear the other's stack down.
+///
+/// The reservation is a volume labelled with this run's token. The daemon creates a name once:
+/// creating it again answers the volume that exists, its label unchanged. So whoever reads its
+/// own token back holds the project, whatever host, container or temp directory the other run
+/// has. A killed run leaves the volume behind, as it leaves its stack, and the next run is
+/// refused until both are removed by hand.
+fn reserve_project(project: &str) -> Result<Reservation, String> {
+    // Random, since two runs can have the same pid, in two containers say. `RandomState` is the
+    // standard library's own source of random keys.
+    let random = RandomState::new().build_hasher().finish();
+    let token = format!("{}-{random:016x}", std::process::id());
+    let volume = reservation_volume(project);
+    let label = format!("{RESERVATION_LABEL}={token}");
+    docker_stdout(&["volume", "create", "--label", &label, &volume])?;
+    let format = format!("{{{{index .Labels \"{RESERVATION_LABEL}\"}}}}");
+    let holder = docker_stdout(&["volume", "inspect", "--format", &format, &volume])?;
+    refuse_reserved_project(project, &token, holder.trim())?;
+    Ok(Reservation { volume })
+}
+
+/// Refuse a project whose reservation names a run other than `token`'s.
+fn refuse_reserved_project(project: &str, token: &str, holder: &str) -> Result<(), String> {
+    if holder == token {
+        return Ok(());
+    }
+    Err(format!(
+        "another s3-client-conformance run holds compose project `{project}`; wait for it, or \
+         name another project with {PROJECT_ENV}. If that run was killed, remove what it left \
+         with `{}` and then `docker volume rm {}`",
+        teardown_by_hand(project),
+        reservation_volume(project)
+    ))
 }
 
 /// The standard output of `docker …`, or the command's failure.
@@ -583,19 +626,39 @@ mod tests {
     }
 
     #[test]
+    fn a_project_is_held_only_by_the_run_its_reservation_names() {
+        assert!(refuse_reserved_project("p", "7-100", "7-100").is_ok());
+        // A rival's token, and a volume of that name this gate did not label.
+        for holder in ["7-200", ""] {
+            let refused = refuse_reserved_project("p", "7-100", holder).unwrap_err();
+            assert!(
+                refused.contains("another s3-client-conformance run"),
+                "{refused}"
+            );
+            assert!(
+                refused.contains("`docker volume rm p-reservation`"),
+                "{refused}"
+            );
+        }
+        // Not one of the project's volumes, which `down -v` removes and a run is refused over.
+        assert!(!reservation_volume("p").contains("p_"));
+    }
+
+    /// The reservation itself, on a real daemon. Ignored because `ci` needs no Docker; run it with
+    /// `cargo test -p xtask -- --ignored a_project_is_reserved_by_one_run_at_a_time`.
+    #[test]
+    #[ignore = "needs a Docker daemon"]
     fn a_project_is_reserved_by_one_run_at_a_time() {
         let project = format!("xtask-test-{}", std::process::id());
-        let held = reserve_project(&project).expect("the first run reserves the project");
-        let refused = reserve_project(&project).unwrap_err();
-        assert!(
-            refused.contains("another s3-client-conformance run"),
-            "{refused}"
-        );
-        drop(held);
+        let runs: Vec<_> = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| reserve_project(&project)))
+                .collect();
+            runs.into_iter().map(|run| run.join().unwrap()).collect()
+        });
+        assert_eq!(runs.iter().filter(|run| run.is_ok()).count(), 1);
+        drop(runs);
         reserve_project(&project).expect("free again once the first run is over");
-        let _ = std::fs::remove_file(
-            std::env::temp_dir().join(format!("wyrd-s3-client-conformance-{project}.lock")),
-        );
     }
 
     #[test]
