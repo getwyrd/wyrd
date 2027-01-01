@@ -159,10 +159,9 @@ fn only_a_final_minor_release_needs_a_candidate() {
 #[test]
 fn the_last_candidate_is_the_highest_annotated_one_of_the_same_version() {
     let release = ReleaseTag::parse("v0.2.0").unwrap();
-    let at = |name: &str, annotated: bool, commit: &str| TagRef {
+    let at = |name: &str, annotated: bool, _commit: &str| TagRef {
         name: name.to_string(),
         annotated,
-        commit: commit.to_string(),
     };
     let last = |tags: &[TagRef]| last_candidate(&release, tags).map(|tag| tag.name.clone());
 
@@ -207,6 +206,37 @@ fn a_lightweight_tag_is_refused() {
     lightweight(&repo.0, "v0.1.0");
     let refused = check(&repo.0, "v0.1.0").expect_err("lightweight final");
     assert!(refused.contains("is lightweight"), "{refused}");
+}
+
+#[test]
+fn a_ref_that_names_another_tags_object_is_not_annotated() {
+    // `git tag <new> <annotated tag>` makes a lightweight ref to the other tag's object: its
+    // type reads `tag`, but it carries the other tag's name and notes.
+    let repo = repo("alias");
+    annotated(&repo.0, "other");
+    git(&repo.0, &["tag", "v0.1.0-rc.1", "other"]);
+    let refused = check(&repo.0, "v0.1.0-rc.1").expect_err("an alias");
+    assert!(refused.contains("names another tag's object"), "{refused}");
+
+    // Nor does such an alias count as the candidate of a final tag.
+    annotated(&repo.0, "v0.1.0");
+    let refused = check(&repo.0, "v0.1.0").expect_err("an alias as the candidate");
+    assert!(refused.contains("has no annotated candidate"), "{refused}");
+}
+
+#[test]
+fn a_candidate_tagged_on_another_tag_still_names_its_commit() {
+    // An annotated candidate made against an annotated tag points at a tag object, not at the
+    // commit. Both it and the final tag are followed down to the commit.
+    let repo = repo("nested");
+    annotated(&repo.0, "base");
+    git(
+        &repo.0,
+        &["tag", "-a", "v0.1.0-rc.1", "-m", "notes", "base"],
+    );
+    check(&repo.0, "v0.1.0-rc.1").expect("a nested candidate");
+    annotated(&repo.0, "v0.1.0");
+    check(&repo.0, "v0.1.0").expect("the final tag is on the candidate's commit");
 }
 
 #[test]

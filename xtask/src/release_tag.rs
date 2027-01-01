@@ -127,12 +127,51 @@ fn number(text: &str) -> Option<u64> {
     }
 }
 
-/// One tag of the repository: its name, whether it is annotated, and the commit it names.
+/// One tag of the repository: its name and whether it is annotated. A tag is annotated only
+/// if its ref names a tag object that carries the ref's own name: a ref that names another
+/// tag's object (`git tag v0.1.0 v0.1.0-rc.1^{tag}`) is a lightweight alias, with no release
+/// notes of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagRef {
     pub name: String,
     pub annotated: bool,
-    pub commit: String,
+}
+
+/// Every tag of the repository at `root`.
+fn tags(root: &Path) -> Result<Vec<TagRef>, String> {
+    // Tab-separated: the name a tag object carries is empty for a lightweight tag.
+    let listed = git(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(objecttype)%09%(tag)%09%(refname:strip=2)",
+            "refs/tags",
+        ],
+    )?;
+    Ok(listed
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            let (kind, carried, name) = (fields.next()?, fields.next()?, fields.next()?);
+            Some(TagRef {
+                name: name.to_string(),
+                annotated: kind == "tag" && carried == name,
+            })
+        })
+        .collect())
+}
+
+/// The commit a tag names, through however many tag objects.
+fn commit_of(root: &Path, name: &str) -> Result<String, String> {
+    git(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/tags/{name}^{{commit}}"),
+        ],
+    )
+    .map_err(|e| format!("tag `{name}` does not name a commit: {e}"))
 }
 
 /// The last candidate of the final tag `release` among `tags`: the annotated `vX.Y.Z-rc.N`
@@ -176,65 +215,32 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
 pub fn check(root: &Path, name: &str) -> Result<ReleaseTag, String> {
     // The grammar first: only a name that passed it is handed to git.
     let tag = ReleaseTag::parse(name)?;
-    let reference = format!("refs/tags/{name}");
-    let kind = git(root, &["cat-file", "-t", &reference])
-        .map_err(|e| format!("tag `{name}` is not in this repository: {e}"))?;
-    if kind != "tag" {
+    let tags = tags(root)?;
+    let Some(found) = tags.iter().find(|found| found.name == name) else {
+        return Err(format!("tag `{name}` is not in this repository"));
+    };
+    if !found.annotated {
         return Err(format!(
-            "tag `{name}` is lightweight (it names a {kind} directly); a release tag is annotated \
-             (`git tag -a`) and carries its release notes"
+            "tag `{name}` is lightweight, or names another tag's object; a release tag is \
+             annotated (`git tag -a`) and carries its own release notes"
         ));
     }
-    let commit = git(
-        root,
-        &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
-    )
-    .map_err(|e| format!("tag `{name}` does not name a commit: {e}"))?;
+    let commit = commit_of(root, name)?;
 
     if tag.needs_candidate() {
-        // Every tag, with the commit it names: `*objectname` is what an annotated tag points
-        // at, and empty for a lightweight one, whose own object is the commit.
-        let listed = git(
-            root,
-            &[
-                "for-each-ref",
-                "--format=%(objecttype) %(objectname) %(*objectname) %(refname:strip=2)",
-                "refs/tags",
-            ],
-        )?;
-        let tags: Vec<TagRef> = listed
-            .lines()
-            .filter_map(|line| {
-                let mut fields = line.splitn(4, ' ');
-                let (kind, own, peeled, name) = (
-                    fields.next()?,
-                    fields.next()?,
-                    fields.next()?,
-                    fields.next()?,
-                );
-                let annotated = kind == "tag";
-                Some(TagRef {
-                    name: name.to_string(),
-                    annotated,
-                    commit: if annotated { peeled } else { own }.to_string(),
-                })
-            })
-            .collect();
-        match last_candidate(&tag, &tags) {
-            None => {
-                return Err(format!(
-                    "final tag `{name}` has no annotated candidate `{name}-rc.N`; the final tag \
-                     goes on the commit the last candidate tested"
-                ));
-            }
-            Some(last) if last.commit != commit => {
-                return Err(format!(
-                    "final tag `{name}` is on commit {commit}, but its last candidate `{}` is on \
-                     {}; the final tag goes on the commit the last candidate tested",
-                    last.name, last.commit
-                ));
-            }
-            Some(_) => {}
+        let Some(last) = last_candidate(&tag, &tags) else {
+            return Err(format!(
+                "final tag `{name}` has no annotated candidate `{name}-rc.N`; the final tag goes \
+                 on the commit the last candidate tested"
+            ));
+        };
+        let tested = commit_of(root, &last.name)?;
+        if tested != commit {
+            return Err(format!(
+                "final tag `{name}` is on commit {commit}, but its last candidate `{}` is on \
+                 {tested}; the final tag goes on the commit the last candidate tested",
+                last.name
+            ));
         }
     }
     Ok(tag)
