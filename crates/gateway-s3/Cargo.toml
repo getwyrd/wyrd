@@ -30,6 +30,8 @@ sha2.workspace = true
 # already vetted/allowlisted (root Cargo.toml, already used by `wyrd-chunk-format`), so
 # no new ADR-0003 audit. Plain `x-amz-checksum-crc32` is a DIFFERENT polynomial this
 # crate does not compute — see `checksum.rs` for the in-tree table-driven IEEE CRC-32.
+# `x-amz-checksum-crc64nvme` (#1458) is in-tree too, for the same reason: `crc-fast`, the
+# one crate in `Cargo.lock` that computes it, is only in the AWS SDK's graph.
 crc32c.workspace = true
 # Well-formed-XML DOM parser for the DeleteObjects request body (issue #509). The bulk-delete
 # path must answer `400 MalformedXML` to ANY body that is not a well-formed `<Delete>` document
