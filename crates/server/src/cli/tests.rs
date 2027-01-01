@@ -669,10 +669,29 @@ fn restore_needs_human_agrees_with_every_paragraph_it_prints() {
         }],
         ..Default::default()
     };
+    // The budget-profile preflight refused the pass (#806): `mpuctl` is named, and the text
+    // must never tell the operator to remove it.
+    let refused = RestoreReport {
+        unresolvable: vec!["mpuctl".to_owned()],
+        profile_refusal: Some("the stored mpuctl profile differs".to_owned()),
+        ..Default::default()
+    };
+    assert!(
+        !refused.sessions_settled(),
+        "a refused pass settled no session"
+    );
+    let refusal = restore_verdict(&refused).lines.join("\n");
+    assert!(
+        refusal.contains("the stored mpuctl profile differs")
+            && refusal.contains("Do NOT remove or rewrite `mpuctl`")
+            && !refusal.contains("Repair or remove the record(s)"),
+        "{refusal}"
+    );
     for (report, human) in [
         (&dangling, true),
         (&misplaced, true),
         (&unreadable, true),
+        (&refused, true),
         (&pending, true),
         (&malformed, true),
         (&unsettled, true),

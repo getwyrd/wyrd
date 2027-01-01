@@ -1826,6 +1826,7 @@ impl Gc {
             fleet: &fleet,
             grace_window_millis: PACED_TTL,
             expired_pending: ExpiredPendingPolicy::Reclaim,
+            profile: wyrd_core::multipart::Budget::shipped(),
         };
         match reconcile_step(
             &self.zone,

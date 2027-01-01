@@ -597,6 +597,7 @@ impl World {
                         fleet: &fleet,
                         grace_window_millis: GRACE,
                         expired_pending,
+                        profile: wyrd_core::multipart::Budget::shipped(),
                     };
                     reconcile_step(&zone, &custodian, Some(&ctx), None, None, None, None, now).await
                 }
