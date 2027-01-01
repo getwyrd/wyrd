@@ -29,8 +29,9 @@
 //!   [`every_payload_form_commits_the_bytes_the_client_sent`] (signed `aws-chunked`, as a stock
 //!   SDK streams a file, `UNSIGNED-PAYLOAD`, and a chunk signature that does not verify) and
 //!   [`an_aws_chunked_part_is_taken_only_from_a_body_that_ends_where_its_framing_ends`].
-//! * **(D) UploadPartCopy is refused before anything is staged**:
-//!   [`a_copy_source_part_is_refused_before_anything_is_staged`].
+//! * **(D) UploadPartCopy** (#1284): [`a_part_copy_commits_the_bytes_of_its_source`] (raw and
+//!   over the SDK, whole and ranged, then completed and read back; GetObjectTagging's empty tag
+//!   set beside it) and [`a_refused_part_copy_commits_no_part_and_leaves_the_upload_usable`].
 //! * **(E) Quiet and slow clients**: [`a_part_body_that_sends_nothing_is_a_request_timeout`]
 //!   (a signed single-shot, a signed `aws-chunked` and an `UNSIGNED-PAYLOAD` body, each gone
 //!   quiet mid-part) and [`a_slow_part_body_that_keeps_sending_is_not_cut_off`]. Both wait out
@@ -1957,14 +1958,171 @@ async fn an_aws_chunked_part_is_taken_only_from_a_body_that_ends_where_its_frami
 
 // ---- (D) UploadPartCopy -------------------------------------------------------------------------
 
-/// **(D)** An UploadPart carrying `x-amz-copy-source` is an UploadPartCopy, refused `501
-/// NotImplemented` naming the operation before anything is read or staged: no store call at all,
-/// over part 1 (which keeps its ETag and size) and as a new part 2, though the source object
-/// exists.
+/// An UploadPartCopy of `source` (an `x-amz-copy-source` value) into part `number` of
+/// `upload_id` on [`K`], with `extra` signed beside it and an empty signed body.
+async fn copy_part(
+    served: &Served,
+    upload_id: &str,
+    number: u32,
+    source: &str,
+    extra: &[(&str, &str)],
+) -> Reply {
+    let query = format!("partNumber={number}&uploadId={upload_id}");
+    let mut headers = vec![("x-amz-copy-source", source)];
+    headers.extend_from_slice(extra);
+    send_signed(
+        served.addr,
+        "PUT",
+        K,
+        &query,
+        &sha256_hex(b""),
+        &headers,
+        b"",
+    )
+    .await
+}
+
+/// **(D)** An UploadPart carrying `x-amz-copy-source` is an UploadPartCopy: the part it commits
+/// is the source's bytes, whole, or exactly the `x-amz-copy-source-range` asked for, over several
+/// chunks. It answers a `CopyPartResult` naming the part's own SHA-256 ETag and its commit time;
+/// a real `aws-sdk-s3` client reads the same answer. The completed object reads back as the
+/// parts in order. GetObjectTagging, which aws-cli sends before such a copy, answers the empty
+/// tag set for the source and `NoSuchKey` for a key with no object.
 #[tokio::test]
-async fn a_copy_source_part_is_refused_before_anything_is_staged() {
+async fn a_part_copy_commits_the_bytes_of_its_source() {
     let served = start().await;
-    send(served.addr, "PUT", "/b/source", "", b"the copy source")
+    // Every part but the last must reach Complete's 5 MiB floor.
+    let source = body(91, 5 * MIB + 17);
+    send(served.addr, "PUT", "/b/source", "", &source)
+        .await
+        .expect(200, None, "PUT of the copy source");
+    let upload_id = served.create(K).await;
+
+    let whole = copy_part(&served, &upload_id, 1, "/b/source", &[]).await;
+    whole.expect(200, None, "a copy of the whole source into part 1");
+    assert!(whole.text().contains("<CopyPartResult"), "{}", whole.text());
+    assert_eq!(
+        whole
+            .element("ETag")
+            .map(|etag| etag.replace("&quot;", "\"")),
+        Some(quoted_sha256(&source))
+    );
+    let stamped = whole
+        .element("LastModified")
+        .expect("the part's commit time");
+    assert!(stamped.ends_with('Z') && stamped.len() == 24, "{stamped}");
+
+    // A range that starts and ends inside chunks, and crosses whole ones.
+    let (first, last) = (3, 5 * MIB + 6);
+    let ranged = copy_part(
+        &served,
+        &upload_id,
+        2,
+        "/b/source",
+        &[("x-amz-copy-source-range", &format!("bytes={first}-{last}"))],
+    )
+    .await;
+    ranged.expect(200, None, "a copy of a range into part 2");
+    let slice = &source[first..=last];
+    assert_eq!(
+        ranged
+            .element("ETag")
+            .map(|etag| etag.replace("&quot;", "\"")),
+        Some(quoted_sha256(slice))
+    );
+
+    // The last byte alone, over a real SDK, which reads the CopyPartResult.
+    let s3 = sdk_client(served.addr);
+    let tail = source.len() - 1;
+    let copied = s3
+        .upload_part_copy()
+        .bucket(BUCKET)
+        .key("k")
+        .upload_id(&upload_id)
+        .part_number(3)
+        .copy_source("b/source")
+        .copy_source_range(format!("bytes={tail}-{tail}"))
+        .copy_source_if_match(quoted_sha256(&source))
+        .send()
+        .await
+        .unwrap_or_else(|err| panic!("UploadPartCopy: {}", DisplayErrorContext(&err)));
+    let result = copied.copy_part_result().expect("a CopyPartResult");
+    assert_eq!(
+        result.e_tag(),
+        Some(quoted_sha256(&source[tail..]).as_str())
+    );
+    assert!(result.last_modified().is_some(), "the part's commit time");
+
+    assert_eq!(
+        served.listed_parts(K, &upload_id).await,
+        vec![
+            wire_part(1, &source),
+            wire_part(2, slice),
+            wire_part(3, &source[tail..])
+        ]
+    );
+
+    let mut named = aws_sdk_s3::types::CompletedMultipartUpload::builder();
+    for part in sdk_parts(&s3, &upload_id).await {
+        named = named.parts(
+            aws_sdk_s3::types::CompletedPart::builder()
+                .part_number(i32::try_from(part.number).expect("a small part number"))
+                .e_tag(part.etag)
+                .build(),
+        );
+    }
+    s3.complete_multipart_upload()
+        .bucket(BUCKET)
+        .key("k")
+        .upload_id(&upload_id)
+        .multipart_upload(named.build())
+        .send()
+        .await
+        .unwrap_or_else(|err| panic!("Complete: {}", DisplayErrorContext(&err)));
+    let read = send(served.addr, "GET", K, "", b"").await;
+    read.expect(200, None, "GET of the completed copy");
+    let expected = [&source[..], slice, &source[tail..]].concat();
+    assert!(read.body == expected, "the object is the parts in order");
+
+    let tags = s3
+        .get_object_tagging()
+        .bucket(BUCKET)
+        .key("source")
+        .send()
+        .await
+        .unwrap_or_else(|err| panic!("GetObjectTagging: {}", DisplayErrorContext(&err)));
+    assert!(tags.tag_set().is_empty(), "no tag is stored");
+    send(served.addr, "GET", "/b/absent", "tagging", b"")
+        .await
+        .expect(404, Some("NoSuchKey"), "the tags of a key with no object");
+    send(served.addr, "GET", "/absent/source", "tagging", b"")
+        .await
+        .expect(404, Some("NoSuchBucket"), "the tags of a key in no bucket");
+    send(served.addr, "PUT", "/b/source", "tagging", b"")
+        .await
+        .expect(501, Some("NotImplemented"), "PutObjectTagging");
+    send(served.addr, "DELETE", "/b/source", "tagging", b"")
+        .await
+        .expect(501, Some("NotImplemented"), "DeleteObjectTagging");
+    let still = send(served.addr, "GET", "/b/source", "", b"").await;
+    assert!(still.body == source, "the source is as it was");
+}
+
+/// A part copy that is refused: what it is, its source, the headers signed beside it, and the
+/// status and S3 error code it answers.
+type RefusedCopy<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], u16, &'a str);
+
+/// **(D)** A part copy that is refused commits no part and leaves the upload usable: a source
+/// that does not exist, a condition on it that fails, a range it does not hold whole (never a
+/// shorter part), a range that is not `bytes=first-last`, a copy header outside the signature,
+/// over part 1 (which keeps its ETag and size) and as a new part 2. Then a source past the part
+/// size ceiling, which the part upload itself refuses once it has counted the chunks. After all
+/// of them the upload takes a copied part and an uploaded one.
+#[tokio::test]
+async fn a_refused_part_copy_commits_no_part_and_leaves_the_upload_usable() {
+    let served = start().await;
+    let source = body(92, 2 * CHUNK + 9);
+    send(served.addr, "PUT", "/b/source", "", &source)
         .await
         .expect(200, None, "PUT of the copy source");
     let upload_id = served.create(K).await;
@@ -1976,25 +2134,156 @@ async fn a_copy_source_part_is_refused_before_anything_is_staged() {
     let before = served.listed_parts(K, &upload_id).await;
 
     let mark = served.store.mark();
+    let past_end = format!("bytes=0-{}", source.len());
+    let from_end = format!("bytes={}-{}", source.len(), source.len() + 5);
+    let refusals: &[RefusedCopy] = &[
+        (
+            "a source with no object",
+            "/b/absent",
+            &[],
+            404,
+            "NoSuchKey",
+        ),
+        (
+            "a source in no bucket",
+            "/absent/source",
+            &[],
+            404,
+            "NoSuchBucket",
+        ),
+        (
+            "an ETag condition that fails",
+            "/b/source",
+            &[("x-amz-copy-source-if-match", "\"0000\"")],
+            412,
+            "PreconditionFailed",
+        ),
+        (
+            "a date condition that fails",
+            "/b/source",
+            &[(
+                "x-amz-copy-source-if-unmodified-since",
+                "Sun, 06 Nov 1994 08:49:37 GMT",
+            )],
+            412,
+            "PreconditionFailed",
+        ),
+        (
+            "a range one byte past the source's end",
+            "/b/source",
+            &[("x-amz-copy-source-range", &past_end)],
+            400,
+            "InvalidArgument",
+        ),
+        (
+            "a range that starts at the source's end",
+            "/b/source",
+            &[("x-amz-copy-source-range", &from_end)],
+            400,
+            "InvalidArgument",
+        ),
+        (
+            "a range with no last byte",
+            "/b/source",
+            &[("x-amz-copy-source-range", "bytes=0-")],
+            400,
+            "InvalidArgument",
+        ),
+    ];
     for number in [1_u32, 2] {
+        for (what, from, extra, status, code) in refusals {
+            copy_part(&served, &upload_id, number, from, extra)
+                .await
+                .expect(*status, Some(code), &format!("{what}, into part {number}"));
+        }
+        // The header that makes the request a copy, outside its signature: sent beside a signed
+        // empty-body UploadPart, it must not be served as either.
         let query = format!("partNumber={number}&uploadId={upload_id}");
-        let reply = send_signed(
-            served.addr,
+        let signed = sign_with_payload_hash_and_headers(
             "PUT",
             K,
             &query,
+            &served.addr.to_string(),
+            &amz_date(),
             &sha256_hex(b""),
-            &[("x-amz-copy-source", "/b/source")],
+            &[],
+            &credentials(),
+            REGION,
+            "s3",
+        );
+        let unsigned = [("content-length", "0"), ("x-amz-copy-source", "/b/source")];
+        let raw = exchange(
+            served.addr,
+            &head(served.addr, "PUT", K, &query, &signed, &unsigned),
             b"",
         )
         .await;
-        let context = format!("UploadPartCopy into part {number}");
-        reply.expect(501, Some("NotImplemented"), &context);
-        reply.expect_message_naming("UploadPartCopy", &context);
+        parse_response(&raw, false).expect("a response").expect(
+            403,
+            Some("AccessDenied"),
+            "an unsigned x-amz-copy-source",
+        );
     }
-    let calls = served.store.calls_since(mark);
-    assert!(calls.is_empty(), "a copy reaches no store call: {calls:?}");
+    assert_eq!(
+        served.store.part_commits_since(mark),
+        0,
+        "a refused copy sent no part commit"
+    );
     assert_eq!(served.listed_parts(K, &upload_id).await, before);
+
+    // A source past the part ceiling can only be an object a multipart upload published: two
+    // parts of 80 chunks (over Complete's 5 MiB floor), where a part holds at most
+    // `MAX_PART_CHUNKS`.
+    let half = body(93, 80 * CHUNK);
+    let big = served.create("/b/big").await;
+    let s3 = sdk_client(served.addr);
+    let mut named = aws_sdk_s3::types::CompletedMultipartUpload::builder();
+    for number in [1_u32, 2] {
+        served.upload("/b/big", &big, number, &half).await.expect(
+            200,
+            None,
+            "a half of the oversize source",
+        );
+        named = named.parts(
+            aws_sdk_s3::types::CompletedPart::builder()
+                .part_number(i32::try_from(number).expect("a small part number"))
+                .e_tag(quoted_sha256(&half))
+                .build(),
+        );
+    }
+    s3.complete_multipart_upload()
+        .bucket(BUCKET)
+        .key("big")
+        .upload_id(&big)
+        .multipart_upload(named.build())
+        .send()
+        .await
+        .unwrap_or_else(|err| panic!("Complete of the source: {}", DisplayErrorContext(&err)));
+    let mark = served.store.mark();
+    copy_part(&served, &upload_id, 2, "/b/big", &[])
+        .await
+        .expect(
+            400,
+            Some("EntityTooLarge"),
+            "a source past MAX_PART_CHUNKS chunks",
+        );
+    assert_eq!(served.store.part_commits_since(mark), 0);
+    assert_eq!(served.listed_parts(K, &upload_id).await, before);
+
+    // The upload is as usable as before: a copy replaces part 1, and a sent part becomes part 2.
+    copy_part(&served, &upload_id, 1, "/b/source", &[])
+        .await
+        .expect(200, None, "a valid copy after the refusals");
+    let next = body(94, CHUNK + 3);
+    served.upload(K, &upload_id, 2, &next).await.expect(
+        200,
+        None,
+        "a valid part after the refusals",
+    );
+    assert_eq!(
+        served.listed_parts(K, &upload_id).await,
+        vec![wire_part(1, &source), wire_part(2, &next)]
+    );
 }
 
 // ---- (E) Quiet and slow clients -----------------------------------------------------------------

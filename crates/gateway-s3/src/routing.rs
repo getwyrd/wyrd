@@ -71,6 +71,17 @@ const LOCATION_KEY: &str = "location";
 /// `CREATE_BUCKET_QUERY_KEYS` (`bucket.rs`, #1221).
 const LOCATION_QUERY_KEYS: &[&str] = &[LOCATION_KEY, "x-id"];
 
+/// The query key that selects the object tagging operations. It stays on the denylist
+/// ([`UNSUPPORTED_SUBRESOURCES`]): [`classify_query`] serves one form of it alone, a read-only
+/// **GetObjectTagging** (`GET /{bucket}/{key}?tagging`, #1284), and every other method, path and
+/// key beside it keeps the denylist's `501`.
+const TAGGING_KEY: &str = "tagging";
+
+/// The query keys a GetObjectTagging may carry: [`TAGGING_KEY`] and the operation's name an SDK
+/// may add (`x-id`). Any other key beside `tagging` keeps its `501`: `versionId` would ask for
+/// another version's tags, and a key no list names may select another operation.
+const TAGGING_QUERY_KEYS: &[&str] = &[TAGGING_KEY, "x-id"];
+
 /// The query key that selects **ListObjectsV2** on `GET /{bucket}` (`?list-type=2`), an operation
 /// this gateway serves on the same route as GetBucketLocation. The listing reads it itself;
 /// [`classify_query`] reads it only to answer it beside [`LOCATION_KEY`] as two operations' keys
@@ -168,6 +179,9 @@ pub(crate) enum QueryRoute {
     /// `GET /{bucket}?location` with no key outside [`LOCATION_QUERY_KEYS`]: GetBucketLocation
     /// (#1222).
     Location,
+    /// `GET /{bucket}/{key}?tagging` with no key outside [`TAGGING_QUERY_KEYS`]: GetObjectTagging
+    /// (#1284), the one tagging operation served.
+    ObjectTagging,
 }
 
 /// `partNumber` parsed as S3 numbers parts: canonical decimal digits that fit a `u32`. Strict
@@ -190,7 +204,9 @@ pub(crate) fn parse_part_number(value: &str) -> Option<u32> {
 /// target's plain verb: the object PUT/GET/HEAD/DELETE table, or the bucket listing.
 ///
 /// In order:
-/// 1. A denylisted subresource, in any spelling, wins: [`QueryRoute::Unsupported`].
+/// 1. A denylisted subresource, in any spelling, wins: [`QueryRoute::Unsupported`]. One form is
+///    served in its place: `tagging` on `GET /{bucket}/{key}` with no key beside it but `x-id`
+///    is GetObjectTagging ([`QueryRoute::ObjectTagging`], #1284).
 /// 2. No multipart key: `None`.
 /// 3. A multipart key that appears twice is refused, never first-wins: two `uploadId`s name
 ///    two uploads, and two `partNumber`s two parts.
@@ -212,7 +228,17 @@ pub(crate) fn classify_query(
     query: &DecodedQuery,
 ) -> Option<QueryRoute> {
     if let Some(sub) = query.unsupported_subresource() {
-        return Some(QueryRoute::Unsupported(sub.to_string()));
+        // The first denylisted key is `tagging` and no key stands outside the operation's own,
+        // so no other denylisted key and no multipart key is beside it.
+        let get_object_tagging = sub == TAGGING_KEY
+            && target == QueryTarget::Object
+            && method == Method::GET
+            && query.key_outside(TAGGING_QUERY_KEYS).is_none();
+        return Some(if get_object_tagging {
+            QueryRoute::ObjectTagging
+        } else {
+            QueryRoute::Unsupported(sub.to_string())
+        });
     }
     // Each multipart key's value, in `MULTIPART_KEYS` order, filled in one pass.
     let mut found = [None; MULTIPART_KEYS.len()];
