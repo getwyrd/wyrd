@@ -108,7 +108,8 @@ enum Served<'a> {
     /// here ([`upload_part_response`]).
     Part(PartRequest<'a>),
     /// CompleteMultipartUpload, whose body is the list of parts it publishes: read whole under a
-    /// cap, held to its signature and parsed before the seam is called ([`complete_response`]).
+    /// cap, held to its signature where its payload mode signs it, and parsed before the seam is
+    /// called ([`complete_response`]).
     Complete(CompleteRequest<'a>),
     /// A verb whose request has no body in S3's API: whatever body it carries is read whole and
     /// checked first ([`intact_body`]).
@@ -253,8 +254,9 @@ fn served<'a>(
 /// a post-restore pass that has not completed
 /// ([`MultipartRestoreGate`](crate::MultipartRestoreGate)). UploadPart then streams its body to
 /// the seam in its payload mode ([`upload_part_response`]), or as an UploadPartCopy the bytes of
-/// its source ([`upload_part_copy_response`]), and Complete reads, holds to its
-/// signature and parses the part list its body is ([`complete_response`]). Every other verb's body
+/// its source ([`upload_part_copy_response`]), and Complete reads the part list its body is,
+/// holds it to its signature where its payload mode signs it, and parses it
+/// ([`complete_response`]). Every other verb's body
 /// is read and checked first ([`intact_body`]), and only a request that arrived whole and as
 /// signed reaches the seam.
 pub(crate) async fn multipart_response<G>(

@@ -121,6 +121,7 @@ Each defended attack maps to the decision that owns it.
 | Backup that cannot restore (recursive dependency) | backups must not depend on the system they back up; the recursion bottoms out in independent storage | section 8.2 |
 | Multipart publication from a restored metadata image (an upload the image still holds published over bytes GC reclaimed after the image was taken) | the deployment order: the post-restore pass (`wyrd custodian --reconcile-after-restore`) runs and completes before any gateway is re-enabled; in depth, the S3 front door refuses every multipart verb while the restore-fence record names a pass that has not completed, and on a record it cannot read | proposal 0016, section 6.5 |
 | A write racing a bucket's deletion (an object or upload published into a bucket after its emptiness check and stranded once the record is gone; a write landing in a later bucket of the same name; a second or stalled delete removing what another delete holds; a fence acquisition that lands after its delete gave up, leaving a bucket that refuses every write) | the deletion fence `bucket-deleting:{name}`, taken by a compare-and-set that requires it absent (or, once expired, its exact bytes); every bucket write requires, in its own commit, the record and the creation identity `bucket-creation:{name}` as read and the fence absent; every later step of a delete requires its own fence's exact bytes; a take whose outcome is unknown is voided through the fence epoch `bucket-fence-epoch:{name}` before the fence is released | ADR-0046 decisions 2 and 5, section 6.7 |
+| A CompleteMultipartUpload part list changed in flight, or sent by a party that read the request's headers, on a path with no TLS (the list is outside the signature when the client sends `UNSIGNED-PAYLOAD`, as stock aws-cli v2 does on every Complete; #1459) | the signature still fixes the key and the upload id, and core checks every list: each named part must be one the upload holds, under the SHA-256 core computed over its stored bytes, in strictly ascending order. So such a list cannot publish bytes that were not uploaded to that upload as one of its parts, nor reorder or repeat parts; it can leave parts out (accepted, §14.8). A signed body (a payload digest or signed `aws-chunked`) is verified before it is read as a list, and TLS to the gateway closes the path | section 6.7, `gateway-s3` `multipart_complete` |
 
 ## 14.6 Abuse-case tests
 
@@ -166,6 +167,7 @@ section 13; "DST" is Tier 0, the correctness authority.
 | Static-analysis findings | CodeQL (Rust), non-gating (planned, §14.9) | 0 | M0 → |
 | Multipart publication from a restored image | the S3 front door's restore gate: a record naming an unfinished pass, one that does not decode and a failed read of it each refuse all six multipart verbs; a complete or absent record serves them (`s3_multipart_complete`) | 0 | M4 |
 | A write racing a bucket's deletion | a writer held before its commit while a delete takes the fence, and one started while a fence stands, publishes or removes nothing; two takes racing for one fence, fresh or expired, land exactly one; a live delete whose fence is taken over completes no later step; a take that lands only after its delete answered leaves no fence; a writer pinned to a deleted bucket never lands in its re-creation, and a delete pinned to it never fences it (`s3_bucket_delete`); seeded DST of the fence is #1226 | 0 | M4 |
+| A Complete part list changed in flight | a Complete sent `UNSIGNED-PAYLOAD` that names an ETag the upload never recorded, a part it does not hold, or parts out of order publishes nothing and leaves the upload open; one with a signed digest that is not its body's, and one as `STREAMING-UNSIGNED-PAYLOAD-TRAILER`, is refused before anything is read from the store (`s3_multipart_complete`) | 0 | M4 |
 
 ## 14.8 Residual and accepted risks
 
@@ -192,6 +194,17 @@ section 13; "DST" is Tier 0, the correctness authority.
   restored image rests on the deployment order (section 6.5), and the gate catches only a
   gateway brought up while a pass runs or after one stopped short. A signal scoped to the
   restore itself would close this; none exists today.
+- **An unsigned multipart part list on a plaintext path** — the S3 gateway serves a
+  CompleteMultipartUpload whose body is sent `UNSIGNED-PAYLOAD` (#1459), because stock aws-cli
+  v2 sends every Complete that way and AWS S3 serves it. The part list is then outside the
+  request's signature and its integrity rests on the transport. Where no TLS protects the path
+  to the gateway, a party that can alter the request, or that reads its headers and sends them
+  with a body of its own while the signature is fresh, can publish the client's object from a
+  subset of the parts the client uploaded: parts left out, never parts added, swapped for
+  other bytes, reordered or repeated (§14.5). The client is answered `200`; only the ETag and
+  the length show the loss. Clients that sign the body (boto3 does) are not exposed, and
+  neither is any client behind TLS end to end. Accepted for 0.1 Alpha; tying an unsigned
+  Complete body to its sender again without breaking stock clients is #1464.
 - **Issue text sent to the model provider** — the triage bot sends each issue's title and
   description to Anthropic's API. The text is already public; a secret a reporter pasted is
   the residual exposure, and the bot asks for it to be rotated (ADR-0048).

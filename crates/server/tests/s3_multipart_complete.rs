@@ -18,7 +18,9 @@
 //! * **(A) Round trip**: [`a_multipart_upload_round_trips_byte_identical_under_the_settled_etag`].
 //! * **(B) The aws-cli v2 body**: [`a_complete_body_carrying_checksum_children_publishes`].
 //! * **(C) The body is the request**: [`a_complete_body_that_is_not_well_formed_is_malformed_xml`]
-//!   and [`a_complete_body_is_authenticated_before_anything_publishes`].
+//!   and [`a_complete_body_is_authenticated_before_anything_publishes`]; and a body its client
+//!   left outside the signature (#1459):
+//!   [`a_complete_sent_unsigned_payload_publishes_only_what_the_upload_holds`].
 //! * **The answer table**: [`complete_refusals_on_an_open_upload_publish_nothing`],
 //!   [`a_completed_upload_answers_only_an_identical_retry`],
 //!   [`a_completing_upload_answers_operation_aborted_or_entity_too_small`] and, for an ETag no
@@ -1571,13 +1573,13 @@ async fn a_complete_body_that_is_not_well_formed_is_malformed_xml() {
     );
 }
 
-/// **(C)** The body names what is published, so it must arrive as signed before anything is.
-/// A body swapped for another valid part list after it was signed is `400
+/// **(C)** The body names what is published, so a body its client signed must arrive as signed
+/// before anything is. A body swapped for another valid part list after it was signed is `400
 /// XAmzContentSHA256Mismatch`; a signed `aws-chunked` body with a chunk that does not verify is
 /// `403 SignatureDoesNotMatch`, and with a wrong checksum trailer `400 BadDigest`; one whose
-/// de-framed length is not the one it declares is `400 InvalidRequest`; and a body outside the
-/// signature (`UNSIGNED-PAYLOAD`, or `STREAMING-UNSIGNED-PAYLOAD-TRAILER` with its declared
-/// trailer sent or not) is `400 InvalidRequest`, from Complete's own arm. An unsigned trailer
+/// de-framed length is not the one it declares is `400 InvalidRequest`; and an unsigned trailer
+/// stream (`STREAMING-UNSIGNED-PAYLOAD-TRAILER` with its declared trailer sent or not) is `400
+/// InvalidRequest`, from Complete's own arm. An unsigned trailer
 /// stream that declares no trailer is refused by the shared verifier, `403
 /// AuthorizationHeaderMalformed`. None publishes and the upload stays open; then the original
 /// XML, as signed, publishes. On two more uploads, signed `aws-chunked` with its checksum
@@ -1664,10 +1666,6 @@ async fn a_complete_body_is_authenticated_before_anything_publishes() {
         served.assert_absent(K, &context).await;
         served.assert_open(&upload_id, &context).await;
     }
-    let reply = send_signed(addr, "POST", K, &query, "UNSIGNED-PAYLOAD", &[], &original).await;
-    reply.expect(400, Some("InvalidRequest"), "UNSIGNED-PAYLOAD");
-    served.assert_absent(K, "UNSIGNED-PAYLOAD").await;
-    served.assert_open(&upload_id, "UNSIGNED-PAYLOAD").await;
 
     // The original XML, as signed, publishes.
     let reply = send(addr, "POST", K, &query, &original).await;
@@ -1694,6 +1692,97 @@ async fn a_complete_body_is_authenticated_before_anything_publishes() {
         let expected = [one.as_slice(), last.as_slice()].concat();
         assert!(served.get_bytes(K).await == expected, "the published bytes");
     }
+}
+
+/// **(C)** A Complete sent `UNSIGNED-PAYLOAD` (#1459), as stock aws-cli v2 sends every one: the
+/// part list is outside the signature, and is served. What it can publish is what core validates
+/// of any list. Naming an ETag the upload never recorded, a part number it does not hold, or a
+/// part under another part's ETag is `400 InvalidPart`; parts out of order `400
+/// InvalidPartOrder`; a body that is no part list `400 MalformedXML`; one past the body cap `400
+/// MalformedXML`. None publishes and the upload stays open. Then the list in aws-cli's own
+/// spelling (indented, ETags unquoted, the `x-amz-mp-object-size` header it adds) publishes, and
+/// the object reads back byte for byte.
+#[tokio::test]
+async fn a_complete_sent_unsigned_payload_publishes_only_what_the_upload_holds() {
+    let served = start().await;
+    let addr = served.addr;
+    let one = body(51, MIN_PART);
+    let two = body(52, MIN_PART + 3);
+    let three = body(53, 77);
+    let (upload_id, e) = staged(&served, &[(1, &one), (2, &two), (3, &three)]).await;
+    let query = format!("uploadId={upload_id}");
+    // The ETag of bytes that were never uploaded to this upload.
+    let never = sha256_hex(&body(54, 77));
+
+    let mut oversize = complete_xml(&[(1, &e[0]), (2, &e[1]), (3, &e[2])]);
+    oversize.resize(9 * MIB, b' ');
+    let refused = [
+        (
+            complete_xml(&[(1, &e[0]), (2, &e[1]), (3, &never)]),
+            "InvalidPart",
+            "an ETag the upload never recorded",
+        ),
+        (
+            complete_xml(&[(1, &e[0]), (2, &e[1]), (7, &e[2])]),
+            "InvalidPart",
+            "a part number the upload does not hold",
+        ),
+        (
+            complete_xml(&[(1, &e[0]), (2, &e[0])]),
+            "InvalidPart",
+            "a part named with another part's ETag",
+        ),
+        (
+            complete_xml(&[(2, &e[1]), (1, &e[0])]),
+            "InvalidPartOrder",
+            "a list out of order",
+        ),
+        (
+            b"<CompleteMultipartUpload><Part/></CompleteMultipartUpload>".to_vec(),
+            "MalformedXML",
+            "a body that is no part list",
+        ),
+        (oversize, "MalformedXML", "a body past the cap"),
+    ];
+    for (xml, code, what) in refused {
+        let what = format!("UNSIGNED-PAYLOAD, {what}");
+        let reply = send_signed(addr, "POST", K, &query, "UNSIGNED-PAYLOAD", &[], &xml).await;
+        reply.expect(400, Some(code), &what);
+        served.assert_absent(K, &what).await;
+        served.assert_open(&upload_id, &what).await;
+    }
+
+    // The body as aws-cli 2.44.8 writes it.
+    let mut xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <CompleteMultipartUpload xmlns=\"{S3_NAMESPACE}\">\n"
+    );
+    for (number, etag) in e.iter().enumerate() {
+        xml.push_str(&format!(
+            "    <Part>\n        <ETag>{}</ETag>\n         <PartNumber>{}</PartNumber>\n    \
+             </Part>\n",
+            unquoted(etag),
+            number + 1
+        ));
+    }
+    xml.push_str("</CompleteMultipartUpload>");
+    let size = (one.len() + two.len() + three.len()).to_string();
+    let reply = send_signed(
+        addr,
+        "POST",
+        K,
+        &query,
+        "UNSIGNED-PAYLOAD",
+        &[("x-amz-mp-object-size", size.as_str())],
+        xml.as_bytes(),
+    )
+    .await;
+    assert_eq!(
+        reply.published_etag("UNSIGNED-PAYLOAD, the list as aws-cli writes it"),
+        expected_etag(&[&one, &two, &three])
+    );
+    let expected = [one.as_slice(), two.as_slice(), three.as_slice()].concat();
+    assert!(served.get_bytes(K).await == expected, "the published bytes");
 }
 
 // ---- the answer table ---------------------------------------------------------------------------
