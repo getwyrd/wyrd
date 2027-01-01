@@ -389,6 +389,20 @@ pub enum GatewayError {
         /// The clock source the implementer stamps under.
         gateway_clock: String,
     },
+    /// A chunk of the object cannot be rebuilt from the fragments that are readable now: fewer
+    /// than the `need` its erasure code requires (#464). The object's record is intact and no
+    /// wrong byte was produced. Storage servers that are down may return, so a wire layer that
+    /// has sent nothing yet answers it as a retryable service fault (S3: `503`), never as a
+    /// missing object. Carried as an item of a GET's body stream
+    /// ([`ObjectRead::stream`]), where the read of a chunk happens.
+    ObjectUnavailable {
+        /// The chunk that cannot be rebuilt.
+        chunk_id: wyrd_traits::ChunkId,
+        /// How many of its fragments were readable and valid.
+        have: usize,
+        /// How many its erasure code needs.
+        need: usize,
+    },
 }
 
 impl std::fmt::Display for GatewayError {
@@ -418,6 +432,15 @@ impl std::fmt::Display for GatewayError {
                 f,
                 "upload {upload_id} is stamped under clock source {upload_clock:?}, not this \
                  gateway's {gateway_clock:?}, so no part of it is written here"
+            ),
+            GatewayError::ObjectUnavailable {
+                chunk_id,
+                have,
+                need,
+            } => write!(
+                f,
+                "object unavailable: chunk {chunk_id:032x} has {have} readable fragments of the \
+                 {need} its erasure code needs"
             ),
         }
     }

@@ -332,6 +332,15 @@ pub(crate) fn classify(err: &BoxError) -> (StatusCode, &'static str, String) {
              here until an operator resolves the upload"
                 .to_string(),
         ),
+        // A chunk of the object has too few readable fragments to rebuild (#464), found before
+        // any response byte was sent. The servers holding the rest may return, so this is S3's
+        // retryable `503`, which stock SDKs retry with backoff. The message names no chunk and no
+        // counts: those are the operator's, in the log.
+        Some(GatewayError::ObjectUnavailable { .. }) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ServiceUnavailable",
+            "the object's data is not readable right now; try again later".to_string(),
+        ),
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "InternalError",

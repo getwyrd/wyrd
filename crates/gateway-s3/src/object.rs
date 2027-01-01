@@ -79,7 +79,12 @@ where
                         offset,
                         len,
                         stream,
-                    } => partial_content_response(&meta, offset, len, stream, now_secs),
+                    } => match first_piece_read(stream).await {
+                        Ok(stream) => {
+                            partial_content_response(&meta, offset, len, stream, now_secs)
+                        }
+                        Err(err) => gateway_error_response(request_id, &err),
+                    },
                     RangeOutcome::Unsatisfiable => range_not_satisfiable(request_id, meta.size),
                 }
             }
@@ -109,7 +114,18 @@ where
                         request_id,
                     );
                 }
-                full_object_response(read, now_secs)
+                match first_piece_read(std::mem::replace(
+                    &mut read.stream,
+                    Box::pin(futures_util::stream::empty()),
+                ))
+                .await
+                {
+                    Ok(stream) => {
+                        read.stream = stream;
+                        full_object_response(read, now_secs)
+                    }
+                    Err(err) => gateway_error_response(request_id, &err),
+                }
             }
             Ok(None) => no_such_key(request_id),
             Err(err) => gateway_error_response(request_id, &err),
@@ -225,6 +241,31 @@ pub(crate) fn apply_object_headers(
         builder = builder.header("date", value);
     }
     builder
+}
+
+/// Read the first piece of a GET body before any response header is sent (#464), and hand the
+/// body back whole: that piece, then the rest of `stream`.
+///
+/// A `200` or `206` declares its `Content-Length` and cannot be taken back. A body that fails
+/// after it is a connection cut short: deliberate for a fault in the middle (#364, a detectable
+/// short read), but an opaque transport error for an object that cannot be served at all. The
+/// first piece is where that is known, so its failure is returned here, while the status line is
+/// still unsent, and the caller answers it as a structured error (a chunk with too few readable
+/// fragments as `503`). Later pieces fail as before.
+///
+/// It runs only once the preconditions have passed, so a `304`/`412` still reads no chunk. The
+/// one piece held here is at most one chunk, as the stream's own bound already allows. The read
+/// is bounded as the body read always was, by the chunk store client's per-fragment budgets.
+async fn first_piece_read(mut stream: ObjectStream) -> wyrd_traits::Result<ObjectStream> {
+    use futures_util::StreamExt;
+    match stream.next().await {
+        Some(Ok(first)) => Ok(Box::pin(
+            futures_util::stream::once(std::future::ready(Ok(first))).chain(stream),
+        )),
+        Some(Err(err)) => Err(err),
+        // An empty body (a zero-length object): nothing to read, nothing that can fail.
+        None => Ok(Box::pin(futures_util::stream::empty())),
+    }
 }
 
 /// A full-object `200` streaming response (the hot GET path), now advertising

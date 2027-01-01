@@ -621,6 +621,48 @@ impl ChunkIds {
     }
 }
 
+/// A chunk read of a GET body failed (#464): log it, and name the one failure a client can act
+/// on. The reader task is detached, so before this its error reached no log at all, and a
+/// response already under way can only be cut short.
+///
+/// Too few readable fragments to rebuild the chunk becomes
+/// [`GatewayError::ObjectUnavailable`]: the wire layer reads the first piece of a body before it
+/// sends a status line, and answers that one as a retryable service fault. Every other error is
+/// handed on as it is. `piece` counts the chunks this read walks, from 0: the object's chunks for
+/// a whole-object GET, the chunks covering the span for a ranged one.
+fn unreadable_chunk(key: &str, piece: usize, err: wyrd_traits::BoxError) -> wyrd_traits::BoxError {
+    match err.downcast_ref::<read::ReadError>() {
+        Some(&read::ReadError::InsufficientFragments {
+            chunk_id,
+            have,
+            need,
+        }) => {
+            tracing::error!(
+                object_key = key,
+                piece,
+                chunk_id = %format_args!("{chunk_id:032x}"),
+                fragments_readable = have,
+                fragments_needed = need,
+                "GET cannot rebuild a chunk: too few fragments are readable"
+            );
+            Box::new(GatewayError::ObjectUnavailable {
+                chunk_id,
+                have,
+                need,
+            })
+        }
+        _ => {
+            tracing::error!(
+                object_key = key,
+                piece,
+                error = %err,
+                "GET could not read a chunk"
+            );
+            err
+        }
+    }
+}
+
 /// Draw a per-minter random 64-bit chunk-id epoch (top bit set) from OS entropy.
 ///
 /// This is the coordination-free half of the chunk-id scheme (ADR-0019): two gateway
@@ -874,15 +916,18 @@ where
         // reach no caller (#464 — "the gateway logged nothing for the failed read"), and an
         // unattributed log line could not be joined back to the request that provoked it.
         let span = tracing::Span::current();
+        // Owned by the reader task, which names the object in the log line of a failed read.
+        let key = key.to_owned();
         let stream = futures_util::stream::once(async move {
             // A small bound (a handful of chunks) so peak resident bytes stay O(chunk_size),
             // not O(object): the reader task blocks on the channel until the socket drains.
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes>>(4);
             tokio::spawn(
                 async move {
-                    for chunk in &chunk_map {
-                        let piece =
-                            read::read_chunk_verified(&*this.meta, &*this.chunks, chunk).await;
+                    for (index, chunk) in chunk_map.iter().enumerate() {
+                        let piece = read::read_chunk_verified(&*this.meta, &*this.chunks, chunk)
+                            .await
+                            .map_err(|err| unreadable_chunk(&key, index, err));
                         let is_err = piece.is_err();
                         if tx.send(piece).await.is_err() || is_err {
                             break;
@@ -977,13 +1022,16 @@ where
         // (issue #529 / #464).
         let this = Arc::clone(&self);
         let span = tracing::Span::current();
+        // Owned by the reader task, which names the object in the log line of a failed read.
+        let key = key.to_owned();
         let stream = futures_util::stream::once(async move {
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes>>(4);
             tokio::spawn(
                 async move {
-                    for (chunk, skip, take) in &covering {
+                    for (index, (chunk, skip, take)) in covering.iter().enumerate() {
                         let piece = read::read_chunk_verified(&*this.meta, &*this.chunks, chunk)
                             .await
+                            .map_err(|err| unreadable_chunk(&key, index, err))
                             .map(|bytes| {
                                 // Trim the covered sub-span out of the chunk. Clamp defensively
                                 // so a chunk that read back shorter than its logical length can
