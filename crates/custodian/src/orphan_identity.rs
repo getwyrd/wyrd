@@ -137,7 +137,10 @@
 //! that unreferences the position. Every in-tree mark writer keeps that rule:
 //!
 //! - an unlink or supersede whose whole batch fits one batch's budget marks each position in the
-//!   batch that stops naming it (`wyrd_core::metadata::unlink`, `commit_chunk_map_superseding`);
+//!   batch that stops naming it (`wyrd_core::metadata::unlink`, and
+//!   `commit_chunk_map_superseding_leased`, the supersede a production overwrite runs,
+//!   `wyrd_core::write::commit_overwrite`; `commit_chunk_map_superseding`, its unleased form,
+//!   keeps the same rule and has only test callers);
 //!   one past it, or over a segmented map, writes no mark: it installs the generation's
 //!   `retire:bytes:g:` obligation, and only while this module's marker is valid
 //!   (`crates/core/src/metadata/retirement.rs`);
@@ -164,7 +167,10 @@
 //!   that may hold such a record (`crate::vacated`). The settlement record the marking drain leaves
 //!   where it cannot read a mark is settled by that same GC pass, under the same reading;
 //! - GC moves a mark to `reclaiming` only on a position its own reading found unnamed
-//!   (`crate::gc`, `record_intents`, `crates/custodian/src/gc.rs:1069` onward).
+//!   (`crate::gc`, `record_intents`, `crates/custodian/src/gc.rs:1069` onward);
+//! - `crate::gc::mark_orphaned` is a public blind put of a mark at whatever position it is handed,
+//!   and checks no placement. It has no production caller: only tests seed marks with it. A
+//!   production caller would have to keep the rule itself.
 //!
 //! One exception is an inconsistent record, already flagged for a human: a chunk two staged parts
 //! name (`aliased-staged-record`, `crates/custodian/src/reconstruction/staged.rs:156-162`) is

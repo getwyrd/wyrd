@@ -523,11 +523,15 @@ pub async fn mark_orphaned(
 /// the mark's new value is one this pass never read. So does a pass that lost a lease's
 /// revocation ([`revoke_expired_leases`]), and one whose sweep of a fragment-less mark lost its
 /// precondition to a mark a fresh read then found still present. So does one that left a vacated
-/// position's mark to a later pass, or held a fragment for one. A mark nobody can read is not such
+/// position's mark to a later pass, or held a fragment for one. So does one that held a mark whose
+/// reclamation is due only because the orphan-identity gate is closed (`sweep.gate_held`,
+/// `Sweep::gate_hold`, `crate::orphan_identity`): the mark waits on the cleanup and its grace,
+/// and a later pass judges it. A mark nobody can read is not such
 /// a wait, with or without a settlement record beside it: it is named, and the answer is what it
 /// would be without it. `Satisfied` is therefore "this pass read the ledger to its end, lost no
 /// intent, no revocation and no sweep to a mark still there, left no vacated position's mark it or
-/// a later pass can settle, and reclaimed, swept and settled nothing".
+/// a later pass can settle, held no due mark behind the closed orphan-identity gate, and reclaimed,
+/// swept and settled nothing".
 ///
 /// A store fault ends the pass with its error, after the key deletes it had queued for
 /// fragments already deleted are committed, best effort ([`Cleanup::finish_after_fault`]).
