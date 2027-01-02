@@ -45,6 +45,39 @@ use crate::AppState;
 /// refuse a key for its length (#620 iteration-4 sign-off).
 pub(crate) const MAX_KEY_BYTES: usize = 1024;
 
+/// How the name of every header that asks for server-side encryption begins: the algorithm
+/// header, which is this name alone, and the KMS, bucket-key and customer-key ones beside it.
+/// A copy's `x-amz-copy-source-server-side-encryption-customer-*`, about the source, are not
+/// among them: the copy refuses those itself ([`copy_source`](crate::copy::copy_source)).
+const SERVER_SIDE_ENCRYPTION: &str = "x-amz-server-side-encryption";
+
+/// The refusal of a write that asks for server-side encryption, if this one does: `501
+/// NotImplemented`, naming the header (#1295). The gateway provides none (epic #513), and a
+/// success would tell the client that data stored in the clear is encrypted.
+///
+/// Presence alone decides, as it does for a write condition (`write_condition`). The message
+/// never repeats the value: `x-amz-server-side-encryption-customer-key` carries the client's
+/// secret key.
+///
+/// Asked where each write is taken: the PUT arm of [`dispatch`] (PutObject and CopyObject) and
+/// [`multipart_response`] (CreateMultipartUpload, UploadPart, UploadPartCopy and
+/// CompleteMultipartUpload).
+pub(crate) fn encryption_refusal(request_id: RequestId, headers: &HeaderMap) -> Option<Response> {
+    let name = headers
+        .keys()
+        .map(|name| name.as_str())
+        .find(|name| name.starts_with(SERVER_SIDE_ENCRYPTION))?;
+    Some(error_response(
+        request_id,
+        StatusCode::NOT_IMPLEMENTED,
+        "NotImplemented",
+        &format!(
+            "the `{name}` header asks for server-side encryption, which this gateway does not \
+             provide; nothing was changed"
+        ),
+    ))
+}
+
 pub(crate) async fn dispatch<G>(state: AppState<G>, req: Request, request_id: RequestId) -> Response
 where
     G: ObjectGateway + ContainerGateway + MultipartGateway,
@@ -312,6 +345,11 @@ where
                     "KeyTooLongError",
                     "your key is too long: an object key is at most 1024 bytes of UTF-8",
                 );
+            }
+            // Encryption the client asked for and would not get (`encryption_refusal`). Refused
+            // from the head, and before a copy leaves below, so PutObject and CopyObject share it.
+            if let Some(refused) = encryption_refusal(request_id, &parts.headers) {
+                return refused;
             }
             // `x-amz-copy-source` makes this PUT a CopyObject (#766): its bytes are the source
             // object's, read and rewritten through the same write path as any PUT's. It leaves
