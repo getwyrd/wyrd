@@ -67,6 +67,7 @@ The final build is not the same file as the candidate: it is rebuilt from the sa
 
 ### 4. Milestones
 
+- A release's version number is decided with its milestone.
 - A release has one milestone. Between the first candidate and the final tag it holds only what blocks the final tag. Everything else moves out when the candidate is cut.
 - The milestone closes when `vX.Y.0` is tagged, not at a candidate.
 - A patch release gets its own milestone, such as `0.1.1`.
@@ -120,7 +121,3 @@ This is process, so it adds no DST or telemetry requirement. The release's own e
 ## Backward compatibility
 
 No version has been released, so nothing existing changes. For later releases, the "one-version gap" of architecture section 8.7 is read as neighbouring **minor** versions. Patch releases of one minor version interoperate freely, because they change neither the format nor a wire contract.
-
-## Open questions
-
-1. **Which version is M8**, the arc's Step-2 release point? This does not need an answer for 0.1.
