@@ -517,6 +517,14 @@ fn stopped(ended: Ended) -> Stop {
     }
 }
 
+/// Staging stopped with a batch that may still commit, and why.
+fn in_doubt(ended: Ended) -> Stop {
+    match ended.map_err(|err| *err) {
+        Err(StageError::InDoubt(doubt)) if doubt.may_still_commit => doubt.cause,
+        other => panic!("expected a batch that may still commit, got {other:?}"),
+    }
+}
+
 /// Each case as two tests, one per store.
 macro_rules! on_both_stores {
     ($($case:ident)*) => {$(
@@ -586,7 +594,8 @@ mod cases {
         }
     }
 
-    /// The same under the session the batch required: the slot is lost, with nothing in doubt.
+    /// The same under the session the batch required: the slot is lost. A batch that may still
+    /// commit stays in doubt over that, since a repair of the slot can let it land.
     pub fn an_oversized_slot_under_an_unchanged_session_is_lost(refuses: bool) {
         for send in [intent as Staging, renewal] {
             for may_still_commit in [true, false] {
@@ -595,7 +604,12 @@ mod cases {
                     store.land(puts([(slot(), oversized())]));
                     unknown(may_still_commit)
                 });
-                let cause = stopped(send(&store, script));
+                let ended = send(&store, script);
+                let cause = if may_still_commit {
+                    in_doubt(ended)
+                } else {
+                    stopped(ended)
+                };
                 store.assert_met_the_value();
                 assert!(
                     matches!(&cause, Stop::SlotLost { key } if key.as_bytes() == slot()),
