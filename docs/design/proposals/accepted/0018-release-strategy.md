@@ -11,22 +11,18 @@ tags:
 ---
 # Proposal: release strategy — candidates, release branches and patch releases
 
-> **What this settles.** How a Wyrd version is numbered, where it is tagged, how release candidates lead to a final release, which way fixes travel, and how milestones relate to versions. It adopts the strategy [pdca-harness](https://github.com/eduralph/pdca-harness#releases) uses, with the changes a storage system needs. 0.1 Alpha is the first release to follow it.
+> **What this settles.** How a Wyrd version is numbered, where it is tagged, how release candidates lead to a final release, which way fixes travel, and how milestones relate to versions. 0.1 Alpha is the first release to follow it.
 >
 > **What this does not settle.** How artifacts are signed (ADR-0030), what the endurance run must show (proposal 0017), release dates, or a support period for old versions.
 
 ## Motivation
 
-This section describes the repository before the proposal.
+0.1 Alpha is the first tagged release, and it starts with a release candidate ([#382](https://github.com/getwyrd/wyrd/issues/382)). The rules for that have to be written down before the first tag, because:
 
-Wyrd has no tag, no release branch and no written release process. The maintainer has decided that 0.1 Alpha is the first tagged release and that it starts with a release candidate ([#382](https://github.com/getwyrd/wyrd/issues/382)). Several things need an answer before that first tag:
-
-- **A tag publishes.** `release.yml` runs on every `v*` tag, then builds, signs and attaches the artifacts to a GitHub Release. A candidate tag does this too.
-- **A candidate would be published as an ordinary release.** The workflow's `gh release create` does not pass `--prerelease`.
+- **A tag publishes.** `release.yml` runs on every `v*` tag, then builds, signs and attaches the artifacts to a GitHub Release. A candidate tag does this too, so a wrong tag publishes something people may install.
+- **A candidate must be recognisable as one.** Published as an ordinary release, it would look ready for use.
 - **The tag name reaches the binary.** The version comes from `git describe`, and `wyrd-validate` accepts only a three-part version. A tag named `v0.1-rc1` would leave it unable to give a verdict.
 - **The 7-day endurance run needs a build that stands still** while `main` keeps moving.
-
-pdca-harness has used release branches and patch tags since 0.59, and candidates since 0.60. That gives a tested pattern to start from.
 
 ## Design
 
@@ -57,7 +53,7 @@ pdca-harness has used release branches and patch tags since 0.59, and candidates
 
 **The final tag goes on the commit that was tested, with no exception.** A new commit, however small, is a new candidate and needs the evidence again. This answers, for a gating run, the question of what a cherry-pick landing mid-run does. The run tests a tag, so it stays valid evidence for that tag, but it cannot release a later commit.
 
-The final build is not the same file as the candidate: it is rebuilt from the same commit and carries a different version string. Anything that depends on the version must therefore be tested before the final tag, by running `cargo build` on the candidate's commit with `WYRD_VERSION=X.Y.0` set. For 0.1.0 this matters at once. `wyrd-validate` has one capability profile, covering versions below `0.1.0`, so it finds no profile for the final release. The `0.1.0` profile has to be in the last candidate.
+The final build is not the same file as the candidate: it is rebuilt from the same commit and carries a different version string. Anything that depends on the version must therefore be tested before the final tag, by running `cargo build` on the candidate's commit with `WYRD_VERSION=X.Y.0` set. The capability profile `wyrd-validate` selects is one such thing: a candidate selects the `pre-0.1` profile and the final release the `0.1` profile, so the `0.1` profile has to be in the last candidate.
 
 ### 3. Release branches and fixes
 
@@ -76,22 +72,21 @@ The final build is not the same file as the candidate: it is rebuilt from the sa
 - A patch release gets its own milestone, such as `0.1.1`.
 - The capability milestones of the implementation arc (M5 to M11, proposal 0013) stay as they are. They describe what the system can do, not a version, so a release may contain part of one.
 
-### 5. What differs from pdca-harness
+### 5. Why these rules
 
-| Topic | pdca-harness | Wyrd | Why |
-|---|---|---|---|
-| Candidate name | `-rcN` | `-rc.N` | SemVer compares `rc10` and `rc2` as text and puts `rc10` first; `rc.10` sorts after `rc.2`. Proposal 0017 already uses this form. |
-| Direction of fixes | either way, `main` first by default | `main` first, always | The maintainer's rule for Wyrd since 2026-08-16. A fix that exists only on a release branch comes back as a bug in the next release. |
-| Evidence for the final | the candidate runs on real instances | named runs on the candidate's tag, with a committed verdict | A storage system's durability claim needs evidence that can be checked. |
-| What a tag does | names a version that `copier` can fetch | also builds and signs artifacts | A wrong tag here publishes something people may install. |
-| Milestones | one per version | one per release, beside the capability milestones | The implementation arc already uses milestones for capabilities. |
+| Rule | Why |
+|---|---|
+| A candidate is named `-rc.N`, with a dot | SemVer compares `rc10` and `rc2` as text and puts `rc10` first; `rc.10` sorts after `rc.2`. Proposal 0017 uses the same form. |
+| A fix lands on `main` first, always | A fix that exists only on a release branch comes back as a bug in the next release. |
+| The final tag needs named runs on the candidate's tag, with a committed verdict | A storage system's durability claim needs evidence that can be checked. |
+| A release has its own milestone, beside the capability milestones | The implementation arc already uses milestones for capabilities. |
 
 ### 6. Work this needs
 
 **Before `v0.1.0-rc.1`:**
 
 1. `release.yml` marks a tag with a pre-release part as a GitHub pre-release, and refuses a lightweight tag, a tag that is not `vX.Y.Z` or `vX.Y.Z-rc.N`, and a final `vX.Y.0` with no candidate on the same commit. It also fails if the version it built is not the tag's version. The workflow runs as it stands in the tagged commit, so this must be on `main` before the branch is cut.
-2. `ci.yml` and `codeql.yml` also run on pushes to `release/**`, and `codeql.yml` on pull requests to it. Today both cover only `main` there, so a release branch's tip would have no result of its own.
+2. `ci.yml` and `codeql.yml` also run on pushes to `release/**`, and `codeql.yml` on pull requests to it. Without this a release branch's tip has no result of its own.
 3. Branch protection covers `release/**`, and only maintainers can create `v*` tags.
 4. The release rehearsal in [#876](https://github.com/getwyrd/wyrd/issues/876) has been run.
 5. ADR-0030 is ratified ([#382](https://github.com/getwyrd/wyrd/issues/382)).
@@ -108,7 +103,7 @@ The final build is not the same file as the candidate: it is rebuilt from the sa
 
 - **Tag releases on `main`, with no release branch.** Simpler, but either `main` freezes for the endurance run or the final tag lands on a commit nobody tested.
 - **Go straight to `v0.1.0`.** The first run of the release pipeline and the first endurance run would then both happen on the final version, where a mistake can only be fixed with a new version.
-- **Allow fixes to start on the release branch**, as pdca-harness does. Faster under pressure, but that is when the merge back to `main` gets forgotten.
+- **Allow fixes to start on the release branch.** Faster under pressure, but that is when the merge back to `main` gets forgotten.
 - **Let a small fix after the last candidate go into the final.** This saves up to a week. It also needs someone to judge what "small" means at the worst moment.
 - **Use the arc's milestones as versions** (M8 becomes a version). This ties each release to a whole capability and would leave no version for 0.1 Alpha, which falls between milestones.
 
@@ -118,7 +113,7 @@ The final build is not the same file as the candidate: it is rebuilt from the sa
 2. `v0.1.0-rc.1` is published as a pre-release. Its signatures and provenance verify, and both binaries report `0.1.0-rc.1`.
 3. `v0.1.0` is on the same commit as the last candidate, reports `0.1.0`, and `wyrd-validate` selects the `0.1.0` profile for it.
 4. At least one fix has gone from `main` to `release/0.1` by cherry-pick, with the full gate run on the release branch.
-5. The rules have moved into living documents: a "Releases" section in the README, the organizational constraints (architecture section 2.2), the glossary, and the supported versions in `SECURITY.md`. The release-branch rule in wyrd-pdca's integration guide points to them.
+5. The rules have moved into living documents: a "Releases" section in the README, the organizational constraints (architecture section 2.2), the glossary, and the supported versions in `SECURITY.md`.
 
 This is process, so it adds no DST or telemetry requirement. The release's own evidence is proposal 0017's.
 
