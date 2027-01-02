@@ -12,7 +12,7 @@ use wyrd_traits::BoxError;
 
 use crate::bulk_delete::{buffer_capped, BufferError};
 use crate::copy::{unsigned_copy_header, COPY_SOURCE};
-use crate::dispatch::{RoutedRequest, MAX_KEY_BYTES};
+use crate::dispatch::{encryption_refusal, RoutedRequest, MAX_KEY_BYTES};
 use crate::error::{error_response, gateway_error_response, xml_escape};
 use crate::multipart_body::RequestBody;
 use crate::multipart_complete::{complete_response, CompleteRequest};
@@ -162,6 +162,17 @@ impl Served<'_> {
             Self::Bodiless(Bodiless::ListParts { .. }) => "ListParts",
         }
     }
+
+    /// Whether the verb stores object data: opens the upload that will hold it, adds to it, or
+    /// publishes it. A match with no default arm, so a new verb cannot skip the question.
+    fn stores_data(&self) -> bool {
+        match self {
+            Self::Part(_) | Self::Complete(_) | Self::Bodiless(Bodiless::Create { .. }) => true,
+            Self::Bodiless(
+                Bodiless::Abort { .. } | Bodiless::ListUploads { .. } | Bodiless::ListParts { .. },
+            ) => false,
+        }
+    }
 }
 
 /// Why a well-formed multipart request is not served: an operation on a route the classifier
@@ -246,7 +257,8 @@ fn served<'a>(
 /// Answer a well-formed multipart request: the one point every multipart verb passes after
 /// classification. Each is checked for what its request may not be (Create's key length, the
 /// listing parameters of ListMultipartUploads and ListParts, an UploadPart whose copy headers are
-/// not signed, a Complete that carries a write condition), then passes two gates, here, before
+/// not signed, a Complete that carries a write condition, and on a verb that stores data, a
+/// header that asks for it to be encrypted), then passes two gates, here, before
 /// its body is read and before any seam call: **the reaper gate** (#668), which refuses it `503
 /// ServiceUnavailable` unless the deployment declared the multipart reaper
 /// ([`S3Config::multipart_reaper_deployed`](crate::S3Config::multipart_reaper_deployed)), and
@@ -323,6 +335,14 @@ where
             }
         }
         _ => {}
+    }
+    // Encryption the client asked for and would not get (`encryption_refusal`). Refused here,
+    // before the gates, the body and any seam call, so no upload is opened, no part is staged,
+    // and a refused Complete does not fence its upload.
+    if verb.stores_data() {
+        if let Some(refused) = encryption_refusal(request_id, headers) {
+            return refused;
+        }
     }
     if !state.config.multipart_reaper_deployed {
         return reaper_undeclared(request_id, verb.name());
