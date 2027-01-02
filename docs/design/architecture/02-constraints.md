@@ -26,6 +26,7 @@ tags:
 - **Small founding team.** Favors a monorepo, a single language, off-the-shelf components for the genuinely hard distributed-systems primitives (consensus, transactions, coordination), and a build order that produces a working system early.
 - **Open-source, contributor-dependent.** Favors excellent onboarding docs, well-marked good-first-issues in non-hot-path code, and a clear contribution roadmap (the build order in section 9).
 - **Provenance via DCO**, not a CLA (ADR-0003). Every commit is signed off.
+- **Releases go through candidates** (proposal 0018). A release is tagged on the exact commit its last candidate was tested on, so a change after that, however small, means a new candidate and new test evidence. Fixes land on `main` first and are cherry-picked to `release/X.Y`.
 
 ## 2.3 Conventions
 
