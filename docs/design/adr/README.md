@@ -75,7 +75,7 @@ frontmatter, and both sides of every supersession agree. Run
 | [0027](0027-cross-zone-replication-transport.md) | Cross-zone replication transport: the ReplicationQueue trait and NATS JetStream default | Proposed |
 | [0028](0028-erasure-versus-retention-precedence.md) | Erasure-versus-retention precedence | Proposed |
 | [0029](0029-key-compromise-emergency-response.md) | Key-compromise emergency response | Proposed |
-| [0030](0030-build-and-release-integrity.md) | Build and release integrity | Proposed |
+| [0030](0030-build-and-release-integrity.md) | Build and release integrity | Accepted |
 | [0031](0031-watch-and-change-feed-contract.md) | Watch / change-feed contract | Proposed |
 | [0032](0032-d-server-on-disk-fragment-layout.md) | D-server on-disk fragment layout (FsChunkStore) | Proposed |
 | [0033](0033-fragment-durability-via-redundancy.md) | Fragment durability: redundancy + crash-atomic rename, not per-write fsync | Proposed |

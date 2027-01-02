@@ -17,6 +17,34 @@ by tag via `.github/workflows/release.yml`, signed per ADR-0030. See
 `dist/README.md` (the doc that ships inside the tarball) for the install
 walkthrough, and `xtask/tests/dist_templates.rs` for the pinned template contract.
 
+### Check a release before you run it
+
+Every release carries the tarball, the image as an OCI archive (`*.oci.tar.gz`), `SHA256SUMS`, and
+one `.sigstore.json` signature bundle for each of them. The signatures are keyless (ADR-0030):
+they prove that this repository's release workflow produced the file for that tag, and there is no
+public key to fetch. Download the release's files into one directory, then, with
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) installed:
+
+```sh
+TAG=v0.1.0-rc.1   # the release you downloaded
+(
+for f in *.tar.gz SHA256SUMS; do
+  cosign verify-blob "$f" --bundle "$f.sigstore.json" \
+    --certificate-identity "https://github.com/getwyrd/wyrd/.github/workflows/release.yml@refs/tags/$TAG" \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com || exit 1
+done
+sha256sum --check SHA256SUMS
+) && echo "RELEASE OK" || { echo "DO NOT USE THESE FILES"; false; }
+```
+
+Use the files only if the last line is `RELEASE OK`. The build provenance names the commit and the workflow run a
+file came from. Check it with the [GitHub CLI](https://cli.github.com/):
+
+```sh
+gh attestation verify wyrd-*-x86_64-unknown-linux-gnu.tar.gz --repo getwyrd/wyrd \
+  --signer-workflow getwyrd/wyrd/.github/workflows/release.yml --source-ref "refs/tags/$TAG"
+```
+
 ## Profile matrix — the two metadata backends across the three ADR-0043 fixture tiers
 
 Wyrd's two production-candidate metadata backends — **TiKV** (the retained fallback,
