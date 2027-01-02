@@ -1489,3 +1489,73 @@ async fn create_is_held_to_the_key_limit_before_the_seam() {
         "a key at the limit reaches the seam"
     );
 }
+
+// --- Writes that ask for server-side encryption (issue #1295) --------------------------------
+// The wire-level red→green discriminator is
+// `crates/server/tests/s3_server_side_encryption_headers.rs`, over the real composition root.
+// These two pin inside this crate which operations the rule covers, and which it leaves alone.
+
+/// One write: its method, its query, the headers that make it the operation it is, and its body.
+type DataWrite<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], &'a [u8]);
+
+/// Every write that stores object data is refused `501`, naming the header and not its value,
+/// with nothing handed to the seam: PutObject, CopyObject, CreateMultipartUpload, UploadPart,
+/// UploadPartCopy and CompleteMultipartUpload.
+#[tokio::test]
+async fn a_write_that_asks_for_encryption_never_reaches_the_seam() {
+    let gateway = Arc::new(PartsGateway::default());
+    let copy = ("x-amz-copy-source", "/b/source");
+    let part = "partNumber=1&uploadId=u";
+    let list = b"<CompleteMultipartUpload/>";
+    let writes: [DataWrite<'_>; 6] = [
+        ("PUT", "", &[], b"body"),
+        ("PUT", "", &[copy], b""),
+        ("POST", "uploads", &[], b""),
+        ("PUT", part, &[], b"body"),
+        ("PUT", part, &[copy], b""),
+        ("POST", "uploadId=u", &[], list),
+    ];
+    for (method, query, headers, body) in writes {
+        for name in [
+            "x-amz-server-side-encryption",
+            "x-amz-server-side-encryption-customer-key",
+            "x-amz-server-side-encryption-some-later-name",
+        ] {
+            let what = format!("{method} /b/k?{query} {headers:?} with {name}");
+            let headers = [headers, &[(name, "the-value-sent")]].concat();
+            let (status, _, text) =
+                signed_part_request(&gateway, method, "/b/k", query, &headers, body).await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{what}: {text}");
+            assert!(
+                text.contains("<Code>NotImplemented</Code>")
+                    && text.contains(&format!("`{name}`"))
+                    && !text.contains("the-value-sent"),
+                "{what}: {text}"
+            );
+        }
+    }
+    assert_eq!(*gateway.puts.lock().unwrap(), 0);
+    assert!(gateway.creates.lock().unwrap().is_empty());
+    assert!(gateway.parts.lock().unwrap().is_empty());
+}
+
+/// A multipart verb that stores no data is answered as it is without the header.
+#[tokio::test]
+async fn a_multipart_verb_that_stores_no_data_ignores_the_encryption_headers() {
+    let gateway = Arc::new(PartsGateway::default());
+    for (method, path, query) in [
+        ("GET", "/b/k", "uploadId=u"),
+        ("DELETE", "/b/k", "uploadId=u"),
+        ("GET", "/b", "uploads"),
+    ] {
+        let plain = signed_part_request(&gateway, method, path, query, &[], b"").await;
+        let asked = [("x-amz-server-side-encryption", "AES256")];
+        let asked = signed_part_request(&gateway, method, path, query, &asked, b"").await;
+        assert_eq!(asked.0, plain.0, "{method} {path}?{query}: {}", asked.2);
+        assert!(
+            !asked.2.contains("x-amz-server-side-encryption"),
+            "{method} {path}?{query}: {}",
+            asked.2
+        );
+    }
+}
