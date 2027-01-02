@@ -159,21 +159,28 @@
 //! false`). With `may_still_commit: true` the doubt is **kept**: every later batch of the attempt
 //! requires the slot (or, for a reserve, the slot's absence) at the bytes the doubtful batch also
 //! requires, so at most one of them lands, and a loop that runs out of rounds returns
-//! [`StageError::InDoubt`] carrying the doubt, as `abort::abort_session` does. A read that finds
-//! the slot no longer this attempt's clears it: every batch requires the slot. So does a read that
-//! finds the session moved, since every batch requires the session bytes and an epoch only rises —
-//! but only after one more read of the doubtful batch's own record. A **damaged** slot settles as
-//! much, whether its bytes do not decode or the store refuses the value as too large to read: it
-//! is not the bytes this attempt last put, so no batch that requires those bytes can land. Nor is
-//! an owned entry found damaged at that one more read the entry a batch of this attempt put.
+//! [`StageError::InDoubt`] carrying the doubt, as `abort::abort_session` does.
 //!
-//! That is because a doubtful batch can land between two of the reads, so neither is judged
-//! alone. A batch that lands after its own record was read and before the session moved has
-//! landed, though the record read missed it: the reserve, the intent and the renewal each read
-//! their record again after seeing the session move, and adopt the batch if it is there (for a
+//! Only evidence that stays true clears a kept doubt. A later batch of the attempt that landed
+//! does: it required the slot bytes the doubtful batch requires, and replaced them. So does a read
+//! that finds the session moved, since every batch requires the session bytes and an epoch only
+//! rises — but only after one more read of the doubtful batch's own record. An owned entry found
+//! damaged at that one more read is not the entry a batch of this attempt put.
+//!
+//! A slot that no longer holds this attempt's bytes, under an unchanged session, does **not**
+//! clear it: gone, rewritten, undecodable, or refused by the store as too large to read, a repair
+//! can put back the bytes the doubtful batch requires, and the batch can then land. Staging stops
+//! there all the same, with [`Stop::SlotLost`]: as the cause of a [`StageError::InDoubt`] while a
+//! doubt is kept, and of a [`StageError::Stopped`] with none. The part commit has the same rule
+//! (`super::commit`, *A commit in doubt*).
+//!
+//! The one more read is needed because a doubtful batch can land between two of the reads, so
+//! neither is judged alone. A batch that lands after its own record was read and before the session
+//! moved has landed, though the record read missed it: the reserve, the intent and the renewal each
+//! read their record again after seeing the session move, and adopt the batch if it is there (for a
 //! reserve, probing elsewhere would give the attempt two slots). Likewise an intent whose entry
-//! read finds nothing but whose slot read finds the slot value one of its own batches put reads
-//! the entry again and adopts that batch.
+//! read finds nothing but whose slot read finds the slot value one of its own batches put reads the
+//! entry again and adopts that batch.
 //!
 //! # Bounds
 //!
@@ -1025,8 +1032,9 @@ impl From<StageError> for Halt {
 /// What one loop knows about its own commits whose outcome the store could not report.
 #[derive(Debug, Default)]
 struct Doubt {
-    /// The first outcome that said `may_still_commit`. Only a read that finds the session moved
-    /// or the slot gone from under it clears it: the doubtful batch required both.
+    /// The first outcome that said `may_still_commit`. Only a read that finds the session moved, or
+    /// a batch of the attempt that landed on the same slot bytes, clears it: the doubtful batch
+    /// required both. A slot found lost or damaged does not, since a repair can undo that.
     held: Option<CommitUnknownResult>,
     /// The latest out-of-flight outcome no read has settled yet.
     unsettled: Option<CommitUnknownResult>,
@@ -1047,7 +1055,8 @@ impl Doubt {
         self.unsettled = None;
     }
 
-    /// The bytes every doubtful batch required are gone, and never come back: none can land.
+    /// The session moved, or another batch of the attempt landed and replaced the slot bytes: the
+    /// bytes every doubtful batch required are gone for good, so none can land.
     fn release(&mut self) {
         self.held = None;
         self.unsettled = None;
@@ -1727,8 +1736,8 @@ impl Footprint {
                 None => {
                     // Settle from the slot: a renewal puts a slot value no batch that landed
                     // before it put, and two rounds that put the same value put the same bytes
-                    // everywhere. A slot the store refuses to return holds none of them, so it
-                    // settles the round as a damaged one does.
+                    // everywhere. A slot the store refuses to return holds none of them, so it is
+                    // judged as a damaged one is.
                     let found = value_at(store, &self.slot_key)
                         .await
                         .map_err(|fault| doubt.end(&self.upload_id, Stop::Store(fault)))?;
@@ -1811,8 +1820,9 @@ impl Footprint {
     /// as `found`. A session that moved is returned, for the caller to settle any doubtful batch
     /// by one more read of that batch's own record before it calls [`Self::moved_on`]: such a
     /// batch may have landed before the session moved. A slot that is not the bytes this attempt
-    /// last put, under an unchanged session, is [`Stop::SlotLost`]. Anything else (`None`) is a
-    /// loss no read explains, and the caller retries.
+    /// last put, under an unchanged session, is [`Stop::SlotLost`], and `doubt` is kept with it: a
+    /// repair can put those bytes back, and a doubtful batch that requires them can then land.
+    /// Anything else (`None`) is a loss no read explains, and the caller retries.
     async fn reconcile(
         &mut self,
         store: &impl MetadataStore,
@@ -1824,19 +1834,20 @@ impl Footprint {
             .await
             .map_err(|fault| doubt.end(&self.upload_id, Stop::Store(fault)))?;
         if now.as_ref() != Some(&self.session) {
+            // deferred: #1026 — a session record that is missing, or at an epoch that did not
+            // rise, while the slot is present is still judged as a session that moved.
             return judge_session(now)
                 .map(Some)
                 .map_err(|err| doubt.end(&self.upload_id, Stop::Record(err)).into());
         }
         if !holds(found, &self.slot) {
-            // Nothing is in doubt: every doubtful batch required the slot bytes that are gone. A
-            // slot the store refuses to return shows that too, since those bytes would have come
-            // back.
-            return Err(self
-                .stop(Stop::SlotLost {
-                    key: lossy(&self.slot_key),
-                })
-                .into());
+            // A slot the store refuses to return is lost too: the bytes last put would have come
+            // back. A batch that may still commit stays in doubt: it requires those bytes, and
+            // they are not gone for good.
+            let lost = Stop::SlotLost {
+                key: lossy(&self.slot_key),
+            };
+            return Err(doubt.end(&self.upload_id, lost).into());
         }
         Ok(None)
     }
@@ -2390,7 +2401,7 @@ impl<'r> Stager<'r> {
             }
             doubt.settle();
             // A slot the store refuses to return holds no value a batch of this attempt put, so it
-            // settles the round as a damaged one does.
+            // is judged as a damaged one is.
             let slot = value_at(store, &self.footprint.slot_key)
                 .await
                 .map_err(|fault| doubt.end(upload_id, Stop::Store(fault)))?;
