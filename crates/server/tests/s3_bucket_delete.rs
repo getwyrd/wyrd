@@ -216,9 +216,9 @@ struct Gated {
     inner: Arc<RedbMetadataStore>,
     armed: Arc<Mutex<Armed>>,
     /// How many reads of [`FENCE`] through this wrapper have finished. A gateway pinning `photos`
-    /// reads its record, its per-creation key and its fence, in that order
-    /// (`BucketPin::read_name`, `crates/core/src/metadata.rs`), so each one counted is a whole
-    /// read of the bucket.
+    /// reads its record and its per-creation key together, at one instant, and then its fence by a
+    /// read of its own (`BucketPin::read_name`, `crates/core/src/metadata.rs`), so each one
+    /// counted is a whole read of the bucket.
     fence_reads: Arc<watch::Sender<usize>>,
 }
 

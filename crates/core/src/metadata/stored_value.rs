@@ -220,6 +220,22 @@ fn refuses_only(fault: &BoxError, keys: &[Vec<u8>]) -> bool {
     refusal.next.is_none() && refused.chain(read).all(|key| asked.remove(key))
 }
 
+/// Whether `fault` is a refusal of a `get_many` of `keys` that shows `key`, one of them, to hold
+/// nothing: the refusal names every key that holds a value, so one it leaves out is absent, as
+/// [`stored_values_at`] reads it. For a caller that needs the store's own error wherever `key`
+/// holds a value.
+pub(crate) fn refused_without(fault: &BoxError, keys: &[Vec<u8>], key: &[u8]) -> bool {
+    refuses_only(fault, keys)
+        && fault
+            .downcast_ref::<ValueCeilingExceeded>()
+            .is_some_and(|refusal| {
+                let mut refused = refusal.oversized.iter().map(|row| &row.key).peekable();
+                let read = refusal.admissible.iter().map(|(key, _)| key);
+                // One that refuses nothing is no answer, as for `with_refused`.
+                refused.peek().is_some() && refused.chain(read).all(|named| named != key)
+            })
+}
+
 /// What `fault`, raised by a `get` of `key`, says of the value there, if it is that value's
 /// refusal.
 pub(crate) fn refusal_of(fault: &BoxError, key: &[u8]) -> Option<RefusedValue> {
@@ -386,6 +402,27 @@ mod tests {
                 format!("{}{mark}", key.escape_ascii())
             })
             .collect()
+    }
+
+    /// A key is shown absent only by a refusal of the keys asked that leaves it out.
+    #[test]
+    fn only_a_refusal_of_the_keys_asked_shows_one_absent() {
+        let keys = [b"p:1".to_vec(), b"p:2".to_vec()];
+        let absent = |fault: &BoxError| refused_without(fault, &keys, b"p:1");
+        for (store, expected) in [
+            (raising(&["p:2"], &[], None), true),
+            (raising(&["p:2"], &["p:1"], None), false),
+            (raising(&["p:1", "p:2"], &[], None), false),
+            (raising(&["p:1"], &["p:2"], None), false),
+            (raising(&["q:1"], &[], None), false),
+            (raising(&["p:2"], &[], Some("p:2")), false),
+            (raising(&[], &["p:2"], None), false),
+            (raising(&[], &[], None), false),
+        ] {
+            let fault: BoxError = Box::new(store.0);
+            assert_eq!(absent(&fault), expected, "{fault:?}");
+        }
+        assert!(!absent(&"the store is down".into()));
     }
 
     /// A refusal of `asked` says so and nothing else; one that names no such value is the store's

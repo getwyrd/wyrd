@@ -52,6 +52,7 @@ pub use stored_value::{
 
 pub(crate) use retirement::{owed_generation, prove_retirable, OwedGeneration};
 pub(crate) use stored_value::refusal_of;
+use stored_value::refused_without;
 
 /// An inode identifier.
 pub type InodeId = u64;
@@ -220,9 +221,11 @@ fn require_creation(batch: WriteBatch, pin: &BucketPin) -> WriteBatch {
 }
 
 /// A bucket as one read found it: its name, the record's exact bytes, and its creation identity
-/// ([`bucket_creation_key`]), each as read. A write or a removal made in the bucket carries
-/// [`require_bucket`] on these in its own commit ([`BucketPin::require`]), so it lands only while
-/// the bucket is that creation and no delete holds it (ADR-0046 §4 and §5).
+/// ([`bucket_creation_key`]), both as they stood at **one instant** (one
+/// [`MetadataStore::get_many`], ADR-0051), so a pin never holds the record of one creation and the
+/// identity of another, even where the two wrote the same record bytes. A write or a removal made
+/// in the bucket carries [`require_bucket`] on these in its own commit ([`BucketPin::require`]), so
+/// it lands only while the bucket is that creation and no delete holds it (ADR-0046 §4 and §5).
 ///
 /// A pin of a name with **no** bucket ([`BucketPin::read_name`]) holds no record: a commit under
 /// it requires the record absent, so it lands only while the name still has no bucket.
@@ -234,6 +237,34 @@ pub struct BucketPin {
 }
 
 impl BucketPin {
+    /// The record and the creation identity under `keys` ([`Self::keys`]), read at one instant.
+    /// Every read that takes a pin takes its bytes from here.
+    ///
+    /// # Errors
+    ///
+    /// The store's own error, unchanged: a value it refuses as too large fails the whole read.
+    /// Also an error if the store answers other than one entry for each of the two keys, which
+    /// cannot be paired with them.
+    async fn creation_at(
+        store: &impl MetadataStore,
+        [record, identity]: &[Vec<u8>; 2],
+    ) -> Result<[Option<Bytes>; 2]> {
+        let answered = store.get_many(&[record, identity]).await?;
+        <[Option<Bytes>; 2]>::try_from(answered).map_err(|answered| {
+            format!(
+                "get_many answered {} entries for a bucket's record and its creation identity — \
+                 refused rather than paired with the wrong keys",
+                answered.len()
+            )
+            .into()
+        })
+    }
+
+    /// The keys of `name`'s record and of its creation identity, in that order.
+    fn keys(name: &str) -> [Vec<u8>; 2] {
+        [bucket_key(name), bucket_creation_key(name)]
+    }
+
     /// Read the bucket `name` as a write in it pins it: its pin, or `None` when the bucket has no
     /// record **or a delete holds its fence**. A write refused by a standing fence is refused as a
     /// write into a missing bucket is (ADR-0046 decisions 4 and 5).
@@ -247,9 +278,11 @@ impl BucketPin {
     /// pin when it has a record, as [`read`](Self::read) gives it; a pin that requires the record
     /// absent when it has none, so a write made under it lands only while the name still has no
     /// bucket; and `None` when a delete holds the name's fence.
+    ///
+    /// The fence is read after the record and the creation identity, by a read of its own: every
+    /// commit under the pin requires it absent itself, so it need not be of their instant.
     pub async fn read_name(store: &impl MetadataStore, name: &str) -> Result<Option<Self>> {
-        let marker = store.get(&bucket_key(name)).await?;
-        let creation = store.get(&bucket_creation_key(name)).await?;
+        let [marker, creation] = Self::creation_at(store, &Self::keys(name)).await?;
         if value_at(store, &bucket_fence_key(name)).await?.is_some() {
             return Ok(None);
         }
@@ -262,27 +295,32 @@ impl BucketPin {
 
     /// Read the bucket `name` as its delete pins it: the record and the creation identity as
     /// read, whatever its fence holds (the delete reads the fence itself). `None` when the bucket
-    /// has no record.
+    /// has no record, whatever its creation identity's key holds: where the store refuses that
+    /// value as too large and the refusal shows there is no record, the answer is `None` too.
     pub async fn read_held(store: &impl MetadataStore, name: &str) -> Result<Option<Self>> {
-        let Some(marker) = store.get(&bucket_key(name)).await? else {
-            return Ok(None);
+        let keys = Self::keys(name);
+        let [marker, creation] = match Self::creation_at(store, &keys).await {
+            Err(fault) if refused_without(&fault, &keys, &keys[0]) => return Ok(None),
+            read => read?,
         };
-        let creation = store.get(&bucket_creation_key(name)).await?;
-        Ok(Some(Self {
+        Ok(marker.is_some().then(|| Self {
             name: name.to_owned(),
-            marker: Some(marker),
+            marker,
             creation,
         }))
     }
 
     /// Read the bucket again, for a caller that holds this pin and asks only what became of the
-    /// bucket: after a commit under the pin lost, say. The reads are those of
-    /// [`read_name`](Self::read_name), in the same order.
+    /// bucket: after a commit under the pin lost, say. It reads what
+    /// [`read_name`](Self::read_name) reads, but each key by a read of its own: the record, then
+    /// the creation identity, then the fence.
     ///
-    /// The answer is a judgement, never bytes to require. So a record or a creation identity the
-    /// store refuses to return as too large has one, the same as one that does not decode: the
-    /// value is there, and it is not the one pinned, which a read returned. A read that takes a pin
-    /// has no bytes to require in that case, and stops with the store's error.
+    /// The answer is a judgement, never bytes to require. So the record and the creation identity
+    /// need not be of one instant: an identity is unique to one creation, so a record and an
+    /// identity read from two creations are never both the ones pinned. And a record or a creation
+    /// identity the store refuses to return as too large has a judgement, the same as one that does
+    /// not decode: the value is there, and it is not the one pinned, which a read returned. A read
+    /// that takes a pin has no bytes to require in that case, and stops with the store's error.
     pub async fn read_again(&self, store: &impl MetadataStore) -> Result<BucketNow> {
         let marker = value_at(store, &bucket_key(&self.name)).await?;
         let creation = value_at(store, &bucket_creation_key(&self.name)).await?;
